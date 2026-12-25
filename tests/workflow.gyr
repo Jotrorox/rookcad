@@ -1,0 +1,265 @@
+use os.clock
+use editor as ed
+use circuit as c
+use circuit.{Point, pt}
+use project
+use win
+use os.file
+use os.dir
+use os.temp
+use str
+
+fn pointer(e: &mut ed.Editor, q: Point) {
+    ed.motion(e, e.ox + q.x as f32 * e.zoom, e.oy + q.y as f32 * e.zoom)
+}
+
+fn click(e: &mut ed.Editor, q: Point) {
+    pointer(e, q)
+    ed.press(e, 1, false)
+    ed.release(e)
+}
+
+#[test]
+fn electrical_checks_and_no_connect() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    ed.fit(&mut e)
+    assert(c.check(&e.sheet).errors == 0 && c.report().warnings == 0)
+    ed.action(&mut e, ed.NC)
+    click(&mut e, pt(20, 1))
+    assert(c.check(&e.sheet).errors == 1 && c.issue(0).code == c.NC_USED)
+    ed.action(&mut e, ed.CHECKS)
+    assert(ed.rows(&e) == 1 && ed.choose(&mut e, 0) == 0 && e.selected == 4)
+    ed.undo(&mut e, false)
+    e.sheet.parts[0].external = false
+    assert(c.check(&e.sheet).warnings == 2 && c.issue(0).code == c.UNPOWERED)
+    e.sheet.parts[3].number = 1
+    e.sheet.parts[2].footprint.clear()
+    let power = c.part(c.GND, 2, pt(-14, 0))
+    assert(c.place(&mut e.sheet, power))
+    assert(c.check(&e.sheet).errors == 3)
+    assert(c.issue(0).code == c.MISSING && c.issue(1).code == c.DUP_REF && c.issue(2).code == c.SHORT)
+    assert(c.valid(&e.sheet))
+}
+
+#[test]
+fn symbol_search_pin_table_and_mirror() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    search_and_place(&mut e)
+    edit_terminal(&mut e)
+    edit_pin_count_and_reference(&mut e)
+}
+
+fn search_and_place(e: &mut ed.Editor) {
+    ed.action(e, ed.SEARCH)
+    ed.type_text(e, "dip")
+    assert(ed.rows(e) == 1)
+    let command = ed.choose(e, 0)
+    ed.action(e, command)
+    ed.action(e, ed.MIRROR)
+    click(e, pt(0, 0))
+    assert(c.same(c.pin(&e.sheet.parts[0], 0), pt(5, -3)))
+}
+
+fn edit_terminal(e: &mut ed.Editor) {
+    ed.action(e, ed.TABLE)
+    ed.type_text(e, "2 OUT L output")
+    ed.finish_field(e)
+    assert(c.role(&e.sheet.parts[0], 0) == c.OUTPUT)
+    assert(c.check(&e.sheet).errors == 1 && c.issue(0).code == c.DUP_PIN)
+    ed.undo(e, false)
+}
+
+fn edit_pin_count_and_reference(e: &mut ed.Editor) {
+    e.selected = 0
+    ed.action(e, ed.LESS)
+    assert(c.count(&e.sheet.parts[0]) == 7)
+    ed.action(e, ed.MORE)
+    ed.action(e, ed.REF)
+    ed.type_text(e, "U99")
+    ed.finish_field(e)
+    assert(e.sheet.parts[0].number == 99 && c.count(&e.sheet.parts[0]) == 8)
+    ed.action(e, ed.NC)
+    click(e, pt(5, -3))
+    assert(c.check(&e.sheet).warnings == 7 && c.report().errors == 0)
+    var other = c.part(c.IC, 100, pt(10, 0))
+    other.table[1].role = c.OUTPUT
+    e.sheet.parts[0].table[1].role = c.OUTPUT
+    assert(c.place(&mut e.sheet, other))
+    assert(c.check(&e.sheet).errors == 2)
+}
+
+#[test]
+fn route_is_one_transaction() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    click(&mut e, pt(0, 0))
+    click(&mut e, pt(4, 4))
+    click(&mut e, pt(6, 3))
+    assert(!ed.dirty(&e) && e.bends.len() == 2)
+    let _ = ed.key(&mut e, win.Key.Backspace, win.NO_MODS)
+    assert(e.sheet.wires.len() == 2 && e.bends.len() == 1)
+    ed.cancel(&mut e)
+    assert(e.sheet.wires.len() == 0)
+    ed.action(&mut e, ed.DRAW)
+    click(&mut e, pt(0, 0))
+    click(&mut e, pt(4, 4))
+    click(&mut e, pt(9, 7))
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(e.sheet.wires.len() == 4 && ed.dirty(&e) && e.current == 1)
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 0 && !ed.dirty(&e))
+}
+
+#[test]
+fn normalized_overlap_and_branch_deletion() {
+    var s = c.empty()
+    assert(c.route(&mut s, pt(-4, 0), pt(3, 0), false))
+    assert(c.route(&mut s, pt(6, 0), pt(1, 0), false))
+    assert(c.route(&mut s, pt(-3, 0), pt(3, 0), false))
+    c.simplify(&mut s)
+    assert(s.wires.len() == 1 && c.valid(&s))
+    assert(c.route(&mut s, pt(0, 0), pt(0, -5), false))
+    assert(s.wires.len() == 3)
+    c.erase(&mut s, c.PARTS + 2)
+    c.simplify(&mut s)
+    assert(s.wires.len() == 1)
+    assert(c.route(&mut s, pt(0, -4), pt(0, 4), false))
+    c.rebuild(&s)
+    assert(c.net(pt(-4, 0)) != c.net(pt(0, -4)))
+    assert(c.append(&mut s, pt(0, -1), pt(2, -1)) && !c.valid(&s))
+}
+
+#[test]
+fn group_move_paste_undo() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, pt(10, 0))))
+    assert(c.route(&mut e.sheet, pt(0, -3), pt(10, -3), false))
+    ed.reset(&mut e)
+    pointer(&mut e, pt(-2, -5))
+    ed.press(&mut e, 1, false)
+    pointer(&mut e, pt(12, 5))
+    ed.release(&mut e)
+    assert(e.grouped == 3)
+    ed.action(&mut e, ed.COPY)
+    pointer(&mut e, pt(0, 0))
+    ed.press(&mut e, 1, false)
+    pointer(&mut e, pt(1, 1))
+    ed.release(&mut e)
+    assert(e.sheet.parts[1].at.x == 11 && e.sheet.wires[0].a.y == -2)
+    pointer(&mut e, pt(-4, 7))
+    ed.action(&mut e, ed.PASTE)
+    assert(e.sheet.parts.len() == 4 && e.sheet.parts[3].number == 4)
+    assert(e.sheet.parts[2].uid != e.sheet.parts[0].uid && c.valid(&e.sheet))
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 2 && e.sheet.parts[0].at.x == 1)
+}
+
+#[test]
+fn recovery_and_native_roundtrip() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-", &mut root).unwrap()
+    var r = project.recovery()
+    r.name.extend(&root)
+    r.name.extend("/recovery.rooksch")
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 2
+    ed.action(&mut e, ed.MPN)
+    ed.type_text(&mut e, "A-123")
+    ed.finish_field(&mut e)
+    assert(project.observe(&mut r, &e, 100) == 2000100)
+    for i in 1..33 {
+        ed.action(&mut e, ed.VALUE)
+        ed.type_text(&mut e, if i % 2 == 0 { "5V" } else { "3V" })
+        ed.finish_field(&mut e)
+        let deadline = project.observe(&mut r, &e, 100 + i as u64 * 1000000)
+        assert(deadline <= 30000100)
+    }
+    e.sheet.parts[2].at.x += 1
+    assert(project.snapshot(&mut r, &e))
+    assert(project.load(&mut e.sheet, &r.name))
+    assert(e.sheet.parts[2].at.x == 0 && str.eq(&e.sheet.parts[2].mpn, "A-123"))
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    let _ = file.read_to(&r.name, &mut a).unwrap()
+    assert(project.write(&e.sheet, &r.name))
+    let _ = file.read_to(&r.name, &mut b).unwrap()
+    assert(str.eq(&a, &b))
+    assert(!project.write(&e.sheet, &root))
+    e.sheet.wires[1].uid = e.sheet.wires[0].uid
+    assert(!project.write(&e.sheet, &r.name) && project.load(&mut e.sheet, &r.name))
+    ed.mark_saved(&mut e)
+    assert(project.observe(&mut r, &e, 40000000) == 0 && !file.exists(&r.name))
+    file.write_all(&r.name, "{\"version\":0,\"parts\":[{\"kind\":1,\"number\":1,\"at\":{\"x\":-2,\"y\":0},\"turn\":0,\"value\":\"10k\"}],\"wires\":[]}").unwrap()
+    assert(project.load(&mut e.sheet, &r.name) && e.sheet.version == 1 && e.sheet.parts[0].at.x == -2)
+    assert(c.check(&e.sheet).errors == 1 && c.issue(0).code == c.MISSING)
+    dir.remove_all(&root).unwrap()
+}
+#[test]
+fn worker_snapshot_and_close_during_write() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-", &mut root).unwrap()
+    var r = project.recovery()
+    r.name.extend(&root)
+    r.name.extend("/test.rooksch")
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 2
+    ed.action(&mut e, ed.MPN)
+    ed.type_text(&mut e, "Snapshot")
+    ed.finish_field(&mut e)
+    assert(project.tick(&mut r, &mut e, 1) == 2000001)
+    let _ = project.tick(&mut r, &mut e, 2000001)
+    assert(r.writing)
+    ed.action(&mut e, ed.MPN)
+    ed.type_text(&mut e, "Next revision")
+    ed.finish_field(&mut e)
+    var polls: usize = 0
+    while r.writing && polls < 2000 {
+        clock.sleep(1.ms())
+        let _ = project.tick(&mut r, &mut e, 2000002)
+        polls += 1
+    }
+    assert(!r.writing && r.pending)
+    assert(project.load(&mut e.sheet, &r.name) && str.eq(&e.sheet.parts[2].mpn, "Snapshot"))
+    let _ = project.tick(&mut r, &mut e, 4000003)
+    assert(r.writing)
+    ed.mark_saved(&mut e)
+    project.release(&mut r, None)
+    assert(!file.exists(&r.name))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn field_edits_and_unicode_undo() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 1
+    ed.action(&mut e, ed.VALUE)
+    ed.type_text(&mut e, "10µF")
+    let _ = ed.key(&mut e, win.Key.Left, win.NO_MODS)
+    let _ = ed.key(&mut e, win.Key.Backspace, win.NO_MODS)
+    assert(str.eq(&e.field, "10F"))
+    var mods = win.NO_MODS
+    mods.ctrl = true
+    let _ = ed.key(&mut e, win.Key.Z, mods)
+    assert(str.eq(&e.field, "10µF") && !ed.dirty(&e))
+    ed.finish_field(&mut e)
+    assert(ed.dirty(&e))
+    ed.undo(&mut e, false)
+    assert(str.eq(&e.sheet.parts[1].value, "10uF"))
+}

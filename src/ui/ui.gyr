@@ -1,0 +1,213 @@
+use gfx
+use gfx.layout
+use gfx.font.Font
+use circuit as c
+use circuit.Part
+use editor as ed
+use editor.{Editor, TOP, SIDE, FOOT}
+use fmt
+
+const PANEL: u32 = 0x1B212B
+const BAR: u32 = 0x1E2530
+const EDGE: u32 = 0x333C4A
+const FG: u32 = 0xE2E9F3
+const MUTED: u32 = 0x9EADBF
+const BLUE: u32 = 0xA2CAFF
+const MINT: u32 = 0x55E0B8
+const WARM: u32 = 0xFFD188
+const HOVER: u32 = 0x2C3644
+const ACTIVE: u32 = 0x20463F
+
+struct Draw {
+    r: &mut gfx.Renderer,
+    face: &Font, mono: &Font,
+    scale: f32,
+}
+
+fn rect(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, rad: f32, color: u32) {
+    let a = d.scale
+    gfx.round_rect(d.r, x * a, y * a, w * a, h * a, rad * a, gfx.rgb(color))
+}
+
+fn ln(d: &mut Draw, x: f32, y: f32, u: f32, v: f32, thick: f32, color: u32) {
+    let a = d.scale
+    gfx.line(d.r, x * a, y * a, u * a, v * a, thick * a, gfx.rgb(color))
+}
+
+fn text(d: &mut Draw, x: f32, y: f32, size: f32, bytes: &[u8], color: u32) {
+    let a = d.scale
+    let _ = gfx.text(d.r, d.face, (size * a).round(), (x * a).round(), (y * a).round(), bytes, gfx.rgb(color))
+}
+
+fn mono(d: &mut Draw, x: f32, y: f32, size: f32, bytes: &[u8], color: u32, center: bool) {
+    let a = d.scale
+    let px = (size * a).round()
+    let half = if center { layout.measure_text(d.mono, px, bytes) * 0.5 } else { 0.0 }
+    let _ = gfx.text(d.r, d.mono, px, (x * a - half).round(), (y * a).round(), bytes, gfx.rgb(color))
+}
+
+fn refdes(p: &Part, buf: &mut [u8]) -> usize {
+    fmt.write(buf, "{}{}", c.prefix(p.kind), p.number).unwrap_or(0)
+}
+
+fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool) {
+    let z = e.zoom
+    let x = e.ox + p.at.x as f32 * z
+    let y = e.oy + p.at.y as f32 * z
+    if x < -40.0 * z || x > ed.width(e) + 40.0 * z || y < TOP - 10.0 * z || y > e.h - FOOT + 10.0 * z { return }
+    let fs = (0.9 * z).min(42.0).max(10.0)
+    var u = x + 1.8 * z
+    var v = y - 0.18 * z
+    var center = false
+    var buf: [u8; 16] = [0; 16]
+    if p.kind == c.NOTE {
+        text(d, x, y, fs * 1.15, &p.value, if selected { WARM } else { FG })
+        return
+    }
+    if c.named(p.kind) {
+        let q = c.world(p, 0, if p.kind == c.GND { 3 } else { -2 })
+        let off = if p.turn == 1 || p.turn == 3 { 0.38 * fs } else if q.y < p.at.y { 0.0 } else { 0.18 * fs }
+        var tx = e.ox + q.x as f32 * z
+        if p.turn % 2 == 1 {
+            let width = layout.measure_text(d.mono, fs, &p.value)
+            tx += if q.x < p.at.x { -width * 0.5 } else { width * 0.5 }
+        }
+        mono(d, tx, e.oy + q.y as f32 * z + off, fs, &p.value, if selected { WARM } else { MINT }, true)
+        return
+    }
+    if p.kind == c.IC {
+        center = true
+        u = x
+        v = y - 0.3 * z
+        if z >= 12.0 || selected {
+            let small = (0.62 * z).max(8.0).min(24.0)
+            var captions = false
+            for j in 0..c.count(p) {
+                let t = &p.table[j]
+                let q = c.pin(p, j)
+                let dx = (q.x - p.at.x) as f32
+                let dy = (q.y - p.at.y) as f32
+                let ux = if dx.abs() == 5.0 { dx / 5.0 } else { 0.0 }
+                let uy = if dy.abs() == 5.0 { dy / 5.0 } else { 0.0 }
+                let px = x + dx * z
+                let py = y + dy * z
+                mono(d, px - ux * z + uy * 0.52 * z, py - uy * z - ux.abs() * 0.32 * z, small, &t.number, if selected { WARM } else { BLUE }, true)
+                if t.name.len() > 0 {
+                    captions = true
+                    let size = small.min(2.6 * z / (t.name.len() as f32 * 0.62))
+                    mono(d, px - ux * z * 3.48, py - uy * z * 3.48 + size * 0.33, size, &t.name, FG, true)
+                }
+            }
+            if captions {
+                v = y - if p.turn % 2 == 0 { 5.8 * z } else { 7.0 * z }
+            }
+        }
+    } else if p.kind == c.REG {
+        let small = fs * 0.82
+        let a = c.world(p, -3, 0)
+        let b = c.world(p, 3, 0)
+        let g = c.world(p, 0, 2)
+        mono(d, e.ox + a.x as f32 * z, e.oy + a.y as f32 * z + small * 0.35, small, "IN", BLUE, true)
+        mono(d, e.ox + b.x as f32 * z, e.oy + b.y as f32 * z + small * 0.35, small, "OUT", BLUE, true)
+        mono(d, e.ox + g.x as f32 * z, e.oy + g.y as f32 * z + small * 0.35, small, "GND", BLUE, true)
+        center = true
+        u = x
+        v = y - 4.9 * z
+        if p.turn % 2 == 1 {
+            center = false
+            u = x + 4.0 * z
+            v = y - 3.8 * z
+        }
+    } else if p.kind == c.JACK {
+        center = true
+        u = x
+        v = y - 3.9 * z
+    } else if p.turn % 2 == 1 {
+        center = true
+        u = x
+        v = y - 3.15 * z
+    } else if p.kind == c.LED {
+        u = x + 2.7 * z
+    }
+    let n = refdes(p, &mut buf)
+    mono(d, u, v, fs, &buf[0..n], WARM, center)
+    mono(d, u, v + fs * 1.35, fs * 0.94, &p.value, if selected { WARM } else { FG }, center)
+}
+
+fn callout(d: &mut Draw, e: &Editor) {
+    if e.grouped > 1 || e.selected >= e.sheet.parts.len() { return }
+    let p = &e.sheet.parts[e.selected]
+    let x = e.ox + p.at.x as f32 * e.zoom
+    let y = e.oy + p.at.y as f32 * e.zoom
+    if x < 0.0 || x >= ed.width(e) || y < TOP || y >= e.h - FOOT { return }
+    var buf: [u8; 64] = undefined
+    let n = if c.physical(p.kind) {
+        fmt.write(&mut buf, "{}{}  {}", c.prefix(p.kind), p.number, &p.value).unwrap_or(0)
+    } else { fmt.write(&mut buf, "{}", &p.value).unwrap_or(0) }
+    if n == 0 { return }
+    let w = layout.measure_text(d.mono, 12.0 * d.scale, &buf[0..n]) / d.scale + 18.0
+    let u = (x - w * 0.5).min(ed.width(e) - w - 5.0).max(5.0)
+    let v = if y - TOP < 45.0 { y + 12.0 } else { y - 40.0 }
+    rect(d, u, v, w, 25.0, 5.0, EDGE)
+    rect(d, u + 1.0, v + 1.0, w - 2.0, 23.0, 4.0, PANEL)
+    mono(d, u + 9.0, v + 17.0, 12.0, &buf[0..n], WARM, false)
+}
+
+fn overlay(d: &mut Draw, e: &Editor) -> bool {
+    var complete = true
+    let z = e.zoom
+    let a = e.scale
+    gfx.push_clip(d.r, 0.0, TOP * a, (ed.width(e)) * a, (e.h - TOP - FOOT) * a)
+    if z >= 8.0 {
+        for i in ed.text_candidates(e) {
+            // Keep space for the tool, menus and a visible failure notice.
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) {
+                complete = false
+                break
+            }
+            labels(d, e, &e.sheet.parts[i], ed.selected(e, i))
+        }
+    } else { callout(d, e) }
+    if let Some(start) = e.box_start {
+        let x = e.ox + start.x as f32 * z
+        let y = e.oy + start.y as f32 * z
+        let tint = if x <= e.mx { BLUE } else { MINT }
+        ln(d, x, y, e.mx, y, 1.0, tint)
+        ln(d, x, e.my, e.mx, e.my, 1.0, tint)
+        ln(d, x, y, x, e.my, 1.0, tint)
+        ln(d, e.mx, y, e.mx, e.my, 1.0, tint)
+    }
+    if ed.canvas(e) && !e.pan && e.tool != ed.SELECT {
+        let b = ed.snap(e)
+        let x = e.ox + b.x as f32 * z
+        let y = e.oy + b.y as f32 * z
+        if e.tool == ed.PLACE {
+            labels(d, e, &e.ghost, true)
+        } else {
+            if let Some(start) = e.start {
+                let m = c.elbow(start, b, e.vertical)
+                let u = e.ox + m.x as f32 * z
+                let v = e.oy + m.y as f32 * z
+                ln(d, e.ox + start.x as f32 * z, e.oy + start.y as f32 * z, u, v, 2.0, WARM)
+                ln(d, u, v, x, y, 2.0, WARM)
+            }
+            ln(d, x - 11.0, y, x + 11.0, y, 1.0, WARM)
+            ln(d, x, y - 11.0, x, y + 11.0, 1.0, WARM)
+            gfx.ring(d.r, x * a, y * a, 5.0 * a, 1.6 * a, gfx.rgb(WARM))
+        }
+    }
+    gfx.pop_clip(d.r)
+    complete
+}
+
+pub fn draw(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &Editor) -> bool {
+    var d = Draw { r: r, face: face, mono: fixed, scale: e.scale }
+    let complete = overlay(&mut d, e)
+    shell(&mut d, e)
+    if !complete {
+        rect(&mut d, 12.0, TOP + 12.0, 355.0, 32.0, 5.0, PANEL)
+        text(&mut d, 22.0, TOP + 33.0, 13.0, "Text limit reached. Zoom in to resume editing.", WARM)
+    }
+    if e.menu != 0 { palette(&mut d, e) }
+    complete
+}

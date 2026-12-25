@@ -1,0 +1,242 @@
+use circuit as c
+use circuit.{Point, Sheet, pt}
+use handoff
+use project
+use os.temp
+use os.env
+use os.dir
+use os.file
+use os.process
+use str
+use fmt
+
+fn label(s: &mut Sheet, at: Point, text: &[u8]) {
+    var p = c.next_part(s, c.LABEL, at)
+    p.value.clear()
+    p.value.extend(text)
+    assert(c.place(s, p))
+}
+
+fn indicator(s: &mut Sheet) {
+    c.clear(s)
+    let j = c.part(c.JACK, 1, pt(0, 1))
+    let r = c.part(c.RES, 1, pt(12, 4))
+    let d = c.part(c.LED, 1, pt(12, 12))
+    assert(c.place(s, j) && c.place(s, r) && c.place(s, d))
+    assert(c.route(s, c.pin(&j, 0), c.pin(&r, 0), false))
+    assert(c.route(s, c.pin(&r, 1), c.pin(&d, 1), false))
+    label(s, pt(6, 0), "VIN")
+    label(s, pt(12, 8), "LED_A")
+    label(s, c.pin(&j, 1), "GND")
+    label(s, c.pin(&d, 0), "GND")
+}
+
+fn run_cli(path: &[u8], erc: bool) {
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, path)
+    if erc {
+        process.args(&mut cmd, &["sch", "erc", "--format", "json", "--exit-code-violations", "-o", "erc.json", "RookCAD.kicad_sch"])
+    } else {
+        process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "nets.xml", "RookCAD.kicad_sch"])
+    }
+    var out: [u8; >..] = []
+    var err: [u8; >..] = []
+    let status = process.capture(&mut cmd, &mut out, &mut err).unwrap()
+    if status.code != 0 { fmt.println("{}\n{}", &out, &err) }
+    assert(status.code == 0)
+}
+
+fn section(text: &[u8], start: &[u8], end: &[u8]) -> &[u8] {
+    let a = str.find_str(text, start).unwrap() + start.len()
+    let b = str.find_str(&text[a..text.len()], end).unwrap()
+    &text[a..a + b]
+}
+
+fn verify_net(xml: &[u8], name: &[u8], one: &[u8], two: &[u8]) {
+    let net = section(xml, name, "</net>")
+    assert(str.contains(net, one) && str.contains(net, two))
+    var it = str.split_str(net, "<node ")
+    var n: usize = 0
+    while it.next().is_some() { n += 1 }
+    assert(n == 3)
+}
+
+fn verify_xml(xml: &[u8], moved: bool) -> &[u8] {
+    let nets = section(xml, "<nets>", "</nets>")
+    verify_net(nets, "name=\"VIN\"", "ref=\"J1\" pin=\"1\"", if moved { "ref=\"R12\" pin=\"1\"" } else { "ref=\"R1\" pin=\"1\"" })
+    verify_net(nets, "name=\"LED_A\"", "ref=\"D1\" pin=\"2\"", if moved { "ref=\"R12\" pin=\"2\"" } else { "ref=\"R1\" pin=\"2\"" })
+    verify_net(nets, "name=\"GND\"", "ref=\"D1\" pin=\"1\"", "ref=\"J1\" pin=\"2\"")
+    let r = section(xml, if moved { "<comp ref=\"R12\">" } else { "<comp ref=\"R1\">" }, "</comp>")
+    assert(str.contains(r, "<footprint>Resistor_SMD:R_0805_2012Metric</footprint>"))
+    assert(str.contains(section(xml, "<comp ref=\"D1\">", "</comp>"), "LED_SMD:LED_0805_2012Metric"))
+    assert(str.contains(section(xml, "<comp ref=\"J1\">", "</comp>"), "PinHeader_1x02_P2.54mm_Vertical"))
+    section(r, "<tstamps>", "</tstamps>")
+}
+
+fn child(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn kicad_indicator_and_reannotation() {
+    var bin: [u8; >..] = []
+    if !process.find("kicad-cli", &mut bin) {
+        fmt.println("KiCad CLI unavailable. Skipped external reader.")
+        return
+    }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-", &mut root).unwrap()
+    let path = child(&root, "test.rooksch")
+    let old = child(&root, "original")
+    let new = child(&root, "changed")
+    var s = c.empty()
+    indicator(&mut s)
+    assert(c.check(&s).warnings == 0 && c.report().errors == 0)
+    assert(project.write(&s, &path) && project.load(&mut s, &path))
+    assert(handoff.bundle(&s, &old))
+    assert(!handoff.bundle(&s, &old))
+    run_cli(&old, false)
+    run_cli(&old, true)
+    var a: [u8; >..] = []
+    let _ = file.read_to(&child(&old, "nets.xml"), &mut a).unwrap()
+    let uid = verify_xml(&a, false)
+    var p = s.parts[1]
+    p.at.x += 2
+    p.number = 12
+    assert(c.move_part(&mut s, 1, p, false))
+    assert(handoff.bundle(&s, &new))
+    run_cli(&new, false)
+    run_cli(&new, true)
+    var b: [u8; >..] = []
+    let _ = file.read_to(&child(&new, "nets.xml"), &mut b).unwrap()
+    assert(str.eq(uid, verify_xml(&b, true)))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn natural_bom_grouping_csv_escaping_and_exclusive_output() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-", &mut root).unwrap()
+    let path = child(&root, "bom.csv")
+    var s = c.empty()
+    let refs: [u32; 3] = [10, 2, 1]
+    for i in refs {
+        var p = c.part(c.RES, i as u32, pt(i as i32 * 10, 3))
+        p.mpn.extend("A,\"B\"")
+        assert(c.place(&mut s, p))
+    }
+    assert(c.place(&mut s, c.part(c.GND, 1, pt(30, 0))))
+    assert(handoff.export_file(&s, &path, true))
+    assert(!handoff.export_file(&s, &path, true))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "\"R1, R2, R10\",3,\"1k\""))
+    assert(str.contains(&bytes, "\"A,\"\"B\"\"\""))
+    assert(!str.contains(&bytes, "GND"))
+    s.parts[0].footprint.clear()
+    let bad = child(&root, "bad.kicad_sch")
+    assert(!handoff.export_file(&s, &bad, false) && !file.exists(&bad))
+    dir.remove_all(&root).unwrap()
+}
+// Validate stock package pad numbers against the independently exported XML.
+// Two pads on the SOT-223 package intentionally share number 2.
+fn check_pad_numbers(root: &[u8], xml: &[u8], p: &c.Part) {
+    var buf: [u8; 500] = undefined
+    let sep = str.find(&p.footprint, b':').unwrap()
+    let n = fmt.write(&mut buf, "{}/{}.pretty/{}.kicad_mod", root, &p.footprint[0..sep], &p.footprint[sep + 1..p.footprint.len()]).unwrap()
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&buf[0..n], &mut bytes).unwrap()
+    var pads = str.split_str(&bytes, "(pad \"")
+    let _ = pads.next()
+    var mask: u32 = 0
+    while let Some(t) = pads.next() {
+        let num = &t[0..str.find(t, b'"').unwrap()]
+        if num.len() == 0 { continue }
+        let m = fmt.write(&mut buf, "<node ref=\"{}{}\" pin=\"{}\"", c.prefix(p.kind), p.number, num).unwrap()
+        assert(str.contains(xml, &buf[0..m]))
+        for j in 0..c.count(p) {
+            if str.eq(num, c.pin_number(p, j)) { mask |= 1 << j }
+        }
+    }
+    assert(mask == (1 << c.count(p)) - 1)
+}
+
+#[test]
+fn kicad_power_supply_pads_and_intentional_opens() {
+    var bin: [u8; >..] = []
+    if !process.find("kicad-cli", &mut bin) { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-", &mut root).unwrap()
+    let path = child(&root, "fixture")
+    var s = c.empty()
+    c.demo(&mut s)
+    var chip = c.part(c.IC, 2, pt(40, 0))
+    chip.nc = 255
+    chip.mirror = true
+    chip.turn = 1
+    chip.table[0].name.extend("IO")
+    assert(c.place(&mut s, chip))
+    assert(c.place(&mut s, c.part(c.NOTE, 1, pt(40, 9))))
+    assert(handoff.bundle(&s, &path))
+    run_cli(&path, false)
+    run_cli(&path, true)
+    var xml: [u8; >..] = []
+    let _ = file.read_to(&child(&path, "nets.xml"), &mut xml).unwrap()
+    let nets = section(&xml, "<nets>", "</nets>")
+    assert(str.contains(section(nets, "name=\"+5V\"", "</net>"), "ref=\"U1\" pin=\"3\""))
+    assert(str.contains(section(nets, "name=\"+3V3\"", "</net>"), "ref=\"U1\" pin=\"2\""))
+    assert(str.contains(section(nets, "name=\"GND\"", "</net>"), "ref=\"U1\" pin=\"1\""))
+    var opens = str.split_str(nets, "ref=\"U2\"")
+    let _ = opens.next()
+    var count: usize = 0
+    while let Some(pin) = opens.next() {
+        let end = str.find(pin, b'>').unwrap()
+        assert(str.contains(&pin[0..end], "no_connect"))
+        count += 1
+    }
+    assert(count == 8)
+    let libraries = "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints"
+    if file.exists(libraries) {
+        for p in &s.parts {
+            if c.physical(p.kind) { check_pad_numbers(libraries, nets, &p) }
+        }
+    }
+    dir.remove_all(&root).unwrap()
+}
+fn invoke(binary: &[u8], op: &[u8], input: &[u8], output: &[u8]) -> i32 {
+    var cmd = process.command(binary)
+    process.arg(&mut cmd, op)
+    process.arg(&mut cmd, input)
+    if output.len() != 0 { process.arg(&mut cmd, output) }
+    var out: [u8; >..] = []
+    var err: [u8; >..] = []
+    process.capture(&mut cmd, &mut out, &mut err).unwrap().code
+}
+
+#[test]
+fn command_line_status_and_overwrite_guard() {
+    var buf: [u8; 2048] = undefined
+    let n = env.get("ROOKCAD_TEST_BIN", &mut buf).unwrap_or(0)
+    if n == 0 { return }
+    let bin = &buf[0..n]
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-", &mut root).unwrap()
+    let path = child(&root, "fixture.rooksch")
+    let dest = child(&root, "export")
+    assert(invoke(bin, "--check", &path, "") == 2)
+    var s = c.empty()
+    indicator(&mut s)
+    s.parts[1].footprint.clear()
+    assert(project.write(&s, &path))
+    assert(invoke(bin, "--check", &path, "") == 1)
+    assert(invoke(bin, "--bundle", &path, &dest) == 1 && !file.exists(&dest))
+    assert(invoke(bin, "--bundle", "--demo", &dest) == 0)
+    assert(invoke(bin, "--bundle", "--demo", &dest) == 1)
+    assert(invoke(bin, "--bom", "--demo", &path) == 1)
+    assert(project.load(&mut s, &path) && s.parts[1].footprint.len() == 0)
+    dir.remove_all(&root).unwrap()
+}

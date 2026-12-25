@@ -1,0 +1,170 @@
+use circuit as c
+use circuit.{Point, NONE, PARTS}
+use str
+use win.Key
+
+pub const SEARCH: u8 = 25
+pub const COMMANDS: u8 = 26
+pub const CHECKS: u8 = 27
+pub const KICAD: u8 = 28
+pub const CSV: u8 = 29
+pub const MIRROR: u8 = 30
+pub const NC: u8 = 31
+pub const LIGHT: u8 = 32
+pub const FRAME: u8 = 33
+pub const PANEL: u8 = 34
+pub const REF: u8 = 35
+pub const FOOTPRINT: u8 = 36
+pub const MPN: u8 = 37
+pub const FEED: u8 = 38
+pub const MOVE: u8 = 39
+pub const DETACH: u8 = 40
+pub const COPY: u8 = 41
+pub const PASTE: u8 = 42
+pub const REPEAT: u8 = 43
+pub const BUNDLE: u8 = 44
+pub const TABLE: u8 = 60
+pub const MORE: u8 = 68
+pub const LESS: u8 = 69
+
+pub fn title(k: u8) -> &[u8] {
+    match k {
+        SEARCH => "Find a symbol",
+        CHECKS => "Electrical checks",
+        KICAD => "Export KiCad schematic",
+        BUNDLE => "Export KiCad project and BOM",
+        CSV => "Export bill of materials (CSV)",
+        PANEL => "Toggle inspector",
+        REPEAT => "Toggle repeat placement",
+        MIRROR => "Mirror",
+        NC => "No-connect",
+        LIGHT => "Highlight net",
+        FRAME => "Frame selection",
+        FIT => "Fit sheet",
+        TURN => "Rotate",
+        VALUE => "Value",
+        REF => "Reference",
+        FOOTPRINT => "Footprint",
+        MPN => "Manufacturer part number",
+        DRAW => "Wire",
+        DOT => "Junction",
+        PICK => "Select",
+        MOVE => "Move with wires",
+        DETACH => "Move detached",
+        NEW => "New sheet",
+        OPEN => "Open sheet",
+        SAVE => "Save",
+        AS => "Save as",
+        BACK => "Undo",
+        FORWARD => "Redo",
+        REMOVE => "Delete",
+        COPY => "Copy",
+        PASTE => "Paste",
+        _ => c.name(k),
+    }
+}
+
+pub fn key_hint(k: u8) -> &[u8] {
+    match k {
+        SEARCH => "A", PANEL => "B", MIRROR => "X", NC => "Q", LIGHT => "H", FRAME => "F", FIT => "Home",
+        TURN => "R", VALUE => "E", DRAW => "W", DOT => "J", PICK => "V", MOVE => "G", DETACH => "M",
+        c.NOTE => "T", c.LABEL => "L", CHECKS => "I", REPEAT => "P",
+        _ => "",
+    }
+}
+
+fn matches(s: &[u8], q: &[u8]) -> bool {
+    if q.len() > s.len() { return false }
+    for i in 0..s.len() - q.len() + 1 {
+        if str.eq_ignore_case(&s[i..i + q.len()], q) { return true }
+    }
+    false
+}
+
+fn alias(k: u8) -> &[u8] {
+    match k {
+        c.RES => "R ohm 1k",
+        c.CAP => "C 10uF",
+        c.JACK => "J pin header power PWR IN",
+        c.REG => "U AMS1117-3.3 LDO",
+        c.LED => "D diode Green",
+        c.GND => "GND",
+        c.POWER => "+3V3",
+        c.IC => "U DIP-8 pin table chip",
+        _ => "",
+    }
+}
+
+pub fn choices(e: &Editor) -> [u8; ..48] {
+    var list: [u8; ..48] = []
+    let cmds = [BUNDLE, KICAD, CSV, CHECKS, SEARCH, PANEL, REPEAT, NC, LIGHT, DRAW, DOT, PICK, MOVE, DETACH, MIRROR, TURN, FRAME, FIT, VALUE, COPY, PASTE, REMOVE, BACK, FORWARD, SAVE, AS, OPEN, NEW]
+    if e.menu == COMMANDS {
+        for k in cmds {
+            if matches(title(k), &e.query) { list.push(k).unwrap() }
+        }
+    }
+    let kinds = [c.RES, c.CAP, c.LED, c.JACK, c.REG, c.GND, c.POWER, c.LABEL, c.IC, c.NOTE]
+    for k in kinds {
+        if matches(c.name(k), &e.query) || matches(alias(k), &e.query) { list.push(k).unwrap() }
+    }
+    list
+}
+
+pub fn rows(e: &Editor) -> usize {
+    if e.menu == CHECKS {
+        let r = c.report()
+        return r.errors + r.warnings
+    }
+    choices(e).len()
+}
+
+pub fn focus(e: &mut Editor, q: Point) {
+    e.zoom = e.zoom.max(18.0).min(36.0)
+    e.ox = width(e) * 0.5 - e.zoom * q.x as f32
+    e.oy = (e.h + TOP - FOOT) * 0.5 - e.zoom * q.y as f32
+}
+
+pub fn choose(e: &mut Editor, i: usize) -> u8 {
+    if i >= rows(e) { return 0 }
+    if e.menu == CHECKS {
+        let v = c.issue(i)
+        if v.generation != c.epoch() {
+            let _ = c.check(&e.sheet)
+            e.row = 0
+            return 0
+        }
+        e.menu = 0
+        clear_group(e)
+        e.selected = v.id
+        focus(e, v.at)
+        e.highlight = Some(v.at)
+        note(e, c.rule(v.code))
+        return 0
+    }
+    let code = choices(e)[i]
+    e.menu = 0
+    code
+}
+
+pub fn scroll_menu(e: &mut Editor, down: bool) {
+    if down {
+        if e.row + 1 < rows(e) { e.row += 1 }
+    } else if e.row > 0 { e.row -= 1 }
+}
+
+fn menu_key(e: &mut Editor, k: Key) -> u8 {
+    match k {
+        Key.Escape => { e.menu = 0 }
+        Key.Return | Key.PadEnter => return choose(e, e.row),
+        Key.Up => scroll_menu(e, false),
+        Key.Down => scroll_menu(e, true),
+        Key.Backspace | Key.Delete => {
+            while let Some(ch) = e.query.pop() {
+                if ch & 0xC0 != 0x80 { break }
+            }
+            e.row = 0
+        }
+        _ => {}
+    }
+    0
+}

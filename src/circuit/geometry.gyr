@@ -1,0 +1,78 @@
+use collections.vec
+
+// Validate the file's stored topology with two sweeps. On each scanline a
+// span must finish before the next anchor. Interior crossings contribute
+// no event, so an insulated crossing remains legal.
+struct Interval { row: i32, start: i32, end: i32 }
+
+fn earlier(a: Interval, b: Interval) -> bool {
+    if a.row != b.row { return a.row < b.row }
+    if a.start != b.start { return a.start < b.start }
+    a.end < b.end
+}
+
+fn anchor(scan: &mut [Interval; >..], q: Point, v: bool) {
+    let x = coordinate(q, v)
+    scan.push(Interval { row: coordinate(q, !v), start: x, end: x })
+}
+
+fn sweep(s: &Sheet, v: bool) -> bool {
+    var scan: [Interval; >..] = []
+    if !scan.try_reserve(s.wires.len() * 2 + s.parts.len() * 8) { return false }
+    for w in &s.wires {
+        if (w.a.x == w.b.x) == v {
+            let a = coordinate(w.a, v)
+            let b = coordinate(w.b, v)
+            scan.push(Interval { row: coordinate(w.a, !v), start: a.min(b), end: a.max(b) })
+        } else {
+            anchor(&mut scan, w.a, v)
+            anchor(&mut scan, w.b, v)
+        }
+    }
+    for p in &s.parts {
+        for j in 0..count(&p) { anchor(&mut scan, pin(&p, j), v) }
+    }
+    vec.sort(&mut scan, earlier)
+    for i in 1..scan.len() {
+        let a = scan[i - 1]
+        let b = scan[i]
+        if a.row == b.row && a.end > b.start { return false }
+    }
+    true
+}
+
+// Remove degree-two collinear splits after deleting a branch. Keep bends,
+// pins, label anchors, and the original identity of the surviving span.
+pub fn simplify(s: &mut Sheet) {
+    if s.wires.len() < 2 { return }
+    rebuild(s)
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        for q in [w.a, w.b] {
+            let k = slot(q)
+            if table[k].degree != 2 { continue }
+            let prior = table[k].first_pin
+            if prior == 0 {
+                table[k].first_pin = i as u32 + 1
+                continue
+            }
+            let j = prior as usize - 1
+            let prev = s.wires[j]
+            if (prev.a.x == prev.b.x) != (w.a.x == w.b.x) { continue }
+            let other = if same(prev.a, q) { prev.b } else { prev.a }
+            if same(s.wires[i].a, q) { s.wires[i].a = other } else { s.wires[i].b = other }
+            s.wires[i].uid = prev.uid.min(s.wires[i].uid)
+            s.wires[j].uid = 0
+            let far = slot(other)
+            if table[far].first_pin == prior { table[far].first_pin = i as u32 + 1 }
+        }
+    }
+    var n: usize = 0
+    for i in 0..s.wires.len() {
+        if s.wires[i].uid != 0 {
+            s.wires[n] = s.wires[i]
+            n += 1
+        }
+    }
+    while s.wires.len() > n { let _ = s.wires.pop() }
+}

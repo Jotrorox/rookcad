@@ -1,0 +1,254 @@
+use circuit as c
+use circuit.{Sheet, Part, Point, NONE, PARTS, pt, same}
+
+pub const SELECT: u8 = 0
+pub const WIRE: u8 = 1
+pub const PLACE: u8 = 2
+pub const JOIN: u8 = 3
+pub const TOP: f32 = 54.0
+pub const FOOT: f32 = 30.0
+pub const SIDE: f32 = 224.0
+pub const DEPTH: usize = 32
+pub const BASE: f32 = 16.0
+
+pub struct Bend { pub a: Point, pub b: Point, pub vertical: bool }
+pub struct Editor {
+    pub hidden: bool, pub blocked: bool,
+    pub menu: u8,
+    pub row: usize,
+    pub query: [u8; ..48],
+    pub property: u8,
+    pub highlight: Option<Point>,
+    pub bends: [Bend; ..256],
+    pub floating: bool,
+    pub repeated: bool,
+    pub box_start: Option<Point>,
+    pub group: [bool; c.NONE],
+    pub grouped: usize, pub group_version: u64,
+    pub shift: bool,
+    pub sheet: Sheet,
+    base: Sheet,
+    clip: Sheet,
+    history: History,
+    stamps: [u64; DEPTH],
+    pub first: usize,
+    pub current: usize,
+    pub last: usize,
+    saved: u64, pub session: u64,
+    pub revision: u64,
+    pub scale: f32,
+    pub w: f32,
+    pub h: f32,
+    pub zoom: f32,
+    pub ox: f32,
+    pub oy: f32,
+    pub mx: f32,
+    pub my: f32,
+    pub tool: u8,
+    pub ghost: Part,
+    pub selected: usize,
+    pub hover: usize,
+    pub start: Option<Point>,
+    pub vertical: bool,
+    pub dragging: bool,
+    pub preview: bool, pub leads: [Lead; ..8],
+    pub valid: bool,
+    grab: Point,
+    last_drag: Point,
+    detach: bool,
+    pub pan: bool,
+    pub modifier: bool,
+    pub skip_text: bool,
+    pub edit: bool,
+    pub field: [u8; ..96],
+    pub caret: usize,
+    field_history: [FieldState; ..64],
+    field_step: usize,
+    pub replace: bool,
+    pub note: [u8; ..128],
+    pub path: [u8; ..2048],
+    pub example: bool,
+}
+
+pub fn init() -> Editor {
+    Editor {
+        hidden: false, blocked: false, menu: 0, row: 0, query: [], property: 0, highlight: None, bends: [], floating: false, repeated: false,
+        box_start: None, group: [false; c.NONE], grouped: 0, group_version: 0, shift: false,
+        sheet: c.empty(), base: c.empty(), clip: c.empty(), history: history(), stamps: [0; DEPTH], first: 0, current: 0, last: 0,
+        saved: 0, session: 0, revision: 1, scale: 1.0, w: 0.0, h: 0.0, zoom: BASE, ox: 0.0, oy: 0.0,
+        mx: 0.0, my: 0.0, tool: SELECT, ghost: c.part(c.RES, 1, pt(0, 0)),
+        selected: NONE, hover: NONE, start: None, vertical: false, dragging: false, preview: false, leads: [],
+        valid: true, grab: pt(0, 0), last_drag: pt(0, 0), detach: false, pan: false, modifier: false, skip_text: false,
+        edit: false, field: [], caret: 0, field_history: [], field_step: 0, replace: false, note: [], path: [], example: true,
+    }
+}
+
+pub fn start(e: &mut Editor) {
+    indexed = 0
+    e.session = e.revision
+    e.stamps[0] = e.revision
+    e.saved = e.revision
+    c.demo(&mut e.sheet)
+    c.copy(&mut e.base, &e.sheet)
+}
+
+pub fn dirty(e: &Editor) -> bool { e.stamps[e.current % DEPTH] != e.saved }
+pub fn saved_at(e: &mut Editor, stamp: u64) { e.saved = stamp }
+pub fn mark_saved(e: &mut Editor) { e.saved = e.stamps[e.current % DEPTH] }
+
+pub fn note(e: &mut Editor, msg: &[u8]) {
+    e.note.clear()
+    for ch in msg { let _ = e.note.push(ch) }
+}
+
+pub fn width(e: &Editor) -> f32 { if e.hidden { e.w } else { e.w - SIDE } }
+
+pub fn canvas(e: &Editor) -> bool {
+    e.mx >= 0.0 && e.mx < width(e) && e.my >= TOP && e.my < e.h - FOOT
+}
+
+pub fn resize(e: &mut Editor, w: f32, h: f32, scale: f32) {
+    e.scale = scale
+    let nw = w / scale
+    let nh = h / scale
+    e.ox += (nw - e.w) * 0.5
+    e.oy += (nh - e.h) * 0.5
+    e.w = nw
+    e.h = nh
+}
+
+pub fn fit(e: &mut Editor) {
+    var lo = pt(c.LIMIT, c.LIMIT)
+    var hi = pt(-c.LIMIT, -c.LIMIT)
+    for p in &e.sheet.parts {
+        lo.x = lo.x.min(p.at.x - 4)
+        lo.y = lo.y.min(p.at.y - 5)
+        hi.x = hi.x.max(p.at.x + 5)
+        hi.y = hi.y.max(p.at.y + 5)
+    }
+    for w in &e.sheet.wires {
+        lo.x = lo.x.min(w.a.x).min(w.b.x)
+        lo.y = lo.y.min(w.a.y).min(w.b.y)
+        hi.x = hi.x.max(w.a.x).max(w.b.x)
+        hi.y = hi.y.max(w.a.y).max(w.b.y)
+    }
+    let width = width(e)
+    let height = e.h - TOP - FOOT
+    e.zoom = BASE
+    if hi.x >= lo.x {
+        e.zoom = ((width - 100.0) / (hi.x - lo.x + 1) as f32).min((height - 76.0) / (hi.y - lo.y + 1) as f32).min(30.0).max(0.005)
+    }
+    e.ox = (width - (hi.x + lo.x) as f32 * e.zoom) * 0.5
+    e.oy = TOP + (height - (hi.y + lo.y) as f32 * e.zoom) * 0.5
+}
+
+pub fn zoom_at(e: &mut Editor, x: f32, y: f32, factor: f32) {
+    let z = (e.zoom * factor).min(80.0).max(0.005)
+    e.ox = x - (x - e.ox) * (z / e.zoom)
+    e.oy = y - (y - e.oy) * (z / e.zoom)
+    e.zoom = z
+}
+
+pub fn snap(e: &Editor) -> Point {
+    pt(((e.mx - e.ox) / e.zoom).round().max(-32768.0).min(32768.0) as i32,
+        ((e.my - e.oy) / e.zoom).round().max(-32768.0).min(32768.0) as i32)
+}
+
+fn rollback(e: &mut Editor) {
+    c.copy(&mut e.sheet, &e.base)
+    e.revision += 1
+}
+
+pub fn cancel(e: &mut Editor) {
+    if e.preview { restore_preview(e) } else if e.dragging || e.bends.len() > 0 { rollback(e) }
+    e.bends.clear()
+    e.menu = 0
+    e.floating = false
+    e.box_start = None
+    e.highlight = None
+    e.dragging = false
+    e.valid = true
+    e.pan = false
+    e.start = None
+    e.tool = SELECT
+    e.edit = false
+    e.note.clear()
+}
+
+pub fn reset(e: &mut Editor) {
+    clear_group(e)
+    e.current = 0
+    e.first = 0
+    e.last = 0
+    e.revision += 1
+    e.stamps[0] = e.revision
+    e.session = e.revision
+    e.saved = e.revision
+    e.history.head_p = 0
+    e.history.head_w = 0
+    c.copy(&mut e.base, &e.sheet)
+    e.selected = NONE
+    e.example = false
+    e.path.clear()
+    fit(e)
+}
+
+fn commit(e: &mut Editor, ok: bool) {
+    if !ok {
+        rollback(e)
+        note(e, "Check crossings, overlaps or sheet limits")
+        return
+    }
+    publish(e, Changes.All)
+}
+
+fn publish(e: &mut Editor, changes: Changes) {
+    record(e, changes)
+    e.revision += 1
+    e.current += 1
+    if e.current - e.first == DEPTH { e.first += 1 }
+    e.last = e.current
+    e.stamps[e.current % DEPTH] = e.revision
+}
+
+pub fn undo(e: &mut Editor, redo: bool) {
+    clear_group(e)
+    cancel(e)
+    if redo {
+        if e.current == e.last { return }
+        apply(e, e.current + 1, true)
+        e.current += 1
+    } else {
+        if e.current == e.first { return }
+        apply(e, e.current, false)
+        e.current -= 1
+    }
+    e.revision += 1
+    e.selected = NONE
+}
+
+pub fn placing(e: &mut Editor, kind: u8) {
+    cancel(e)
+    e.selected = NONE
+    clear_group(e)
+    e.tool = PLACE
+    e.ghost = c.next_part(&e.sheet, kind, snap(e))
+}
+
+fn finish_move(e: &mut Editor, ok: bool, detached: bool) {
+    if ok && !detached && !c.preserves_pins(&e.base, &e.sheet) {
+        rollback(e)
+        note(e, "Move would change nets. Alt-drag to detach.")
+        return
+    }
+    if ok { c.simplify(&mut e.sheet) }
+    commit(e, ok)
+}
+
+pub fn committed(e: &Editor) -> &Sheet { &e.base }
+pub fn state(e: &Editor) -> u64 { e.stamps[e.current % DEPTH] }
+pub fn recovered(e: &mut Editor) {
+    reset(e)
+    e.saved = 0
+    note(e, "Recovered unsaved changes. Save to a new file.")
+}

@@ -1,0 +1,101 @@
+use editor as ed
+use circuit as c
+use circuit.pt
+use os.clock
+use fmt
+
+// Reproducible 120 Hz input samples in logical pixels, independent of how
+// long the previous frame took. Do not skip edits if a deadline is missed.
+const TICKS: usize = 1200
+const HZ: u64 = 120
+fn phase_name(phase: usize) -> &[u8] {
+    match phase {
+        0 => "pan", 1 => "zoom", 2 => "pick", 3 => "drag", 4 => "wire", _ => "history",
+    }
+}
+
+fn pointer(e: &mut ed.Editor, q: c.Point) {
+    ed.motion(e, e.ox + q.x as f32 * e.zoom, e.oy + q.y as f32 * e.zoom)
+}
+
+fn replay_input(e: &mut ed.Editor, phase: usize, i: usize, focus: usize) {
+    let q = e.sheet.parts[focus].at
+    if i == 0 {
+        e.zoom = 12.0
+        e.ox = ed.width(e) * 0.5 - q.x as f32 * e.zoom
+        e.oy = e.h * 0.5 - q.y as f32 * e.zoom
+        ed.motion(e, 870.0, 720.0)
+    }
+    if phase == 0 {
+        e.ox += if i % 120 < 60 { 3.0 } else { -3.0 }
+    } else if phase == 1 {
+        ed.zoom_at(e, e.mx, e.my, if i % 60 < 30 { 1.01 } else { 1.0 / 1.01 })
+    } else if phase == 2 {
+        ed.motion(e, 100.0 + (i * 37 % 2100) as f32, 120.0 + (i * 59 % 1190) as f32)
+    } else if phase == 3 {
+        let j = i % 30
+        if j == 0 {
+            pointer(e, q)
+            ed.press(e, 1, false)
+            assert(e.preview && e.selected == focus)
+        } else {
+            let initial = ed.committed(e).parts[focus].at
+            let dx: i32 = if i % 60 < 30 { 1 } else { -1 }
+            let dy = if j == 29 { 0 } else { (j % 7) as i32 - 3 }
+            pointer(e, pt(initial.x + dx, initial.y + dy))
+            if j == 29 {
+                ed.release(e)
+                assert(e.sheet.parts[focus].at.x == initial.x + dx)
+            }
+        }
+    } else if phase == 4 {
+        let j = i % 20
+        if j == 0 {
+            pointer(e, pt(q.x + 8, q.y + 3))
+            ed.action(e, ed.DRAW)
+            assert(e.start.is_some())
+        } else if j < 17 {
+            pointer(e, pt(q.x + 9 + (j % 3) as i32, q.y + 3 - (j / 6) as i32))
+        } else if j == 17 {
+            pointer(e, pt(q.x + 8, q.y + 1))
+            ed.press(e, 1, false)
+            assert(e.sheet.wires.len() == 20001)
+        } else if j == 18 { ed.cancel(e) } else { ed.undo(e, false) }
+    } else { ed.undo(e, i % 2 == 0) }
+    e.hover = if e.dragging { c.NONE } else { ed.pick(e) }
+}
+
+fn pace(start: u64, i: usize) -> u64 {
+    let target = start + i as u64 * 1000000000 / HZ
+    let now = clock.monotonic_ns()
+    if now < target { clock.sleep((target - now).ns()) }
+    target + 1000000000 / HZ
+}
+
+fn verify_trace(e: &ed.Editor) {
+    assert(e.sheet.parts.len() == 6000 && e.sheet.wires.len() == 20000)
+    assert(c.valid(&e.sheet))
+    let supply = c.net(e.sheet.parts[2000].at)
+    var seen: [bool; >..] = []
+    for _i in 0..c.net_limit() { seen.push(false) }
+    assert(supply > 0)
+    seen[supply as usize] = true
+    for i in 0..2000 {
+        let p = &e.sheet.parts[i]
+        for j in 0..8 {
+            let q = c.pin(p, j)
+            let net = c.net(q)
+            assert(net != 0 && c.net(pt(p.at.x + if j < 4 { -8 } else { 8 }, q.y)) == net)
+            if j == 0 { assert(net == supply) } else {
+                assert(!seen[net as usize])
+                seen[net as usize] = true
+            }
+        }
+    }
+}
+
+fn trace_report(phase: usize, cpu: &mut [u64], elapsed: &mut [u64], missed: usize, misses: usize, draws: usize, mapped: usize) {
+    fmt.println("{}  {} samples  {} deadlines missed  {} glyph misses  {} draw calls  {} bytes mapped", phase_name(phase), elapsed.len(), missed, misses, draws, mapped)
+    report("CPU", cpu)
+    report("completion", elapsed)
+}

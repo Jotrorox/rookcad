@@ -1,0 +1,367 @@
+use handoff
+// End-to-end offscreen workload. No swapchain, display wait or window needed.
+use collections.vec
+use circuit as c
+use circuit.pt
+use editor as ed
+use fmt
+use gfx
+use gfx.sysfont
+use gpu
+use os.clock
+use os.process
+use os.temp
+use os.file
+use os.dir
+use project
+use scene
+use ui
+
+const WARM: usize = 20
+const SAMPLES: usize = 120
+
+fn large_sheet(e: &mut ed.Editor, stress: bool) {
+    c.clear(&mut e.sheet)
+    let blocks: usize = if stress { 20000 } else { 2000 }
+    for i in 0..blocks {
+        let x = (i % 50) as i32 * 20 - 490 + (i / 2000) as i32 * 1000 - if stress { 4500 } else { 0 }
+        let y = ((i % 2000) / 50) as i32 * 14 - 273
+        let p = c.part(c.IC, i as u32 + 1, pt(x, y))
+        e.sheet.parts.push(p)
+        for j in 0..8 {
+            let at = c.pin(&p, j)
+            let end = pt(x + if j < 4 { -8 } else { 8 }, at.y)
+            if j == 0 {
+                let branch = pt(x - 7, at.y)
+                assert(c.append(&mut e.sheet, at, branch))
+                assert(c.append(&mut e.sheet, branch, end))
+                assert(c.append(&mut e.sheet, branch, pt(x - 7, y - 5)))
+            } else {
+                assert(c.append(&mut e.sheet, at, end))
+            }
+        }
+    }
+    for i in 0..blocks {
+        let q = e.sheet.parts[i].at
+        var power = c.part(c.LABEL, 2 * i as u32 + 1, pt(q.x - 8, q.y - 3))
+        power.value.clear()
+        power.value.extend("VCC")
+        e.sheet.parts.push(power)
+        e.sheet.parts.push(c.part(c.LABEL, 2 * i as u32 + 2, pt(q.x + 8, q.y + 3)))
+    }
+    if stress {
+        // One bridge connects a long trunk and 32 closely spaced branches
+        // to the same supply as the repeated sheets.
+        var supply = c.part(c.LABEL, 40001, pt(-4990, 300))
+        supply.value.clear()
+        supply.value.extend("VCC")
+        e.sheet.parts.push(supply)
+        assert(c.append(&mut e.sheet, supply.at, pt(-16, 300)))
+        for i in 0..32 {
+            let x = i as i32 - 16
+            assert(c.append(&mut e.sheet, pt(x, 300), pt(x, 310)))
+            assert(c.append(&mut e.sheet, pt(x, 300), pt(x + 1, 300)))
+        }
+    }
+    // Stable identities make saved fixtures comparable across runs.
+    e.sheet.project = 20261225
+    for i in 0..e.sheet.parts.len() { e.sheet.parts[i].uid = i as u64 + 1 }
+    for i in 0..e.sheet.wires.len() { e.sheet.wires[i].uid = c.PARTS as u64 + i as u64 + 1 }
+    ed.reset(e)
+}
+
+fn earlier(a: u64, b: u64) -> bool { a < b }
+
+fn report(label: &[u8], samples: &mut [u64]) {
+    let n = samples.len()
+    vec.sort(samples, earlier)
+    fmt.println("{} p50 {:.3} ms  p95 {:.3} ms  p99 {:.3} ms  worst {:.3} ms", label, samples[n / 2 - 1] as f32 / 1000000.0, samples[n * 95 / 100 - 1] as f32 / 1000000.0, samples[n * 99 / 100] as f32 / 1000000.0, samples[n - 1] as f32 / 1000000.0)
+}
+
+fn benchmark(stress: bool, trace: bool) {
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 2560, 1440, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var r = gfx.new_offscreen(&mut dev).unwrap()
+    var drawing = scene.open(&mut dev).unwrap()
+    var regular: [u8; >..] = []
+    var fixed: [u8; >..] = []
+    let face = sysfont.text(&mut regular)
+    let mono = sysfont.mono(&mut fixed)
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 2560.0, 1440.0, 1.0)
+    large_sheet(&mut e, stress)
+    let blocks = e.sheet.parts.len() / 3
+    let np = e.sheet.parts.len()
+    let nw = e.sheet.wires.len()
+    let focus: usize = if stress { 11025 } else { 1025 }
+    let origin = e.sheet.parts[focus].at
+    fmt.println("{} parts, {} wires, 2560 x 1440", e.sheet.parts.len(), e.sheet.wires.len())
+    if trace {
+        var peak: u64 = 0
+        for pass in 0..6 {
+            fmt.println("pass {}  120 Hz offscreen  2560 x 1440  1x", pass)
+            let phases: usize = if pass == 0 { 1 } else { 6 }
+            let ticks: usize = if pass == 0 { 600 } else { TICKS }
+            for phase in 0..phases {
+                var cpu: [u64; TICKS] = undefined
+                var elapsed: [u64; TICKS] = undefined
+                var missed: usize = 0
+                var misses: usize = 0
+                var draws: usize = 0
+                var mapped: usize = 0
+                let t = clock.monotonic_ns()
+                for i in 0..ticks {
+                    let deadline = pace(t, i)
+                    let start = clock.monotonic_ns()
+                    replay_input(&mut e, phase, i, focus)
+                    gfx.begin(&mut r)
+                    gfx.target_size(&mut r, e.w, e.h)
+                    drawing = scene.update(drawing, &mut dev, &e)
+                    scene.draw(&mut drawing, &e)
+                    assert(ui.draw(&mut r, &face, &mono, &e))
+                    gfx.end(&mut r)
+                    let ready = clock.monotonic_ns()
+                    gpu.finish(&mut dev)
+                    let done = clock.monotonic_ns()
+                    let stats = gfx.stats(&r)
+                    assert(!drawing.failed && stats.dropped == 0)
+                    if pass > 0 { assert(drawing.growths == 2) }
+                    cpu[i] = ready - start
+                    elapsed[i] = done - start
+                    if done > deadline { missed += 1 }
+                    misses += stats.cache_misses as usize
+                    draws += 2 + stats.draws as usize
+                    mapped += drawing.uploaded * 32 + drawing.range_bytes
+                    if i % 60 == 0 { peak = peak.max(process.resident_kb()) }
+                }
+                trace_report(phase, &mut cpu[0..ticks], &mut elapsed[0..ticks], missed, misses, draws, mapped)
+            }
+            scene.verify(&drawing, &e)
+            verify_trace(&e)
+            gpu.inspect_begin(&mut dev)
+            clock.sleep(1.s())
+            let idle = gpu.inspect_end(&mut dev)
+            assert(idle.draws == 0)
+            fmt.println("partition OK, idle draws {}, sampled resident high {} KiB", idle.draws, peak)
+        }
+        scene.close(&mut dev, drawing)
+        gfx.close(r)
+        gpu.target_window(&mut dev)
+        gpu.release_texture(target)
+        gpu.close(dev)
+        return
+    }
+    for pass in 0..2 {
+        ed.fit(&mut e)
+        if pass == 1 {
+            e.zoom = 12.0
+            e.ox = ed.width(&e) * 0.5 - origin.x as f32 * e.zoom
+            e.oy = e.h * 0.5 - origin.y as f32 * e.zoom
+        }
+        var directory_bytes: usize = 0
+        var picks: [u64; SAMPLES] = [0; SAMPLES]
+        var cpu: [u64; SAMPLES] = [0; SAMPLES]
+        var elapsed: [u64; SAMPLES] = [0; SAMPLES]
+        for i in 0..WARM + SAMPLES {
+            let t = clock.monotonic_ns()
+            e.ox += 1.0
+            e.mx = 890.0 + i as f32
+            e.my = 760.0
+            e.hover = ed.pick(&e)
+            let picked = clock.monotonic_ns()
+            gfx.begin(&mut r)
+            gfx.target_size(&mut r, e.w, e.h)
+            drawing = scene.update(drawing, &mut dev, &e)
+            scene.draw(&mut drawing, &e)
+            assert(!drawing.failed)
+            assert(ui.draw(&mut r, &face, &mono, &e))
+            gfx.end(&mut r)
+            let ready = clock.monotonic_ns()
+            gpu.finish(&mut dev)
+            let end = clock.monotonic_ns()
+            assert(r.dropped == 0)
+            if i >= WARM {
+                assert(drawing.uploaded == 0)
+                directory_bytes += drawing.range_bytes
+                picks[i - WARM] = picked - t
+                cpu[i - WARM] = ready - t
+                elapsed[i - WARM] = end - t
+            }
+        }
+        scene.verify(&drawing, &e)
+        fmt.println("zoom {:.2} px / step, {} UI and text quads", e.zoom, gfx.quads(&r))
+        fmt.println("{} / {} strokes submitted, {} range bytes per frame", drawing.visible, drawing.packed, directory_bytes / SAMPLES)
+        report("pick", &mut picks)
+        report("pick and encode", &mut cpu)
+        report("through completion", &mut elapsed)
+    }
+    // Replay a connected drag through the same press/motion/release
+    // functions used by the window. Keep CPU history timing separate.
+    let x = e.ox + origin.x as f32 * e.zoom
+    let y = e.oy + origin.y as f32 * e.zoom
+    ed.motion(&mut e, x, y)
+    ed.press(&mut e, 1, false)
+    assert(e.preview && e.selected == focus && e.leads.len() == 8)
+    let epoch = c.epoch()
+    var drag: [u64; SAMPLES] = undefined
+    var drag_cpu: [u64; SAMPLES] = undefined
+    var mapped: usize = 0
+    for i in 0..WARM + SAMPLES {
+        let start = clock.monotonic_ns()
+        ed.motion(&mut e, x + e.zoom, y + (i % 5) as f32 * e.zoom)
+        gfx.begin(&mut r)
+        gfx.target_size(&mut r, e.w, e.h)
+        drawing = scene.update(drawing, &mut dev, &e)
+        scene.draw(&mut drawing, &e)
+        assert(ui.draw(&mut r, &face, &mono, &e))
+        gfx.end(&mut r)
+        let encoded = clock.monotonic_ns()
+        gpu.finish(&mut dev)
+        let done = clock.monotonic_ns()
+        assert(!drawing.failed && r.dropped == 0 && c.epoch() == epoch && drawing.uploaded <= 80)
+        if i >= WARM {
+            mapped += drawing.uploaded
+            drag[i - WARM] = done - start
+            drag_cpu[i - WARM] = encoded - start
+        }
+    }
+    fmt.println("connected drag, {} bytes mapped per frame, {} pick candidates", mapped * 32 / SAMPLES, ed.candidates())
+    report("drag CPU", &mut drag_cpu)
+    report("drag through completion", &mut drag)
+    ed.motion(&mut e, x + e.zoom, y)
+    let down = clock.monotonic_ns()
+    ed.release(&mut e)
+    let up = clock.monotonic_ns()
+    assert(ed.dirty(&e) && e.sheet.parts[focus].at.x == origin.x + 1)
+    fmt.println("release {:.3} ms, {} changed records", (up - down) as f32 / 1000000.0, ed.patch_size(&e))
+    var history: [u64; SAMPLES] = undefined
+    for i in 0..SAMPLES {
+        let start = clock.monotonic_ns()
+        ed.undo(&mut e, i % 2 == 1)
+        history[i] = clock.monotonic_ns() - start
+        assert(ed.dirty(&e) == (i % 2 == 1))
+    }
+    report("undo/redo application", &mut history)
+    ed.undo(&mut e, false)
+    assert(c.same(e.sheet.parts[focus].at, origin) && !ed.dirty(&e))
+    // Translate one block and its ten wires. Changing the block once per
+    // frame exercises both frame slots without changing the circuit.
+    var index_times: [u64; SAMPLES] = undefined
+    var graph_times: [u64; SAMPLES] = undefined
+    var check_times: [u64; SAMPLES] = undefined
+    var pack_times: [u64; SAMPLES] = undefined
+    var editing: [u64; SAMPLES] = undefined
+    var through: [u64; SAMPLES] = undefined
+    var writes: usize = 0
+    var total: usize = 0
+    for i in 0..WARM + SAMPLES {
+        let start = clock.monotonic_ns()
+        let dy: i32 = if i % 4 < 2 { 1 } else { -1 }
+        e.sheet.parts[focus].at.y += dy
+        for k in 0..2 { e.sheet.parts[blocks + focus * 2 + k].at.y += dy }
+        for j in focus * 10..focus * 10 + 10 {
+            e.sheet.wires[j].a.y += dy
+            e.sheet.wires[j].b.y += dy
+        }
+        e.revision += 1
+        e.hover = ed.pick(&e)
+        let index_end = clock.monotonic_ns()
+        c.refresh(&e.sheet)
+        let graph_end = clock.monotonic_ns()
+        let _ = c.check_current(&e.sheet)
+        let check_end = clock.monotonic_ns()
+        scene.stage(&mut drawing, &e)
+        let pack_end = clock.monotonic_ns()
+        gfx.begin(&mut r)
+        gfx.target_size(&mut r, e.w, e.h)
+        drawing = scene.update(drawing, &mut dev, &e)
+        scene.draw(&mut drawing, &e)
+        assert(!drawing.failed)
+        assert(ui.draw(&mut r, &face, &mono, &e))
+        gfx.end(&mut r)
+        let encoded = clock.monotonic_ns()
+        gpu.finish(&mut dev)
+        assert(r.dropped == 0)
+        if i >= WARM {
+            index_times[i - WARM] = index_end - start
+            graph_times[i - WARM] = graph_end - index_end
+            check_times[i - WARM] = check_end - graph_end
+            pack_times[i - WARM] = pack_end - check_end
+            editing[i - WARM] = encoded - start
+            through[i - WARM] = clock.monotonic_ns() - start
+            total += drawing.packed
+            writes += drawing.uploaded
+        }
+    }
+    scene.verify(&drawing, &e)
+    fmt.println("{} strokes, {} growths, {} GPU geometry bytes", drawing.packed, drawing.growths, drawing.allocated)
+    fmt.println("one block per frame, {} / {} bytes mapped per frame", writes * 32 / SAMPLES, total * 32 / SAMPLES)
+    report("index", &mut index_times)
+    report("connectivity", &mut graph_times)
+    report("checks", &mut check_times)
+    report("geometry", &mut pack_times)
+    report("index, ERC and encode", &mut editing)
+    report("edit through completion", &mut through)
+    var path: [u8; >..] = []
+    temp.create_dir("rook-bench-", &mut path).unwrap()
+    var name: [u8; >..] = []
+    name.extend(&path)
+    name.extend("/dense.rooksch")
+    var worker = project.recovery()
+    let t0 = clock.monotonic_ns()
+    project.save_async(&mut worker, &mut e, &name)
+    let queued = clock.monotonic_ns()
+    assert(worker.writing)
+    project.flush(&mut worker, &mut e)
+    project.release(&mut worker, None)
+    let t1 = clock.monotonic_ns()
+    assert(project.load(&mut e.sheet, &name))
+    let t2 = clock.monotonic_ns()
+    assert(e.sheet.parts.len() == np && e.sheet.wires.len() == nw)
+    assert(c.check(&e.sheet).errors == 0)
+    assert(c.net(e.sheet.parts[blocks].at) == c.net(e.sheet.parts[3 * blocks - 2].at))
+    fmt.println("snapshot transfer {:.2} ms", (queued - t0) as f32 / 1000000.0)
+    fmt.println("save {:.2} ms, load {:.2} ms, resident {} KiB", (t1 - t0) as f32 / 1000000.0, (t2 - t1) as f32 / 1000000.0, process.resident_kb())
+    if stress { stress_changes(&mut e, blocks) }
+    file.remove(&name).unwrap()
+    name.extend(".kicad_sch")
+    assert(handoff.export_file(&e.sheet, &name, false))
+    let stat = file.stat(&name).unwrap()
+    fmt.println("KiCad export {} bytes", stat.size)
+    file.remove(&name).unwrap()
+    dir.remove(&path).unwrap()
+    scene.close(&mut dev, drawing)
+    gfx.close(r)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
+}
+fn stress_changes(e: &mut ed.Editor, blocks: usize) {
+    ed.reset(e)
+    let branch = pt(0, 310)
+    let vcc = e.sheet.parts[blocks].at
+    assert(c.net(branch) == c.net(vcc))
+    let start = clock.monotonic_ns()
+    e.selected = c.PARTS + blocks * 10
+    ed.action(e, ed.REMOVE)
+    c.refresh(&e.sheet)
+    assert(c.net(branch) != 0 && c.net(branch) != c.net(vcc))
+    let removed = clock.monotonic_ns()
+    ed.undo(e, false)
+    c.refresh(&e.sheet)
+    assert(c.net(branch) == c.net(vcc))
+    e.selected = blocks * 3
+    let edit = clock.monotonic_ns()
+    ed.action(e, ed.VALUE)
+    ed.type_text(e, "LOCAL")
+    ed.finish_field(e)
+    c.refresh(&e.sheet)
+    assert(c.net(branch) != c.net(vcc) && ed.patch_size(e) == 1)
+    let renamed = clock.monotonic_ns()
+    ed.undo(e, false)
+    c.refresh(&e.sheet)
+    assert(c.net(branch) == c.net(vcc) && !ed.dirty(e))
+    fmt.println("bridge removal {:.2} ms, label rename {:.2} ms with connectivity", (removed - start) as f32 / 1000000.0, (renamed - edit) as f32 / 1000000.0)
+}

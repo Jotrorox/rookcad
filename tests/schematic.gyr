@@ -1,0 +1,167 @@
+use circuit as c
+use circuit.pt
+use editor as ed
+use project
+use os.file
+use os.clock
+use str
+use fmt
+
+#[test]
+fn save_load_preserves_values_and_rejects_bad_input() {
+    var path: [u8; 100] = undefined
+    let n = fmt.write(&mut path, "rookcad-test-{}.rooksch", clock.monotonic_ns()).unwrap()
+    let tmp = &path[0..n]
+    assert(!file.exists(tmp))
+    var s = c.empty()
+    c.demo(&mut s)
+    assert(project.write(&s, tmp))
+    c.clear(&mut s)
+    assert(project.load(&mut s, tmp))
+    assert(s.parts.len() == 9 && s.wires.len() == 20)
+    assert(str.eq(&s.parts[2].value, "AMS1117-3.3"))
+    file.write_all(tmp, "{\"version\":99,\"parts\":[],\"wires\":[]}").unwrap()
+    assert(!project.load(&mut s, tmp) && s.parts.len() == 9)
+    file.write_all(tmp, "{").unwrap()
+    assert(!project.load(&mut s, tmp) && s.wires.len() == 20)
+    file.remove(tmp).unwrap()
+}
+
+#[test]
+fn viewport_and_long_wire_picking() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 2400.0, 1600.0, 2.0)
+    c.clear(&mut e.sheet)
+    assert(c.append(&mut e.sheet, pt(-1000, -4), pt(1000, -4)))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(-17, -16))))
+    ed.reset(&mut e)
+    e.zoom = 10.0
+    e.ox = 525.0
+    e.oy = 420.0
+    ed.motion(&mut e, 355.0, 260.0)
+    assert(ed.pick(&e) == 0)
+    ed.zoom_at(&mut e, e.mx, e.my, 1.75)
+    assert(c.same(ed.snap(&e), pt(-17, -16)))
+    ed.motion(&mut e, e.ox, e.oy - 4.0 * e.zoom)
+    assert(ed.pick(&e) == c.PARTS)
+}
+
+#[test]
+fn labels_join_by_name_and_split_on_rename() {
+    var s = c.empty()
+    let a = pt(0, 0)
+    let b = pt(10, 0)
+    assert(c.place(&mut s, c.part(c.LABEL, 1, a)))
+    var other = c.part(c.LABEL, 2, b)
+    assert(!str.eq(&other.value, &s.parts[0].value))
+    other.value = s.parts[0].value
+    assert(c.place(&mut s, other))
+    c.rebuild(&s)
+    assert(c.net(a) == c.net(b))
+    s.parts[1].value.push(b'2').unwrap()
+    c.rebuild(&s)
+    assert(c.net(a) != c.net(b))
+}
+
+#[test]
+fn cancel_move_and_branch_history() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    ed.fit(&mut e)
+    ed.motion(&mut e, e.ox, e.oy)
+    ed.press(&mut e, 1, false)
+    ed.motion(&mut e, e.ox, e.oy + e.zoom * 2.0)
+    ed.cancel(&mut e)
+    assert(!ed.dirty(&e) && e.sheet.parts[2].at.y == 0 && e.sheet.wires.len() == 20)
+    ed.action(&mut e, ed.VALUE)
+    ed.type_text(&mut e, "LDO")
+    ed.finish_field(&mut e)
+    assert(str.eq(&e.sheet.parts[2].value, "LDO"))
+    ed.mark_saved(&mut e)
+    ed.undo(&mut e, false)
+    assert(ed.dirty(&e))
+    ed.action(&mut e, c.RES)
+    ed.press(&mut e, 1, false)
+    assert(e.last == e.current && ed.dirty(&e))
+}
+
+#[test]
+fn three_net_indicator() {
+    var s = c.empty()
+    let j = c.part(c.JACK, 1, pt(0, 1))
+    let r = c.part(c.RES, 1, pt(12, 4))
+    let d = c.part(c.LED, 1, pt(12, 12))
+    assert(c.place(&mut s, j) && c.place(&mut s, r) && c.place(&mut s, d))
+    assert(c.route(&mut s, c.pin(&j, 0), c.pin(&r, 0), false))
+    assert(c.route(&mut s, c.pin(&r, 1), c.pin(&d, 1), false))
+    assert(c.place(&mut s, c.part(c.GND, 1, c.pin(&j, 1))))
+    assert(c.place(&mut s, c.part(c.GND, 2, c.pin(&d, 0))))
+    c.rebuild(&s)
+    let vin = c.net(c.pin(&j, 0))
+    let led = c.net(c.pin(&r, 1))
+    let gnd = c.net(c.pin(&j, 1))
+    assert(vin == c.net(c.pin(&r, 0)) && led == c.net(c.pin(&d, 1)) && gnd == c.net(c.pin(&d, 0)))
+    assert(led != gnd && vin != gnd && vin != led)
+}
+#[test]
+fn connected_moves_refuse_unintended_shorts() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.CAP, 1, pt(6, 0))))
+    ed.reset(&mut e)
+    ed.motion(&mut e, e.ox, e.oy)
+    ed.press(&mut e, 1, false)
+    ed.motion(&mut e, e.ox + e.zoom * 6.0, e.oy)
+    ed.release(&mut e)
+    assert(e.sheet.parts[0].at.x == 0 && !ed.dirty(&e))
+}
+
+#[test]
+fn rotate_wired_resistor() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 4
+    var before = c.empty()
+    c.copy(&mut before, &e.sheet)
+    ed.action(&mut e, ed.TURN)
+    assert(e.sheet.parts[4].turn == 1 && c.preserves_pins(&before, &e.sheet))
+}
+
+#[test]
+fn ring_history_does_not_restore_discarded_states() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    for i in 0..40 {
+        ed.action(&mut e, c.RES)
+        ed.motion(&mut e, 40.0 + i as f32 * ed.BASE, 200.0)
+        ed.press(&mut e, 1, false)
+    }
+    for _ in 0..40 { ed.undo(&mut e, false) }
+    assert(e.sheet.parts.len() == 9)
+    for _ in 0..40 { ed.undo(&mut e, true) }
+    assert(e.sheet.parts.len() == 40)
+}
+#[test]
+fn join_and_separate_crossing() {
+    var s = c.empty()
+    let x = pt(0, 0)
+    let a = pt(-3, 0)
+    let b = pt(0, -3)
+    assert(c.append(&mut s, a, pt(3, 0)))
+    assert(!c.toggle_junction(&mut s, x) && s.wires.len() == 1)
+    assert(c.append(&mut s, b, pt(0, 3)))
+    assert(c.toggle_junction(&mut s, x))
+    c.rebuild(&s)
+    assert(c.net(a) == c.net(b))
+    assert(c.toggle_junction(&mut s, x))
+    c.rebuild(&s)
+    assert(s.wires.len() == 2 && c.net(a) != c.net(b))
+}

@@ -1,0 +1,228 @@
+use editor as ed
+use editor.Editor
+use os.path as paths
+use os.dir
+use os.file
+use fmt
+use win
+use thread
+use circuit as c
+use mem
+
+pub struct Recovery {
+    pub name: [u8; ..2048], pub pending: bool,
+    destination: [u8; ..2048], session: u64,
+    worker: Option<thread.Thread>, pub writing: bool,
+    state: u64, since: u64, last: u64, exists: bool,
+}
+pub fn recovery() -> Recovery {
+    Recovery { destination: [], session: 0, worker: None, writing: false, name: [], pending: false, state: 0, since: 0, last: 0, exists: false }
+}
+
+// Lock a separate inode. The snapshot itself is replaced atomically.
+pub fn claim(r: &mut Recovery, e: &mut Editor) -> Option<file.File> {
+    var home: [u8; >..] = []
+    if paths.home_dir(&mut home).is_none() { return None }
+    home.extend("/.rookcad")
+    if dir.create_all(&home).is_err() { return None }
+    var buf: [u8; 2048] = undefined
+    for pass in 0..2 {
+        for i in 0..16 {
+            let n = fmt.write(&mut buf, "{}/recovery-{}.rooksch.lock", &home, i).unwrap_or(0)
+            if n < 6 { return None }
+            let name = &buf[0..n - 5]
+            let exists = file.exists(name)
+            if exists != (pass == 0) { continue }
+            if let Ok(lock) = file.append(&buf[0..n]) {
+                if !file.try_lock(&lock).unwrap_or(false) {
+                    let _ = file.close(lock)
+                    continue
+                }
+                if exists {
+                    if !win.confirm("Recover an interrupted session?", "Open the saved snapshot as an untitled sheet? The original file stays untouched.", "Recover", "Keep for later") {
+                        let _ = file.close(lock)
+                        continue
+                    }
+                    if !load(&mut e.sheet, name) {
+                        ed.note(e, "Unreadable recovery file preserved in ~/.rookcad")
+                        let _ = file.close(lock)
+                        continue
+                    }
+                    ed.recovered(e)
+                    r.exists = true
+                    r.state = ed.state(e)
+                }
+                r.name.extend(name)
+                return Some(lock)
+            }
+        }
+    }
+    None
+}
+
+pub fn clean(r: &mut Recovery) {
+    r.pending = false
+    r.state = 0
+    if r.exists && file.remove(&r.name).is_ok() { r.exists = false }
+}
+
+// Only published history states are recoverable. A pointer preview must
+// never reach disk even if the drag is held past the deadline.
+pub fn observe(r: &mut Recovery, e: &Editor, now: u64) -> u64 {
+    if r.name.len() == 0 { return 0 }
+    if !ed.dirty(e) {
+        clean(r)
+        return 0
+    }
+    if r.state != ed.state(e) {
+        if !r.pending { r.since = now }
+        r.pending = true
+        r.last = now
+        r.state = ed.state(e)
+    }
+    if r.pending { (r.last + 2000000).min(r.since + 30000000) } else { 0 }
+}
+
+struct PartBatch { rows: [c.Part; ..256] }
+struct Job { expected: DiskState, manual: bool, count: usize, project: u64, path: [u8; ..2048], state: u64 }
+struct ResultInfo { stamp: DiskState, conflict: bool, state: u64, written: bool }
+// One outstanding request. Symbols contain variable-length fields, so
+// send them in bounded batches. Wires can move in a single mapping.
+// Transfer ownership of just the populated records to the writer.
+#[thread]
+fn writer() {
+    var sheet = c.empty()
+    loop {
+        let request = thread.qget<Job>()
+        if request.path.len() == 0 { break }
+        let wires = thread.qget<mem.Buffer<c.Wire>>()
+        sheet.project = request.project
+        sheet.parts.clear()
+        sheet.wires.clear()
+        while sheet.parts.len() < request.count {
+            let b = thread.qget<PartBatch>()
+            for p in &b.rows { sheet.parts.push(p) }
+        }
+        for w in mem.values(&wires) { sheet.wires.push(w) }
+        let _ = mem.release(wires)
+        let ok = if request.manual { write_if_current(&sheet, &request.path, request.expected) } else { save_copy(&sheet, &request.path, true, MISSING) }
+        let stamp = disk_state(&request.path)
+        thread.qput(ResultInfo { stamp: stamp, conflict: !ok && !unchanged(stamp, request.expected), state: request.state, written: ok })
+    }
+}
+
+fn submit(r: &Recovery, e: &Editor, expected: DiskState) -> bool {
+    let s = ed.committed(e)
+    var wires = mem.empty<c.Wire>()
+    if mem.try_reserve(&mut wires, s.wires.len()).is_err() {
+        let _ = mem.release(wires)
+        return false
+    }
+    for w in &s.wires { mem.try_push(&mut wires, w).unwrap() }
+    let manual = r.destination.len() > 0
+    thread.qput(Job { expected: expected, manual: manual, count: s.parts.len(), project: s.project, path: if manual { r.destination } else { r.name }, state: ed.state(e) })
+    thread.qput(wires)
+    var batch = PartBatch { rows: [] }
+    for p in &s.parts {
+        batch.rows.push(p).unwrap()
+        if batch.rows.len() == 256 {
+            thread.qput(batch)
+            batch.rows.clear()
+        }
+    }
+    if batch.rows.len() > 0 { thread.qput(batch) }
+    true
+}
+
+pub fn snapshot(r: &mut Recovery, e: &Editor) -> bool {
+    r.pending = false
+    if !save_copy(ed.committed(e), &r.name, true, MISSING) { return false }
+    r.exists = true
+    true
+}
+
+fn start_writer(r: &mut Recovery) -> bool {
+    if r.worker.is_none() {
+        if let Ok(t) = thread.spawn(writer) { r.worker = Some(t) } else { return false }
+    }
+    true
+}
+
+fn complete(r: &mut Recovery, e: &mut Editor, result: ResultInfo) {
+    r.writing = false
+    if r.destination.len() > 0 {
+        if e.session == r.session {
+            if result.written {
+                remember(e, &r.destination, result.state, result.stamp)
+                ed.note(e, if ed.dirty(e) { "Saved. Newer edits are unsaved." } else { "Saved" })
+            } else if result.conflict { ed.note(e, "File changed during save. External changes kept.") } else { ed.note(e, "Save failed. Try another location.") }
+        }
+        r.destination.clear()
+    } else if result.written { r.exists = true } else if result.state == ed.state(e) {
+        ed.note(e, "Recovery write failed. Save changes manually.")
+    }
+}
+
+// Fence a previous save before switching documents or testing dirty state
+// on close. Ordinary editing and navigation never wait for the file system.
+pub fn flush(r: &mut Recovery, e: &mut Editor) {
+    if r.writing { complete(r, e, thread.qget<ResultInfo>()) }
+}
+
+pub fn save_async(r: &mut Recovery, e: &mut Editor, path: &[u8]) {
+    flush(r, e)
+    start_save(r, e, path, disk_state(path))
+}
+
+fn start_save(r: &mut Recovery, e: &mut Editor, path: &[u8], expected: DiskState) {
+    if path.len() == 0 || path.len() > 2048 {
+        ed.note(e, "Save failed. Choose a valid path.")
+        return
+    }
+    r.destination.extend(path)
+    r.session = e.session
+    if start_writer(r) && submit(r, e, expected) {
+        r.writing = true
+        ed.note(e, "Saving…")
+    } else {
+        let ok = write_if_current(ed.committed(e), path, expected)
+        let stamp = disk_state(path)
+        complete(r, e, ResultInfo { stamp: stamp, conflict: !ok && !unchanged(stamp, expected), state: ed.state(e), written: ok })
+    }
+}
+
+pub fn tick(r: &mut Recovery, e: &mut Editor, now: u64) -> u64 {
+    if r.writing {
+        var result: ResultInfo = undefined
+        if thread.qpoll(&mut result) { complete(r, e, result) }
+    }
+    let deadline = observe(r, e, now)
+    if r.writing { return now + 25000 }
+    if deadline == 0 || deadline > now { return deadline }
+    if !start_writer(r) {
+        if !snapshot(r, e) { ed.note(e, "Recovery write failed. Save changes manually.") }
+        return 0
+    }
+    r.pending = false
+    if submit(r, e, MISSING) {
+        r.writing = true
+    } else {
+        ed.note(e, "Recovery write failed. Save changes manually.")
+    }
+    now + 25000
+}
+
+pub fn release(r: &mut Recovery, lock: Option<file.File>) {
+    if let Some(t) = r.worker {
+        if r.writing {
+            let result = thread.qget<ResultInfo>()
+            if result.written && r.destination.len() == 0 { r.exists = true }
+            r.writing = false
+        }
+        thread.qput(Job { expected: MISSING, manual: false, count: 0, project: 0, path: [], state: 0 })
+        thread.join(t)
+        r.worker = None
+    }
+    clean(r)
+    if let Some(f) = lock { let _ = file.close(f) }
+}

@@ -1,0 +1,154 @@
+use circuit as c
+use circuit.{Point, Part, Sheet, pt}
+use fmt
+use fmt.{Writer, add_str}
+
+// UUIDv8. Reserve the low 64 bits of payload for the native object ID.
+// The type byte separates pins, symbols, labels, junctions and wire spans.
+fn uuid(w: &mut Writer, project: u64, id: u64, tag: u8) {
+    let a = project *% 0x9E3779B97F4A7C15
+    fmt.add_u64_fmt(w, a >> 32, 16, false, 8, true)
+    add_str(w, "-")
+    fmt.add_u64_fmt(w, (a >> 16) & 65535, 16, false, 4, true)
+    add_str(w, "-8")
+    fmt.add_u64_fmt(w, ((a & 3) << 10) | (tag as u64 << 2) | (id >> 62), 16, false, 3, true)
+    add_str(w, "-")
+    fmt.add_u64_fmt(w, 32768 | ((id >> 48) & 16383), 16, false, 4, true)
+    add_str(w, "-")
+    fmt.add_u64_fmt(w, id & 0xFFFFFFFFFFFF, 16, false, 12, true)
+}
+
+fn identity(w: &mut Writer, project: u64, id: u64, tag: u8) {
+    add_str(w, " (uuid \"")
+    uuid(w, project, id, tag)
+    add_str(w, "\")")
+}
+
+fn mm(w: &mut Writer, grid: i32) {
+    let n = grid.abs() * 127
+    if grid < 0 { add_str(w, "-") }
+    fmt.add_i32(w, n / 100)
+    add_str(w, ".")
+    fmt.add_u32_fmt(w, (n % 100) as u32, 10, false, 2, true)
+}
+
+fn xy(w: &mut Writer, at: Point) {
+    mm(w, at.x + 115)
+    add_str(w, " ")
+    mm(w, at.y + 80)
+}
+
+fn field(w: &mut Writer, key: &[u8], val: &[u8], at: Point, hide: bool) {
+    emit(w, "\n  (property \"{}\" ", key)
+    quoted(w, val, false)
+    add_str(w, " (at ")
+    xy(w, at)
+    add_str(w, " 0) (effects (font (size 1.27 1.27))")
+    if hide { add_str(w, " (hide yes)") }
+    add_str(w, "))")
+}
+
+// Bake each transform into the local library symbol. Both renderers use
+// the same lines and anchors. Library Y points up, sheet Y points down.
+fn definition(w: &mut Writer, original: Part, embedded: bool) {
+    var p = original
+    p.at = pt(0, 0)
+    emit(w, "\n (symbol \"{}S{}\" (pin_names (offset 0.6) (hide yes)) (in_bom yes) (on_board yes)", if embedded { "RookCAD:" } else { "" }, p.uid)
+    field(w, "Reference", c.prefix(p.kind), pt(-115, -80), false)
+    field(w, "Value", &p.value, pt(-115, -80), false)
+    emit(w, "\n  (symbol \"S{}_1_1\"", p.uid)
+    let shape = c.shape(&p)
+    for l in &shape {
+        emit(w, "\n   (polyline (pts (xy {:.4} {:.4})(xy {:.4} {:.4})) (stroke (width 0.254) (type default)) (fill (type none)))", l.x * 1.27, l.y * -1.27, l.u * 1.27, l.v * -1.27)
+    }
+    for j in 0..c.count(&p) {
+        let q = c.pin(&p, j)
+        let angle: u32 = if q.x.abs() > q.y.abs() { if q.x < 0 { 0 } else { 180 } } else if q.y < 0 { 270 } else { 90 }
+        emit(w, "\n   (pin {} line (at ", c.role_name(c.role(&p, j)))
+        mm(w, q.x)
+        add_str(w, " ")
+        mm(w, -q.y)
+        emit(w, " {}) (length 0) (name ", angle)
+        quoted(w, c.pin_name(&p, j), false)
+        add_str(w, " (effects (font (size 0.9 0.9)))) (number ")
+        quoted(w, c.pin_number(&p, j), false)
+        add_str(w, " (effects (font (size 0.9 0.9)))))")
+    }
+    add_str(w, "))")
+}
+
+fn instance(w: &mut Writer, project: u64, p: &Part) {
+    if !c.physical(p.kind) {
+        add_str(w, if p.kind == c.NOTE { "\n (text " } else { "\n (global_label " })
+        quoted(w, &p.value, false)
+        if p.kind != c.NOTE { add_str(w, " (shape bidirectional)") }
+        add_str(w, " (at ")
+        xy(w, p.at)
+        add_str(w, " 0) (effects (font (size 1.27 1.27)) (justify left))")
+        identity(w, project, p.uid, 1)
+        add_str(w, ")")
+        return
+    }
+    emit(w, "\n (symbol (lib_id \"RookCAD:S{}\") (at ", p.uid)
+    xy(w, p.at)
+    add_str(w, " 0) (unit 1) (in_bom yes) (on_board yes)")
+    identity(w, project, p.uid, 1)
+    var buf: [u8; 20] = undefined
+    let n = fmt.write(&mut buf, "{}{}", c.prefix(p.kind), p.number).unwrap()
+    let x = p.at.x + if p.kind == c.REG { 6 } else if p.kind == c.IC { 5 } else { 4 }
+    field(w, "Reference", &buf[0..n], pt(x, p.at.y - 2), false)
+    field(w, "Value", &p.value, pt(x, p.at.y - 1), false)
+    field(w, "Footprint", &p.footprint, p.at, true)
+    field(w, "MPN", &p.mpn, p.at, true)
+    for j in 0..c.count(p) {
+        add_str(w, "\n  (pin ")
+        quoted(w, c.pin_number(p, j), false)
+        identity(w, project, p.uid, 10 + j as u8)
+        add_str(w, ")")
+    }
+    add_str(w, "\n  (instances (project \"RookCAD\" (path \"/")
+    uuid(w, project, 0, 0)
+    emit(w, "\" (reference \"{}\") (unit 1)))))", &buf[0..n])
+    for j in 0..c.count(p) {
+        if c.marked(p, j) {
+            add_str(w, "\n (no_connect (at ")
+            xy(w, c.pin(p, j))
+            add_str(w, ")")
+            identity(w, project, p.uid, 20 + j as u8)
+            add_str(w, ")")
+        }
+    }
+}
+
+fn junction(w: &mut Writer, project: u64, q: Point) {
+    if !c.first_junction(q) { return }
+    add_str(w, "\n (junction (at ")
+    xy(w, q)
+    add_str(w, ") (diameter 0) (color 0 0 0 0)")
+    identity(w, project, ((q.x as u32 as u64) << 32) | (q.y as u32 as u64), 3)
+    add_str(w, ")")
+}
+
+fn schematic(w: &mut Writer, s: &Sheet) {
+    add_str(w, "(kicad_sch (version 20250114) (generator \"rookcad\")")
+    identity(w, s.project, 0, 0)
+    add_str(w, " (paper \"A4\")\n (lib_symbols")
+    for p in &s.parts {
+        if c.physical(p.kind) { definition(w, p, true) }
+    }
+    add_str(w, ")")
+    for i in 0..s.wires.len() {
+        let line = s.wires[i]
+        add_str(w, "\n (wire (pts (xy ")
+        xy(w, line.a)
+        add_str(w, ") (xy ")
+        xy(w, line.b)
+        add_str(w, ")) (stroke (width 0) (type default))")
+        identity(w, s.project, line.uid, 2)
+        add_str(w, ")")
+        junction(w, s.project, line.a)
+        junction(w, s.project, line.b)
+    }
+    for p in &s.parts { instance(w, s.project, &p) }
+    add_str(w, "\n (sheet_instances (path \"/\" (page \"1\"))))\n")
+}

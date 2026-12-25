@@ -1,0 +1,112 @@
+use circuit as c
+use circuit.{Point, Sheet, Part, Wire, Terminal}
+use fmt
+use str
+use encoding.json
+use encoding.json.write.Full
+use collections.vec
+
+// Native coordinates are exact multiples of the fixed 50 mil grid.
+const STEP: i64 = 1270000
+type ID = [u8; ..20]
+struct Position { x: i64, y: i64 }
+struct Symbol {
+    id: ID, kind: u8, number: u32, at: Position, turn: u8, mirror: bool,
+    value: [u8; ..32], footprint: [u8; ..96], mpn: [u8; ..48], nc: u8,
+    external: bool, table: [Terminal; ..8],
+}
+struct Span { id: ID, a: Position, b: Position }
+struct OldPart { kind: u8, number: u32, at: Point, turn: u8, value: [u8; ..32] }
+struct OldWire { a: Point, b: Point }
+
+fn decimal(n: u64) -> ID {
+    var buf: [u8; 20] = undefined
+    let size = fmt.write(&mut buf, "{}", n).unwrap()
+    var out: ID = []
+    out.extend(&buf[0..size])
+    out
+}
+
+fn nm(p: Point) -> Position { Position { x: p.x as i64 * STEP, y: p.y as i64 * STEP } }
+
+fn grid(p: Position) -> Option<Point> {
+    let edge = c.LIMIT as i64 * STEP
+    if p.x < -edge || p.x > edge || p.y < -edge || p.y > edge || p.x % STEP != 0 || p.y % STEP != 0 { return None }
+    Some(c.pt((p.x / STEP) as i32, (p.y / STEP) as i32))
+}
+
+fn encode(s: &Sheet, out: &mut [u8]) -> Result<usize, Full> {
+    // Sort references to the original records to keep large pin tables in place.
+    var parts: [usize; >..] = []
+    var wires: [usize; >..] = []
+    for i in 0..s.parts.len() { parts.push(i) }
+    for i in 0..s.wires.len() { wires.push(i) }
+    vec.sort(&mut parts, fn(a: usize, b: usize) -> bool { s.parts[a].uid < s.parts[b].uid })
+    vec.sort(&mut wires, fn(a: usize, b: usize) -> bool { s.wires[a].uid < s.wires[b].uid })
+    var w = json.writer(out)
+    w.begin_object().key("version").uint(1).key("project").str(&decimal(s.project)).key("grid_nm").int(STEP)
+    w.key("parts").begin_array()
+    for i in &parts {
+        let p = &s.parts[i]
+        let v = Symbol { id: decimal(p.uid), kind: p.kind, number: p.number, at: nm(p.at), turn: p.turn,
+            mirror: p.mirror, value: p.value, footprint: p.footprint, mpn: p.mpn, nc: p.nc, external: p.external, table: p.table }
+        json.encode(&mut w, &v)
+    }
+    w.end().key("wires").begin_array()
+    for i in &wires {
+        let line = s.wires[i]
+        let v = Span { id: decimal(line.uid), a: nm(line.a), b: nm(line.b) }
+        json.encode(&mut w, &v)
+    }
+    w.finish()
+}
+
+fn decode(bytes: &[u8], s: &mut Sheet) -> bool {
+    let v = match json.parse(bytes, &mut nodes) { Ok(v) => v, Err(_) => return false }
+    let ver = json.as_u8(json.get(v, "version")).unwrap_or(255)
+    let parts = json.get(v, "parts")
+    let wires = json.get(v, "wires")
+    if ver > 1 || !json.is_array(parts) || !json.is_array(wires) || json.has(v, "requires") { return false }
+    var staging = c.empty()
+    c.clear(&mut staging)
+    if ver == 1 {
+        if json.as_i64(json.get(v, "grid_nm")).unwrap_or(0) != STEP { return false }
+        let project = json.as_str(json.get(v, "project")).unwrap_or("")
+        staging.project = str.parse_u64(project).unwrap_or(0)
+    }
+    var items = json.iter(parts)
+    while let Some(item) = json.next(&mut items) {
+        var p: Part = undefined
+        if ver == 0 {
+            let old = match json.decode<OldPart>(item) { Ok(t) => t, Err(_) => return false }
+            p = c.part(old.kind, old.number, old.at)
+            p.turn = old.turn
+            p.value = old.value
+            // The old format made no statement about a physical package.
+            p.footprint.clear()
+        } else {
+            let t = match json.decode<Symbol>(item) { Ok(t) => t, Err(_) => return false }
+            let at = match grid(t.at) { Some(q) => q, None => return false }
+            p = Part { uid: str.parse_u64(&t.id).unwrap_or(0), kind: t.kind, number: t.number, at: at, turn: t.turn,
+                mirror: t.mirror, value: t.value, footprint: t.footprint, mpn: t.mpn, nc: t.nc, external: t.external, table: t.table }
+        }
+        if staging.parts.len() >= c.PARTS { return false }
+        staging.parts.push(p)
+    }
+    var lines = json.iter(wires)
+    while let Some(item) = json.next(&mut lines) {
+        if ver == 0 {
+            let t = match json.decode<OldWire>(item) { Ok(t) => t, Err(_) => return false }
+            if c.same(t.a, t.b) || !c.append(&mut staging, t.a, t.b) { return false }
+        } else {
+            let t = match json.decode<Span>(item) { Ok(t) => t, Err(_) => return false }
+            let a = match grid(t.a) { Some(q) => q, None => return false }
+            let b = match grid(t.b) { Some(q) => q, None => return false }
+            if staging.wires.len() >= c.WIRES { return false }
+            staging.wires.push(Wire { uid: str.parse_u64(&t.id).unwrap_or(0), a: a, b: b })
+        }
+    }
+    if !c.valid(&staging) { return false }
+    c.copy(s, &staging)
+    true
+}

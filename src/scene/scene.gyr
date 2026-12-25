@@ -1,0 +1,330 @@
+use gpu
+use circuit as c
+use circuit.{PARTS, WIRES, NONE}
+use editor as ed
+use editor.Editor
+
+// Two writable slots. At most three records per wire (line plus both
+// endpoints) and 32 per symbol. A ghost reserves one extra symbol.
+const CAPACITY: usize = WIRES * 3 + (PARTS + 1) * 32
+
+const WORDS: usize = (NONE + 32) / 32
+
+struct Stroke gpu {
+    x: f32, y: f32, dx: f32, dy: f32,
+    style: u32, owner: u32, net: u32, pad: u32,
+}
+
+struct View gpu {
+    width: f32, height: f32, ox: f32, oy: f32,
+    zoom: f32, step: f32, scale: f32, pad: f32,
+    selected: u32, hover: u32, net: u32, group_offset: u32,
+}
+
+shader copper {
+    push cam: View
+    storage strokes: &[Stroke]
+    storage visible_blocks: &[u32]
+
+    vertex paper(id: u32, v: u32) -> Position {
+        var x = -1.0
+        var y = -1.0
+        if v == 1 { x = 3.0 }
+        if v == 2 { y = 3.0 }
+        Position { clip: simd(x, y, 0.0, 1.0) }
+    }
+
+    fragment grid(pixel: simd<f32, 4>) -> simd<f32, 4> {
+        let p = (simd(pixel.x, pixel.y) - simd(cam.ox, cam.oy)) / cam.step
+        let cell = floor(p + 0.5)
+        let d = length((p - cell) * cam.step)
+        let major = length(cell - floor(cell / 5.0 + 0.5) * 5.0) < 0.1
+        var radius = 0.74
+        var strength = 0.033
+        if major {
+            radius = 1.0
+            strength = 0.069
+        }
+        let a = clamp(radius * cam.scale + 0.5 - d, 0.0, 1.0) * strength
+        simd(0.0055 + a, 0.0085 + a * 1.2, 0.014 + a * 1.6, 1.0)
+    }
+
+    vertex corner(id: u32, v: u32) -> Position {
+        let s = strokes[visible_blocks[id / 64] + id % 64]
+        let delta = simd(s.dx, s.dy) * cam.zoom
+        let len = length(delta)
+        var dir = simd(1.0, 0.0)
+        if len > 0.0 { dir = delta / len }
+        let center = simd(cam.ox, cam.oy) + simd(s.x, s.y) * cam.zoom + delta * 0.5
+        var color = simd(0.093, 0.745, 0.495)
+        var radius = max(0.058 * cam.zoom, 0.68 * cam.scale)
+        if s.style == 1 {
+            color = simd(0.365, 0.59, 1.0)
+            radius = max(0.073 * cam.zoom, 0.75 * cam.scale)
+        }
+        if s.style == 2 { radius = max(0.224 * cam.zoom, 1.8 * cam.scale) }
+        if s.style == 3 {
+            color = simd(1.0, 0.38, 0.15)
+            radius = max(0.171 * cam.zoom, 1.45 * cam.scale)
+        }
+        if s.net != 0 && s.net == cam.net {
+            color = simd(0.96, 0.80, 0.24)
+            radius += 0.5 * cam.scale
+        }
+        if s.owner == cam.hover {
+            color = simd(0.85, 0.93, 1.0)
+            radius += 0.45 * cam.scale
+        }
+        if cam.group_offset != 0 {
+            let word = visible_blocks[cam.group_offset + s.owner / 32]
+            if (word >> (s.owner % 32)) % 2 == 1 { color = simd(1.0, 0.68, 0.2) }
+        }
+        if s.owner == cam.selected { color = simd(1.0, 0.68, 0.2) }
+        if s.style == 4 { color = simd(0.2, 0.96, 0.69) }
+        var x = len * 0.5 + radius + 1.0
+        var y = radius + 1.0
+        if v % 2 == 0 { x = -x }
+        if v < 2 { y = -y }
+        let p = center + dir * x + simd(-dir.y, dir.x) * y
+        var cx = p.x / cam.width * 2.0 - 1.0
+        if s.style == 5 { cx = -4.0 }
+        let cy = 1.0 - p.y / cam.height * 2.0
+        Position { clip: simd(cx, cy, 0.0, 1.0), @data: simd(x, y, len * 0.5, radius), @ink: color }
+    }
+
+    fragment paint(data: simd<f32, 4>, ink: simd<f32, 3>) -> simd<f32, 4> {
+        let d = length(simd(max(abs(data.x) - data.z, 0.0), data.y))
+        simd(ink.x, ink.y, ink.z, clamp(data.w + 0.5 - d, 0.0, 1.0))
+    }
+}
+
+affine struct Slot {
+    buf: gpu.Buffer<Stroke>,
+    directory: gpu.Buffer<u32>,
+    revision: u64,
+    count: usize,
+    restore: Restore,
+    group_version: u64,
+}
+
+pub affine struct Scene {
+    a: Slot, b: Slot, second: bool,
+    sh: Shader<copper, Loaded>,
+    view: View,
+    generation: u64,
+    last: u64, older: u64,
+    pub uploaded: usize,
+    pub packed: usize, pub visible: usize, pub range_bytes: usize,
+    pub allocated: usize, pub growths: usize, pub failed: bool,
+}
+
+fn allocate(dev: &gpu.Gpu, capacity: usize) -> Result<Slot, gpu.Error> {
+    let buf = gpu.buffer<Stroke>(dev, capacity, gpu.Usage.Storage)?
+    let directory = match gpu.buffer<u32>(dev, (capacity + BLOCK - 1) / BLOCK + WORDS, gpu.Usage.Storage) {
+        Ok(b) => b, Err(err) => { gpu.release(buf)
+            return Err(err) }
+    }
+    Ok(Slot { group_version: 0, directory: directory, restore: [], buf: buf, revision: 0, count: 0 })
+}
+
+pub fn open(dev: &mut gpu.Gpu) -> Result<Scene, gpu.Error> {
+    let a = allocate(dev, 4096)?
+    let b = match allocate(dev, 4096) {
+        Ok(b) => b,
+        Err(err) => {
+            drop_slot(dev, a)
+            return Err(err)
+        }
+    }
+    let sh = copper.load(dev)
+    Ok(Scene { a: a, b: b, second: false, sh: sh, view: undefined, generation: 0, last: 0, older: 0, uploaded: 0, packed: 0, visible: 0, range_bytes: 0, allocated: 2 * (4096 * 32 + (64 + WORDS) * 4), growths: 0, failed: false })
+}
+
+fn drop_slot(dev: &mut gpu.Gpu, slot: Slot) {
+    let Slot { buf, directory, .. } = slot
+    gpu.retire(dev, directory)
+    gpu.retire(dev, buf)
+}
+
+pub fn close(dev: &mut gpu.Gpu, scene: Scene) {
+    let Scene { a, b, .. } = scene
+    drop_slot(dev, a)
+    drop_slot(dev, b)
+}
+
+// Keep CPU mirrors of the two in-flight images. Never read a mapped GPU
+// buffer to diff a revision. The temporary placement ghost is outside the
+// retained prefix and is overwritten as soon as the sheet grows.
+const ZERO: Stroke = Stroke { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, style: 0, owner: 0, net: 0, pad: 0 }
+static var scratch: [Stroke; CAPACITY] = [ZERO; CAPACITY]
+static var prior_a: [Stroke; CAPACITY] = [ZERO; CAPACITY]
+static var prior_b: [Stroke; CAPACITY] = [ZERO; CAPACITY]
+
+fn equal(a: Stroke, b: Stroke) -> bool {
+    a.x == b.x && a.y == b.y && a.dx == b.dx && a.dy == b.dy &&
+        a.style == b.style && a.owner == b.owner && a.net == b.net
+}
+
+fn sync_range(out: &mut mapped [Stroke], prior: &mut [Stroke], old_count: usize, start: usize, end: usize) -> usize {
+    var written: usize = 0
+    for i in start..end {
+        let v = scratch[i]
+        if i >= old_count || !equal(v, prior[i]) {
+            prior[i] = v
+            out[i] = v
+            written += 1
+        }
+    }
+    written
+}
+
+fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], e: &Editor) {
+    if slot.revision == 0 { if scene.second { second.clear() } else { first.clear() } }
+    let mutbuf = gpu.values_mut(&mut slot.buf)
+    for i in &slot.restore { mutbuf[i] = prior[i] }
+    let restored = slot.restore.len()
+    slot.restore = []
+    if slot.revision != e.revision {
+        if slot.revision == 0 || (slot.revision != scene.last && slot.revision != scene.older) {
+            scene.uploaded = sync_range(mutbuf, prior, slot.count, 0, scene.packed)
+        } else {
+            // Each slot can be one or two revisions behind. Compare both
+            // sets of dirty ranges against the latest retained image.
+            for span in &changed {
+                scene.uploaded += sync_range(mutbuf, prior, slot.count, span.start, span.end)
+            }
+            if slot.revision == scene.older {
+                for span in &previous {
+                    if span.start < scene.packed {
+                        scene.uploaded += sync_range(mutbuf, prior, slot.count, span.start, span.end.min(scene.packed))
+                    }
+                }
+            }
+        }
+        slot.count = scene.packed
+        slot.revision = e.revision
+    }
+    var n = slot.count
+    scene.uploaded += restored
+    if e.preview && e.valid {
+        draft(mutbuf, prior, &mut slot.restore, &mut n, e)
+        scene.uploaded += slot.restore.len() + n - slot.count
+    }
+    if e.tool == ed.PLACE && ed.canvas(e) {
+        symbol(&mut scratch, &mut n, &e.ghost, NONE + 1, 4)
+        for i in slot.count..n { mutbuf[i] = scratch[i] }
+        scene.uploaded += n - slot.count
+    }
+    let out = gpu.values_mut(&mut slot.directory)
+    let (visible, bytes) = if scene.second {
+        cull(out, &mut second, &slot.restore, e, scene.packed, n)
+    } else {
+        cull(out, &mut first, &slot.restore, e, scene.packed, n)
+    }
+    scene.range_bytes = bytes
+    // Store group membership after the block directory. A large marquee
+    // never consumes the text renderer's per-frame quad budget.
+    if e.grouped > 1 && !e.dragging {
+        let start = out.len() - WORDS
+        scene.view.group_offset = start as u32
+        if slot.group_version != e.group_version {
+            for i in 0..WORDS {
+                var word: u32 = 0
+                for j in i * 32..((i + 1) * 32).min(NONE) {
+                    if e.group[j] { word |= 1 << (j % 32) }
+                }
+                out[start + i] = word
+            }
+            slot.group_version = e.group_version
+            scene.range_bytes += WORDS * 4
+        }
+    }
+    scene.visible = visible
+    scene.sh.bind(cam = &scene.view, strokes = &slot.buf, visible_blocks = &slot.directory)
+    scene.sh.draw(paper, grid, vertices = 3)
+    if visible > 0 {
+        scene.sh.draw(corner, paint, instances = visible as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
+    }
+}
+
+pub fn stage(scene: &mut Scene, e: &Editor) {
+    scene.older = scene.last
+    scene.last = scene.generation
+    scene.packed = pack(&mut scratch, ed.drawing(e))
+    update_bounds(scene.packed)
+    scene.generation = e.revision
+}
+
+fn ensure(slot: Slot, dev: &mut gpu.Gpu, n: usize) -> Slot {
+    var cap = gpu.len(&slot.buf)
+    if n <= cap || n > CAPACITY { return slot }
+    while cap < n { cap = (cap * 2).min(CAPACITY) }
+    let larger = match allocate(dev, cap) {
+        Ok(b) => b, Err(_) => return slot,
+    }
+    drop_slot(dev, slot)
+    larger
+}
+
+fn resize(input: Scene, dev: &mut gpu.Gpu) -> Scene {
+    let Scene { a, b, second, sh, view, generation, last, older, packed, growths, allocated, .. } = input
+    let n = packed + 32
+    let left = if second { a } else { ensure(a, dev, n) }
+    let right = if second { ensure(b, dev, n) } else { b }
+    let bytes = (gpu.len(&left.buf) + gpu.len(&right.buf)) * 32 + (gpu.len(&left.directory) + gpu.len(&right.directory)) * 4
+    let failed = (if second { gpu.len(&right.buf) } else { gpu.len(&left.buf) }) < n
+    Scene { a: left, b: right, second: second, sh: sh, view: view, generation: generation, last: last, older: older,
+        packed: packed, visible: 0, range_bytes: 0, uploaded: 0, allocated: bytes, growths: growths + if bytes > allocated { 1 } else { 0 }, failed: failed }
+}
+
+pub fn update(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
+    var staged = input
+    if staged.generation != e.revision {
+        let _ = c.check(ed.drawing(e))
+        stage(&mut staged, e)
+    }
+    resize(staged, dev)
+}
+
+pub fn draw(scene: &mut Scene, e: &Editor) {
+    if scene.failed { return }
+    let z = e.zoom * e.scale
+    var spacing = z
+    while spacing < 9.0 * e.scale { spacing *= 5.0 }
+    var net: u32 = 0
+    if let Some(q) = e.highlight { net = c.net(q) } else if e.selected >= PARTS && e.selected < PARTS + e.sheet.wires.len() {
+        net = c.net(e.sheet.wires[e.selected - PARTS].a)
+    }
+    scene.view = View {
+        width: e.w * e.scale, height: e.h * e.scale, ox: e.ox * e.scale, oy: e.oy * e.scale,
+        zoom: z, step: spacing, scale: e.scale, pad: 0.0, selected: e.selected as u32,
+        hover: e.hover as u32, net: net, group_offset: 0,
+    }
+    scene.uploaded = 0
+    if scene.second { prepare(scene, &mut scene.b, &mut prior_b, e) } else { prepare(scene, &mut scene.a, &mut prior_a, e) }
+    scene.second = !scene.second
+}
+
+// Smoke replay verifies the slot actually presented against a fresh full
+// pack, including when undo and redo reuse one of the frame buffers.
+static var reference: [Stroke; CAPACITY] = [ZERO; CAPACITY]
+pub fn verify(scene: &Scene, e: &Editor) {
+    let save_epoch = built_epoch
+    var save_previous: [Range; >..] = []
+    var save_changed: [Range; >..] = []
+    for r in &previous { save_previous.push(r) }
+    for r in &changed { save_changed.push(r) }
+    built_epoch = 0
+    let n = pack(&mut reference, ed.drawing(e))
+    assert(n == scene.packed)
+    verify_coverage(e, n, scene)
+    for i in 0..n {
+        assert(equal(scratch[i], reference[i]))
+        if scene.second { assert(equal(prior_a[i], reference[i])) } else { assert(equal(prior_b[i], reference[i])) }
+    }
+    built_epoch = save_epoch
+    previous.clear()
+    changed.clear()
+    for r in &save_previous { previous.push(r).unwrap() }
+    for r in &save_changed { changed.push(r).unwrap() }
+}

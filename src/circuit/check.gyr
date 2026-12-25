@@ -1,0 +1,115 @@
+use str
+
+pub const DUP_REF: u8 = 1
+pub const DUP_PIN: u8 = 2
+pub const SHORT: u8 = 3
+pub const NC_USED: u8 = 4
+pub const DRIVERS: u8 = 5
+pub const MISSING: u8 = 6
+pub const UNKNOWN: u8 = 7
+pub const DANGLING: u8 = 8
+pub const OPEN_PIN: u8 = 9
+pub const UNPOWERED: u8 = 10
+pub const NO_VALUE: u8 = 11
+
+pub fn rule(k: u8) -> &[u8] {
+    match k {
+        DUP_REF => "Duplicate reference",
+        DUP_PIN => "Duplicate pin number",
+        SHORT => "Conflicting net names",
+        NC_USED => "No-connect pin is connected",
+        DRIVERS => "Multiple output drivers",
+        MISSING => "Assign a library footprint",
+        UNKNOWN => "Unresolved symbol",
+        DANGLING => "Dangling wire",
+        OPEN_PIN => "Open pin",
+        UNPOWERED => "No power source",
+        _ => "Missing value",
+    }
+}
+
+pub struct Issue { pub uid: u64, pub generation: u32, pub code: u8, pub id: usize, pub at: Point, pub pin_index: usize }
+pub struct Report { pub errors: usize, pub warnings: usize }
+static var issues: [Issue; ..PARTS * 32 + WIRES * 2] = []
+static var failures: usize = 0
+
+pub fn report() -> Report { Report { errors: failures, warnings: issues.len() - failures } }
+pub fn issue(i: usize) -> Issue { issues[i] }
+
+fn add_issue(s: &Sheet, code: u8, id: usize, at: Point, j: usize) {
+    if code < DANGLING { failures += 1 }
+    let uid = if id < PARTS { s.parts[id].uid } else { s.wires[id - PARTS].uid }
+    issues.push(Issue { uid: uid, generation: generation, code: code, id: id, at: at, pin_index: j }).unwrap()
+}
+
+// As with the connectivity index, the issue list belongs to the active sheet.
+// Collect drivers first so power checks are independent of placement order.
+pub fn check(s: &Sheet) -> Report {
+    refresh(s)
+    check_current(s)
+}
+
+static var refs: [usize; PARTS * 2] = [0; PARTS * 2]
+pub fn check_current(s: &Sheet) -> Report {
+    failures = 0
+    issues.clear()
+    let key_mask = bucket_mask(s.parts.len())
+    for i in 0..key_mask + 1 { refs[i] = NONE }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if named(p.kind) {
+            if !str.eq(&p.value, net_name(s, p.at)) { add_issue(s, SHORT, i, p.at, NONE) }
+            continue
+        }
+        if !physical(p.kind) { continue }
+        if p.kind > IC || p.kind == 0 || !valid_table(p) {
+            add_issue(s, UNKNOWN, i, p.at, NONE)
+            continue
+        }
+        let sep = str.find(&p.footprint, b':').unwrap_or(0)
+        if sep == 0 || sep + 1 >= p.footprint.len() { add_issue(s, MISSING, i, p.at, NONE) }
+        var k = (p.number as usize * 37 + prefix(p.kind)[0] as usize) & key_mask
+        while refs[k] != NONE {
+            let other = &s.parts[refs[k]]
+            if shares_ref(p.kind, other.kind) && p.number == other.number {
+                add_issue(s, DUP_REF, i, p.at, NONE)
+                break
+            }
+            k = (k + 1) & key_mask
+        }
+        refs[k] = i
+        for j in 0..count(p) {
+            let a = pin_point(i, j)
+            for l in 0..j {
+                if str.eq(pin_number(p, l), pin_number(p, j)) {
+                    add_issue(s, DUP_PIN, i, a, j)
+                    break
+                }
+            }
+            if marked(p, j) && pin_degree(i, j) != 1 { add_issue(s, NC_USED, i, a, j) }
+            let t = role(p, j)
+            if t == SOURCE || t == OUTPUT {
+                let r = checked_root(a)
+                if table[r].driver != NONE { add_issue(s, DRIVERS, i, a, j) }
+                table[r].driver = i
+                if t == SOURCE { table[r].powered = true }
+            }
+        }
+    }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !physical(p.kind) { continue }
+        if str.trim(&p.value).len() == 0 { add_issue(s, NO_VALUE, i, p.at, NONE) }
+        for j in 0..count(p) {
+            if marked(p, j) { continue }
+            let a = pin_point(i, j)
+            if pin_degree(i, j) == 1 { add_issue(s, OPEN_PIN, i, a, j) } else if role(p, j) == SUPPLY && !table[checked_root(a)].powered { add_issue(s, UNPOWERED, i, a, j) }
+        }
+    }
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        if table[wire_a[i]].degree == 1 { add_issue(s, DANGLING, PARTS + i, w.a, NONE) }
+        if table[wire_b[i]].degree == 1 { add_issue(s, DANGLING, PARTS + i, w.b, NONE) }
+    }
+    report()
+}

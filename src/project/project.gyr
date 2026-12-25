@@ -1,0 +1,116 @@
+use storage
+// Stage file I/O separately from the active sheet and undo history.
+use encoding.json
+use circuit
+use circuit.Sheet
+use os.file
+use editor as ed
+use editor.Editor
+use win
+use handoff
+
+const BYTES: usize = 128 * 1024 * 1024
+// Demand-paged parser tape. The largest v1 record needs 101 nodes per
+// symbol and 15 per wire, plus the outer object and metadata.
+const NODES: usize = 11000000
+static var nodes: [json.Node; NODES] = [json.NODE; NODES]
+static var modified: DiskState = MISSING
+
+pub fn load(s: &mut Sheet, path: &[u8]) -> bool {
+    let f = match file.open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    let size = file.size(&f).unwrap_or(0)
+    var data: [u8; >..] = []
+    let ok = size > 0 && size <= BYTES as u64 && storage.grow(&mut data, size as usize) && file.read_exact_at(&f, &mut data[0..size as usize], 0).is_ok()
+    let _ = file.close(f)
+    ok && decode(&data[0..size as usize], s)
+}
+
+pub fn write(s: &Sheet, path: &[u8]) -> bool {
+    write_if_current(s, path, disk_state(path))
+}
+
+pub fn write_if_current(s: &Sheet, path: &[u8], expected: DiskState) -> bool {
+    if !circuit.valid(s) { return false }
+    save_copy(s, path, false, expected)
+}
+
+fn save_copy(s: &Sheet, name: &[u8], private: bool, expected: DiskState) -> bool {
+    var data: [u8; >..] = []
+    var size: usize = 256 + s.wires.len() * 128
+    for p in &s.parts { size += 336 + p.table.len() * 60 }
+    loop {
+        if !storage.grow(&mut data, size.min(BYTES)) { return false }
+        if let Ok(n) = encode(s, &mut data) {
+            if private { return file.write_atomic_mode(name, &data[0..n], 0x180).is_ok() }
+            return replace(name, &data[0..n], expected)
+        }
+        if size >= BYTES { return false }
+        size *= 2
+    }
+}
+
+fn remember(e: &mut Editor, path: &[u8], state: u64, stamp: DiskState) {
+    e.path.clear()
+    e.path.extend(path)
+    modified = stamp
+    ed.saved_at(e, state)
+}
+
+pub fn discard(e: &Editor) -> bool {
+    !ed.dirty(e) || win.confirm("Discard unsaved changes?", "The current sheet has unsaved edits.", "Discard", "Keep editing")
+}
+
+pub fn open(e: &mut Editor, path: &[u8]) {
+    if path.len() == 0 || !discard(e) { return }
+    let stamp = disk_state(path)
+    if load(&mut e.sheet, path) {
+        ed.reset(e)
+        remember(e, path, ed.state(e), stamp)
+        ed.note(e, "Opened sheet")
+    } else {
+        ed.note(e, "Cannot read this sheet or unsupported file version")
+    }
+}
+
+pub fn command(e: &mut Editor, r: &mut Recovery, code: u8) {
+    flush(r, e)
+    ed.cancel(e)
+    var path: [u8; 2048] = undefined
+    if code == ed.KICAD || code == ed.BUNDLE || code == ed.CSV {
+        if code != ed.CSV && circuit.check(&e.sheet).errors > 0 {
+            ed.action(e, ed.CHECKS)
+            ed.note(e, "Resolve errors before exporting to KiCad")
+            return
+        }
+        let name: &[u8] = if code == ed.CSV { "BOM.csv" } else if code == ed.BUNDLE { "RookCAD" } else { "Sheet.kicad_sch" }
+        let n = win.save_file_dialog(ed.title(code), name, &mut path)
+        if n == 0 { return }
+        let ok = if code == ed.BUNDLE { handoff.bundle(&e.sheet, &path[0..n]) } else { handoff.export_file(&e.sheet, &path[0..n], code == ed.CSV) }
+        ed.note(e, if ok { "Export complete" } else { "Export failed. Choose a new name in a writable folder." })
+    } else if code == ed.NEW {
+        if discard(e) {
+            circuit.clear(&mut e.sheet)
+            ed.reset(e)
+        }
+    } else if code == ed.OPEN {
+        let n = win.open_file_dialog("Open RookCAD sheet", &mut path)
+        open(e, &path[0..n])
+    } else {
+        var n: usize = 0
+        if code == ed.AS || e.path.len() == 0 {
+            n = win.save_file_dialog("Save RookCAD sheet", "Untitled.rooksch", &mut path)
+            if n == 0 { return }
+        } else {
+            n = e.path.len()
+            for i in 0..n { path[i] = e.path[i] }
+        }
+        let expected = disk_state(&path[0..n])
+        if code != ed.AS && e.path.len() != 0 && !unchanged(modified, expected) {
+            if !win.confirm("File changed on disk", "Replace the external changes with this sheet?", "Replace", "Cancel") { return }
+        }
+        start_save(r, e, &path[0..n], expected)
+    }
+}

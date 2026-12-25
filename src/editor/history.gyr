@@ -1,0 +1,129 @@
+use circuit as c
+use str
+
+// A change owns the opposite version of its slot. Undo and redo exchange
+// it with the live record. The two lengths also encode insertions/removals.
+// Budget in records so a pair of whole-sheet edits always fits.
+const P_CAP: usize = c.PARTS * 2
+const W_CAP: usize = c.WIRES * 2
+struct PartChange { index: usize, other: c.Part }
+struct WireChange { index: usize, other: c.Wire }
+struct Range { start: usize, end: usize, before: usize, after: usize }
+struct Patch { parts: Range, wires: Range }
+const EMPTY_RANGE: Range = Range { start: 0, end: 0, before: 0, after: 0 }
+const EMPTY_PATCH: Patch = Patch { parts: EMPTY_RANGE, wires: EMPTY_RANGE }
+struct History {
+    head_p: usize, head_w: usize,
+    patches: [Patch; DEPTH],
+    parts: [PartChange; >..<], wires: [WireChange; >..<],
+}
+fn history() -> History {
+    History { head_p: 0, head_w: 0, patches: [EMPTY_PATCH; DEPTH], parts: [], wires: [] }
+}
+
+fn same_part(a: &c.Part, b: &c.Part) -> bool {
+    if a.uid != b.uid || !c.same(a.at, b.at) || a.turn != b.turn || a.kind != b.kind ||
+        a.number != b.number || a.mirror != b.mirror || a.external != b.external ||
+        a.nc != b.nc || !str.eq(&a.value, &b.value) || !str.eq(&a.mpn, &b.mpn) ||
+        !str.eq(&a.footprint, &b.footprint) || a.table.len() != b.table.len() { return false }
+    for i in 0..a.table.len() {
+        let x = &a.table[i]
+        let y = &b.table[i]
+        if x.role != y.role || x.right != y.right || !str.eq(&x.number, &y.number) || !str.eq(&x.name, &y.name) { return false }
+    }
+    true
+}
+
+fn trim(s: &mut c.Sheet, parts: usize, wires: usize) {
+    while s.parts.len() > parts { let _ = s.parts.pop() }
+    while s.wires.len() > wires { let _ = s.wires.pop() }
+}
+
+enum Changes { All, Stretch, AppendWire, Property(usize) }
+fn record(e: &mut Editor, changes: Changes) {
+    let h = &mut e.history
+    var p = Range { start: h.head_p, end: h.head_p, before: e.base.parts.len(), after: e.sheet.parts.len() }
+    var w = Range { start: h.head_w, end: h.head_w, before: e.base.wires.len(), after: e.sheet.wires.len() }
+    let np = match changes { Changes.Property(_) => 1, Changes.Stretch => 1, Changes.AppendWire => 0, _ => p.before.max(p.after) }
+    for j in 0..np {
+        let i = match changes { Changes.Property(id) => id, Changes.Stretch => e.selected, _ => j }
+        if i < p.before && i < p.after && same_part(&e.base.parts[i], &e.sheet.parts[i]) { continue }
+        let other = if i < p.before { e.base.parts[i] } else { e.sheet.parts[i] }
+        let change = PartChange { index: i, other: other }
+        let k = p.end % P_CAP
+        if k == h.parts.len() { h.parts.push(change) } else { h.parts[k] = change }
+        p.end += 1
+        if i >= p.before { e.base.parts.push(other) } else if i < p.after { e.base.parts[i] = e.sheet.parts[i] }
+    }
+    let nw = match changes { Changes.Property(_) => 0, Changes.Stretch => e.leads.len(), Changes.AppendWire => 1, _ => w.before.max(w.after) }
+    for j in 0..nw {
+        let i = match changes { Changes.Stretch => e.leads[j].id - c.PARTS, Changes.AppendWire => w.before, _ => j }
+        if i < w.before && i < w.after {
+            let a = e.base.wires[i]
+            let b = e.sheet.wires[i]
+            if a.uid == b.uid && c.same(a.a, b.a) && c.same(a.b, b.b) { continue }
+        }
+        let other = if i < w.before { e.base.wires[i] } else { e.sheet.wires[i] }
+        let change = WireChange { index: i, other: other }
+        let k = w.end % W_CAP
+        if k == h.wires.len() { h.wires.push(change) } else { h.wires[k] = change }
+        w.end += 1
+        if i >= w.before { e.base.wires.push(other) } else if i < w.after { e.base.wires[i] = e.sheet.wires[i] }
+    }
+    trim(&mut e.base, p.after, w.after)
+    while e.first < e.current {
+        let oldest = h.patches[(e.first + 1) % DEPTH]
+        if p.end - oldest.parts.start <= P_CAP && w.end - oldest.wires.start <= W_CAP { break }
+        e.first += 1
+    }
+    h.patches[(e.current + 1) % DEPTH] = Patch { parts: p, wires: w }
+    h.head_p = p.end
+    h.head_w = w.end
+}
+
+fn apply(e: &mut Editor, serial: usize, forward: bool) {
+    let h = &mut e.history
+    let patch = h.patches[serial % DEPTH]
+    let p = patch.parts
+    let w = patch.wires
+    let np = if forward { p.after } else { p.before }
+    let nw = if forward { w.after } else { w.before }
+    for n in p.start..p.end {
+        let k = n % P_CAP
+        let i = h.parts[k].index
+        if i >= np { continue }
+        let other = h.parts[k].other
+        if i == e.sheet.parts.len() {
+            e.sheet.parts.push(other)
+            e.base.parts.push(other)
+        } else {
+            h.parts[k].other = e.sheet.parts[i]
+            e.sheet.parts[i] = other
+            e.base.parts[i] = other
+        }
+    }
+    for n in w.start..w.end {
+        let k = n % W_CAP
+        let i = h.wires[k].index
+        if i >= nw { continue }
+        let other = h.wires[k].other
+        if i == e.sheet.wires.len() {
+            e.sheet.wires.push(other)
+            e.base.wires.push(other)
+        } else {
+            h.wires[k].other = e.sheet.wires[i]
+            e.sheet.wires[i] = other
+            e.base.wires[i] = other
+        }
+    }
+    trim(&mut e.sheet, np, nw)
+    trim(&mut e.base, np, nw)
+    h.head_p = if forward { p.end } else { p.start }
+    h.head_w = if forward { w.end } else { w.start }
+}
+
+pub fn patch_size(e: &Editor) -> usize {
+    if e.current == e.first { return 0 }
+    let p = e.history.patches[e.current % DEPTH]
+    (p.parts.end - p.parts.start) + (p.wires.end - p.wires.start)
+}

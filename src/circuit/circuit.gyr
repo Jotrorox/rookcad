@@ -1,0 +1,252 @@
+use fmt
+use os.clock
+
+// Positions count exact 50 mil (1,270,000 nm) grid steps. Only the view uses floats.
+
+pub const RES: u8 = 1
+pub const CAP: u8 = 2
+pub const LED: u8 = 3
+pub const JACK: u8 = 4
+pub const REG: u8 = 5
+pub const GND: u8 = 6
+pub const POWER: u8 = 7
+pub const LABEL: u8 = 8
+pub const IC: u8 = 9
+pub const NOTE: u8 = 50
+pub const PARTS: usize = 65536
+pub const WIRES: usize = 262144
+pub const NONE: usize = PARTS + WIRES
+pub const LIMIT: i32 = 32768
+
+pub struct Point { pub x: i32, pub y: i32 }
+pub struct Wire { pub uid: u64, pub a: Point, pub b: Point }
+pub struct Terminal {
+    pub number: [u8; ..4],
+    pub name: [u8; ..9],
+    pub role: u8,
+    pub right: bool,
+}
+pub struct Part {
+    pub uid: u64,
+    pub mirror: bool,
+    pub external: bool,
+    pub nc: u8,
+    pub footprint: [u8; ..96],
+    pub mpn: [u8; ..48],
+    pub table: [Terminal; ..8],
+    pub kind: u8,
+    pub number: u32,
+    pub at: Point,
+    pub turn: u8,
+    pub value: [u8; ..32],
+}
+
+pub struct Sheet {
+    pub version: u8,
+    pub project: u64,
+    pub parts: [Part; >..<],
+    pub wires: [Wire; >..<],
+}
+
+pub fn pt(x: i32, y: i32) -> Point { Point { x: x, y: y } }
+pub fn same(a: Point, b: Point) -> bool { a.x == b.x && a.y == b.y }
+pub fn inside(p: Point) -> bool {
+    p.x >= -LIMIT && p.y >= -LIMIT && p.x <= LIMIT && p.y <= LIMIT
+}
+
+pub fn name(kind: u8) -> &[u8] {
+    match kind {
+        RES => "Resistor",
+        CAP => "Capacitor",
+        LED => "LED",
+        JACK => "Connector",
+        REG => "Regulator",
+        GND => "Ground",
+        POWER => "Power",
+        IC => "Custom IC",
+        NOTE => "Text note",
+        _ => "Net label",
+    }
+}
+
+pub fn prefix(kind: u8) -> &[u8] {
+    match kind {
+        RES => "R",
+        CAP => "C",
+        LED => "D",
+        JACK => "J",
+        REG | IC => "U",
+        _ => "",
+    }
+}
+
+static var last_id: u64 = 0
+
+pub fn fresh() -> u64 {
+    last_id = clock.realtime_ns().max(last_id + 1)
+    last_id
+}
+
+pub fn part(kind: u8, number: u32, at: Point) -> Part {
+    let value: &[u8] = match kind {
+        RES => "1k",
+        CAP => "10uF",
+        LED => "Green",
+        JACK => "PWR IN",
+        REG => "AMS1117-3.3",
+        GND => "GND",
+        POWER => "+3V3",
+        IC => "DIP-8",
+        NOTE => "Note",
+        _ => "NET",
+    }
+    var p = Part { uid: fresh(), external: false, mirror: false, nc: 0, footprint: [], mpn: [], table: [], kind: kind, number: number, at: at, turn: 0, value: [] }
+    let footprint: &[u8] = match kind {
+        RES => "Resistor_SMD:R_0805_2012Metric",
+        CAP => "Capacitor_SMD:C_0805_2012Metric",
+        JACK => "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+        LED => "LED_SMD:LED_0805_2012Metric",
+        REG => "Package_TO_SOT_SMD:SOT-223-3_TabPin2",
+        IC => "Package_DIP:DIP-8_W7.62mm",
+        _ => "",
+    }
+    p.footprint.extend(footprint)
+    if kind == IC {
+        for i in 0..8 {
+            let t = Terminal { number: [49 + i as u8], name: [], role: PASSIVE, right: i >= 4 }
+            p.table.push(t).unwrap()
+        }
+    }
+    for c in value { let _ = p.value.push(c) }
+    if kind == LABEL {
+        var buf: [u8; 12] = undefined
+        let n = fmt.write(&mut buf, "{}", number).unwrap()
+        p.value.extend(&buf[0..n])
+    }
+    p
+}
+
+pub fn next_part(s: &Sheet, kind: u8, at: Point) -> Part {
+    var n: u32 = 1
+    for p in &s.parts {
+        if shares_ref(p.kind, kind) && p.number >= n { n = p.number + 1 }
+    }
+    part(kind, n, at)
+}
+
+fn shares_ref(a: u8, b: u8) -> bool {
+    a == b || ((a == REG || a == IC) && (b == REG || b == IC))
+}
+
+pub fn named(kind: u8) -> bool { kind >= GND && kind <= LABEL }
+
+pub fn physical(kind: u8) -> bool { !named(kind) && kind != NOTE }
+
+pub fn count(p: &Part) -> usize {
+    if p.kind == IC { p.table.len() } else { pins(p.kind) }
+}
+pub fn pins(kind: u8) -> usize {
+    if kind == NOTE { 0 } else if kind == IC { 8 } else if kind == REG { 3 } else if named(kind) { 1 } else { 2 }
+}
+
+pub fn world(p: &Part, local_x: i32, y: i32) -> Point {
+    let x = if p.mirror { -local_x } else { local_x }
+    let q = match p.turn {
+        1 => pt(-y, x),
+        2 => pt(-x, -y),
+        3 => pt(y, -x),
+        _ => pt(x, y),
+    }
+    pt(p.at.x + q.x, p.at.y + q.y)
+}
+
+// Zero-based index in pin-number order. LED pin 1 is the cathode.
+pub fn pin(p: &Part, i: usize) -> Point {
+    match p.kind {
+        IC => {
+            let right = p.table[i].right
+            var row: i32 = 0
+            for j in 0..i {
+                if p.table[j].right == right { row += 1 }
+            }
+            world(p, if right { 5 } else { -5 }, if right { 3 - row * 2 } else { row * 2 - 3 })
+        }
+        REG => if i == 0 { world(p, 0, 5) } else { world(p, if i == 1 { 7 } else { -7 }, 0) },
+        JACK => world(p, 3, if i == 0 { -1 } else { 1 }),
+        LED => world(p, 0, if i == 0 { 3 } else { -3 }),
+        RES | CAP => world(p, 0, if i == 0 { -3 } else { 3 }),
+        _ => p.at,
+    }
+}
+
+pub fn on(w: Wire, q: Point) -> bool {
+    q.x >= w.a.x.min(w.b.x) && q.x <= w.a.x.max(w.b.x) &&
+        q.y >= w.a.y.min(w.b.y) && q.y <= w.a.y.max(w.b.y)
+}
+
+pub fn interior(w: Wire, q: Point) -> bool {
+    on(w, q) && !same(w.a, q) && !same(w.b, q)
+}
+
+pub fn append(s: &mut Sheet, a: Point, b: Point) -> bool {
+    if same(a, b) { return true }
+    if a.x != b.x && a.y != b.y { return false }
+    if s.wires.len() >= WIRES || !s.wires.try_reserve(1) { return false }
+    s.wires.push(Wire { uid: fresh(), a: a, b: b })
+    true
+}
+
+pub fn clear(s: &mut Sheet) {
+    s.version = 1
+    s.project = fresh()
+    s.parts.clear()
+    s.wires.clear()
+}
+
+pub fn demo(s: &mut Sheet) {
+    clear(s)
+    s.parts.push(part(JACK, 1, pt(-23, 1)))
+    s.parts.push(part(CAP, 1, pt(-14, 8)))
+    s.parts.push(part(REG, 1, pt(0, 0)))
+    s.parts.push(part(CAP, 2, pt(11, 8)))
+    s.parts.push(part(RES, 1, pt(20, 4)))
+    s.parts.push(part(LED, 1, pt(20, 12)))
+    s.parts.push(part(GND, 1, pt(0, 18)))
+    var input = part(POWER, 1, pt(-14, -4))
+    input.value.clear()
+    for c in "+5V" { let _ = input.value.push(c) }
+    s.parts.push(input)
+    s.parts.push(part(POWER, 2, pt(11, -4)))
+    s.parts[0].external = true
+    s.project = 100
+    for i in 0..s.parts.len() { s.parts[i].uid = i as u64 + 1 }
+    let points = [
+        pt(-20, 0), pt(-14, 0), pt(-7, 0),
+        pt(7, 0), pt(11, 0), pt(20, 0), pt(20, 1),
+        pt(20, 7), pt(20, 9), pt(20, 15), pt(20, 16),
+        pt(11, 16), pt(0, 16), pt(-14, 16), pt(-20, 16), pt(-20, 2),
+    ]
+    for i in 1..points.len() {
+        if i != 3 && i != 7 && i != 9 { assert(append(s, points[i - 1], points[i])) }
+    }
+    let xs: [i32; 2] = [-14, 11]
+    for x in xs {
+        assert(append(s, pt(x, -4), pt(x, 0)))
+        assert(append(s, pt(x, 0), pt(x, 5)))
+        assert(append(s, pt(x, 11), pt(x, 16)))
+    }
+    assert(append(s, pt(0, 5), pt(0, 16)))
+    assert(append(s, pt(0, 16), pt(0, 18)))
+    for i in 0..s.wires.len() { s.wires[i].uid = i as u64 + 101 }
+}
+
+pub fn empty() -> Sheet { Sheet { version: 1, project: 1, parts: [], wires: [] } }
+
+pub fn copy(dest: &mut Sheet, s: &Sheet) {
+    dest.version = s.version
+    dest.project = s.project
+    dest.parts.clear()
+    dest.wires.clear()
+    for p in &s.parts { dest.parts.push(p) }
+    for w in &s.wires { dest.wires.push(w) }
+}

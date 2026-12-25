@@ -1,0 +1,112 @@
+use circuit as c
+use circuit.{Point, pt, same, NONE}
+
+// A sole wire end follows the pin. At a shared anchor the original
+// conductors stay put and a new lead stretches back to the anchor.
+pub struct Lead { pub id: usize, pub a: Point, pub b: Point, pub move_a: bool, pub move_b: bool, pub vertical: bool }
+
+fn draft_leads(e: &mut Editor) {
+    e.leads.clear()
+    if e.detach { return }
+    let p = &e.base.parts[e.selected]
+    let n = c.count(p)
+    for j in 0..n {
+        let anchor = c.pin(p, j)
+        let (degree, link) = incident(e, anchor, e.selected)
+        if degree == 0 { continue }
+        if degree > 1 {
+            e.leads.push(Lead { id: NONE, a: anchor, b: anchor, move_a: false, move_b: true, vertical: false }).unwrap()
+            continue
+        }
+        let w = e.base.wires[link]
+        let id = c.PARTS + link
+        var seen = false
+        for k in 0..e.leads.len() {
+            if e.leads[k].id == id {
+                e.leads[k].move_a = true
+                e.leads[k].move_b = true
+                seen = true
+            }
+        }
+        if !seen {
+            e.leads.push(Lead { id: id, a: w.a, b: w.b, move_a: same(w.a, anchor), move_b: same(w.b, anchor), vertical: w.a.x == w.b.x }).unwrap()
+        }
+    }
+}
+
+pub fn drawing(e: &Editor) -> &c.Sheet {
+    if e.preview { &e.base } else { &e.sheet }
+}
+
+pub fn delta(e: &Editor) -> Point { pt(e.last_drag.x - e.grab.x, e.last_drag.y - e.grab.y) }
+
+fn restore_preview(e: &mut Editor) {
+    e.sheet.parts[e.selected].at = e.base.parts[e.selected].at
+    e.preview = false
+    e.leads.clear()
+}
+
+fn preview_move(e: &mut Editor) {
+    let q = shift(e.base.parts[e.selected].at, delta(e))
+    e.sheet.parts[e.selected].at = q
+    let p = &e.sheet.parts[e.selected]
+    e.valid = c.inside(q)
+    for j in 0..c.count(p) { if !c.inside(c.pin(p, j)) { e.valid = false } }
+}
+// Prove a straight stretch preserves the pin partition without rebuilding
+// two graphs. Each pin must have its own private lead. A shortened lead
+// keeps its fixed end, and an extension may cross interiors but may never
+// pick up another pin or endpoint. All other cases use the general router.
+fn obstructed(e: &Editor, key: usize, skip: usize, line: c.Wire) -> bool {
+    var entry = heads[key]
+    while entry != 0 {
+        let item = links[entry - 1]
+        entry = item.next
+        if item.id == skip || item.id == e.selected { continue }
+        if item.id >= c.PARTS {
+            let w = e.base.wires[item.id - c.PARTS]
+            if c.on(w, line.b) || c.on(line, w.a) || c.on(line, w.b) { return true }
+        } else {
+            let p = &e.base.parts[item.id]
+            for j in 0..c.count(p) {
+                if c.on(line, c.pin(p, j)) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn stretch(e: &mut Editor) -> bool {
+    let d = delta(e)
+    let id = e.selected
+    if e.detach || !e.valid || e.leads.len() != c.count(&e.base.parts[id]) ||
+        (d.x != 0 && d.y != 0) || d.x.abs() + d.y.abs() > 64 { return false }
+    ensure_index(e)
+    for i in 0..e.leads.len() {
+        let lead = e.leads[i]
+        if lead.id == NONE || lead.move_a == lead.move_b || lead.vertical != (d.x == 0) { return false }
+        let a = if lead.move_a { lead.a } else { lead.b }
+        let fixed = if lead.move_a { lead.b } else { lead.a }
+        let b = shift(a, d)
+        if same(b, fixed) || (a.x < fixed.x) != (b.x < fixed.x) || (a.y < fixed.y) != (b.y < fixed.y) { return false }
+        let line = c.Wire { uid: 0, a: a, b: b }
+        let x0 = (a.x.min(b.x) - 7) >> 4
+        let y0 = (a.y.min(b.y) - 7) >> 4
+        let x1 = (a.x.max(b.x) + 7) >> 4
+        let y1 = (a.y.max(b.y) + 7) >> 4
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 {
+                if obstructed(e, bucket(x, y), lead.id, line) { return false }
+            }
+        }
+        if obstructed(e, BUCKETS, lead.id, line) { return false }
+    }
+    for lead in &e.leads {
+        let w = &mut e.sheet.wires[lead.id - c.PARTS]
+        if lead.move_a { w.a = shift(w.a, d) } else { w.b = shift(w.b, d) }
+    }
+    publish(e, Changes.Stretch)
+    e.preview = false
+    e.leads.clear()
+    true
+}

@@ -1,0 +1,202 @@
+use circuit as c
+use circuit.{Point, Wire, Sheet, PARTS, NONE, pt, same}
+
+static var origin: Point = Point { x: 0, y: 0 }
+
+pub fn clear_group(e: &mut Editor) {
+    if e.grouped > 0 { e.group = [false; NONE] }
+    e.group_version += 1
+    e.grouped = 0
+}
+
+pub fn selected(e: &Editor, id: usize) -> bool {
+    id != NONE && (id == e.selected || e.group[id])
+}
+
+fn include(e: &mut Editor, id: usize) {
+    if id == NONE || e.group[id] { return }
+    e.group[id] = true
+    e.group_version += 1
+    e.grouped += 1
+    e.selected = id
+}
+
+fn toggle(e: &mut Editor, id: usize) {
+    include(e, e.selected)
+    if !e.group[id] { include(e, id) } else {
+        e.group[id] = false
+        e.group_version += 1
+        e.grouped -= 1
+        e.selected = NONE
+        for i in 0..NONE { if e.group[i] {
+            e.selected = i
+            break
+        } }
+    }
+}
+
+fn bounds(s: &Sheet, id: usize) -> (Point, Point) {
+    if id >= PARTS {
+        let w = s.wires[id - PARTS]
+        return (pt(w.a.x.min(w.b.x), w.a.y.min(w.b.y)), pt(w.a.x.max(w.b.x), w.a.y.max(w.b.y)))
+    }
+    let p = &s.parts[id]
+    let shape = c.shape(p)
+    var a = p.at
+    var b = a
+    for l in &shape {
+        a.x = a.x.min(l.x.min(l.u).floor() as i32)
+        a.y = a.y.min(l.y.min(l.v).floor() as i32)
+        b.x = b.x.max(l.x.max(l.u).ceil() as i32)
+        b.y = b.y.max(l.y.max(l.v).ceil() as i32)
+    }
+    (a, b)
+}
+
+fn marquee(e: &mut Editor, start: Point, end: Point) {
+    let a = pt(start.x.min(end.x), start.y.min(end.y))
+    let b = pt(start.x.max(end.x), start.y.max(end.y))
+    if e.shift { include(e, e.selected) }
+    for i in 0..e.sheet.parts.len() + e.sheet.wires.len() {
+        let id = if i < e.sheet.parts.len() { i } else { PARTS + i - e.sheet.parts.len() }
+        let (u, v) = bounds(&e.sheet, id)
+        if start.x <= end.x {
+            if u.x >= a.x && v.x <= b.x && u.y >= a.y && v.y <= b.y { include(e, id) }
+        } else if u.x <= b.x && v.x >= a.x && u.y <= b.y && v.y >= a.y { include(e, id) }
+    }
+}
+
+fn frame_selection(e: &mut Editor) {
+    if e.selected == NONE {
+        fit(e)
+        return
+    }
+    var a = pt(c.LIMIT, c.LIMIT)
+    var b = pt(-c.LIMIT, -c.LIMIT)
+    for i in 0..NONE {
+        if !selected(e, i) { continue }
+        let (u, v) = bounds(&e.sheet, i)
+        a = pt(a.x.min(u.x), a.y.min(u.y))
+        b = pt(b.x.max(v.x), b.y.max(v.y))
+    }
+    e.zoom = ((width(e) - 100.0) / (b.x - a.x + 6) as f32).min((e.h - TOP - FOOT - 80.0) / (b.y - a.y + 6) as f32).min(42.0).max(0.005)
+    e.ox = (width(e) - (b.x + a.x) as f32 * e.zoom) * 0.5
+    e.oy = (e.h + TOP - FOOT - (b.y + a.y) as f32 * e.zoom) * 0.5
+}
+
+fn copy_selection(e: &mut Editor) {
+    if e.selected == NONE { return }
+    c.clear(&mut e.clip)
+    origin = pt(c.LIMIT, c.LIMIT)
+    for i in 0..e.sheet.parts.len() {
+        if !selected(e, i) { continue }
+        let p = e.sheet.parts[i]
+        e.clip.parts.push(p)
+        origin = pt(origin.x.min(p.at.x), origin.y.min(p.at.y))
+    }
+    for i in 0..e.sheet.wires.len() {
+        if !selected(e, PARTS + i) { continue }
+        let w = e.sheet.wires[i]
+        e.clip.wires.push(w)
+        origin = pt(origin.x.min(w.a.x).min(w.b.x), origin.y.min(w.a.y).min(w.b.y))
+    }
+    note(e, "Copied selection")
+}
+
+fn shift(a: Point, d: Point) -> Point { pt(a.x + d.x, a.y + d.y) }
+
+fn series(kind: u8) -> usize { if kind == c.REG { c.IC as usize } else { kind as usize } }
+
+// A copied subcircuit is already routed. Try preserving all its segments
+// in one transaction. If a target conductor needs splitting or merging,
+// restore the base and let the normal router resolve intersections.
+fn insert_clip(e: &mut Editor, d: Point, direct: bool) -> bool {
+    var numbers: [u32; 51] = [0; 51]
+    for p in &e.sheet.parts {
+        let k = series(p.kind)
+        numbers[k] = numbers[k].max(p.number)
+    }
+    for original in &e.clip.parts {
+        var p = original
+        p.uid = c.fresh()
+        let k = series(p.kind)
+        numbers[k] += 1
+        p.number = numbers[k]
+        p.at = shift(p.at, d)
+        if p.number > 999999 || !c.inside(p.at) { return false }
+        if direct { e.sheet.parts.push(p) } else if !c.place(&mut e.sheet, p) { return false }
+    }
+    for w in &e.clip.wires {
+        let a = shift(w.a, d)
+        let b = shift(w.b, d)
+        if direct {
+            if !c.inside(a) || !c.inside(b) || !c.append(&mut e.sheet, a, b) { return false }
+        } else if !c.route(&mut e.sheet, a, b, false) { return false }
+    }
+    !direct || c.valid(&e.sheet)
+}
+
+fn paste(e: &mut Editor) {
+    let count = e.clip.parts.len() + e.clip.wires.len()
+    if count == 0 { return }
+    let q = snap(e)
+    let d = if canvas(e) { pt(q.x - origin.x, q.y - origin.y) } else { pt(2, 2) }
+    let first = e.sheet.parts.len()
+    let start = e.sheet.wires.len()
+    if first + e.clip.parts.len() > c.PARTS || !e.sheet.parts.try_reserve(e.clip.parts.len()) {
+        note(e, "Paste exceeds the sheet limit")
+        return
+    }
+    var labels = false
+    for p in &e.clip.parts { if c.named(p.kind) { labels = true } }
+    let direct = count >= 64 && start + e.clip.wires.len() <= c.WIRES
+    var ok = insert_clip(e, d, direct)
+    if !ok && direct {
+        rollback(e)
+        ok = insert_clip(e, d, false)
+    }
+    commit(e, ok)
+    if !ok { return }
+    clear_group(e)
+    e.selected = NONE
+    for i in first..e.sheet.parts.len() { include(e, i) }
+    for i in start..e.sheet.wires.len() { include(e, PARTS + i) }
+    if labels { note(e, "Pasted labels join nets with the same name") }
+}
+
+fn delete_selection(e: &mut Editor) {
+    var i = NONE
+    while i > 0 {
+        i -= 1
+        if selected(e, i) { c.erase(&mut e.sheet, i) }
+    }
+    clear_group(e)
+    e.selected = NONE
+    c.simplify(&mut e.sheet)
+    commit(e, true)
+}
+
+fn cycle(e: &mut Editor) {
+    let x = (e.mx - e.ox) / e.zoom
+    let y = (e.my - e.oy) / e.zoom
+    let at = snap(e)
+    clear_group(e)
+    for i in 1..NONE + 1 {
+        let id = (e.selected + i) % NONE
+        if (id < e.sheet.parts.len() && body(&e.sheet.parts[id], x, y)) ||
+            (id >= PARTS && id - PARTS < e.sheet.wires.len() && c.on(e.sheet.wires[id - PARTS], at)) {
+            e.selected = id
+            return
+        }
+    }
+}
+
+fn begin_drag(e: &mut Editor, detach: bool, floating: bool) {
+    e.grab = snap(e)
+    e.last_drag = e.grab
+    e.dragging = true
+    e.floating = floating
+    e.detach = detach
+    e.preview = e.grouped <= 1 && e.selected < e.sheet.parts.len()
+    if e.preview { draft_leads(e) }
+}

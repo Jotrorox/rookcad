@@ -1,0 +1,235 @@
+use collections.vec
+use str.utf8
+// Edit a working copy. A caller can discard it on cancellation or capacity failure.
+pub fn erase(s: &mut Sheet, id: usize) {
+    if id < s.parts.len() {
+        let _ = vec.swap_remove(&mut s.parts, id)
+    } else if id >= PARTS && id - PARTS < s.wires.len() {
+        let _ = vec.swap_remove(&mut s.wires, id - PARTS)
+    }
+}
+
+// Interior crossings are insulated. Only an explicit junction can split both.
+pub fn split(s: &mut Sheet, at: Point, junction: bool) -> bool {
+    var count: usize = 0
+    for w in &s.wires {
+        if interior(w, at) { count += 1 }
+    }
+    if (!junction && count > 1) || count + s.wires.len() > WIRES { return false }
+    let n = s.wires.len()
+    for i in 0..n {
+        let w = s.wires[i]
+        if interior(w, at) {
+            s.wires[i].b = at
+            if !append(s, at, w.b) { return false }
+        }
+    }
+    true
+}
+
+pub fn elbow(a: Point, b: Point, vertical: bool) -> Point {
+    if vertical { pt(a.x, b.y) } else { pt(b.x, a.y) }
+}
+
+// Route endpoints have already split any conductor they landed on. Sort
+// anchors once, then emit only the uncovered intervals of this leg.
+static var cuts: [i32; ..65537] = []
+static var occupied: [bool; 65537] = [false; 65537]
+static var cut_seen: [bool; 65537] = [false; 65537]
+fn coordinate(q: Point, v: bool) -> i32 { if v { q.y } else { q.x } }
+fn along(q: Point, v: bool, t: i32) -> Point { if v { pt(q.x, t) } else { pt(t, q.y) } }
+fn less(x: i32, y: i32) -> bool { x < y }
+fn cut(x: i32) {
+    let k = (x + LIMIT) as usize
+    if !cut_seen[k] {
+        cut_seen[k] = true
+        cuts.push(x).unwrap()
+    }
+}
+fn leg(s: &mut Sheet, a: Point, b: Point) -> bool {
+    if same(a, b) { return true }
+    let v = a.x == b.x
+    let line = Wire { uid: 0, a: a, b: b }
+    cuts.clear()
+    cut(coordinate(a, v))
+    cut(coordinate(b, v))
+    for w in &s.wires {
+        let start = on(line, w.a)
+        let end = on(line, w.b)
+        if start { cut(coordinate(w.a, v)) }
+        if end { cut(coordinate(w.b, v)) }
+        if start && end {
+            let lo = coordinate(w.a, v).min(coordinate(w.b, v))
+            occupied[(lo + LIMIT) as usize] = true
+        }
+    }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        for j in 0..count(p) {
+            let q = pin(p, j)
+            if interior(line, q) { cut(coordinate(q, v)) }
+        }
+    }
+    vec.sort(&mut cuts, less)
+    var ok = true
+    for i in 0..cuts.len() {
+        let k = (cuts[i] + LIMIT) as usize
+        if !occupied[k] && i + 1 < cuts.len() && !append(s, along(a, v, cuts[i]), along(a, v, cuts[i + 1])) { ok = false }
+        occupied[k] = false
+        cut_seen[k] = false
+    }
+    ok
+}
+
+pub fn route(s: &mut Sheet, a: Point, b: Point, vertical: bool) -> bool {
+    if same(a, b) || !inside(a) || !inside(b) { return false }
+    let m = elbow(a, b, vertical)
+    if !split(s, a, false) || !split(s, m, false) || !split(s, b, false) { return false }
+    leg(s, a, m) && leg(s, m, b)
+}
+
+pub fn attach(s: &mut Sheet, p: &Part) -> bool {
+    for j in 0..count(p) {
+        let at = pin(p, j)
+        if !inside(at) || !split(s, at, false) { return false }
+    }
+    true
+}
+
+pub fn place(s: &mut Sheet, p: Part) -> bool {
+    if !inside(p.at) || s.parts.len() >= PARTS || !s.parts.try_reserve(1) || !attach(s, &p) { return false }
+    s.parts.push(p)
+    true
+}
+
+// Collect both ends before changing any wire. A rotation can put a pin
+// exactly where another pin used to be. Shared anchors stay behind.
+pub fn move_part(s: &mut Sheet, id: usize, p: Part, detach: bool) -> bool {
+    if !inside(p.at) || id >= s.parts.len() { return false }
+    let old = s.parts[id]
+    if detach {
+        s.parts[id] = p
+        return attach(s, &p)
+    }
+    var leads: [Wire; ..16] = []
+    var vertical: [bool; ..16] = []
+    var anchors: [u32; 8] = [0; 8]
+    for j in 0..count(&p) {
+        let q = pin(&old, j)
+        for w in &s.wires {
+            if same(w.a, q) || same(w.b, q) { anchors[j] += 1 }
+        }
+        for i in 0..s.parts.len() {
+            if i == id { continue }
+            for k in 0..count(&s.parts[i]) {
+                if same(pin(&s.parts[i], k), q) { anchors[j] += 2 }
+            }
+        }
+        if anchors[j] >= 2 && !same(q, pin(&p, j)) {
+            leads.push(Wire { uid: 0, a: q, b: pin(&p, j) }).unwrap()
+            vertical.push(false).unwrap()
+        }
+    }
+    var i = s.wires.len()
+    while i > 0 {
+        i -= 1
+        let w = s.wires[i]
+        var a = w.a
+        var b = w.b
+        for j in 0..count(&p) {
+            if anchors[j] != 1 { continue }
+            let q = pin(&old, j)
+            if same(w.a, q) { a = pin(&p, j) }
+            if same(w.b, q) { b = pin(&p, j) }
+        }
+        if same(a, w.a) && same(b, w.b) { continue }
+        erase(s, PARTS + i)
+        if same(a, b) { continue }
+        let from_a = same(a, w.a)
+        leads.push(if from_a { Wire { uid: w.uid, a: a, b: b } } else { Wire { uid: w.uid, a: b, b: a } }).unwrap()
+        vertical.push((w.a.x == w.b.x) == (p.turn == old.turn)).unwrap()
+    }
+    s.parts[id] = p
+    if !attach(s, &p) { return false }
+    for k in 0..leads.len() {
+        let w = leads[k]
+        let start = s.wires.len()
+        if !route(s, w.a, w.b, vertical[k]) { return false }
+        if w.uid != 0 {
+            for j in start..s.wires.len() {
+                if same(s.wires[j].a, w.b) || same(s.wires[j].b, w.b) {
+                    s.wires[j].uid = w.uid
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+fn single_line(text: &[u8]) -> bool {
+    for ch in text { if ch < 32 || ch == 127 { return false } }
+    utf8.valid(text)
+}
+
+pub fn valid(s: &Sheet) -> bool {
+    if s.version != 1 || s.project == 0 { return false }
+    if s.parts.len() > PARTS || s.wires.len() > WIRES { return false }
+    let id_mask = bucket_mask(s.parts.len() + s.wires.len())
+    var ids: [u64; >..] = []
+    if !ids.try_reserve(id_mask + 1) { return false }
+    for _i in 0..id_mask + 1 { ids.push(0) }
+    for i in 0..s.parts.len() + s.wires.len() {
+        let id = if i < s.parts.len() { s.parts[i].uid } else { s.wires[i - s.parts.len()].uid }
+        if id == 0 { return false }
+        var k = ((id *% 0x9E3779B97F4A7C15) >> 44) as usize & id_mask
+        while ids[k] != 0 {
+            if ids[k] == id { return false }
+            k = (k + 1) & id_mask
+        }
+        ids[k] = id
+    }
+    for i in 0..s.parts.len() {
+        let p = s.parts[i]
+        if p.kind < RES || (p.kind > IC && p.kind != NOTE) || p.number == 0 || p.number > 999999 ||
+            p.turn > 3 || !inside(p.at) || p.uid == 0 || !valid_table(&p) || (named(p.kind) && p.value.len() == 0) { return false }
+        if !single_line(&p.value) || !single_line(&p.mpn) || !single_line(&p.footprint) { return false }
+        for t in &p.table {
+            if !single_line(&t.name) || !single_line(&t.number) { return false }
+        }
+        for j in 0..count(&p) {
+            if !inside(pin(&p, j)) { return false }
+        }
+    }
+    for w in &s.wires {
+        if !inside(w.a) || !inside(w.b) || (w.a.x == w.b.x) == (w.a.y == w.b.y) { return false }
+    }
+    sweep(s, false) && sweep(s, true)
+}
+// A four-way junction is stored as four endpoints. Undoing that join
+// restores continuous perpendicular lines. An attached pin prevents it.
+pub fn toggle_junction(s: &mut Sheet, at: Point) -> bool {
+    for p in &s.parts {
+        for j in 0..count(&p) {
+            if same(pin(&p, j), at) { return false }
+        }
+    }
+    var through: usize = 0
+    var ids: [usize; ..4] = []
+    var ends: [Point; 4] = undefined
+    var mask: u8 = 0
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        if interior(w, at) { through += 1 }
+        if !same(w.a, at) && !same(w.b, at) { continue }
+        let q = if same(w.a, at) { w.b } else { w.a }
+        let side: usize = if q.x < at.x { 0 } else if q.x > at.x { 1 } else if q.y < at.y { 2 } else { 3 }
+        if ids.push(i).is_none() { return false }
+        mask |= 1 << side
+        ends[side] = q
+    }
+    if through == 2 && ids.len() == 0 { return split(s, at, true) }
+    if through != 0 || mask != 15 { return false }
+    for i in 0..4 { erase(s, PARTS + ids[3 - i]) }
+    append(s, ends[0], ends[1]) && append(s, ends[2], ends[3])
+}

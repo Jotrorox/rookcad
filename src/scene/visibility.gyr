@@ -1,0 +1,92 @@
+use editor as ed
+
+// Consecutive strokes stay in paint order. Cull a block only when its
+// entire conservative bounding box is outside the canvas. A partial
+// block is always last, so the vertex shader never needs a padded read.
+const BLOCK: usize = 64
+const BLOCKS: usize = (CAPACITY + BLOCK - 1) / BLOCK
+struct Bounds { left: f32, top: f32, right: f32, bottom: f32 }
+const EMPTY: Bounds = Bounds { left: 100000.0, top: 100000.0, right: -100000.0, bottom: -100000.0 }
+static var bounds: [Bounds; BLOCKS] = [Bounds { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }; BLOCKS]
+static var forced: [bool; BLOCKS] = [false; BLOCKS]
+static var sent: [bool; BLOCKS] = [false; BLOCKS]
+
+fn include(b: &mut Bounds, s: Stroke) {
+    b.left = b.left.min(s.x).min(s.x + s.dx)
+    b.top = b.top.min(s.y).min(s.y + s.dy)
+    b.right = b.right.max(s.x).max(s.x + s.dx)
+    b.bottom = b.bottom.max(s.y).max(s.y + s.dy)
+}
+
+fn update_bounds(n: usize) {
+    var next: usize = 0
+    for span in &changed {
+        let start = (span.start / BLOCK).max(next)
+        let end = (span.end + BLOCK - 1) / BLOCK
+        for k in start..end {
+            var b = EMPTY
+            for i in k * BLOCK..((k + 1) * BLOCK).min(n) { include(&mut b, scratch[i]) }
+            bounds[k] = b
+        }
+        next = end
+    }
+}
+
+fn viewport(e: &ed.Editor) -> Bounds {
+    let pad = 8.0 + e.zoom * 0.5
+    Bounds { left: (-e.ox - pad) / e.zoom, top: (ed.TOP - e.oy - pad) / e.zoom,
+        right: (ed.width(e) - e.ox + pad) / e.zoom, bottom: (e.h - ed.FOOT - e.oy + pad) / e.zoom }
+}
+
+fn intersects(a: Bounds, b: Bounds) -> bool {
+    a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top
+}
+
+type Directory = [u32; ..BLOCKS]
+static var first: Directory = []
+static var second: Directory = []
+
+fn cull(out: &mut mapped [u32], prior: &mut Directory, restore: &Restore, e: &ed.Editor, packed: usize, n: usize) -> (usize, usize) {
+    let view = viewport(e)
+    var visible: usize = 0
+    var writes: usize = 0
+    var count: usize = 0
+    for i in restore { forced[i / BLOCK] = true }
+    for k in 0..(n + BLOCK - 1) / BLOCK {
+        let start = k * BLOCK
+        let extra = n > packed && start + BLOCK > packed
+        sent[k] = forced[k] || extra || intersects(view, bounds[k])
+        if !sent[k] { continue }
+        if count == prior.len() || prior[count] != start as u32 {
+            if count == prior.len() { prior.push(start as u32).unwrap() } else { prior[count] = start as u32 }
+            out[count] = start as u32
+            writes += 1
+        }
+        count += 1
+        visible += (n - start).min(BLOCK)
+    }
+    for i in restore { forced[i / BLOCK] = false }
+    (visible, writes * 4)
+}
+
+fn verify_coverage(e: &ed.Editor, n: usize, scene: &Scene) {
+    var count: usize = 0
+    var instances: usize = 0
+    for k in 0..(n + BLOCK - 1) / BLOCK {
+        if sent[k] {
+            let start = if scene.second { first[count] } else { second[count] }
+            assert(start as usize == k * BLOCK)
+            instances += (n - k * BLOCK).min(BLOCK)
+            count += 1
+        }
+    }
+    assert(instances <= scene.visible)
+    if !e.preview && e.tool != ed.PLACE { assert(instances == scene.visible) }
+    let view = viewport(e)
+    for i in 0..n {
+        if sent[i / BLOCK] { continue }
+        var b = EMPTY
+        include(&mut b, reference[i])
+        assert(!intersects(view, b))
+    }
+}

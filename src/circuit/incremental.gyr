@@ -1,0 +1,133 @@
+// A component's anchors form a circular list spliced in O(1) during union.
+// Only components touched by removed edges have to be dismantled. The
+// previous flat records let undo/redo take exactly the same update path.
+static var changed_at: [u32; SLOTS] = [0; SLOTS]
+static var wire_a: [usize; WIRES] = [0; WIRES]
+static var wire_b: [usize; WIRES] = [0; WIRES]
+static var pin_slots: [usize; PARTS * 8] = [0; PARTS * 8]
+static var pin_start: [usize; PARTS] = [0; PARTS]
+
+pub fn epoch() -> u32 { generation }
+pub fn wire_dirty(i: usize) -> bool {
+    changed_at[wire_a[i]] == generation || changed_at[wire_b[i]] == generation
+}
+pub fn pin_dirty(i: usize, j: usize) -> bool { changed_at[pin_slots[pin_start[i] + j]] == generation }
+pub fn pin_point(i: usize, j: usize) -> Point { pins_now[pin_start[i] + j] }
+fn pin_degree(i: usize, j: usize) -> u32 { table[pin_slots[pin_start[i] + j]].degree }
+
+static var generation: u32 = 0
+static var used: usize = 0
+static var cached: bool = false
+static var old_wires: [Wire; ..WIRES] = []
+static var old_pins: [Point; ..PARTS * 8] = []
+static var pins_now: [Point; ..PARTS * 8] = []
+
+fn checked_root(q: Point) -> usize {
+    let k = root(slot(q))
+    if table[k].checked != generation {
+        table[k].checked = generation
+        table[k].driver = NONE
+        table[k].powered = false
+    }
+    k
+}
+
+fn invalidate(at: Point) {
+    let first = slot(at)
+    var i = first
+    loop {
+        let next = table[i].next
+        table[i].broken = generation
+        changed_at[i] = generation
+        table[i].parent = i
+        table[i].alias = i
+        table[i].prior = i
+        table[i].next = i
+        table[i].label = NONE
+        table[i].weight = 1
+        i = next
+        if i == first { break }
+    }
+}
+
+fn unchanged(i: usize, s: &Sheet) -> bool {
+    if i >= old_wires.len() || i >= s.wires.len() { return false }
+    let a = old_wires[i]
+    let b = s.wires[i]
+    same(a.a, b.a) && same(a.b, b.b)
+}
+
+fn update_graph(s: &Sheet) {
+    unlink_names()
+    for i in 0..old_wires.len() {
+        if unchanged(i, s) { continue }
+        let w = old_wires[i]
+        invalidate(w.a)
+        table[wire_a[i]].degree -= 1
+        table[wire_b[i]].degree -= 1
+    }
+    for i in 0..old_pins.len() {
+        if i >= pins_now.len() || !same(old_pins[i], pins_now[i]) {
+            table[pin_slots[i]].degree -= 1
+            changed_at[pin_slots[i]] = generation
+        }
+    }
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        if unchanged(i, s) {
+            let k = wire_a[i]
+            if table[k].broken == generation { link(k, wire_b[i]) }
+        } else {
+            let a = add_node(w.a)
+            let b = add_node(w.b)
+            wire_a[i] = a
+            wire_b[i] = b
+            link(a, b)
+        }
+    }
+    for i in 0..pins_now.len() {
+        if i >= old_pins.len() || !same(old_pins[i], pins_now[i]) { pin_slots[i] = add_node(pins_now[i]) }
+    }
+    join_labels(s)
+}
+
+pub fn refresh(s: &Sheet) {
+    generation +%= 1
+    if generation == 0 {
+        cached = false
+        generation = 1
+    }
+    pins_now.clear()
+    var reserve: usize = 0
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        pin_start[i] = pins_now.len()
+        for j in 0..count(p) {
+            let q = pin(p, j)
+            let n = pins_now.len()
+            if n >= old_pins.len() || !same(q, old_pins[n]) { reserve += 1 }
+            pins_now.push(q).unwrap()
+        }
+    }
+    if cached {
+        for i in 0..s.wires.len() {
+            if !unchanged(i, s) { reserve += 2 }
+        }
+    }
+    // Old empty slots remain probe-chain tombstones until the next rebuild.
+    if !cached || used + reserve > (mask + 1) * 3 / 4 {
+        rebuild(s)
+        for i in 0..s.wires.len() {
+            wire_a[i] = slot(s.wires[i].a)
+            wire_b[i] = slot(s.wires[i].b)
+        }
+        for i in 0..pins_now.len() { pin_slots[i] = slot(pins_now[i]) }
+    } else {
+        update_graph(s)
+    }
+    old_wires.clear()
+    for w in &s.wires { old_wires.push(w).unwrap() }
+    old_pins.clear()
+    for q in &pins_now { old_pins.push(q).unwrap() }
+    cached = true
+}

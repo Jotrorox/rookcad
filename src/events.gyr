@@ -1,0 +1,209 @@
+use editor as ed
+use editor.Editor
+use circuit
+use project
+use ui
+use win
+use win.{Event, Button, Key}
+
+fn run_command(e: &mut Editor, r: &mut project.Recovery, code: u8) {
+    if code == ed.NEW || code == ed.OPEN || code == ed.SAVE || code == ed.AS || code == ed.KICAD || code == ed.BUNDLE || code == ed.CSV {
+        project.command(e, r, code)
+    } else if code > 0 && (!e.blocked || code == ed.FIT || code == ed.FRAME || code == ed.MINUS || code == ed.PLUS || code == ed.BACK || code == ed.FORWARD || code == ed.PANEL) {
+        ed.action(e, code)
+    }
+}
+
+fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event) -> bool {
+    match event {
+        Event.Close | Event.Quit => {
+            ed.finish_field(e)
+            project.flush(r, e)
+            if project.discard(e) { return false }
+        }
+        Event.DropFile(handle) => {
+            var path: [u8; win.DROP_PATH_MAX] = undefined
+            let n = win.drop_path(w, handle, &mut path)
+            ed.finish_field(e)
+            ed.cancel(e)
+            project.flush(r, e)
+            project.open(e, &path[0..n])
+        }
+        Event.Resize { width, height, scale } => {
+            if width > 0 && height > 0 { ed.resize(e, width as f32, height as f32, scale) }
+        }
+        Event.ScaleChanged(scale) => { e.scale = scale }
+        Event.Focus(false) => {
+            e.pan = false
+            e.modifier = false
+            if e.dragging || e.box_start.is_some() { ed.cancel(e) }
+        }
+        Event.Scroll { dx, dy, precise } => {
+            if e.menu != 0 { ed.scroll_menu(e, dy < 0.0) } else if ed.canvas(e) {
+                if precise && !e.modifier {
+                    e.ox += dx / e.scale
+                    e.oy += dy / e.scale
+                } else {
+                    let k = if precise { dy * 0.008 / e.scale } else { dy * 0.16 }
+                    let f = if k > 0.0 { 1.0 + k } else { 1.0 / (1.0 - k) }
+                    ed.zoom_at(e, e.mx, e.my, f)
+                }
+                ed.motion(e, e.mx, e.my)
+            }
+        }
+        Event.MouseMove { x, y } => ed.motion(e, x / e.scale, y / e.scale),
+        Event.MouseDown { button, x, y, clicks, mods } => {
+            ed.motion(e, x / e.scale, y / e.scale)
+            ed.finish_field(e)
+            if e.menu != 0 {
+                let code = ui.menu_click(e)
+                run_command(e, r, code)
+                return true
+            }
+            e.shift = mods.shift
+            match button {
+                Button.Left => {
+                    let code = ui.hit(e)
+                    if code > 0 {
+                        run_command(e, r, code)
+                    } else if ed.canvas(e) {
+                        ed.press(e, clicks, mods.alt)
+                    }
+                }
+                Button.Middle => { e.pan = true }
+                Button.Right => {
+                    if e.tool != ed.SELECT || e.dragging { ed.cancel(e) } else { e.pan = true }
+                }
+                _ => {}
+            }
+        }
+        Event.MouseUp { button, x, y, .. } => {
+            ed.motion(e, x / e.scale, y / e.scale)
+            match button {
+                Button.Left => ed.release(e),
+                Button.Middle | Button.Right => { e.pan = false }
+                _ => {}
+            }
+        }
+        Event.KeyDown { key, mods, repeat } => {
+            e.modifier = mods.cmd || mods.ctrl
+            e.skip_text = false
+            if !repeat || e.edit || e.menu != 0 {
+                if e.edit && e.modifier {
+                    match key {
+                        Key.S | Key.O | Key.N => ed.finish_field(e),
+                        Key.V => {
+                            var buf: [u8; 1024] = undefined
+                            let n = win.clipboard_get(&mut buf)
+                            ed.type_text(e, &buf[0..n])
+                        }
+                        Key.C => win.clipboard_set(&e.field),
+                        _ => {}
+                    }
+                }
+                let cmd = ed.key(e, key, mods)
+                run_command(e, r, cmd)
+                e.skip_text = cmd == ed.VALUE || cmd == ed.SEARCH || cmd == ed.COMMANDS
+            }
+        }
+        Event.KeyUp { mods, .. } => {
+            e.modifier = mods.cmd || mods.ctrl
+            e.skip_text = false
+        }
+        Event.Text(bytes) => {
+            if !e.skip_text { ed.type_text(e, &bytes) }
+            e.skip_text = false
+        }
+        _ => {}
+    }
+    true
+}
+
+fn refresh_pointer(e: &mut Editor, w: &win.Window) {
+    e.hover = if e.menu == 0 && e.tool == ed.SELECT && !e.dragging && !e.pan { ed.pick(e) } else { circuit.NONE }
+    let code = ui.hit(e)
+    let cursor = if code == ed.VALUE { win.Cursor.IBeam } else if code > 0 || e.hover != circuit.NONE { win.Cursor.Pointer } else { win.Cursor.Arrow }
+    win.set_cursor(w, cursor)
+}
+// Exercise the same pixel-to-sheet and input path as the native event queue.
+fn smoke_step(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, frame: usize) {
+    let a = e.scale
+    let x = e.ox * a
+    let y = e.oy * a
+    if frame == 0 {
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseMove { x: x, y: y - 2.0 * a * e.zoom }))
+        assert(e.dragging && e.selected == 2 && e.sheet.parts[2].at.y == -2)
+    } else if frame == 1 {
+        assert(handle(e, r, w, Event.MouseUp { button: Button.Left, x: x, y: y - 2.0 * a * e.zoom, clicks: 1, mods: win.NO_MODS }))
+        assert(ed.dirty(e))
+    } else if frame == 2 {
+        var mods = win.NO_MODS
+        mods.ctrl = true
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Z, mods: mods, repeat: false }))
+        assert(!ed.dirty(e) && e.sheet.parts[2].at.y == 0)
+    } else if frame == 3 {
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: (e.w - 100.0) * a, y: (ed.TOP + 58.0) * a, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseMove { x: x, y: y + 10.0 * e.zoom * a }))
+        assert(e.tool == ed.PLACE)
+    } else if frame == 4 {
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Escape, mods: win.NO_MODS, repeat: false }))
+        assert(handle(e, r, w, Event.Scroll { dx: 0.0, dy: 1.0, precise: false }))
+        assert(e.tool == ed.SELECT && e.sheet.parts.len() == 9)
+    } else if frame == 5 {
+        assert(handle(e, r, w, Event.KeyDown { key: Key.A, mods: win.NO_MODS, repeat: false }))
+        assert(e.menu == ed.SEARCH)
+        ed.type_text(e, "dip")
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Return, mods: win.NO_MODS, repeat: false }))
+        assert(e.tool == ed.PLACE && e.ghost.kind == circuit.IC)
+    } else if frame == 6 {
+        assert(handle(e, r, w, Event.KeyDown { key: Key.X, mods: win.NO_MODS, repeat: false }))
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: x - 8.0 * e.zoom * a, y: y + 9.0 * e.zoom * a, clicks: 1, mods: win.NO_MODS }))
+        assert(e.sheet.parts.len() == 10 && e.sheet.parts[9].mirror)
+    } else if frame == 7 {
+        assert(handle(e, r, w, Event.KeyDown { key: Key.I, mods: win.NO_MODS, repeat: false }))
+        assert(ed.rows(e) == 8)
+    } else if frame == 8 {
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Return, mods: win.NO_MODS, repeat: false }))
+        assert(e.selected == 9)
+    } else if frame == 9 {
+        ed.action(e, ed.NC)
+        let q = circuit.pin(&e.sheet.parts[9], 0)
+        ed.motion(e, e.ox + q.x as f32 * e.zoom, e.oy + q.y as f32 * e.zoom)
+        ed.press(e, 1, false)
+        assert(e.sheet.parts[9].nc == 1)
+    } else if frame == 10 {
+        ed.undo(e, false)
+    } else if frame == 11 {
+        ed.undo(e, false)
+        assert(!ed.dirty(e) && e.sheet.parts.len() == 9)
+    } else if frame == 12 {
+        ed.undo(e, true)
+    } else if frame == 13 {
+        ed.undo(e, false)
+        ed.fit(e)
+    } else if frame == 14 {
+        var mods = win.NO_MODS
+        mods.ctrl = true
+        assert(handle(e, r, w, Event.KeyDown { key: Key.A, mods: mods, repeat: false }))
+        assert(e.grouped == e.sheet.parts.len() + e.sheet.wires.len())
+    } else if frame == 15 {
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Escape, mods: win.NO_MODS, repeat: false }))
+        assert(e.grouped == 0)
+    }
+}
+
+// Collapse only adjacent moves. Always deliver the final coordinates
+// before a button, wheel, key or text event.
+fn drain(e: &mut Editor, r: &mut project.Recovery, w: &mut win.Window, first: Event) -> bool {
+    var current = first
+    loop {
+        let next = w.poll()
+        var skip = false
+        if let Event.MouseMove { .. } = current {
+            if let Some(Event.MouseMove { .. }) = next { skip = true }
+        }
+        if !skip && !handle(e, r, w, current) { return false }
+        current = match next { Some(ev) => ev, None => return true }
+    }
+}

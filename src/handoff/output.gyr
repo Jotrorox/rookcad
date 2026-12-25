@@ -1,0 +1,179 @@
+use collections.vec
+use storage
+use circuit as c
+use circuit.{Part, Sheet}
+use fmt
+use fmt.{Writer, add_str}
+use str
+use os.file
+use os.dir
+use os.sys
+
+// Refuse oversize outputs before creating a partial file.
+const SIZE: usize = 240 * 1024 * 1024
+
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+fn quoted(w: &mut Writer, bytes: &[u8], csv: bool) {
+    add_str(w, "\"")
+    var start: usize = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34 || (!csv && b == 92) {
+            add_str(w, &bytes[start..i])
+            add_str(w, if csv { "\"" } else { "\\" })
+            start = i
+        }
+    }
+    add_str(w, &bytes[start..bytes.len()])
+    add_str(w, "\"")
+}
+
+fn refdes(w: &mut Writer, p: &Part) { emit(w, "{}{}", c.prefix(p.kind), p.number) }
+
+fn same_line(a: &Part, b: &Part) -> bool {
+    str.eq(&a.value, &b.value) && str.eq(&a.footprint, &b.footprint) && str.eq(&a.mpn, &b.mpn)
+}
+
+fn before(a: &Part, b: &Part) -> bool {
+    let x = c.prefix(a.kind)[0]
+    let y = c.prefix(b.kind)[0]
+    x < y || (x == y && a.number < b.number)
+}
+
+fn hash(seed: u32, text: &[u8]) -> u32 {
+    var h = seed
+    for b in text { h = (h ^ b as u32) *% 16777619 }
+    h *% 16777619
+}
+
+// Insert references in natural order. The first member of each group
+// fixes its output row. Chains avoid a second scan per distinct part.
+static var heads: [usize; c.PARTS * 2] = [0; c.PARTS * 2]
+static var tails: [usize; c.PARTS * 2] = [0; c.PARTS * 2]
+static var next: [usize; c.PARTS] = [0; c.PARTS]
+fn bom(w: &mut Writer, s: &Sheet) {
+    var ids: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        if c.physical(s.parts[i].kind) { ids.push(i) }
+    }
+    vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { before(&s.parts[a], &s.parts[b]) })
+    var rows: [usize; >..] = []
+    var cap: usize = 16
+    while cap < ids.len() * 2 { cap *= 2 }
+    for i in 0..cap { heads[i] = c.NONE }
+    for i in &ids {
+        let p = &s.parts[i]
+        let h = hash(hash(hash(2166136261, &p.value), &p.footprint), &p.mpn)
+        var k = h as usize & (cap - 1)
+        while heads[k] != c.NONE && !same_line(p, &s.parts[heads[k]]) { k = (k + 1) & (cap - 1) }
+        if heads[k] == c.NONE {
+            rows.push(i)
+            heads[k] = i
+        } else { next[tails[k]] = i }
+        tails[k] = i
+        next[i] = c.NONE
+    }
+    add_str(w, "References,Quantity,Value,Footprint,MPN\r\n")
+    for first in &rows {
+        let p = &s.parts[first]
+        add_str(w, "\"")
+        var qty: usize = 0
+        var i = first
+        while i != c.NONE {
+            if qty > 0 { add_str(w, ", ") }
+            refdes(w, &s.parts[i])
+            qty += 1
+            i = next[i]
+        }
+        emit(w, "\",{},", qty)
+        quoted(w, &p.value, true)
+        add_str(w, ",")
+        quoted(w, &p.footprint, true)
+        add_str(w, ",")
+        quoted(w, &p.mpn, true)
+        add_str(w, "\r\n")
+    }
+}
+
+pub fn export_file(s: &Sheet, path: &[u8], csv: bool) -> bool {
+    if !c.valid(s) || (!csv && c.check(s).errors != 0) { return false }
+    output(s, path, if csv { 4 } else { 0 })
+}
+
+fn output(s: &Sheet, path: &[u8], kind: usize) -> bool {
+    var buffer: [u8; >..] = []
+    var size: usize = 512
+    if kind <= 1 {
+        for p in &s.parts { size += if c.physical(p.kind) { 3000 + 375 * p.table.len() } else { 256 } }
+        if kind == 0 { size += 176 * s.wires.len() }
+    } else if kind == 4 { size += 48 * s.parts.len() }
+    loop {
+        if !storage.grow(&mut buffer, size.min(SIZE)) { return false }
+        let n = generate(s, kind, &mut buffer)
+        if n <= buffer.len() { return create(path, &buffer[0..n]) }
+        if n > SIZE { return false }
+        size = n
+        // The first pass consumed the per-junction emission stamps.
+        if kind == 0 { let _ = c.check(s) }
+    }
+}
+
+fn create(path: &[u8], bytes: &[u8]) -> bool {
+    var f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, file.MODE) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    let ok = file.write(&mut f, bytes).is_ok() && file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if !ok || !closed { let _ = file.remove(path) }
+    ok && closed
+}
+// The project-local table points only at the library in this new directory.
+pub fn bundle(s: &Sheet, path: &[u8]) -> bool {
+    if !c.valid(s) || c.check(s).errors != 0 || path.len() > 2048 || dir.create(path).is_err() { return false }
+    var buf: [u8; 2100] = undefined
+    for i in 0..5 as usize {
+        let name = bundle_name(i)
+        let n = fmt.write(&mut buf, "{}/{}", path, name).unwrap()
+        if !output(s, &buf[0..n], i) {
+            // Only remove files this invocation successfully created.
+            for j in 0..i {
+                let m = fmt.write(&mut buf, "{}/{}", path, bundle_name(j)).unwrap()
+                let _ = file.remove(&buf[0..m])
+            }
+            let _ = dir.remove(path)
+            return false
+        }
+    }
+    true
+}
+
+fn bundle_name(i: usize) -> &[u8] {
+    match i {
+        0 => "RookCAD.kicad_sch",
+        1 => "RookCAD.kicad_sym",
+        2 => "sym-lib-table",
+        3 => "RookCAD.kicad_pro",
+        _ => "BOM.csv",
+    }
+}
+
+fn generate(s: &Sheet, kind: usize, buffer: &mut [u8]) -> usize {
+    var w = fmt.writer(buffer)
+    match kind {
+        0 => schematic(&mut w, s),
+        1 => {
+            add_str(&mut w, "(kicad_symbol_lib (version 20241209) (generator \"rookcad\")")
+            for p in &s.parts {
+                if c.physical(p.kind) { definition(&mut w, p, false) }
+            }
+            add_str(&mut w, ")\n")
+        }
+        2 => add_str(&mut w, "(sym_lib_table (version 7) (lib (name \"RookCAD\") (type \"KiCad\") (uri \"${KIPRJMOD}/RookCAD.kicad_sym\") (options \"\") (descr \"RookCAD sheet symbols\")))\n"),
+        3 => add_str(&mut w, "{}\n"),
+        _ => bom(&mut w, s),
+    }
+    fmt.written(&w)
+}

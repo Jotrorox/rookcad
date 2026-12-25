@@ -1,0 +1,220 @@
+use editor as ed
+use circuit as c
+use circuit.pt
+use os.temp
+use os.dir
+use os.file
+use project
+use win
+use str
+
+fn all(e: &mut ed.Editor) {
+    var mods = win.NO_MODS
+    mods.ctrl = true
+    let _ = ed.key(e, win.Key.A, mods)
+}
+
+fn change(e: &mut ed.Editor, text: &[u8]) {
+    e.selected = 0
+    ed.action(e, ed.VALUE)
+    ed.type_text(e, text)
+    ed.finish_field(e)
+}
+
+#[test]
+fn asynchronous_save_owns_its_history_state() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-save-", &mut root).unwrap()
+    var name: [u8; >..] = []
+    name.extend(&root)
+    name.extend("/many.rooksch")
+    var r = project.recovery()
+    var e = ed.init()
+    ed.start(&mut e)
+    for i in 0..800 {
+        e.sheet.parts.push(c.part(c.NOTE, i as u32 + 1, pt(100 + i as i32, 0)))
+    }
+    ed.reset(&mut e)
+    change(&mut e, "Snapshot")
+    assert(ed.patch_size(&e) == 1)
+    project.save_async(&mut r, &mut e, &name)
+    assert(r.writing)
+    change(&mut e, "Later")
+    project.flush(&mut r, &mut e)
+    assert(ed.dirty(&e) && str.eq(&e.path, &name))
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, &name) && loaded.parts.len() == 809 && loaded.wires.len() == 20)
+    assert(str.eq(&loaded.parts[0].value, "Snapshot"))
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e))
+    ed.undo(&mut e, true)
+    assert(ed.dirty(&e))
+    project.save_async(&mut r, &mut e, &root)
+    project.flush(&mut r, &mut e)
+    assert(ed.dirty(&e) && str.eq(&e.path, &name))
+    project.save_async(&mut r, &mut e, &name)
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    project.flush(&mut r, &mut e)
+    assert(e.path.len() == 0 && !ed.dirty(&e))
+    assert(project.load(&mut loaded, &name) && str.eq(&loaded.parts[0].value, "Later"))
+    project.release(&mut r, None)
+    assert(file.exists(&name))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn large_paste_evicts_only_whole_transactions() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..45000 {
+        e.sheet.parts.push(c.part(c.NOTE, i as u32 + 1, pt((i % 300) as i32, (i / 300) as i32)))
+    }
+    ed.reset(&mut e)
+    all(&mut e)
+    ed.action(&mut e, ed.COPY)
+    ed.action(&mut e, ed.REMOVE)
+    assert(ed.patch_size(&e) == 45000 && e.sheet.parts.len() == 0)
+    ed.action(&mut e, ed.PASTE)
+    assert(e.sheet.parts.len() == 45000 && ed.patch_size(&e) == 45000)
+    let uid = e.sheet.parts[44999].uid
+    ed.action(&mut e, ed.REMOVE)
+    assert(e.sheet.parts.len() == 0 && e.first == 1)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 45000 && e.sheet.parts[44999].uid == uid)
+    ed.undo(&mut e, false)
+    ed.undo(&mut e, false)
+    assert(e.current == 1 && e.sheet.parts.len() == 0 && ed.dirty(&e))
+    ed.undo(&mut e, true)
+    assert(e.sheet.parts[44999].uid == uid && ed.committed(&e).parts[44999].uid == uid)
+    change(&mut e, "Branched")
+    ed.undo(&mut e, true)
+    assert(ed.patch_size(&e) == 1 && str.eq(&e.sheet.parts[0].value, "Branched"))
+}
+
+#[test]
+fn large_paste_splits_existing_conductor() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..64 {
+        assert(c.append(&mut e.sheet, pt(0, i as i32 * 3), pt(1, i as i32 * 3)))
+    }
+    ed.reset(&mut e)
+    all(&mut e)
+    ed.action(&mut e, ed.COPY)
+    // Outside canvas the paste offset is (2,2).
+    assert(c.append(&mut e.sheet, pt(2, 1), pt(2, 3)))
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.PASTE)
+    assert(e.sheet.wires.len() == 130 && c.valid(&e.sheet))
+    c.refresh(&e.sheet)
+    assert(c.degree(pt(2, 2)) == 3)
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 65 && c.valid(&e.sheet))
+}
+
+fn drag_to(e: &mut ed.Editor, dx: i32) {
+    ed.motion(e, e.ox, e.oy)
+    ed.press(e, 1, false)
+    ed.motion(e, e.ox + dx as f32 * e.zoom, e.oy)
+    assert(e.preview && ed.drawing(e).parts[0].at.x == 0)
+    ed.release(e)
+}
+
+#[test]
+fn straight_stretch_preserves_leads_and_refuses_new_short() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    let p = c.part(c.IC, 1, pt(0, 0))
+    e.sheet.parts.push(p)
+    for i in 0..8 {
+        let q = c.pin(&p, i)
+        assert(c.append(&mut e.sheet, q, pt(q.x * 2, q.y)))
+    }
+    ed.reset(&mut e)
+    let wire = e.sheet.wires[0]
+    drag_to(&mut e, 1)
+    assert(ed.patch_size(&e) == 9 && e.sheet.parts[0].at.x == 1 && c.valid(&e.sheet))
+    assert(e.sheet.wires[0].uid == wire.uid && e.sheet.wires[0].a.x == -4)
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires[0].a.x == -5 && ed.committed(&e).wires[0].a.x == -5)
+    assert(c.place(&mut e.sheet, c.part(c.GND, 1, pt(-4, -3))))
+    ed.reset(&mut e)
+    drag_to(&mut e, 1)
+    assert(e.sheet.parts[0].at.x == 0 && !ed.dirty(&e) && c.valid(&e.sheet))
+}
+#[test]
+fn guarded_write_keeps_changed_or_created_file() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-guard-", &mut root).unwrap()
+    var name: [u8; >..] = []
+    name.extend(&root)
+    name.extend("/guarded.rooksch")
+    var s = c.empty()
+    c.demo(&mut s)
+    let absent = project.disk_state(&name)
+    file.write_all(&name, "original").unwrap()
+    assert(!project.write_if_current(&s, &name, absent))
+    let previous = project.disk_state(&name)
+    file.write_all(&name, "external edits").unwrap()
+    assert(!project.write_if_current(&s, &name, previous))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&name, &mut bytes).unwrap()
+    assert(str.eq(&bytes, "external edits"))
+    let current = project.disk_state(&name)
+    assert(project.write_if_current(&s, &name, current))
+    assert(project.load(&mut s, &name) && s.project == 100)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn straight_wire_patch_and_collinear_normalization() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    click(&mut e, pt(-6, -2))
+    pointer(&mut e, pt(1, -2))
+    ed.press(&mut e, 2, false)
+    assert(ed.patch_size(&e) == 1 && e.sheet.wires.len() == 1)
+    let uid = e.sheet.wires[0].uid
+    click(&mut e, pt(1, -2))
+    pointer(&mut e, pt(6, -2))
+    ed.press(&mut e, 2, false)
+    assert(e.sheet.wires.len() == 1 && e.sheet.wires[0].uid == uid && c.valid(&e.sheet))
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires[0].b.x == 1)
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 0 && !ed.dirty(&e))
+    ed.undo(&mut e, true)
+    assert(e.sheet.wires[0].uid == uid && ed.committed(&e).wires[0].uid == uid)
+}
+
+#[test]
+fn overview_text_candidates_include_negative_cells() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    for i in 0..5 {
+        e.sheet.parts.push(c.part(c.NOTE, i as u32 + 1, pt((i as i32 - 2) * 16, -16)))
+    }
+    e.sheet.parts.push(c.part(c.NOTE, 6, pt(-30000, -25000)))
+    ed.reset(&mut e)
+    e.zoom = 10.0
+    e.ox = 500.0
+    e.oy = 420.0
+    let ids = ed.text_candidates(&e)
+    assert(ids.len() == 5)
+    for i in 0..ids.len() { assert(ids[i] == i) }
+    e.ox = 300500.0
+    e.oy = 250420.0
+    let far = ed.text_candidates(&e)
+    assert(far.len() == 1 && far[0] == 5)
+}

@@ -1,0 +1,39 @@
+use os.file
+use os.path
+use os.temp
+use os.sys
+
+// Capture the destination before starting a save. A background encoder
+// can be several hundred milliseconds behind an external editor.
+pub struct DiskState { exists: bool, mtime: u64, size: u64, mode: u32, readable: bool }
+const MISSING: DiskState = DiskState { exists: false, mtime: 0, size: 0, mode: 0, readable: true }
+
+pub fn disk_state(name: &[u8]) -> DiskState {
+    match file.stat(name) {
+        Ok(m) => DiskState { exists: true, mtime: m.mtime, size: m.size, mode: m.mode, readable: true },
+        Err(e) => DiskState { readable: e.code == sys.ENOENT, ..MISSING },
+    }
+}
+
+fn unchanged(a: DiskState, b: DiskState) -> bool {
+    a.readable && b.readable && a.exists == b.exists && a.mtime == b.mtime && a.size == b.size && a.mode == b.mode
+}
+
+// Write and sync the sibling before the final metadata check. On failure
+// leave the destination in place and clean up our own temporary file.
+fn replace(name: &[u8], bytes: &[u8], expected: DiskState) -> bool {
+    if !expected.readable { return false }
+    var tmp: [u8; >..] = []
+    let dir = path.dirname(name)
+    var f = match temp.create_file_in(if dir.len() == 0 { "." } else { dir }, ".rookcad-", &mut tmp) {
+        Ok(f) => f, Err(_) => return false,
+    }
+    // Keep new files private and preserve permissions on existing sheets.
+    let ok = file.write(&mut f, bytes).is_ok() &&
+        (!expected.exists || file.chmod(&tmp, expected.mode & 0x1FF).is_ok()) &&
+        file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if ok && closed && unchanged(expected, disk_state(name)) && file.rename(&tmp, name).is_ok() { return true }
+    let _ = file.remove(&tmp)
+    false
+}
