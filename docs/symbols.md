@@ -107,13 +107,14 @@ spreadsheet so it retains leading zeroes. A complete table uses these columns.
 | `length_mm` | Lead length in millimetres. |
 | `shape` | `line`, `inverted`, `clock`, `inverted_clock`, `input_low`, `clock_low`, `output_low`, `edge_clock_high` or `non_logic`. |
 | `hidden` | Use yes or no, true or false, or 1 or 0. |
-| `alternate_of` | On a function row, leave `number` empty and put the primary pad number here. Supply a function name, type and optional shape. |
+| `alternate_of` | On a function row, leave `number` empty and put the primary pad number here. Supply a function name unique on that pin, a type and an optional shape. |
 
 Inside the editor, **Copy** or Cmd+C copies the current unit as a table.
 **Export** or Cmd+E writes the same table to disk. **Import** or Cmd+I and
 **Paste** or Cmd+V replace the current unit's pin list while preserving its
-drawing. Include every pin you want to keep. Missing columns retain existing
-attributes for matching pad numbers. Supplying `side` without coordinates
+drawing. On a new, untouched symbol, the starter rectangle automatically
+resizes to fit the first imported table. Include every pin you want to keep.
+Missing columns retain existing attributes for matching pad numbers. Supplying `side` without coordinates
 requests automatic placement. Cmd+Shift+I or Cmd+Shift+V builds a new
 component and sizes its body to fit. A malformed table leaves the current
 drawing intact and reports the failing row.
@@ -146,7 +147,9 @@ independent drawing. Each saved unit needs unique, nonempty pin numbers.
 Check legacy symbols against their datasheets before correcting ambiguous
 pin numbers. You can repair several missing or duplicate numbers one at a
 time. Saving stays disabled until every number is valid. The editor
-supports up to 4,096 unit and style combinations.
+supports up to 4,096 unit and style combinations. A custom property name
+can use up to 64 UTF-8 bytes and its value up to 512. The browser still
+indexes neighboring symbols if one definition exceeds those bounds.
 
 ## Command line
 
