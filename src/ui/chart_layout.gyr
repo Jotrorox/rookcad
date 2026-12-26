@@ -1,0 +1,148 @@
+use editor as ed
+use editor.Editor
+use drawing as dr
+
+const CHART_INDEX: f32 = 38.0
+const CHART_HEAD: f32 = 28.0
+const CHART_SIDE: f32 = 250.0
+const CHART_TRACK: f32 = 10.0
+const CHART_X: f32 = 4.875
+const CHART_Y: f32 = 7.0
+
+type ChartAxis = [f32; ..dr.MAX_AXIS + 1]
+
+struct ChartView {
+    x: f32, y: f32, w: f32, h: f32, side: f32,
+    start: f32, top: f32, right: f32, bottom: f32,
+    xs: ChartAxis, ys: ChartAxis, xmax: usize, ymax: usize,
+}
+
+fn chart_axis(axis: &mut ChartAxis, values: &dr.Measures, first: usize, x: f32, size: f32, horizontal: bool) -> usize {
+    var position: f32 = 0.0
+    axis.push(position).unwrap()
+    for v in values {
+        let mm = v as f32 / 1000000.0
+        let distance = if horizontal { (mm * CHART_X).max(72.0).min(360.0) } else { (mm * CHART_Y).max(34.0).min(168.0) }
+        position += distance.round()
+        axis.push(position).unwrap()
+    }
+    var last: usize = 0
+    while last + 1 < values.len() && position - axis[last] > size { last += 1 }
+    let shift = x - axis[first.min(last)]
+    for i in 0..axis.len() { axis[i] += shift }
+    last
+}
+
+fn chart_view(e: &Editor) -> ChartView {
+    let t = &e.art.chart
+    let w = (e.w - 24.0).min(1460.0)
+    let h = (e.h - 24.0).min(1000.0)
+    let x = ((e.w - w) * 0.5).round()
+    let y = ((e.h - h) * 0.5).round()
+    let side = x + w - CHART_SIDE - 18.0
+    let start = x + 18.0 + CHART_INDEX
+    let top = y + 118.0 + CHART_HEAD
+    let right = side - 22.0 - CHART_TRACK
+    let bottom = y + h - 152.0 - CHART_TRACK
+    var a = ChartView { x: x, y: y, w: w, h: h, side: side, start: start, top: top,
+        right: right, bottom: bottom, xs: [], ys: [], xmax: 0, ymax: 0 }
+    a.xmax = chart_axis(&mut a.xs, &t.data.format.widths, t.left, start, right - start, true)
+    a.ymax = chart_axis(&mut a.ys, &t.data.format.heights, t.top, top, bottom - top, false)
+    a
+}
+
+fn axis_reveal(axis: &ChartAxis, low: usize, high: usize, max: usize, first: usize, available: f32) -> usize {
+    var start = first.min(max).min(low)
+    while start < low && axis[high] - axis[start] > available { start += 1 }
+    start.min(max)
+}
+
+pub fn chart_reveal(e: &mut Editor) {
+    if e.art.item.kind != dr.TABLE { return }
+    let v = chart_view(e)
+    let t = &mut e.art.chart
+    let n = t.data.format.widths.len()
+    let i = ed.chart_owner(t)
+    let c = &t.data.cells[i]
+    t.left = axis_reveal(&v.xs, i % n, i % n + c.columns, v.xmax, t.left, v.right - v.start)
+    t.top = axis_reveal(&v.ys, i / n, i / n + c.rows, v.ymax, t.top, v.bottom - v.top)
+}
+
+fn chart_shift(value: usize, limit: usize, delta: f32) -> usize {
+    let step = delta.abs().min(64.0) as usize
+    if delta < 0.0 { (value.min(limit) + step).min(limit) } else { value.min(limit).max(step) - step }
+}
+
+pub fn chart_scroll(e: &mut Editor, dx: f32, dy: f32, precise: bool) {
+    let v = chart_view(e)
+    let t = &mut e.art.chart
+    if dx.abs() > dy.abs() || (v.ymax == 0 && v.xmax != 0) {
+        let d = if dx.abs() > dy.abs() { dx } else { dy }
+        t.wheel_x += if precise { d / e.scale / 46.0 } else { d }
+        if t.wheel_x.abs() >= 1.0 { t.left = chart_shift(t.left, v.xmax, t.wheel_x)
+            t.wheel_x = 0.0 }
+    } else {
+        t.wheel_y += if precise { dy / e.scale / 24.0 } else { dy * 2.0 }
+        if t.wheel_y.abs() >= 1.0 { t.top = chart_shift(t.top, v.ymax, t.wheel_y)
+            t.wheel_y = 0.0 }
+    }
+}
+
+pub const CHART_CELL: u8 = 1
+pub const CHART_COLUMN: u8 = 2
+pub const CHART_ROW: u8 = 3
+pub const CHART_ALL: u8 = 4
+pub const CHART_WIDTH: u8 = 5
+pub const CHART_HEIGHT: u8 = 6
+pub const CHART_X_BAR: u8 = 7
+pub const CHART_Y_BAR: u8 = 8
+
+fn chart_index(axis: &ChartAxis, point: f32) -> usize {
+    var i: usize = 0
+    while i + 2 < axis.len() && point >= axis[i + 1] { i += 1 }
+    i
+}
+
+pub fn chart_target(e: &Editor) -> (u8, usize) {
+    let v = chart_view(e)
+    let x = e.mx
+    let y = e.my
+    let n = v.xs.len() - 1
+    let m = v.ys.len() - 1
+    let i = chart_index(&v.xs, x.max(v.start).min(v.right - 1.0))
+    let j = chart_index(&v.ys, y.max(v.top).min(v.bottom - 1.0))
+    let drag = e.art.chart.dragging
+    if drag == CHART_CELL { return (drag, j * n + i) }
+    if drag == CHART_COLUMN { return (drag, i) }
+    if drag == CHART_ROW { return (drag, j) }
+    if v.xmax != 0 && x >= v.start && x < v.right && y >= v.bottom && y < v.bottom + CHART_TRACK { return (CHART_X_BAR, 0) }
+    if v.ymax != 0 && x >= v.right && x < v.right + CHART_TRACK && y >= v.top && y < v.bottom { return (CHART_Y_BAR, 0) }
+    if x < v.start - CHART_INDEX || x >= v.right || y < v.top - CHART_HEAD || y >= v.bottom { return (0, 0) }
+    if x < v.start && y < v.top { return (CHART_ALL, 0) }
+    if y < v.top {
+        if i > 0 && (x - v.xs[i]).abs() < 4.0 && v.xs[i] > v.start { return (CHART_WIDTH, i - 1) }
+        if (x - v.xs[i + 1]).abs() < 4.0 { return (CHART_WIDTH, i) }
+        if x < v.xs[n] { return (CHART_COLUMN, i) }
+    } else if x < v.start {
+        if j > 0 && (y - v.ys[j]).abs() < 4.0 && v.ys[j] > v.top { return (CHART_HEIGHT, j - 1) }
+        if (y - v.ys[j + 1]).abs() < 4.0 { return (CHART_HEIGHT, j) }
+        if y < v.ys[m] { return (CHART_ROW, j) }
+    } else if x < v.xs[n] && y < v.ys[m] { return (CHART_CELL, j * n + i) }
+    (0, 0)
+}
+
+pub fn chart_track(e: &mut Editor) {
+    let v = chart_view(e)
+    let t = &mut e.art.chart
+    if t.dragging == CHART_X_BAR { t.left = (((e.mx - v.start) / (v.right - v.start)).max(0.0).min(1.0) * v.xmax as f32).round() as usize }
+    if t.dragging == CHART_Y_BAR { t.top = (((e.my - v.top) / (v.bottom - v.top)).max(0.0).min(1.0) * v.ymax as f32).round() as usize }
+}
+
+pub fn chart_measure(e: &Editor) -> i64 {
+    let t = &e.art.chart
+    let horizontal = t.dragging == CHART_WIDTH
+    let d = (if horizontal { e.mx } else { e.my }) - t.origin
+    let scale = if horizontal { CHART_X } else { CHART_Y }
+    let change = ((d / scale * 10.0).round() * 100000.0) as i64
+    (t.extent + change).max(10000)
+}

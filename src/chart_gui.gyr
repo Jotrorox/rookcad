@@ -1,0 +1,255 @@
+use editor as ed
+use editor.Editor
+use drawing as dr
+use project
+use os.path
+use str
+use ui
+use win
+use win.{Event, Button, Key}
+
+fn chart_capture(e: &mut Editor, name: &[u8], page: &[u8]) -> bool {
+    if name.len() == 0 || str.eq_ignore_case(path.ext(name), "csv") {
+        ed.graphic_command(e, ed.DRAWING)
+        ed.graphic_control(e, ed.ART_TABLE, false)
+        if name.len() > 0 && !ed.chart_import(&mut e.art, name) { return false }
+    } else {
+        if name.len() > 2048 || !project.load(&mut e.sheet, name) { return false }
+        ed.reset(e)
+        e.path.extend(name)
+        for i in 0..e.sheet.parts.len() {
+            if dr.table_part(&e.sheet.parts[i]) && !e.sheet.parts[i].locked {
+                e.selected = i
+                if !ed.edit_graphic(e) { return false }
+                break
+            }
+        }
+    }
+    if e.menu != ed.DRAWING || e.art.item.kind != dr.TABLE { return false }
+    if str.eq(page, "text") { return ed.chart_control(&mut e.art, ed.CH_TYPE, false) }
+    if str.eq(page, "lines") { return ed.chart_control(&mut e.art, ed.CH_LINES, false) }
+    true
+}
+
+fn chart_file(e: &mut Editor, save: bool) {
+    if !ed.graphic_commit(&mut e.art) { return }
+    var buf: [u8; 2048] = undefined
+    if save {
+        let n = win.save_file_dialog("Export table contents", "Table.csv", &mut buf)
+        if n > 0 { let _ = ed.chart_export(&mut e.art, &buf[0..n]) }
+    } else {
+        let n = win.open_file_dialog("Import table contents from CSV", &mut buf)
+        if n > 0 { let _ = ed.chart_import(&mut e.art, &buf[0..n]) }
+    }
+}
+
+fn chart_key(e: &mut Editor, k: Key, ctrl: bool, shift: bool, repeat: bool) {
+    let a = &mut e.art
+    e.modifier = ctrl
+    e.skip_text = ctrl
+    if a.marked.len() != 0 || k == Key.Escape {
+        if a.chart.dragging != 0 {
+            a.chart.dragging = 0
+            return
+        }
+        drawing_key(e, k, ctrl, shift, repeat)
+        return
+    }
+    if k == Key.Return || k == Key.PadEnter {
+        e.skip_text = true
+        if ctrl {
+            if !repeat { let _ = ed.graphic_apply(e) }
+        } else if a.focus == ed.ART_TEXT && shift {
+            ed.graphic_replace(a, "\n", false, false)
+        } else if a.focus != 0 && a.focus != ed.ART_TEXT { let _ = ed.graphic_commit(a) } else { let _ = ed.chart_next(a, true, shift) }
+    } else if k == Key.Tab {
+        e.skip_text = true
+        if ctrl && a.focus == ed.ART_TEXT { ed.graphic_replace(a, "\t", false, false) } else { ed.chart_tab(a, shift) }
+    } else if ctrl && (k == Key.Z || k == Key.Y) {
+        let _ = ed.chart_history(a, k == Key.Y || shift)
+    } else if ctrl && (k == Key.B || k == Key.I) {
+        if !repeat { let _ = ed.chart_control(a, if k == Key.B { ed.ART_BOLD } else { ed.ART_ITALIC }, false) }
+    } else if ctrl && (k == Key.S || k == Key.O) {
+        if !repeat { chart_file(e, k == Key.S) }
+    } else if a.focus != 0 { drawing_key(e, k, ctrl, shift, repeat)
+        return } else if ctrl && k == Key.A { let _ = ed.chart_all(a) } else if ctrl && (k == Key.C || k == Key.V || k == Key.X) { let _ = ed.chart_clipboard(a, k) } else {
+        match k {
+            Key.Up => { let _ = ed.chart_move(a, 0, -1, shift) }
+            Key.Down => { let _ = ed.chart_move(a, 0, 1, shift) }
+            Key.Left => { let _ = ed.chart_move(a, -1, 0, shift) }
+            Key.Right => { let _ = ed.chart_move(a, 1, 0, shift) }
+            Key.Home | Key.End => {
+                let step: i32 = if k == Key.Home { -256 } else { 256 }
+                let _ = ed.chart_move(a, step, if ctrl { step } else { 0 }, shift)
+            }
+            Key.PageUp | Key.PageDown => { let _ = ed.chart_move(a, 0, if k == Key.PageUp { -7 } else { 7 }, shift) }
+            Key.Backspace | Key.Delete => { let _ = ed.chart_control(a, ed.CH_CLEAR, false) }
+            Key.F2 => { ed.graphic_focus(a, ed.ART_TEXT)
+                a.mark = a.caret }
+            _ => {}
+        }
+    }
+    ui.chart_reveal(e)
+}
+
+fn chart_pick(e: &mut Editor, drag: bool, shift: bool, clicks: u8) {
+    let t = &mut e.art.chart
+    let (kind, pos) = ui.chart_target(e)
+    let w = t.data.format.widths.len()
+    let h = t.data.format.heights.len()
+    if kind == 0 { return }
+    if kind == ui.CHART_X_BAR || kind == ui.CHART_Y_BAR {
+        t.dragging = kind
+        ui.chart_track(e)
+        return
+    }
+    if kind == ui.CHART_WIDTH || kind == ui.CHART_HEIGHT {
+        t.dragging = kind
+        t.resize = pos
+        t.origin = if kind == ui.CHART_WIDTH { e.mx } else { e.my }
+        t.extent = if kind == ui.CHART_WIDTH { t.data.format.widths[pos] } else { t.data.format.heights[pos] }
+        return
+    }
+    if kind == ui.CHART_ALL { let _ = ed.chart_all(&mut e.art)
+        return }
+    let extend = shift || drag
+    var first = if extend { t.anchor } else { pos }
+    var last = pos
+    if kind == ui.CHART_COLUMN {
+        first = if extend { t.anchor % w } else { pos }
+        last = (h - 1) * w + pos
+    } else if kind == ui.CHART_ROW {
+        first = if extend { (t.anchor / w) * w } else { pos * w }
+        last = pos * w + w - 1
+    }
+    if !ed.chart_select(&mut e.art, first, last) { return }
+    if kind == ui.CHART_CELL && clicks > 1 {
+        ed.graphic_focus(&mut e.art, ed.ART_TEXT)
+        e.art.mark = e.art.caret
+    } else { e.art.chart.dragging = kind }
+}
+
+fn chart_mouse(e: &mut Editor, clicks: u8, shift: bool) {
+    let id = ui.chart_hit(e)
+    if id != 0 {
+        if id == e.art.focus { ui.drawing_select(e, clicks, shift) } else if id == ed.CH_IMPORT || id == ed.CH_EXPORT { chart_file(e, id == ed.CH_EXPORT) } else { ed.graphic_control(e, id, shift) }
+        ui.chart_reveal(e)
+        return
+    }
+    if ed.graphic_commit(&mut e.art) { chart_pick(e, false, shift, clicks) }
+}
+
+fn chart_event(e: &mut Editor, w: &win.Window, event: Event) -> bool {
+    match event {
+        Event.MouseDown { button, x, y, clicks, mods } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Left { chart_mouse(e, clicks, mods.shift) } else if button == Button.Right { e.art.chart.dragging = 0
+                e.art.focus = 0
+                e.art.marked.clear()
+                e.art.message.clear() }
+        }
+        Event.MouseMove { x, y } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            let drag = e.art.chart.dragging
+            if e.art.selecting { ui.drawing_select(e, 1, true) } else if drag == ui.CHART_CELL || drag == ui.CHART_COLUMN || drag == ui.CHART_ROW {
+                chart_pick(e, true, true, 1)
+            } else if drag == ui.CHART_X_BAR || drag == ui.CHART_Y_BAR { ui.chart_track(e) }
+        }
+        Event.MouseUp { x, y, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            e.art.selecting = false
+            let drag = e.art.chart.dragging
+            if drag == ui.CHART_WIDTH || drag == ui.CHART_HEIGHT {
+                let extent = ui.chart_measure(e)
+                let i = e.art.chart.resize
+                let _ = ed.chart_resize(&mut e.art, drag == ui.CHART_WIDTH, i, extent)
+            }
+            e.art.chart.dragging = 0
+        }
+        Event.Scroll { dx, dy, precise } => ui.chart_scroll(e, dx, dy, precise),
+        Event.Focus(false) => { e.art.marked.clear()
+            e.art.selecting = false
+            e.art.chart.dragging = 0
+            return false }
+        Event.Preedit { text, cursor } => {
+            if e.art.focus == 0 { ed.graphic_focus(&mut e.art, ed.ART_TEXT) }
+            e.art.marked = text
+            e.art.composition = cursor as usize
+        }
+        Event.Text(data) => {
+            e.art.marked.clear()
+            if !e.skip_text && data.len() > 0 {
+                if e.art.focus == 0 { ed.graphic_focus(&mut e.art, ed.ART_TEXT) }
+                ed.graphic_replace(&mut e.art, &data, false, false)
+            }
+            e.skip_text = false
+        }
+        Event.KeyDown { key, mods, repeat } => chart_key(e, key, mods.ctrl || mods.cmd, mods.shift, repeat),
+        Event.KeyUp { mods, .. } => { e.modifier = mods.ctrl || mods.cmd
+            e.skip_text = false }
+        Event.DropFile(handle) => {
+            var name: [u8; win.DROP_PATH_MAX] = undefined
+            let n = win.drop_path(w, handle, &mut name)
+            if str.eq_ignore_case(path.ext(&name[0..n]), "csv") { let _ = ed.chart_import(&mut e.art, &name[0..n]) } else { let _ = ed.graphic_error(&mut e.art, "Drop a CSV here, or close the table to open another document.") }
+        }
+        _ => return false,
+    }
+    true
+}
+
+// Replay the real window event path at the drawable's current scale.
+fn chart_smoke(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, frame: usize) {
+    let a = e.scale
+    let x = ((e.w - (e.w - 24.0).min(1460.0)) * 0.5).round()
+    let y = ((e.h - (e.h - 24.0).min(1000.0)) * 0.5).round()
+    var mods = win.NO_MODS
+    mods.ctrl = true
+    if frame == 23 {
+        ed.graphic_command(e, ed.DRAWING)
+        let u = (e.w * 0.5 - 310.0) * a
+        let v = (e.h * 0.5 + 148.0) * a
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: u, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseUp { button: Button.Left, x: u, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(e.art.item.kind == dr.TABLE)
+    } else if frame == 24 {
+        let v = (y + 160.0) * a
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: (x + 80.0) * a, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseMove { x: (x + 310.0) * a, y: v }))
+        assert(handle(e, r, w, Event.MouseUp { button: Button.Left, x: (x + 310.0) * a, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(e.art.chart.anchor == 0 && e.art.chart.active == 2)
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: (x + 368.0) * a, y: (y + 88.0) * a, clicks: 1, mods: win.NO_MODS }))
+        assert(e.art.chart.data.cells[0].columns == 3)
+    } else if frame == 25 {
+        assert(handle(e, r, w, Event.Text([b'T', b'e', b's', b't'])))
+        assert(e.art.focus == ed.ART_TEXT && str.eq(&e.art.field, "Test"))
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Tab, mods: win.NO_MODS, repeat: false }))
+        assert(e.art.chart.active == 3 && str.eq(&e.art.chart.data.cells[0].text, "Test"))
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Z, mods: mods, repeat: false }))
+        assert(e.art.chart.data.cells[0].text.len() == 0)
+        mods.shift = true
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Z, mods: mods, repeat: false }))
+        assert(str.eq(&e.art.chart.data.cells[0].text, "Test"))
+    } else if frame == 26 {
+        let v = (y + 128.0) * a
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: (x + 180.0) * a, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseMove { x: (x + 203.0) * a, y: v }))
+        assert(handle(e, r, w, Event.MouseUp { button: Button.Left, x: (x + 203.0) * a, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(e.art.chart.data.format.widths[0] == 30100000)
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Return, mods: mods, repeat: false }))
+        assert(e.menu == 0 && e.tool == ed.PLACE)
+    } else if frame == 27 {
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: e.ox as f32 * a, y: e.oy as f32 * a, clicks: 1, mods: win.NO_MODS }))
+        assert(e.sheet.parts.len() == 10 && dr.table_part(&e.sheet.parts[9]))
+    } else if frame == 28 {
+        e.selected = 9
+        assert(ed.edit_graphic(e) && e.art.item.kind == dr.TABLE && str.eq(&e.art.chart.data.cells[0].text, "Test"))
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Escape, mods: win.NO_MODS, repeat: false }))
+        assert(e.menu == 0)
+    } else if frame == 29 {
+        ed.undo(e, false)
+        assert(!ed.dirty(e) && e.sheet.parts.len() == 9)
+    }
+}

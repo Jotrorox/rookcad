@@ -1,0 +1,231 @@
+use drawing as dr
+use editor as ed
+use editor.Editor
+use circuit as c
+use fmt
+use str
+use str.utf8
+use gfx
+use gfx.grapheme
+use gfx.xform.Transform
+
+fn chart_cell_label(d: &mut Draw, v: &dr.Cell, value: &[u8], x: f32, y: f32, w: f32, h: f32) {
+    if value.len() == 0 || gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return }
+    let style = &v.typeface
+    let tint = style.ink.unwrap_or(dr.DEFAULT.color)
+    let color = if v.fill.is_some() { tint } else if style.ink.is_some() { drawing_ink(tint) } else { FG }
+    let u = if v.vertical { -y - h } else { x }
+    let z = if v.vertical { x } else { y }
+    let width = if v.vertical { h } else { w }
+    let height = if v.vertical { w } else { h }
+    let fs = (v.size as f32 * 0.0000102).max(11.0).min(18.0).round()
+    let paint = dr.TextPaint { color: color, horizontal: style.horizontal, bold: style.bold, italic: style.italic, scale: 1.0 }
+    let start = u + 9.0 + dr.anchor(style.horizontal, (width - 18.0) as f64) as f32
+    let skip = fs + 4.0
+    var rows: usize = 1
+    for ch in value { if ch == 10 { rows += 1 } }
+    let visible = rows.min(((height - 6.0) / skip).max(1.0) as usize).min(8)
+    let base = z + 4.0 + dr.anchor(style.vertical, (height - 8.0 - skip * visible as f32).max(0.0) as f64) as f32
+    gfx.push_clip(d.r, (x + 4.0) * d.scale, (y + 3.0) * d.scale, (w - 8.0) * d.scale, (h - 6.0) * d.scale)
+    if v.vertical {
+        let camera = Transform { a: 0.0, b: -1.0, c: 1.0, d: 0.0, tx: 0.0, ty: 0.0 }
+        gfx.camera(d.r, &camera)
+    }
+    var lines = str.split(value, 10)
+    var line: dr.DisplayLine = []
+    var positions: dr.Positions = []
+    for row in 0..visible {
+        let raw = match str.next(&mut lines) { Some(bytes) => bytes, None => break }
+        let count = utf8.valid_up_to(&raw[0..raw.len().min(384)])
+        if !dr.display_line(&raw[0..count], &mut line, &mut positions) { continue }
+        let length = utf8.valid_up_to(&line[0..line.len().min(384)])
+        let baseline = base + skip * row as f32 + fs * 0.85 + 2.0
+        let px = (fs * d.scale).round()
+        if count < raw.len() || length < line.len() || (row + 1 == visible && rows > visible) ||
+            run_width(d.mono, px, &line[0..length]) > (width - 14.0) * d.scale {
+            var short: [u8; ..388] = []
+            let available = (width - 16.0) * d.scale - run_width(d.mono, px, "…")
+            var head: usize = 0
+            while head < length {
+                let end = grapheme.next(&line[0..length], head)
+                if run_width(d.mono, px, &line[0..end]) > available { break }
+                head = end
+            }
+            short.extend(&line[0..head])
+            short.extend("…")
+            note_label(d, start, baseline, fs, &short, color, &paint, v.vertical)
+        } else { note_label(d, start, baseline, fs, &line[0..length], color, &paint, v.vertical) }
+    }
+    if v.vertical { gfx.reset_camera(d.r) }
+    gfx.pop_clip(d.r)
+}
+
+fn chart_outline(d: &mut Draw, x: f32, y: f32, w: f32, h: f32) {
+    rect(d, x, y, w, 2.0, 0.0, MINT)
+    rect(d, x, y + h - 2.0, w, 2.0, 0.0, MINT)
+    rect(d, x, y, 2.0, h, 0.0, MINT)
+    rect(d, x + w - 2.0, y, 2.0, h, 0.0, MINT)
+}
+
+fn chart_grid(d: &mut Draw, e: &Editor, v: &ChartView) {
+    let t = &e.art.chart
+    let g = &t.data
+    let n = g.format.widths.len()
+    let m = g.format.heights.len()
+    let first = t.left.min(v.xmax)
+    let row = t.top.min(v.ymax)
+    let (left, top, right, bottom) = ed.chart_range(t)
+    let q = ed.chart_owner(t)
+    let single = t.anchor == t.active
+    let lo = if single { q % n } else { left }
+    let hi = if single { q / n } else { top }
+    let end = if single { lo + g.cells[q].columns } else { right }
+    let base = if single { hi + g.cells[q].rows } else { bottom }
+    let x = v.start - CHART_INDEX
+    let y = v.top - CHART_HEAD
+    let scale = d.scale
+    let width = v.right - v.start
+    let height = v.bottom - v.top
+    rect(d, x - 1.0, y - 1.0, v.right - x + 2.0, v.bottom - y + 2.0, 5.0, EDGE)
+    rect(d, x, y, v.right - x, v.bottom - y, 4.0, TABLE_INK)
+    rect(d, x, y, v.right - x, CHART_HEAD, 0.0, HOVER)
+    rect(d, x, y, CHART_INDEX, v.bottom - y, 0.0, HOVER)
+    mono(d, x + 19.0, y + 18.0, 12.0, "↘", MUTED, true)
+    gfx.push_clip(d.r, v.start * scale, y * scale, width * scale, CHART_HEAD * scale)
+    for i in first..n {
+        let a = v.xs[i]
+        if a >= v.right { break }
+        let b = v.xs[i + 1]
+        let active = i >= lo && i < end
+        if active { rect(d, a, y, b - a - 1.0, CHART_HEAD, 0.0, ACTIVE) }
+        let addr = dr.cell_address(0, i)
+        mono(d, (a + b) * 0.5, y + 18.0, 12.0, &addr[0..addr.len() - 1], if active { MINT } else { MUTED }, true)
+        rect(d, b - 1.0, y + 5.0, 1.0, CHART_HEAD - 10.0, 0.0, 0x536174)
+    }
+    gfx.pop_clip(d.r)
+    gfx.push_clip(d.r, x * scale, v.top * scale, CHART_INDEX * scale, height * scale)
+    for j in row..m {
+        let a = v.ys[j]
+        if a >= v.bottom { break }
+        let b = v.ys[j + 1]
+        let active = j >= hi && j < base
+        if active { rect(d, x, a, CHART_INDEX, b - a - 1.0, 0.0, ACTIVE) }
+        let number = fmt.text(n = 8, "{}", j)
+        mono(d, x + 19.0, (a + b) * 0.5 + 4.0, 12.0, fmt.bytes(&number), if active { MINT } else { MUTED }, true)
+        rect(d, x + 6.0, b - 1.0, CHART_INDEX - 12.0, 1.0, 0.0, 0x536174)
+    }
+    gfx.pop_clip(d.r)
+    gfx.push_clip(d.r, v.start * scale, v.top * scale, width * scale, height * scale)
+    for j in row..m {
+        if v.ys[j] >= v.bottom { break }
+        for i in first..n {
+            if v.xs[i] >= v.right { break }
+            let owner = t.owner[j * n + i]
+            let a = owner % n
+            let b = owner / n
+            if i != first.max(a) || j != row.max(b) { continue }
+            let cell = &g.cells[owner]
+            let u = v.xs[a]
+            let z = v.ys[b]
+            let w = v.xs[a + cell.columns] - u
+            let h = v.ys[b + cell.rows] - z
+            let selected = a < right && a + cell.columns > left && b < bottom && b + cell.rows > top
+            let bg = cell.fill.unwrap_or(if selected { 0x203D3B } else if b % 2 == 0 { 0x1C2531 } else { 0x19212C })
+            rect(d, u, z, w, h, 0.0, EDGE)
+            rect(d, u, z, w - 1.0, h - 1.0, 0.0, bg)
+            if selected && cell.fill.is_some() && t.anchor != t.active {
+                gfx.rect(d.r, u * scale, z * scale, w * scale, h * scale, gfx.rgba(MINT, 0.20))
+            }
+            let value = dr.cell_value(g, owner)
+            chart_cell_label(d, cell, &value, u, z, w, h)
+        }
+    }
+    chart_outline(d, v.xs[lo], v.ys[hi], v.xs[end] - v.xs[lo], v.ys[base] - v.ys[hi])
+    if t.dragging == CHART_WIDTH { rect(d, e.mx, v.top, 2.0, height, 0.0, MINT) }
+    if t.dragging == CHART_HEIGHT { rect(d, v.start, e.my, width, 2.0, 0.0, MINT) }
+    gfx.pop_clip(d.r)
+    if v.xmax > 0 {
+        let length = (width * width / (v.xs[n] - v.xs[0])).max(30.0)
+        let at = (width - length) * first as f32 / v.xmax as f32
+        rect(d, v.start, v.bottom + 3.0, width, 6.0, 3.0, EDGE)
+        rect(d, v.start + at, v.bottom + 3.0, length, 6.0, 3.0, if t.dragging == CHART_X_BAR { MINT } else { TABLE_DIM })
+    }
+    if v.ymax > 0 {
+        let length = (height * height / (v.ys[m] - v.ys[0])).max(30.0)
+        let at = (height - length) * row as f32 / v.ymax as f32
+        rect(d, v.right + 3.0, v.top, 6.0, height, 3.0, EDGE)
+        rect(d, v.right + 3.0, v.top + at, 6.0, length, 3.0, if t.dragging == CHART_Y_BAR { MINT } else { TABLE_DIM })
+    }
+}
+
+fn chart_panel(d: &mut Draw, e: &Editor) {
+    let v = chart_view(e)
+    let a = &e.art
+    let t = &a.chart
+    let g = &t.data
+    let n = g.format.widths.len()
+    let rows = g.format.heights.len()
+    let x = v.x + 18.0
+    let bottom = v.y + v.h
+    gfx.rect(d.r, 0.0, 0.0, e.w * d.scale, e.h * d.scale, gfx.rgba(0x080D14, 0.62))
+    rect(d, v.x - 1.0, v.y - 1.0, v.w + 2.0, v.h + 2.0, 12.0, 0x485569)
+    rect(d, v.x, v.y, v.w, v.h, 11.0, BAR)
+    text(d, x, v.y + 36.0, 18.0, if a.index == c.NONE { "New table" } else { "Edit table" }, MINT)
+    let dims = fmt.text(n = 64, "{} columns  ·  {} rows", n, rows)
+    text(d, x + 102.0, v.y + 35.0, 13.0, fmt.bytes(&dims), MUTED)
+    rect(d, v.x, v.y + 58.0, v.w, 1.0, 0.0, EDGE)
+    rect(d, v.side - 12.0, v.y + 72.0, 1.0, v.h - 118.0, 0.0, EDGE)
+    chart_grid(d, e, &v)
+    let k = ed.chart_owner(t)
+    let address = dr.cell_address(k / n, k % n)
+    let (left, top, right, end) = ed.chart_range(t)
+    let count = (right - left) * (end - top)
+    mono(d, x + 2.0, bottom - 128.0, 13.0, &address, MINT, false)
+    let desc = fmt.text(n = 64, "{} cells selected", count)
+    let caption: &[u8] = if count > 1 { fmt.bytes(&desc) } else { "Cell value" }
+    text(d, x + 58.0, bottom - 128.0, 12.0, caption, MUTED)
+    let extent = dr.grid_extent(g)
+    let size = fmt.text(n = 64, "{:.2} × {:.2} mm", extent.x as f64 / 1000000.0, extent.y as f64 / 1000000.0)
+    let label = fmt.bytes(&size)
+    let length = run_width(d.face, (12.0 * d.scale).round(), label) / d.scale
+    text(d, v.side - 22.0 - length, bottom - 128.0, 12.0, label, MUTED)
+    let s = v.side
+    if t.page == 0 {
+        text(d, s + 131.0, v.y + 198.0, 12.0, "Orientation", MUTED)
+        text(d, s + 1.0, v.y + 264.0, 12.0, "Alignment", MUTED)
+        text(d, s + 1.0, v.y + 527.0, 12.0, "Dimensions in mm", MUTED)
+    } else if t.page == 1 {
+        text(d, s, v.y + 407.0, 12.0, "Enter dimensions in mm.", MUTED)
+        text(d, s, v.y + 428.0, 12.0, "Zero uses the default letter width", MUTED)
+        text(d, s, v.y + 446.0, 12.0, "or stroke thickness.", MUTED)
+    } else {
+        text(d, s, v.y + 132.0, 12.0, "Visible lines", MUTED)
+        text(d, s, v.y + 492.0, 12.0, "Line widths in mm. Zero uses the", MUTED)
+        text(d, s, v.y + 510.0, 12.0, "default stroke.", MUTED)
+        for i in 0..2 {
+            let pen = if i == 0 { g.format.border } else { g.format.dividers }
+            let y = v.y + 313.0 + i as f32 * 116.0
+            let pattern = pen.pattern
+            let pitch: f32 = if pattern == dr.DOT { 4.0 } else { 16.0 }
+            let thick = (pen.width as f32 * 0.000008).min(9.0).max(1.6)
+            for j in 0..24 {
+                let x0 = s + 139.0 + j as f32 * pitch
+                if x0 > s + 238.0 { break }
+                let dx: f32 = if pattern == dr.SOLID { pitch } else if pattern == dr.DOT { 0.5 } else { 9.0 }
+                ln(d, x0, y, x0 + dx, y, thick, drawing_ink(pen.color))
+                if pattern == dr.DASH_DOT { ln(d, x0 + 13.0, y, x0 + 13.4, y, thick, drawing_ink(pen.color)) }
+            }
+        }
+    }
+    let buttons = chart_buttons(e, &v)
+    var hot: u8 = 0
+    for b in &buttons {
+        chart_control(d, e, b)
+        if contains(b, e) { hot = b.code }
+    }
+    rect(d, v.x, bottom - 35.0, v.w, 1.0, 0.0, EDGE)
+    if a.message.len() != 0 { text(d, x, bottom - 13.0, 13.0, &a.message, WARM) } else if t.dragging == CHART_WIDTH || t.dragging == CHART_HEIGHT {
+        let metric = fmt.text(n = 80, "{:.2} mm", chart_measure(e) as f64 / 1000000.0)
+        mono(d, x, bottom - 13.0, 13.0, fmt.bytes(&metric), MINT, false)
+    } else if t.status.len() != 0 { text(d, x, bottom - 13.0, 13.0, &t.status, MINT) } else { text(d, x, bottom - 13.0, 13.0, chart_help(hot), MUTED) }
+}
