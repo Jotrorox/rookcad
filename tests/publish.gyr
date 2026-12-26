@@ -213,3 +213,61 @@ fn worker_ticket_applies_edits_and_rejects_replaced_recipe() {
     assert(!publish.resolve_ticket(&mut loaded, &ticket))
     dir.remove_all(&root).unwrap()
 }
+
+// Validate every indirect object offset including the final one. Multi-page
+// documents exercise both path length changes and the second sizing pass.
+fn check_xref(pdf: &[u8]) {
+    assert(str.starts_with(pdf, "%PDF-1.4") && str.ends_with(pdf, "%%EOF\n"))
+    let start = str.find_str(pdf, "startxref\n").unwrap() + 10
+    let x = str.parse_u32(&pdf[start..pdf.len() - 7]).unwrap() as usize
+    assert(str.eq(&pdf[x..x + 7], "xref\n0 "))
+    let after = x + 7
+    let t = after + str.find(&pdf[after..pdf.len()], 10).unwrap()
+    let count = str.parse_u32(&pdf[after..t]).unwrap() as usize
+    for i in 1..count {
+        let rec = t + 1 + i * 20
+        let offset = str.parse_u32(&pdf[rec..rec + 10]).unwrap() as usize
+        let name = fmt.text(n = 32, "{} 0 obj\n", i)
+        assert(str.starts_with(&pdf[offset..pdf.len()], fmt.bytes(&name)))
+    }
+}
+
+#[test]
+fn vector_pdf_handles_mixed_page_sizes_and_searchable_links() {
+    var s = c.empty()
+    c.demo(&mut s)
+    s.parts[4].fields.push(c.Field { name:"Datasheet", value:"https://example.test/a(20)" }).unwrap()
+    for i in 0..2 {
+        var item = c.part(c.LABEL, 1 + i as u32, c.pt(44, 2 * i as i32))
+        item.value.clear()
+        item.value.extend("TP1")
+        assert(c.place(&mut s, item))
+    }
+    var opt = publish.settings()
+    var d = publish.document()
+    opt.page.pages = 8
+    for i in 0..8 {
+        opt.page.page = 1 + i as u16
+        if i == 2 {
+            opt.page.orientation.clear()
+            opt.page.orientation.extend("portrait")
+        }
+        let name = fmt.text(n = 32, "Channel {}", i)
+        assert(publish.append(&mut d, &s, &opt, fmt.bytes(&name)))
+    }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-pdf-", &mut root).unwrap()
+    let path = printed_path(&root, "book.pdf")
+    assert(!publish.write_svg(&d, &path))
+    assert(publish.write_pdf(&d, &path) && !publish.write_pdf(&d, &path))
+    var pdf: [u8; >..] = []
+    let _ = file.read_to(&path, &mut pdf).unwrap()
+    assert(pdf.len() > 65536 && str.contains(&pdf, "/Count 8"))
+    assert(str.contains(&pdf, "/MediaBox [0 0 841.88976 595.27559]"))
+    assert(str.contains(&pdf, "/MediaBox [0 0 595.27559 841.88976]"))
+    assert(str.contains(&pdf, " /Subtype /Link") && str.contains(&pdf,"/Dest [6 0 R /FitR"))
+    assert(str.contains(&pdf, "/URI (https://example.test/a\\(20\\))"))
+    assert(str.contains(&pdf, "(AMS1117-3.3) Tj") && str.contains(&pdf, "(8 / 8) Tj"))
+    check_xref(&pdf)
+    dir.remove_all(&root).unwrap()
+}

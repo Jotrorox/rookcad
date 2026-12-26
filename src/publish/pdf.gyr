@@ -1,0 +1,187 @@
+use fmt
+use fmt.{Writer, add_str}
+
+// Native PDF 1.4 with selectable text, vector geometry, document outlines
+// and real link annotations. The content transform is top-left in mm.
+// Destinations and annotation rectangles use PDF's native bottom-left pt.
+const PT: f64 = 72.0 / 25.4
+
+fn pdf_object(w: &mut Writer, xref: &mut [usize; >..]) {
+    xref.push(fmt.written(w))
+    emit(w, "{} 0 obj\n", xref.len())
+}
+
+fn finish_stream(w: &mut Writer, xref: &mut [usize; >..], start: usize) {
+    let count = fmt.written(w) - start
+    add_str(w, "endstream\nendobj\n")
+    pdf_object(w, xref)
+    emit(w, "{}\nendobj\n", count)
+}
+
+fn pdf_string(w: &mut Writer, text: &[u8]) {
+    add_str(w, "(")
+    var start: usize = 0
+    for i in 0..text.len() {
+        let v = text[i]
+        if v == 40 || v == 41 || v == 92 {
+            add_str(w, &text[start..i])
+            add_str(w, "\\")
+            start = i
+        }
+    }
+    add_str(w, &text[start..text.len()])
+    add_str(w, ")")
+}
+
+fn pdf_color(w: &mut Writer, color: u32, op: &[u8]) {
+    emit(w, "{:.4} {:.4} {:.4} {}\n", (color >> 16) as f64 / 255.0,
+        ((color >> 8) & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, op)
+}
+
+fn pdf_paint(w: &mut Writer, d: &Document, page: usize, last_text: usize, f: &Face) {
+    let p = &d.pages[page]
+    let end = if page + 1 == d.pages.len() { d.lines.len() } else { d.pages[page + 1].first_line }
+    emit(w, "q\n{:.7} 0 0 -{:.7} 0 {:.5} cm\n1 J 1 j\n", PT, PT, PT * p.height)
+    var color: u32 = 0xFFFFFFFF
+    var width: f64 = -1.0
+    for i in p.first_line..end {
+        let v = &d.lines[i]
+        if v.color != color {
+            pdf_color(w, v.color, "RG")
+            color = v.color
+        }
+        if v.width != width {
+            emit(w, "{:.6} w\n", v.width)
+            width = v.width
+        }
+        // A zero-length subpath with a round line cap is a junction dot.
+        emit(w, "{:.5} {:.5} m {:.5} {:.5} l S\n", v.x, v.y, v.u, v.v)
+    }
+    color = 0xFFFFFFFF
+    for i in p.first_text..last_text {
+        let t = &d.captions[i]
+        if t.color != color {
+            pdf_color(w, t.color, "rg")
+            color = t.color
+        }
+        let text = bytes(d, t.text)
+        let wide = unicode(text)
+        let face = if wide { "F3" } else if t.bold { "F2" } else { "F1" }
+        let matrix = if t.vertical { "0 -1 -1 0" } else { "1 0 0 -1" }
+        emit(w, "BT /{} {:.6} Tf {} {:.5} {:.5} Tm ", face, t.size, matrix, t.x, t.y)
+        if wide { pdf_unicode(w, f, t, text) } else {
+            pdf_string(w, text)
+            add_str(w, " Tj")
+        }
+        add_str(w, " ET\n")
+    }
+    add_str(w, "Q\n")
+}
+
+fn page_id(index: usize) -> usize { 6 + 3 * index }
+
+fn pdf_links(w: &mut Writer, d: &Document, p: &PrintedPage, end: usize) {
+    add_str(w, "/Annots [\n")
+    for i in p.first_text..end {
+        let t = &d.captions[i]
+        if t.target == END && t.uri.start == t.uri.end { continue }
+        let b = text_box(t)
+        emit(w, "<< /Type /Annot /Subtype /Link /Rect [{:.4} {:.4} {:.4} {:.4}] /Border [0 0 0]\n",
+            b.left * PT, (p.height - b.bottom) * PT, b.right * PT, (p.height - b.top) * PT)
+        if t.target == END {
+            add_str(w, "/A << /Type /Action /S /URI /URI ")
+            pdf_string(w, bytes(d, t.uri))
+            add_str(w, " >>")
+        } else {
+            let other = &d.captions[t.target]
+            let target = &d.pages[other.page]
+            let box = text_box(other)
+            let radius = for_link(other.size)
+            emit(w, "/Dest [{} 0 R /FitR {:.4} {:.4} {:.4} {:.4}]", page_id(other.page),
+                (box.left - radius).max(0.0) * PT, (target.height - box.bottom - radius).max(0.0) * PT,
+                (box.right + radius).min(target.width) * PT, (target.height - box.top + radius).min(target.height) * PT)
+        }
+        add_str(w, " >>\n")
+    }
+    add_str(w, "]\n")
+}
+
+fn for_link(size: f64) -> f64 { (size * 8.0).max(18.0).min(60.0) }
+
+fn pdf_page(w: &mut Writer, xref: &mut [usize; >..], d: &Document, page: usize, f: &Face, font_id: usize) {
+    let p = &d.pages[page]
+    let end = if page + 1 == d.pages.len() { d.captions.len() } else { d.pages[page + 1].first_text }
+    let id = page_id(page)
+    pdf_object(w, xref)
+    emit(w, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.5} {:.5}] /Contents {} 0 R\n", p.width * PT, p.height * PT, id + 1)
+    add_str(w, "/Resources << /Font << /F1 4 0 R /F2 5 0 R")
+    if f.used != 0 { emit(w, " /F3 {} 0 R", font_id) }
+    add_str(w, " >> >>\n")
+    pdf_links(w, d, p, end)
+    add_str(w, ">>\nendobj\n")
+    pdf_object(w, xref)
+    emit(w, "<< /Length {} 0 R >>\nstream\n", id + 2)
+    let start = fmt.written(w)
+    pdf_paint(w, d, page, end, f)
+    finish_stream(w, xref, start)
+}
+
+fn pdf_outline(w: &mut Writer, xref: &mut [usize; >..], d: &Document, root: usize) {
+    pdf_object(w, xref)
+    let n = d.pages.len()
+    emit(w, "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>\nendobj\n", root + 1, root + n, n)
+    for i in 0..n {
+        let p = &d.pages[i]
+        pdf_object(w, xref)
+        add_str(w, "<< /Title ")
+        if p.name.end > p.name.start { pdf_title(w, bytes(d, p.name)) } else { pdf_title(w, bytes(d, p.title)) }
+        emit(w, " /Parent {} 0 R /Dest [{} 0 R /Fit]", root, page_id(i))
+        if i > 0 { emit(w, " /Prev {} 0 R", root + i) }
+        if i + 1 < n { emit(w, " /Next {} 0 R", root + i + 2) }
+        add_str(w, " >>\nendobj\n")
+    }
+}
+
+fn pdf(d: &Document, f: &Face, buf: &mut [u8]) -> usize {
+    var out = fmt.writer(buf)
+    let w = &mut out
+    let n = d.pages.len()
+    let outlines = page_id(n)
+    let font_id = outlines + n + 1
+    var offsets: [usize; >..] = []
+    if !offsets.try_reserve(font_id + 7) { return 0 }
+    add_str(w, "%PDF-1.4\n%âãÏÓ\n")
+    pdf_object(w, &mut offsets)
+    emit(w, "<< /Type /Catalog /Pages 2 0 R /Outlines {} 0 R", outlines)
+    if n > 1 { add_str(w, " /PageMode /UseOutlines") }
+    add_str(w, " >>\nendobj\n")
+    pdf_object(w, &mut offsets)
+    emit(w, "<< /Type /Pages /Count {} /Kids [", n)
+    for i in 0..n { emit(w, "{} 0 R ", page_id(i)) }
+    add_str(w, "] >>\nendobj\n")
+    pdf_object(w, &mut offsets)
+    add_str(w, "<< /Producer (RookCAD) /Title ")
+    pdf_title(w, bytes(d, d.pages[0].title))
+    add_str(w, " /Author ")
+    pdf_title(w, bytes(d, d.pages[0].author))
+    add_str(w, " >>\nendobj\n")
+    for name in ["Helvetica", "Helvetica-Bold"] {
+        pdf_object(w, &mut offsets)
+        emit(w, "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>\nendobj\n", name)
+    }
+    for i in 0..n { pdf_page(w, &mut offsets, d, i, f, font_id) }
+    pdf_outline(w, &mut offsets, d, outlines)
+    if f.used != 0 { pdf_face(w, &mut offsets, f) }
+    let start = fmt.written(w)
+    emit(w, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1)
+    for pos in &offsets { emit(w, "{:010} 00000 n \n", pos) }
+    emit(w, "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{}\n%%EOF\n", offsets.len() + 1, start)
+    fmt.written(w)
+}
+
+pub fn write_pdf(d: &Document, path: &[u8]) -> bool {
+    if d.failed || d.pages.len() == 0 { return false }
+    var f = face()
+    if !prepare_face(&mut f, d) { return false }
+    save(path, fn(buf: &mut [u8]) -> usize { pdf(d, &f, buf) })
+}

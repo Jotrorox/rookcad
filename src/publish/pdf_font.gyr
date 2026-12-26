@@ -1,0 +1,211 @@
+use bytes as be
+use collections.map
+use fmt
+use fmt.{Writer, add_str}
+use gfx.font
+use os.env
+use os.file
+use storage
+use str.utf8
+
+// Only runs outside printable ASCII need an embedded face. Keep the
+// TrueType program intact and address it through a dense two-byte CID map.
+// This path is independent of the GUI's glyph and outline caches.
+struct Character { point: u32, gid: u32, width: u32 }
+struct Face {
+    data: [u8; >..], used: usize, name: [u8; ..63],
+    ids: [map.Slot<u32,u32>; >..], chars: [Character; >..],
+    ascent: i32, descent: i32, cap: i32, bbox: [i32; 4],
+}
+
+fn face() -> Face {
+    Face { data: [], used: 0, name: [], ids: [], chars: [], ascent: 0, descent: 0, cap: 0, bbox: [0; 4] }
+}
+
+fn unicode(text: &[u8]) -> bool {
+    for ch in text { if ch >= 128 { return true } }
+    false
+}
+
+fn font_name(data: &[u8]) -> [u8; ..63] {
+    if data.len() < 6 { return [] }
+    let count = be.get_u16be(data, 2) as usize
+    let strings = be.get_u16be(data, 4) as usize
+    if count > (data.len() - 6) / 12 { return [] }
+    for i in 0..count {
+        let rec = 6 + i * 12
+        if be.get_u16be(data, rec + 6) != 6 { continue }
+        let platform = be.get_u16be(data, rec)
+        if platform > 3 || platform == 2 { continue }
+        let start = strings + be.get_u16be(data, rec + 10) as usize
+        let n = be.get_u16be(data, rec + 8) as usize
+        if start > data.len() || n > data.len() - start { continue }
+        var name: [u8; ..63] = []
+        for j in start..start + n {
+            let b = data[j]
+            if platform != 1 && (j - start) % 2 == 0 && b == 0 { continue }
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46 {
+                let _ = name.push(b)
+            }
+        }
+        if name.len() > 0 { return name }
+    }
+    []
+}
+
+fn metric(v: i32, em: u32) -> i32 { (v as f64 * 1000.0 / em as f64).round() as i32 }
+
+fn load_face(f: &mut Face, path: &[u8]) -> bool {
+    let source = match file.open(path) { Ok(v) => v, Err(_) => return false }
+    let size = file.size(&source).unwrap_or(0) as usize
+    let ok = size >= 12 && size <= 48 * 1024 * 1024 && storage.grow(&mut f.data, size) &&
+        file.read_exact_at(&source, &mut f.data[0..size], 0).is_ok()
+    let _ = file.close(source)
+    if !ok { return false }
+    let data = &f.data[0..size]
+    let parsed = match font.parse(data, 0) { Ok(v) => v, Err(_) => return false }
+    if font.in_collection(&parsed) || font.has_axes(&parsed) || parsed.outlines != font.OUTLINE_GLYF ||
+        parsed.units_per_em == 0 { return false }
+    let count = be.get_u16be(data, 4) as usize
+    if count > (size - 12) / 16 { return false }
+    var name: [u8; ..63] = []
+    for i in 0..count {
+        let rec = 12 + i * 16
+        let tag = be.get_u32be(data, rec)
+        let at = be.get_u32be(data, rec + 8) as usize
+        let n = be.get_u32be(data, rec + 12) as usize
+        if at > size || n > size - at { return false }
+        // OS/2 fsType bits for restricted or bitmap-only embedding.
+        if tag == 0x4F532F32 && (n < 10 || be.get_u16be(data, at + 8) & 0x0202 != 0) { return false }
+        if tag == 0x6E616D65 { name = font_name(&data[at..at + n]) }
+    }
+    if name.len() == 0 { return false }
+    let em = parsed.units_per_em
+    for i in 0..f.chars.len() {
+        let gid = font.glyph(&parsed, f.chars[i].point)
+        if gid == 0 || gid >= parsed.num_glyphs { return false }
+        f.chars[i].gid = gid
+        f.chars[i].width = metric(font.advance(&parsed, gid) as i32, em) as u32
+    }
+    f.name = name
+    f.used = size
+    f.ascent = metric(parsed.ascent, em)
+    f.descent = metric(parsed.descent, em)
+    f.cap = metric(if parsed.cap_height == 0 { parsed.ascent } else { parsed.cap_height }, em)
+    for i in 0..4 { f.bbox[i] = metric(parsed.bbox[i], em) }
+    true
+}
+
+fn prepare_face(f: &mut Face, d: &Document) -> bool {
+    for run in &d.captions {
+        let value = bytes(d, run.text)
+        if !unicode(value) { continue }
+        var chars = utf8.chars(value)
+        while let Some(cp) = utf8.next(&mut chars) {
+            if map.get(&f.ids, cp).is_some() { continue }
+            if f.chars.len() >= 65535 || !f.chars.try_reserve(1) ||
+                map.try_insert(&mut f.ids, cp, f.chars.len() as u32 + 1).is_err() { return false }
+            f.chars.push(Character { point: cp, gid: 0, width: 0 })
+        }
+    }
+    if f.chars.len() == 0 { return true }
+    var path: [u8; 2048] = undefined
+    if let Some(n) = env.get("ROOKCAD_PDF_FONT", &mut path) {
+        if n > 0 { return load_face(f, &path[0..n]) }
+    }
+    for candidate in [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ] { if load_face(f, candidate) { return true } }
+    false
+}
+
+fn utf16_hex(w: &mut Writer, cp: u32) {
+    if cp <= 0xFFFF {
+        emit(w, "{:04x}", cp)
+    } else {
+        let v = cp - 0x10000
+        emit(w, "{:04x}{:04x}", 0xD800 + (v >> 10), 0xDC00 + (v & 1023))
+    }
+}
+
+fn pdf_title(w: &mut Writer, value: &[u8]) {
+    add_str(w, "<feff")
+    var chars = utf8.chars(value)
+    while let Some(cp) = utf8.next(&mut chars) { utf16_hex(w, cp) }
+    add_str(w, ">")
+}
+
+fn char_map(w: &mut Writer, f: &Face) {
+    add_str(w, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+    add_str(w, "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    add_str(w, "/CMapName /RookCAD-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    var i: usize = 0
+    while i < f.chars.len() {
+        let j = (i + 100).min(f.chars.len())
+        emit(w, "{} beginbfchar\n", j - i)
+        for k in i..j {
+            emit(w, "<{:04x}> <", k + 1)
+            utf16_hex(w, f.chars[k].point)
+            add_str(w, ">\n")
+        }
+        add_str(w, "endbfchar\n")
+        i = j
+    }
+    add_str(w, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+}
+
+fn pdf_face(w: &mut Writer, xref: &mut [usize; >..], f: &Face) {
+    let id = xref.len() + 1
+    pdf_object(w, xref)
+    emit(w, "<< /Type /Font /Subtype /Type0 /BaseFont /{} /Encoding /Identity-H\n", &f.name)
+    emit(w, "/DescendantFonts [{} 0 R] /ToUnicode {} 0 R >>\nendobj\n", id + 1, id + 5)
+    pdf_object(w, xref)
+    emit(w, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{}\n", &f.name)
+    add_str(w, "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n")
+    emit(w, "/FontDescriptor {} 0 R /CIDToGIDMap {} 0 R /W [1 [", id + 2, id + 4)
+    for v in &f.chars { emit(w, "{} ", v.width) }
+    add_str(w, "]] >>\nendobj\n")
+    pdf_object(w, xref)
+    emit(w, "<< /Type /FontDescriptor /FontName /{} /Flags 4 /ItalicAngle 0 /StemV 80\n", &f.name)
+    emit(w, "/FontBBox [{} {} {} {}] /Ascent {} /Descent {} /CapHeight {} /FontFile2 {} 0 R >>\nendobj\n",
+        f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3], f.ascent, f.descent, f.cap, id + 3)
+    pdf_object(w, xref)
+    emit(w, "<< /Length {} /Length1 {} >>\nstream\n", f.used, f.used)
+    add_str(w, &f.data[0..f.used])
+    add_str(w, "\nendstream\nendobj\n")
+    pdf_object(w, xref)
+    emit(w, "<< /Length {} >>\nstream\n", (f.chars.len() + 1) * 2)
+    let zero: [u8; 2] = [0,0]
+    add_str(w, &zero)
+    for v in &f.chars {
+        let pair: [u8; 2] = [(v.gid >> 8) as u8, (v.gid & 255) as u8]
+        add_str(w, &pair)
+    }
+    add_str(w, "\nendstream\nendobj\n")
+    pdf_object(w, xref)
+    emit(w, "<< /Length {} 0 R >>\nstream\n", id + 6)
+    let start = fmt.written(w)
+    char_map(w, f)
+    finish_stream(w, xref, start)
+}
+
+fn pdf_unicode(w: &mut Writer, f: &Face, t: &Caption, text: &[u8]) {
+    var chars = utf8.chars(text)
+    var units: usize = 0
+    while let Some(cp) = utf8.next(&mut chars) {
+        let cid = map.get(&f.ids, cp).unwrap()
+        units += f.chars[cid as usize - 1].width as usize
+    }
+    if units != 0 && t.width > 0.0 { emit(w, "{:.4} Tz ", t.width * 100000.0 / (units as f64 * t.size)) }
+    add_str(w, "<")
+    var points = utf8.chars(text)
+    while let Some(cp) = utf8.next(&mut points) { emit(w, "{:04x}", map.get(&f.ids, cp).unwrap()) }
+    add_str(w, "> Tj 100 Tz")
+}
