@@ -1,0 +1,191 @@
+use circuit as c
+use circuit.{Point, PARTS, WIRES, NONE}
+use collections.map
+
+pub const CUT: u8 = 182
+pub const COPY_CONNECTED: u8 = 183
+pub const PASTE_LOCAL: u8 = 184
+
+// A connected copy follows physical endpoints. Equal labels on distant
+// wires never pull unrelated parts of the sheet into the selection.
+const NO_VERTEX: usize = WIRES * 2
+struct TrackVertex {
+    head: usize, degree: usize, terminal: bool, component: usize, keep: bool,
+}
+struct TrackEdge { a: usize, b: usize, prev_a: usize, prev_b: usize, live: bool }
+type Vertices = [map.Slot<Point, TrackVertex>; >..]
+
+fn add_vertex(vertices: &mut Vertices, q: Point) -> usize {
+    if let Some(k) = map.find(vertices, q) { return k }
+    let blank = TrackVertex { head: WIRES, degree: 0, terminal: false, component: NO_VERTEX, keep: false }
+    let _ = map.insert(vertices, q, blank)
+    map.find(vertices, q).unwrap()
+}
+
+fn contact_edges(e: &Editor, vertices: &mut Vertices, edges: &mut [TrackEdge; >..]) {
+    for i in 0..e.sheet.wires.len() {
+        let w = e.sheet.wires[i]
+        let a = add_vertex(vertices, w.a)
+        let b = add_vertex(vertices, w.b)
+        edges.push(TrackEdge { a: a, b: b, prev_a: vertices[a].val.head, prev_b: vertices[b].val.head, live: true })
+        for k in [a, b] {
+            vertices[k].val.head = i
+            vertices[k].val.degree += 1
+            if selected(e, PARTS + i) { vertices[k].val.terminal = true }
+        }
+    }
+    for i in 0..e.sheet.parts.len() {
+        if !selected(e, i) { continue }
+        let p = &e.sheet.parts[i]
+        for j in 0..c.count(p) {
+            if let Some(k) = map.find(vertices, c.pin_at(&e.sheet, p, j)) { vertices[k].val.terminal = true }
+        }
+    }
+}
+
+fn prune_tracks(vertices: &mut Vertices, edges: &mut [TrackEdge]) {
+    var queue: [usize; >..] = []
+    for i in 0..map.len(vertices) {
+        let v = vertices[i].val
+        if !v.terminal && v.degree == 1 { queue.push(i) }
+    }
+    var cursor: usize = 0
+    while cursor < queue.len() {
+        let i = queue[cursor]
+        cursor += 1
+        var k = vertices[i].val.head
+        while k != WIRES {
+            let edge = edges[k]
+            let j = if edge.a == i { edge.b } else { edge.a }
+            if edge.live {
+                edges[k].live = false
+                vertices[i].val.degree -= 1
+                vertices[j].val.degree -= 1
+                if vertices[j].val.degree == 1 && !vertices[j].val.terminal { queue.push(j) }
+            }
+            k = if edge.a == i { edge.prev_a } else { edge.prev_b }
+        }
+    }
+}
+
+// Pruning removes dangling external branches. A surviving loop still needs
+// two selected endpoints to count as internal routing.
+fn mark_tracks(vertices: &mut Vertices, edges: &[TrackEdge]) {
+    var queue: [usize; >..<] = []
+    for root in 0..map.len(vertices) {
+        if !vertices[root].val.terminal || vertices[root].val.component != NO_VERTEX { continue }
+        queue.clear()
+        queue.push(root)
+        vertices[root].val.component = root
+        var cursor: usize = 0
+        while cursor < queue.len() {
+            let i = queue[cursor]
+            cursor += 1
+            if i != root && vertices[i].val.terminal { vertices[root].val.keep = true }
+            var k = vertices[i].val.head
+            while k != WIRES {
+                let edge = edges[k]
+                let j = if edge.a == i { edge.b } else { edge.a }
+                if edge.live && vertices[j].val.component == NO_VERTEX {
+                    vertices[j].val.component = root
+                    queue.push(j)
+                }
+                k = if edge.a == i { edge.prev_a } else { edge.prev_b }
+            }
+        }
+    }
+}
+
+fn grouped_copy(e: &Editor) -> bool {
+    if e.grouped < 2 { return false }
+    for i in 0..e.sheet.parts.len() {
+        if selected(e, i) && e.sheet.parts[i].group != 0 { return true }
+    }
+    false
+}
+
+fn copy_tracks(e: &Editor, connected: bool, ids: &mut [usize; >..]) {
+    if !connected || e.sheet.wires.len() == 0 {
+        for i in 0..e.sheet.wires.len() { if selected(e, PARTS + i) { ids.push(i) } }
+        return
+    }
+    var vertices: Vertices = []
+    var edges: [TrackEdge; >..] = []
+    contact_edges(e, &mut vertices, &mut edges)
+    prune_tracks(&mut vertices, &mut edges)
+    mark_tracks(&mut vertices, &edges)
+    for i in 0..edges.len() {
+        let root = vertices[edges[i].a].val.component
+        if selected(e, PARTS + i) || (edges[i].live && root != NO_VERTEX && vertices[root].val.keep) { ids.push(i) }
+    }
+}
+
+fn clip_origin(s: &c.Sheet) -> Point {
+    var origin = c.nm(c.LIMIT, c.LIMIT)
+    for i in 0..s.parts.len() {
+        let at = s.parts[i].at
+        origin = c.nm(origin.x.min(at.x), origin.y.min(at.y))
+    }
+    for w in &s.wires {
+        origin = c.nm(origin.x.min(w.a.x).min(w.b.x), origin.y.min(w.a.y).min(w.b.y))
+    }
+    origin
+}
+
+pub fn copied_sheet(e: &Editor) -> &c.Sheet { &e.clip }
+
+pub fn accept_clipboard(e: &mut Editor, s: &c.Sheet) -> bool {
+    if (s.parts.len() == 0 && s.wires.len() == 0) || !c.valid(s) { return false }
+    c.copy(&mut e.clip, s)
+    e.work.clip_origin = clip_origin(&e.clip)
+    true
+}
+
+// Copy definitions and alternate-pin records into independent storage. The
+// active sheet may be cleared or replaced before this clipboard is used.
+pub fn store_selection(e: &mut Editor, code: u8) -> bool {
+    if e.selected == NONE { note(e, "Select a symbol or wire to copy")
+        return false }
+    if code == CUT && locked_selection(e) { lock_warning(e)
+        return false }
+    var tracks: [usize; >..] = []
+    copy_tracks(e, code == COPY_CONNECTED || grouped_copy(e), &mut tracks)
+    c.clear(&mut e.clip)
+    e.clip.grid = e.sheet.grid
+    for i in 0..e.sheet.parts.len() {
+        if !selected(e, i) { continue }
+        let p = c.copy_part(&mut e.clip, &e.sheet, &e.sheet.parts[i])
+        if e.sheet.parts[i].symbol != 0 && p.symbol == 0 {
+            c.clear(&mut e.clip)
+            note(e, "Unable to copy the symbol definition")
+            return false
+        }
+        e.clip.parts.push(p)
+    }
+    for i in &tracks { e.clip.wires.push(e.sheet.wires[i]) }
+    e.work.clip_origin = clip_origin(&e.clip)
+    note(e, "Copied selection")
+    true
+}
+
+// A cut removes exactly the spans copied with the group. This runs only
+// after clipboard storage has succeeded and is one undoable transaction.
+pub fn cut_stored(e: &mut Editor) {
+    if locked_selection(e) { lock_warning(e)
+        return }
+    var ids: [map.Slot<u64, bool>; >..] = []
+    for p in &e.clip.parts { let _ = map.insert(&mut ids, p.uid, true) }
+    for w in &e.clip.wires { let _ = map.insert(&mut ids, w.uid, true) }
+    clear_group(e)
+    e.selected = NONE
+    for i in 0..e.sheet.parts.len() {
+        if map.contains(&ids, e.sheet.parts[i].uid) { include(e, i) }
+    }
+    for i in 0..e.sheet.wires.len() {
+        if map.contains(&ids, e.sheet.wires[i].uid) { include(e, PARTS + i) }
+    }
+    if e.selected != NONE {
+        delete_selection(e)
+        note(e, "Cut selection")
+    }
+}

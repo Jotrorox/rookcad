@@ -1,0 +1,88 @@
+use circuit as c
+use editor as ed
+use editor.Editor
+use storage
+use str
+use win
+
+// A clipboard document is also a valid native sheet. Only marked documents
+// are consumed by Paste so ordinary copied text cannot replace a circuit.
+const CLIP_MARKER: &[u8] = "{\"rookcad_selection\":1,"
+const SYSTEM_CLIP_LIMIT: usize = 32 * 1024 * 1024
+
+pub fn clipboard_data(e: &Editor, out: &mut [u8; >..]) -> Option<usize> {
+    let s = ed.copied_sheet(e)
+    if (s.parts.len() == 0 && s.wires.len() == 0) || !c.valid(s) { return None }
+    let start = CLIP_MARKER.len() - 1
+    var size: usize = 4096
+    loop {
+        if !storage.grow(out, size) { return None }
+        if let Ok(n) = encode(s, &mut out[start..size]) {
+            if n == 0 || out[start] != b'{' { return None }
+            for i in 0..CLIP_MARKER.len() { out[i] = CLIP_MARKER[i] }
+            return Some(start + n)
+        }
+        if size == SYSTEM_CLIP_LIMIT { return None }
+        size = (size * 2).min(SYSTEM_CLIP_LIMIT)
+    }
+}
+
+// Parse and validate in fresh storage before changing the local clipboard.
+// A failed or truncated paste leaves the sheet and the previous copy intact.
+pub fn read_clipboard(e: &mut Editor, bytes: &[u8]) -> bool {
+    if bytes.len() > SYSTEM_CLIP_LIMIT || !str.starts_with(bytes, CLIP_MARKER) { return false }
+    var tmp = scratch()
+    if !tmp.data.try_reserve(bytes.len()) { return false }
+    tmp.data.extend(bytes)
+    if !parse_sheet(&mut tmp) { return false }
+    ed.accept_clipboard(e, &tmp.sheet)
+}
+
+fn clipboard_bytes(out: &mut [u8; >..]) -> Option<usize> {
+    var size: usize = 8192
+    loop {
+        if !storage.grow(out, size + 4) { return None }
+        let n = win.clipboard_get(&mut out[0..size + 4])
+        if n == 0 || !str.starts_with(&out[0..n], CLIP_MARKER) { return None }
+        // The native API truncates only on a Unicode scalar boundary.
+        if n <= size { return Some(n) }
+        if size == SYSTEM_CLIP_LIMIT { return None }
+        size = (size * 2).min(SYSTEM_CLIP_LIMIT)
+    }
+}
+
+pub fn clipboard_command(e: &mut Editor, code: u8) {
+    if e.blocked || e.verifying { return }
+    ed.cancel(e)
+    var bytes: [u8; >..] = []
+    if code == ed.PASTE {
+        if let Some(n) = clipboard_bytes(&mut bytes) {
+            if read_clipboard(e, &bytes[0..n]) {
+                ed.action(e, ed.PASTE_LOCAL)
+                return
+            }
+        }
+        ed.note(e, "No valid RookCAD selection in clipboard. Mod+Shift+V pastes the editor copy.")
+        return
+    }
+    if !ed.store_selection(e, code) { return }
+    let size = match clipboard_data(e, &mut bytes) {
+        Some(n) => n,
+        None => {
+            ed.note(e, "Copied locally only. Use Mod+Shift+V for the editor copy.")
+            return
+        }
+    }
+    win.clipboard_set(&bytes[0..size])
+    if code == ed.CUT {
+        // The platform does not return a write result. Confirm the whole
+        // payload before deleting anything from the sheet.
+        var check: [u8; >..] = []
+        let n = clipboard_bytes(&mut check).unwrap_or(0)
+        if n != size || !str.eq(&bytes[0..size], &check[0..n]) {
+            ed.note(e, "Clipboard write failed. The selection is unchanged.")
+            return
+        }
+        ed.cut_stored(e)
+    }
+}
