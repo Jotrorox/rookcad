@@ -5,6 +5,7 @@ use circuit as c
 use interchange as ix
 use interchange.projects as kp
 use win
+use win.Key
 use str
 use fmt
 
@@ -44,6 +45,7 @@ fn import_gui(e: &mut Editor, recovery: &mut project.Recovery, path: &[u8]) {
     if !project.discard(e) { return }
     c.copy(&mut e.sheet, &sheet)
     ed.reset(e)
+    e.exchange.source.extend(path)
     ed.saved_at(e, 0)
     ed.note(e, "Imported as an untitled sheet. Save a native copy to keep your changes.")
 }
@@ -56,13 +58,18 @@ fn review_position(q: c.Point) -> [u8; ..256] {
     result
 }
 
-fn review_gui(e: &mut Editor, path: &[u8]) {
+fn review_input(p: &mut ix.Plan, s: &c.Sheet, path: &[u8], creating: bool) -> bool {
+    if creating { ix.create_plan(p, s, path) } else { ix.compare(p, s, path) }
+}
+
+fn review_gui(e: &mut Editor, path: &[u8], creating: bool) {
     var p = ix.plan()
-    if !ix.compare(&mut p, &e.sheet, path) {
+    if !review_input(&mut p, &e.sheet, path, creating) {
         ed.note(e, &p.report.message)
         return
     }
     ed.begin_review(e, path, p.fingerprint, p.conflicts, p.changes.len())
+    e.exchange.creating = creating
     for v in &p.changes {
         var row = ed.ReviewRow { key: v.reference, field: [], pad: v.pad, schematic: v.schematic, board: v.board,
             forward: v.forward, back: v.back, selected: v.forward, part: v.part }
@@ -110,7 +117,7 @@ fn focus_from_review(e: &mut Editor) {
 
 fn apply_review(e: &mut Editor, reverse: bool) {
     var p = ix.plan()
-    if e.revision != e.exchange.revision || !ix.compare(&mut p, &e.sheet, &e.exchange.path) ||
+    if e.revision != e.exchange.revision || !review_input(&mut p, &e.sheet, &e.exchange.path, e.exchange.creating) ||
         p.fingerprint != e.exchange.fingerprint || p.changes.len() != e.exchange.changes {
         e.menu = 0
         ed.note(e, "Schematic, PCB or library changed. Review again before applying.")
@@ -119,6 +126,11 @@ fn apply_review(e: &mut Editor, reverse: bool) {
     for i in 0..p.changes.len() { p.changes[i].selected = e.exchange.rows[i].selected }
     let count = ix.selected(&p, reverse)
     if count == 0 { return }
+    if p.creating && (p.conflicts > 0 || count != p.changes.len()) {
+        e.menu = 0
+        ed.note(e, "A new PCB needs all footprints selected and all conflicts resolved.")
+        return
+    }
     if reverse {
         var buf: [u8; 224] = undefined
         let n = fmt.write(&mut buf, "Apply {} selected changes across all rows? This creates one undo step. The PCB stays untouched.", count).unwrap()
@@ -166,7 +178,7 @@ fn update_gui(e: &mut Editor) {
 fn exchange_drop(e: &mut Editor, r: &mut project.Recovery, path: &[u8]) -> bool {
     if !str.ends_with(path, ".kicad_sch") && !str.ends_with(path, ".kicad_pcb") && !str.ends_with(path, ".kicad_pro") { return false }
     project.flush(r, e)
-    if str.ends_with(path, ".kicad_pcb") { review_gui(e, path) }
+    if str.ends_with(path, ".kicad_pcb") { review_gui(e, path, false) }
     else if str.ends_with(path, ".kicad_pro") { import_book(e, r, path) }
     else { import_gui(e, r, path) }
     true
@@ -186,12 +198,26 @@ fn exchange_gui(e: &mut Editor, r: &mut project.Recovery, code: u8) {
     ed.cancel(e)
     if code == ed.UPDATE_KICAD { update_gui(e)
         return }
+    if code == ed.CREATE_PCB {
+        let context = if e.exchange.source.len() > 0 { e.exchange.source } else { e.path }
+        review_gui(e, &context, true)
+        return
+    }
     var path: [u8; 2048] = undefined
     if code == ed.IMPORT_KICAD || code == ed.REVIEW_PCB || code == ed.IMPORT_PROJECT {
         let n = win.open_file_dialog(ed.exchange_title(code), &mut path)
         if n == 0 { return }
         if code == ed.IMPORT_PROJECT { import_book(e, r, &path[0..n]) }
-        else if code == ed.REVIEW_PCB { review_gui(e, &path[0..n]) }
+        else if code == ed.REVIEW_PCB { review_gui(e, &path[0..n], false) }
         else { import_gui(e, r, &path[0..n]) }
     }
+}
+
+fn exchange_capture(e: &mut Editor, mode: &[u8]) -> bool {
+    var r = ix.report()
+    if !ix.read(&mut e.sheet, "examples/exchange/divider.kicad_sch", &mut r) { return false }
+    ed.reset(e)
+    review_gui(e, "examples/exchange/divider.kicad_pcb", false)
+    if str.eq(mode, "pcb") { let _ = ed.exchange_key(e, Key.Tab) }
+    e.menu == ed.REVIEW_PCB
 }

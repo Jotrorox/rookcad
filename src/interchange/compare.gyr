@@ -3,6 +3,7 @@ use str
 use footprints as fp
 use sexpr as sx
 use collections.map
+use os.path as paths
 
 fn yes(v: bool) -> &[u8] { if v { "yes" } else { "no" } }
 fn excluded(b: &Board, index: usize) -> bool {
@@ -105,6 +106,10 @@ pub fn compare_with(p: &mut Plan, s: &c.Sheet, path: &[u8], roots: &fp.Roots) ->
     reset_plan(p)
     if !c.valid(s) { return fail(&mut p.report, "Invalid native schematic", "") }
     if !read_board(&mut p.board, path, &mut p.report) { return false }
+    compare_loaded(p, s, roots)
+}
+
+fn compare_loaded(p: &mut Plan, s: &c.Sheet, roots: &fp.Roots) -> bool {
     p.signature = signature(s)
     p.fingerprint = bytes(p.signature, &p.board.src.data)
     if !match_packages(p, s) { return false }
@@ -125,7 +130,39 @@ pub fn compare_with(p: &mut Plan, s: &c.Sheet, path: &[u8], roots: &fp.Roots) ->
     p.ready = true
     true
 }
+fn project_libraries(source: &[u8]) -> fp.Roots {
+    var roots = fp.discover()
+    if source.len() > 0 {
+        let folder = paths.dirname(source)
+        var table: [u8; >..] = []
+        paths.join(&mut table, folder, "fp-lib-table")
+        let _ = fp.add_table(&mut roots, &table)
+        let _ = fp.add_root(&mut roots, folder)
+    }
+    roots
+}
+
 pub fn compare(p: &mut Plan, s: &c.Sheet, path: &[u8]) -> bool {
-    let roots = fp.discover()
+    let roots = project_libraries(path)
     compare_with(p, s, path, &roots)
+}
+
+// A placement draft deliberately has no board outline, tracks or zone
+// fills. Every placed pad and model comes from an assigned local library.
+pub fn create_plan(p: &mut Plan, s: &c.Sheet, source: &[u8]) -> bool {
+    reset_plan(p)
+    if !c.valid(s) { return fail(&mut p.report, "Invalid native schematic", "") }
+    p.creating = true
+    clear_board(&mut p.board)
+    p.board.src.data.extend("(kicad_pcb (version 20260206) (generator \"rookcad\")\n")
+    p.board.src.data.extend(" (general (thickness 1.6)) (paper \"A4\")\n (layers")
+    p.board.src.data.extend(" (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (13 \"F.Paste\" user) (15 \"B.Paste\" user)")
+    p.board.src.data.extend(" (5 \"F.SilkS\" user) (7 \"B.SilkS\" user) (1 \"F.Mask\" user) (3 \"B.Mask\" user)")
+    p.board.src.data.extend(" (25 \"Edge.Cuts\" user) (31 \"F.CrtYd\" user) (29 \"B.CrtYd\" user) (35 \"F.Fab\" user) (33 \"B.Fab\" user))")
+    p.board.src.data.extend("\n (setup (pad_to_mask_clearance 0))\n)\n")
+    if !sx.parse(&mut p.board.src.tree, &p.board.src.data) || !parse_board(&mut p.board, &mut p.report) { return false }
+    let roots = project_libraries(source)
+    if !compare_loaded(p, s, &roots) { return false }
+    if p.changes.len() == 0 { return fail(&mut p.report, "No physical components to place", "") }
+    true
 }
