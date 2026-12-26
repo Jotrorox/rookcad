@@ -23,34 +23,61 @@ pub struct Structure {
 }
 pub fn structure() -> Structure { Structure { bus_aliases: [], children: [], links: [], refs: [], fingerprint: 0, part_source: [], wire_source: [] } }
 
-// Each instance can annotate the same symbol differently. Keep that mapping
-// in the project manifest so reused sheets still have one editable source.
-fn instances(info: &mut Structure, t: &sx.Tree, k: usize, p: &c.Part, context: &[u8], r: &mut Report) -> bool {
-    if !c.physical(p.kind) || context.len() == 0 { return true }
-    let old = ref_name(p)
-    var selected: [u8; ..32] = []
+// The symbol's Reference property is a display cache. A file used by
+// another project can contain stale or repeated values there. Resolve the
+// UUID path before grouping package units or reserving automatic numbers.
+fn annotation(t: &sx.Tree, k: usize, context: &[u8], r: &mut Report) -> Option<usize> {
+    let root = item_id(t, sx.ROOT)
+    var selected = sx.NONE
+    var exact = false
     var proj = sx.first(t, sx.child(t, k, "instances"))
     while proj != sx.NONE {
         var path = sx.child(t, proj, "path")
         while path != sx.NONE {
-            if str.eq(sx.head(t, path), "path") && str.eq_ignore_case(sx.arg(t, path, 1), context) {
-                let name = attribute(t, path, "reference")
-                let unit = attribute(t, path, "unit")
-                if unit.len() != 0 && str.parse_u32(unit).unwrap_or(0) != p.unit as u32 {
-                    return fail(r, "A reused symbol changes unit between instances", &old)
+            if str.eq(sx.head(t, path), "path") {
+                let key = sx.arg(t, path, 1)
+                let match_id = if context.len() != 0 { str.eq_ignore_case(key, context) }
+                    else { key.len() == 37 && key[0] == 47 && str.eq_ignore_case(&key[1..key.len()], root) }
+                if match_id || (!exact && context.len() == 0 && str.eq(key, "/")) {
+                    let name = attribute(t, path, "reference")
+                    if name.len() == 0 || name.len() > 32 || (selected != sx.NONE && match_id == exact &&
+                        (!str.eq(name, attribute(t, selected, "reference")) ||
+                         !str.eq(attribute(t, path, "unit"), attribute(t, selected, "unit")))) {
+                        let _ = fail(r, "Ambiguous sheet instance annotation", value(t, k, "Reference"))
+                        return None
+                    }
+                    selected = path
+                    exact = match_id
                 }
-                if name.len() == 0 || name.len() > 32 || (selected.len() != 0 && !str.eq(name, &selected)) {
-                    return fail(r, "Ambiguous sheet instance annotation", &old)
-                }
-                selected.clear()
-                selected.extend(name)
             }
             path = sx.next(t, path)
         }
         proj = sx.next(t, proj)
     }
-    if selected.len() == 0 || str.eq(&selected, &old) { return true }
+    Some(selected)
+}
+
+fn annotated_reference(t: &sx.Tree, k: usize, path: usize) -> &[u8] {
+    if path == sx.NONE { return value(t, k, "Reference") }
+    attribute(t, path, "reference")
+}
+
+// All instances of a reusable drawing share the first instance's base
+// references. Record just the changes for any additional channels.
+fn instances(info: &mut Structure, t: &sx.Tree, k: usize, p: &c.Part, context: &[u8], r: &mut Report) -> bool {
+    if !c.physical(p.kind) { return true }
+    let path = match annotation(t, k, context, r) { Some(v) => v, None => return false }
+    if path == sx.NONE { return true }
+    let old = ref_name(p)
+    let name = attribute(t, path, "reference")
+    let unit = attribute(t, path, "unit")
+    if unit.len() != 0 && str.parse_u32(unit).unwrap_or(0) != p.unit as u32 {
+        return fail(r, "A reused symbol changes unit between instances", &old)
+    }
+    if str.eq(name, &old) { return true }
     if !info.refs.try_reserve(1) { return fail(r, "Too many instance annotations", "") }
+    var selected: [u8; ..32] = []
+    selected.extend(name)
     info.refs.push(Mapping { old: old, new_ref: selected })
     true
 }
@@ -186,20 +213,20 @@ fn clear_rows(info: &mut Structure) {
 // its short leads have no other electrical contacts. A pin, junction or
 // wire on a lead is detected after resolving symbols. Preserve all wires
 // in that case, without double-counting rows or keeping stale source IDs.
-fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8], children: bool, r: &mut Report) -> bool {
+fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, primary: &[u8], context: &[u8], children: bool, r: &mut Report) -> bool {
     if !read_bus_aliases(t, &mut info.bus_aliases, r) { return false }
     if !h.valid_aliases(&info.bus_aliases) { return fail(r, "Invalid KiCad bus aliases", "") }
     let before: Report = r
     var keep = false
-    if parse_pass(s, t, info, context, children, &mut keep, r) { return true }
+    if parse_pass(s, t, info, primary, context, children, &mut keep, r) { return true }
     if !keep { return false }
     r = before
     c.clear(s)
     clear_rows(info)
-    parse_pass(s, t, info, context, children, &mut keep, r)
+    parse_pass(s, t, info, primary, context, children, &mut keep, r)
 }
 
-fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8], children: bool, keep: &mut bool, r: &mut Report) -> bool {
+fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, primary: &[u8], context: &[u8], children: bool, keep: &mut bool, r: &mut Report) -> bool {
     let uuid = item_id(t, sx.ROOT)
     if !uuid_ok(uuid) { return fail(r, "Expected a KiCad sheet UUID", uuid) }
     if !children && sx.child(t, sx.ROOT, "sheet") != sx.NONE {
@@ -221,10 +248,13 @@ fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8]
         }
         n = sx.next(t, n)
     }
+    var annotations: [usize; >..] = []
     n = sx.child(t, sx.ROOT, "symbol")
     while n != sx.NONE {
         if str.eq(sx.head(t, n), "symbol") {
-            let reference = value(t, n, "Reference")
+            let path = match annotation(t, n, primary, r) { Some(v) => v, None => return false }
+            annotations.push(path)
+            let reference = annotated_reference(t, n, path)
             if let Some((size, number)) = split_ref(reference) {
                 let base = &reference[0..size]
                 let prev = map.get(&next, base).unwrap_or(0)
@@ -245,6 +275,7 @@ fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8]
     var ids: [map.Slot<u64, bool>; >..] = []
     let _ = map.insert(&mut ids, s.project, true)
     var units: [map.Slot<UnitKey, bool>; >..] = []
+    var symbol: usize = 0
     var terminals: usize = 0
     n = sx.next(t, sx.first(t, sx.ROOT))
     while n != sx.NONE {
@@ -262,14 +293,16 @@ fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8]
             let key = attribute(t, k, "lib_id")
             let name = attribute(t, k, "lib_name")
             let def = map.get(&definitions, if name.len() > 0 { name } else { key }).unwrap_or(sx.NONE)
-            if !import_symbol(s, t, k, lib, def, &mut packages, &mut next, r) { return false }
+            let path = annotations[symbol]
+            symbol += 1
+            if !import_symbol(s, t, k, lib, def, path, &mut packages, &mut next, r) { return false }
             let item = &s.parts[s.parts.len() - 1]
             terminals += c.count(item)
             if terminals > c.TOTAL_PINS { return fail(r, "Too many terminals in schematic", "") }
             if item.package != 0 && map.insert(&mut units, UnitKey { package: item.package, unit: item.unit as u64 }, true).is_some() {
                 return fail(r, "Repeated unit in multi-unit package", &ref_name(item))
             }
-            if !instances(info, t, k, item, context, r) { return false }
+            if !str.eq(primary, context) && !instances(info, t, k, item, context, r) { return false }
         } else if str.eq(tag, "wire") {
             if !import_wire(s, t, k, &mut g, r) { return false }
             info.wire_source.push(k)
@@ -317,21 +350,13 @@ fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8]
     true
 }
 
-fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[u8], children: bool, r: &mut Report) -> bool {
+fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, primary: &[u8], context: &[u8], children: bool, r: &mut Report) -> bool {
     clear_rows(info)
     var source = document()
     if !read_doc(&mut source, path, "kicad_sch", r) { return false }
     if children { info.fingerprint = bytes(1, &source.data) }
     var sheet = c.empty()
-    var root: [u8; ..37] = []
-    let uuid = item_id(&source.tree, sx.ROOT)
-    if children && context.len() == 0 && uuid_ok(uuid) {
-        root.extend("/")
-        root.extend(uuid)
-    }
-    if root.len() == 0 {
-        if !parse_sheet(&mut sheet, &source.tree, info, context, children, r) { return false }
-    } else if !parse_sheet(&mut sheet, &source.tree, info, &root, children, r) { return false }
+    if !parse_sheet(&mut sheet, &source.tree, info, primary, context, children, r) { return false }
     c.copy(dest, &sheet)
     true
 }
@@ -339,9 +364,9 @@ fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[
 pub fn read(s: &mut c.Sheet, path: &[u8], r: &mut Report) -> bool {
     r = report()
     var info = structure()
-    load_sheet(s, path, &mut info, "", false, r)
+    load_sheet(s, path, &mut info, "", "", false, r)
 }
 
-pub fn read_instance(s: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[u8], r: &mut Report) -> bool {
-    load_sheet(s, path, info, context, true, r)
+pub fn read_instance(s: &mut c.Sheet, path: &[u8], info: &mut Structure, primary: &[u8], context: &[u8], r: &mut Report) -> bool {
+    load_sheet(s, path, info, primary, context, true, r)
 }

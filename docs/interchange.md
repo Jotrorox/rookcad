@@ -206,6 +206,14 @@ component UUIDs. A board can be compared against the imported project using
 the same links even after reannotation. A duplicate child UUID within the
 same parent is rejected.
 
+Instance records matching the full sheet path supply the active reference
+and unit, even if a different project last wrote the visible Reference
+property. The first instance supplies the base annotation for a shared file.
+Further instances store reference overrides in the project manifest. A
+conflicting annotation on the same path or a unit that changes between
+instances stops the import. Updating a standalone source keeps other
+projects' path annotations intact.
+
 Child paths resolve relative to their parent file or to `${KIPRJMOD}`.
 Recursive links, missing files, paths outside the source project folder and
 unresolved port bindings stop conversion. Updating a copy of the original

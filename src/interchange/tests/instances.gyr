@@ -1,0 +1,49 @@
+use circuit as c
+use interchange as ix
+use os.temp
+use os.file
+use os.dir
+use str
+use fmt
+
+fn shared_placement(data: &mut [u8; >..], i: usize, ambiguous: bool) {
+    let a = fmt.text(n = 256, "(symbol(lib_id \"Test:R\")(at {} 5)(unit 1)(uuid \"10000000-0000-0000-0000-00000000000{}\")(property \"Reference\" \"R1\")(property \"Value\" \"1k\")", i * 10, i)
+    data.extend(fmt.bytes(&a))
+    data.extend("(instances(project \"other\"(path \"/30000000-0000-0000-0000-000000000000\"(reference \"R1\")(unit 1)))")
+    let b = fmt.text(n = 192, "(project \"here\"(path \"/20000000-0000-0000-0000-000000000000\"(reference \"R{}\")(unit 1))", i + 10)
+    data.extend(fmt.bytes(&b))
+    if ambiguous { data.extend("(path \"/20000000-0000-0000-0000-000000000000\"(reference \"R22\")(unit 1))") }
+    data.extend(")))")
+}
+
+#[test]
+fn active_instance_wins_over_stale_repeated_reference_properties() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-annotations-", &mut root).unwrap()
+    let path = exchange_file(&root, "shared.kicad_sch")
+    let dst = exchange_file(&root, "updated.kicad_sch")
+    var data: [u8; >..<] = []
+    data.extend("(kicad_sch(version 20260101)(uuid \"20000000-0000-0000-0000-000000000000\")")
+    data.extend("(lib_symbols(symbol \"Test:R\"(property \"Reference\" \"R\")(property \"Value\" \"R\")(symbol \"R_1_1\"")
+    data.extend("(pin passive line(at 0 0 0)(length 1)(name \"~\")(number \"1\")))))")
+    shared_placement(&mut data, 1, false)
+    shared_placement(&mut data, 2, false)
+    data.extend(")")
+    file.write_all(&path, &data).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &path, &mut r))
+    assert(s.parts.len() == 2 && s.parts[0].number == 11 && s.parts[1].number == 12)
+    s.parts[0].number = 33
+    assert(ix.update(&s, &path, &dst, &mut r))
+    var bytes: [u8; 8192] = undefined
+    let size = exchange_data(&dst, &mut bytes)
+    assert(str.contains(&bytes[0..size], "(reference \"R33\")") && str.contains(&bytes[0..size], "(reference \"R1\")"))
+    assert(ix.read(&mut s, &dst, &mut r) && s.parts[0].number == 33 && s.parts[1].number == 12)
+    let _ = data.pop()
+    shared_placement(&mut data, 3, true)
+    data.extend(")")
+    file.write_all(&path, &data).unwrap()
+    assert(!ix.read(&mut s, &path, &mut r) && s.parts[0].number == 33 && str.contains(&r.message, "Ambiguous"))
+    dir.remove_all(&root).unwrap()
+}
