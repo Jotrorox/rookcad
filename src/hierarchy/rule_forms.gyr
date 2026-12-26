@@ -1,0 +1,160 @@
+use editor as ed
+use str
+use fmt
+
+pub fn replacement_field(name: &[u8]) -> Option<u8> {
+    let names: [&[u8]; 7] = ["value", "label", "footprint", "mpn", "note", "custom", "all"]
+    let kinds = [ed.VALUE, ed.TEXT_LABELS, ed.FOOTPRINT, ed.MPN, ed.TEXT_NOTES, ed.TEXT_CUSTOM, ed.TEXT_ALL]
+    for i in 0..names.len() {
+        if str.eq_ignore_case(names[i], name) { return Some(kinds[i]) }
+    }
+    None
+}
+
+fn form_number(n: u32) -> Expression {
+    var buf: [u8; 20] = undefined
+    let size = fmt.write(&mut buf, "{}", n).unwrap()
+    var text: Expression = []
+    text.extend(&buf[0..size])
+    text
+}
+
+fn selected_row(e: &ed.Editor) -> ed.ProjectRow {
+    if e.row >= e.hierarchy.matches.len() { return ed.project_row() }
+    e.hierarchy.rows[e.hierarchy.matches[e.row]]
+}
+
+fn prepare_rule(p: &mut Project, e: &mut ed.Editor, code: u8, active: usize, base: usize, chosen: usize) -> usize {
+    let row = selected_row(e)
+    let v = &mut e.hierarchy
+    if code == ed.H_ALIAS { return 0 }
+    if code == ed.H_UNBIND {
+        if chosen == NONE { return 0 }
+        let port = &p.ports[chosen]
+        v.values[0].extend(&p.sheets[port.sheet].id)
+        v.values[1] = port.local
+        return 1
+    }
+    if code == ed.H_DUPLICATE || code == ed.H_OFFSET {
+        let page = &p.sheets[base]
+        v.values[0].extend(&page.id)
+        if code == ed.H_OFFSET { v.values[1] = form_number(page.offset) } else {
+            v.values[1].extend(&page.id)
+            v.values[1].extend("_copy")
+            v.values[2].extend("100")
+        }
+        return 1
+    }
+    if code == ed.H_REPLACE {
+        v.values[0].extend("value")
+        v.values[3].extend("exact")
+        if v.query.len() > 0 { v.values[1] = v.query }
+        return 0
+    }
+    if active != NONE {
+        if !compile_active(p, active, ed.committed(e)) { v.status = p.error
+            return 0 }
+    } else if !compile(p) { v.status = p.error
+        return 0 }
+    if code == ed.H_OVERRIDE || code == ed.H_REFERENCE {
+        for item in &p.components {
+            if item.uid != row.uid || !str.eq(&row.scope, &p.sheets[item.sheet].id) { continue }
+            v.values[0].extend(&row.scope)
+            v.values[1].extend(&item.local)
+            if code == ed.H_REFERENCE {
+                v.values[2].extend(&item.reference)
+                return 2
+            }
+            v.values[2].extend("Value")
+            v.values[3].extend(&item.value)
+            return 3
+        }
+        return 0
+    }
+    let i = if v.tab == ed.TARGETS_TAB { find_net(p, &v.signal) } else { find_net(p, &row.name) }
+    if let Some(k) = i {
+        let net = &p.nets[k]
+        if net.label == NONE { return 0 }
+        if code == ed.H_GLOBAL { v.values[0].extend(&p.labels[net.label].name)
+            return 0 }
+        if code == ed.H_PAIR {
+            if net.pair == NONE { v.values[1] = net.name
+                return 0 }
+            let pair = &p.pairs[net.pair]
+            v.values[0].extend(&pair.name)
+            v.values[1] = pair.positive
+            v.values[2] = pair.negative
+            v.values[3] = form_number(pair.gap_nm)
+            return 3
+        }
+        if code == ed.H_CLASS {
+            v.values[1] = net.name
+            if net.class == NONE { return 0 }
+            let rule = &p.classes[net.class]
+            v.values[0].extend(&rule.name)
+            v.values[2] = form_number(rule.width_nm)
+            v.values[3] = form_number(rule.clearance_nm)
+            return 2
+        }
+    }
+    0
+}
+
+fn apply_rule(p: &mut Project, code: u8, inputs: &[[u8; ..512]; 4]) -> bool {
+    let a = str.trim(&inputs[0])
+    let b = str.trim(&inputs[1])
+    let c = str.trim(&inputs[2])
+    let d = str.trim(&inputs[3])
+    if code == ed.H_GLOBAL { return add_global(p, a) }
+    if code == ed.H_ALIAS { return set_alias(p, a, b) }
+    if code == ed.H_CLASS || code == ed.H_PAIR {
+        let distance = if d.len() == 0 { 0 } else { str.parse_u32(d).unwrap_or(4294967295) }
+        if distance == 4294967295 { return fail(p, "Enter a nonnegative dimension in nanometres") }
+        if code == ed.H_PAIR { return set_pair(p, a, b, c, distance) }
+        let width = if c.len() == 0 { 0 } else { str.parse_u32(c).unwrap_or(4294967295) }
+        if width == 4294967295 { return fail(p, "Enter a nonnegative width in nanometres") }
+        return set_class(p, a, b, width, distance)
+    }
+    let id = match sheet_id(p, a) { Some(i) => i, None => return problem(p, "Unknown sheet ", a) }
+    if code == ed.H_UNBIND { return disconnect(p, id, b) }
+    if code == ed.H_REFERENCE { return set_ref(p, id, b, c) }
+    if code == ed.H_OVERRIDE { return set_field(p, id, b, c, &inputs[3]) }
+    if code == ed.H_OFFSET { return set_offset(p, id, str.parse_u32(b).unwrap_or(1000000)) }
+    if code == ed.H_DUPLICATE { return duplicate(p, id, b, str.parse_u32(c).unwrap_or(1000000)) }
+    fail(p, "Unknown project operation")
+}
+
+fn save_rule(p: &mut Project, e: &mut ed.Editor) -> bool {
+    let code = e.hierarchy.form
+    let inputs = e.hierarchy.values
+    if code == ed.H_REPLACE {
+        let field = match replacement_field(str.trim(&inputs[0])) {
+            Some(k) => k, None => return show_status(e, "Unknown field type")
+        }
+        let exact = str.eq_ignore_case(&inputs[3], "exact")
+        if !exact && !str.eq_ignore_case(&inputs[3], "contains") { return show_status(e, "Choose exact or contains") }
+        if !replace_project(p, &e.hierarchy.source, field, &inputs[1], &inputs[2], exact) { return show_status(e, &p.error) }
+        e.hierarchy.form = 0
+        e.menu = 0
+        ed.note(e, "Saved changes in the new folder as Project.rookpro.")
+        return true
+    }
+    if !apply_rule(p, code, &inputs) { return show_status(e, &p.error) }
+    if !compile(p) { return show_status(e, &p.error) }
+    if code == ed.H_CLASS || code == ed.H_PAIR || code == ed.H_GLOBAL || code == ed.H_REFERENCE || code == ed.H_ALIAS {
+        if p.errors > e.hierarchy.errors {
+            for issue in &p.issues { if issue.error { return show_status(e, &issue.message) } }
+            return show_status(e, "The proposed change would introduce new electrical errors")
+        }
+    }
+    if !save(p) { return show_status(e, &p.error) }
+    let tab = if p.errors > 0 { ed.ISSUES_TAB } else { e.hierarchy.tab }
+    let _ = ed.hierarchy_tab(e, tab)
+    let _ = refresh_view(e, false)
+    if code == ed.H_DUPLICATE && tab == ed.SHEETS_TAB {
+        for i in 0..e.hierarchy.rows.len() {
+            if str.eq(&e.hierarchy.rows[i].scope, str.trim(&inputs[1])) { e.row = i }
+        }
+    }
+    true
+}

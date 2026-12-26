@@ -72,6 +72,8 @@ pub struct Hierarchy {
     pub rows: [ProjectRow; >..<], pub matches: [usize; >..<],
     pub pages: usize, pub errors: usize, pub warnings: usize,
     pub status: [u8; ..640],
+    pub edit_time: u64, pub edit_size: u64,
+    pub actions: bool, pub action: usize, pub request: u8,
     pub form: u8, pub input: usize, pub replace: bool,
     pub values: [[u8; ..512]; 4], pub source: [u8; ..2048],
 }
@@ -80,7 +82,7 @@ pub fn hierarchy() -> Hierarchy {
     Hierarchy { manifest: [], active: [], pending: false, pending_path: [], pending_manifest: [],
         target: project_row(), tab: SHEETS_TAB, query: [], signal: [], rows: [], matches: [],
         pages: 0, errors: 0, warnings: 0, status: [],
-        form: 0, input: 0, replace: false, values: [[], [], [], []], source: [] }
+        edit_time: 0, edit_size: 0, actions: false, action: 0, request: 0, form: 0, input: 0, replace: false, values: [[], [], [], []], source: [] }
 }
 
 pub fn hierarchy_filter(e: &mut Editor) {
@@ -95,6 +97,7 @@ pub fn hierarchy_filter(e: &mut Editor) {
 }
 
 pub fn hierarchy_text(e: &mut Editor, bytes: &[u8]) {
+    if e.hierarchy.actions { return }
     if bytes.len() == 0 || !utf8.valid(bytes) { return }
     for ch in bytes { if ch < 32 || ch == 127 { return } }
     let h = &mut e.hierarchy
@@ -111,12 +114,21 @@ pub fn hierarchy_tab(e: &mut Editor, tab: u8) -> u8 {
     e.hierarchy.tab = tab
     e.hierarchy.query.clear()
     e.hierarchy.form = 0
+    e.hierarchy.request = 0
+    e.hierarchy.actions = false
     e.hierarchy.replace = false
     e.row = 0
     PROJECT_REFRESH
 }
 
-pub fn hierarchy_fields(form: u8) -> usize { if form == PROJECT_BIND { 4 } else { 2 } }
+pub fn hierarchy_fields(form: u8) -> usize {
+    match form {
+        PROJECT_BIND | H_CLASS | H_PAIR | H_OVERRIDE | H_REPLACE => 4,
+        H_REFERENCE | H_DUPLICATE => 3,
+        H_GLOBAL => 1,
+        _ => 2,
+    }
+}
 
 pub fn hierarchy_input(e: &mut Editor, i: usize) {
     e.hierarchy.input = i
@@ -126,6 +138,17 @@ pub fn hierarchy_input(e: &mut Editor, i: usize) {
 pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
     let form = e.hierarchy.form
     let tab = e.hierarchy.tab
+    if e.hierarchy.actions {
+        let last = hierarchy_actions(e).len().max(1) - 1
+        match key {
+            Key.Up => { e.hierarchy.action = e.hierarchy.action.max(1) - 1 }
+            Key.Down | Key.Tab => { e.hierarchy.action = (e.hierarchy.action + 1).min(last) }
+            Key.Return | Key.PadEnter => return hierarchy_action(e, e.hierarchy.action),
+            Key.Escape => { e.hierarchy.actions = false }
+            _ => {}
+        }
+        return 0
+    }
     if mods.ctrl || mods.cmd {
         match key {
             Key.V => {
@@ -141,6 +164,7 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
                     win.clipboard_set(&e.hierarchy.rows[i].name)
                 }
             }
+            Key.E => if form == 0 { hierarchy_toggle_actions(e) },
             Key.R => if form == 0 { return PROJECT_REFRESH },
             _ => {}
         }

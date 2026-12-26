@@ -1,0 +1,94 @@
+use fmt
+use str
+use os.path
+use circuit as c
+
+fn belongs(prefix: &[u8], name: &[u8]) -> bool {
+    if !str.starts_with(name, prefix) { return false }
+    if name.len() == prefix.len() { return true }
+    let b = name[prefix.len()]
+    b == 47 || b == 58
+}
+
+fn prefixed<n: usize>(value: &mut [u8; ..n], old: &[u8], name: &[u8]) -> bool {
+    if value.len() < old.len() || name.len() + value.len() - old.len() > n { return false }
+    var next: [u8; ..n] = []
+    next.extend(name)
+    next.extend(&value[old.len()..value.len()])
+    value = next
+    true
+}
+
+fn add_branch(dst: &mut Project, src: &Project, sheet: usize, id: &[u8], increment: u32) -> bool {
+    if sheet >= src.sheets.len() || !valid_id(id) || increment > 999998 {
+        return fail(dst, "Choose an existing sheet, a new path and a valid reference increment")
+    }
+    let old = &src.sheets[sheet].id
+    var index: [usize; >..] = []
+    for i in 0..src.sheets.len() {
+        let v = &src.sheets[i]
+        if !in_subtree(src, sheet, i) { index.push(NONE)
+            continue }
+        var name = v.id
+        if !prefixed(&mut name, old, id) { return fail(dst, "New sheet path too long") }
+        index.push(dst.sheets.len())
+        if !insert_sheet(dst, &name, v.file, v.offset + increment, v.channel) { return false }
+    }
+    for k in &index { if k != NONE && !find_parent(dst, k) { return false } }
+    for t in &src.ports {
+        let child = index[t.sheet]
+        if child == NONE || dst.sheets[child].parent == NONE { continue }
+        if !append_port(dst, child, &t.local, &t.parent, direction_name(t.direction)) { return false }
+    }
+    for v in &src.refs {
+        let child = index[v.sheet]
+        if child == NONE { continue }
+        let (prefix, n) = split_ref(&v.replacement).unwrap()
+        var text: [u8; 64] = undefined
+        let size = fmt.write(&mut text, "{}{}", &v.replacement[0..prefix], n + increment).unwrap_or(0)
+        if !remap(dst, child, &v.old, &text[0..size]) { return fail(dst, "New channel reference out of range") }
+    }
+    for x in &src.overrides {
+        let child = index[x.sheet]
+        if child == NONE { continue }
+        if !append_override(dst, child, &x.reference, &x.field, &x.value) { return fail(dst, "Too many channel overrides") }
+    }
+    for item in &src.assignments {
+        if !belongs(old, &item.signal) || str.find(&item.signal, 58).is_none() { continue }
+        var updated = item
+        if dst.assignments.len() >= c.PARTS || !prefixed(&mut updated.signal, old, id) { return fail(dst, "Cannot copy scoped net class") }
+        dst.assignments.push(updated)
+    }
+    for pair in &src.pairs {
+        if !belongs(old, &pair.positive) || !belongs(old, &pair.negative) ||
+            str.find(&pair.positive, 58).is_none() || str.find(&pair.negative, 58).is_none() { continue }
+        var copy = pair
+        let suffix = path.basename(id)
+        if dst.pairs.len() >= MAX_SHEETS || !prefixed(&mut copy.positive, old, id) ||
+            !prefixed(&mut copy.negative, old, id) || copy.name.len() + 1 + suffix.len() > 192 {
+            return fail(dst, "Cannot copy scoped differential pair")
+        }
+        copy.name.push(95).unwrap()
+        copy.name.extend(suffix)
+        for previous in &dst.pairs { if str.eq(&copy.name, &previous.name) { return problem(dst, "Duplicate pair ", &copy.name) } }
+        dst.pairs.push(copy)
+    }
+    true
+}
+
+// Clone a complete branch of the hierarchy by reference. No drawings are
+// duplicated. A branch can be a single sheet or a nested reusable block.
+pub fn duplicate(p: &mut Project, sheet: usize, new_id: &[u8], increment: u32) -> bool {
+    var staged = empty()
+    copy_manifest(&mut staged, p)
+    if !add_branch(&mut staged, p, sheet, new_id, increment) { return fail(p, &staged.error) }
+    copy_manifest(p, &staged)
+    true
+}
+
+pub fn set_offset(p: &mut Project, sheet: usize, offset: u32) -> bool {
+    if sheet >= p.sheets.len() || offset > 999998 { return fail(p, "Enter a valid sheet and a number from 0 to 999998") }
+    p.sheets[sheet].offset = offset
+    invalidate(p)
+    true
+}
