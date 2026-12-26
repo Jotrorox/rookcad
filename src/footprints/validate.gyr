@@ -1,0 +1,158 @@
+use circuit as c
+use collections.map
+use collections.vec
+use str
+
+pub struct Issue { pub id: usize, pub code: u8, pub number: Number }
+pub struct Report { pub checked: usize, pub loaded: usize, pub issues: [Issue; >..<] }
+
+pub fn report() -> Report { Report { checked: 0, loaded: 0, issues: [] } }
+
+fn issue(id: usize, code: u8, number: &[u8]) -> Issue {
+    var v = Issue { id: id, code: code, number: [] }
+    v.number.extend(clip(number, 64))
+    v
+}
+
+fn on_board(p: &c.Part) -> bool { c.physical(p.kind) && !p.exclude_board }
+
+// Compare electrical pin numbers exactly, including alphanumeric suffixes.
+// Multiple copper pads or stacked symbol pins can share one number.
+fn compare_unit(m: &Model, s: &c.Sheet, i: usize, seen: &mut [bool]) -> Issue {
+    let p = &s.parts[i]
+    for j in 0..c.count(p) {
+        let number = c.pin_number(p, j)
+        if let Some(k) = find(m, number) {
+            seen[k] = true
+        } else {
+            return issue(i, MISSING_PAD, number)
+        }
+    }
+    issue(i, OK, "")
+}
+
+fn remaining(m: &Model, i: usize, seen: &[bool]) -> Issue {
+    for k in 0..seen.len() {
+        if !seen[k] { return issue(i, EXTRA_PAD, contact(m, k)) }
+    }
+    issue(i, OK, "")
+}
+
+// Evaluate a prospective assignment independently of the current selection.
+// A split symbol must agree with the union of the pins in all its units.
+pub fn compare(m: &Model, s: &c.Sheet, i: usize) -> Issue {
+    if i >= s.parts.len() || !on_board(&s.parts[i]) { return issue(i, NOT_ASSIGNABLE, "") }
+    if !m.loaded { return issue(i, INVALID_FILE, "") }
+    var seen: [bool; >..] = []
+    for _k in 0..contacts(m) { seen.push(false) }
+    let v = compare_unit(m, s, i, &mut seen)
+    if v.code != OK { return v }
+    let selected = &s.parts[i]
+    if selected.package != 0 {
+        for j in 0..s.parts.len() {
+            if i == j || !on_board(&s.parts[j]) || !c.same_package(selected, &s.parts[j]) { continue }
+            let other = compare_unit(m, s, j, &mut seen)
+            if other.code != OK { return other }
+        }
+    }
+    remaining(m, i, &seen)
+}
+
+// Build a ring of the units belonging to each physical package. A common
+// sheet of unrelated two-pin parts only needs the slot index vectors.
+struct Packages { first: [usize; >..], next: [usize; >..] }
+
+fn group(parts: &mut Packages, s: &c.Sheet) {
+    var packages: [map.Slot<u64, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        parts.next.push(i)
+        if !on_board(p) { continue }
+        if p.package != 0 {
+            if let Some(k) = map.find(&packages, p.package) {
+                let head = packages[k].val
+                parts.next[i] = parts.next[head]
+                parts.next[head] = i
+                continue
+            }
+            let _ = map.insert(&mut packages, p.package, i)
+        }
+        parts.first.push(i)
+    }
+}
+
+fn compare_package(m: &Model, s: &c.Sheet, i: usize, parts: &Packages, assigning: bool) -> Issue {
+    var seen: [bool; >..] = []
+    for _k in 0..contacts(m) { seen.push(false) }
+    var j = i
+    loop {
+        if assigning {
+            if s.parts[j].locked { return issue(j, LOCKED, "") }
+        } else if !str.eq(&s.parts[i].footprint, &s.parts[j].footprint) {
+            return issue(j, UNIT_CONFLICT, "")
+        }
+        let v = compare_unit(m, s, j, &mut seen)
+        if v.code != OK { return v }
+        j = parts.next[j]
+        if j == i { break }
+    }
+    remaining(m, i, &seen)
+}
+
+// A check opens each distinct assignment once. A later check reopens it,
+// so a changed or removed library cannot be masked by a stale cache.
+pub fn check(r: &mut Report, s: &c.Sheet, roots: &Roots) -> bool {
+    r.issues.clear()
+    r.loaded = 0
+    var parts = Packages { first: [], next: [] }
+    group(&mut parts, s)
+    r.checked = parts.first.len()
+    vec.sort(&mut parts.first, fn(a: usize, b: usize) -> bool { str.less(&s.parts[a].footprint, &s.parts[b].footprint) })
+    var m = model()
+    var state = OK
+    var last = c.NONE
+    for i in &parts.first {
+        let id = &s.parts[i].footprint
+        if last == c.NONE || !str.eq(id, &s.parts[last].footprint) {
+            state = load(&mut m, roots, id)
+            if state == OK { r.loaded += 1 }
+            last = i
+        }
+        let v = if state != OK { issue(i, state, "") } else { compare_package(&m, s, i, &parts, false) }
+        if v.code != OK { r.issues.push(v) }
+    }
+    vec.sort(&mut r.issues, fn(a: Issue, b: Issue) -> bool { a.id < b.id })
+    r.issues.len() == 0
+}
+
+// Validate every package and every lock before writing the first record.
+// The editor can wrap this model operation in a single undo transaction.
+pub fn assign(s: &mut c.Sheet, roots: &Roots, ids: &[usize], target: &[u8]) -> Issue {
+    if ids.len() == 0 { return issue(c.NONE, NOT_ASSIGNABLE, "") }
+    if target.len() > 256 { return issue(ids[0], INVALID_ID, "") }
+    var name: [u8; ..256] = []
+    name.extend(target)
+    var m = model()
+    let code = load(&mut m, roots, &name)
+    if code != OK { return issue(ids[0], code, "") }
+    var parts = Packages { first: [], next: [] }
+    group(&mut parts, s)
+    var update: [bool; >..] = []
+    for _i in 0..s.parts.len() { update.push(false) }
+    for i in ids {
+        if i >= s.parts.len() || !on_board(&s.parts[i]) { return issue(i, NOT_ASSIGNABLE, "") }
+        if update[i] { continue }
+        let v = compare_package(&m, s, i, &parts, true)
+        if v.code != OK { return v }
+        var j = i
+        loop {
+            update[j] = true
+            j = parts.next[j]
+            if j == i { break }
+        }
+    }
+    for i in 0..s.parts.len() {
+        if update[i] { s.parts[i].footprint = name }
+    }
+    issue(ids[0], OK, "")
+}
