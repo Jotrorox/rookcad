@@ -1,0 +1,201 @@
+use editor as ed
+use editor.Editor
+use project
+use publish
+use ui
+use win
+use win.{Event, Button, Key}
+use gfx.grapheme
+
+fn book_message(e: &mut Editor, message: &[u8]) {
+    e.printing.message.clear()
+    for b in message { if e.printing.message.push(b).is_none() { break } }
+    ed.note(e, message)
+}
+
+fn book_destination(code: u8) -> &[u8] {
+    match code {
+        ed.PRINT_PDF => "Schematic.pdf",
+        ed.PRINT_SVG => "Schematic.svg",
+        ed.PRINT_BOM => "BOM.csv",
+        ed.PRINT_PINS => "Pins.csv",
+        ed.PRINT_NETLIST => "Netlist.json",
+        ed.PRINT_PROJECT => "Project.pdf",
+        ed.PRINT_PACKAGE => "Release",
+        _ => "Publishing.json",
+    }
+}
+
+fn book_project(e: &mut Editor) {
+    if ed.dirty(e) {
+        book_message(e, "Save the active sheet before publishing a project.")
+        return
+    }
+    var opt = publish.settings()
+    if !publish.resolve_ticket(&mut opt, &e.printing.ticket) {
+        book_message(e, "The settings file changed. Reload it before publishing.")
+        return
+    }
+    var buf: [u8; 2048] = undefined
+    var source = e.hierarchy.manifest
+    if source.len() == 0 {
+        let n = win.open_file_dialog("Open RookCAD project", &mut buf)
+        if n == 0 { return }
+        source.extend(&buf[0..n])
+    }
+    let n = win.save_file_dialog("Publish project PDF", "Project.pdf", &mut buf)
+    if n == 0 { return }
+    let problem = publishing_book(&source, &buf[0..n], &mut opt)
+    if problem.len() != 0 { book_message(e, &problem)
+        return }
+    e.menu = 0
+    ed.note(e, "Published the project drawing set")
+}
+
+fn replace_print_settings(e: &Editor) -> bool {
+    e.printing.ticket.pending.len() == 0 ||
+        win.confirm("Replace publishing settings", "Discard unsaved variant overrides for this sheet?", "Discard", "Cancel")
+}
+
+fn publishing_command(e: &mut Editor, r: &mut project.Recovery, code: u8) {
+    if e.blocked { return }
+    if code == ed.PUBLISH {
+        ed.open_publishing(e)
+        return
+    }
+    if e.menu != ed.PUBLISH {
+        ed.finish_field(e)
+        ed.cancel(e)
+    }
+    if !ed.print_commit(&mut e.printing) || ed.print_unapplied(&mut e.printing) {
+        e.menu = ed.PUBLISH
+        return
+    }
+    var buf: [u8; 2048] = undefined
+    if code == ed.PRINT_RESET {
+        if replace_print_settings(e) {
+            e.printing = ed.printing()
+            ed.open_publishing(e)
+        }
+    } else if code == ed.PRINT_LOAD {
+        let n = win.open_file_dialog("Load publishing settings", &mut buf)
+        if n == 0 || !replace_print_settings(e) { return }
+        e.menu = ed.PUBLISH
+        if !ed.use_print_settings(e, &buf[0..n]) { book_message(e, "Cannot load settings. Check the JSON keys, columns and page details.") }
+    } else if code == ed.PRINT_PROJECT {
+        book_project(e)
+    } else if code == ed.PRINT_SAVE || (code >= ed.PRINT_PDF && code <= ed.PRINT_PACKAGE) {
+        let n = win.save_file_dialog(ed.publishing_title(code), book_destination(code), &mut buf)
+        if n == 0 { return }
+        if code == ed.PRINT_SAVE {
+            if ed.save_print_settings(e, &buf[0..n]) { book_message(e, "Saved publishing settings") }
+            else { book_message(e, "Cannot save settings. Check the source file and choose a new destination.") }
+        } else {
+            e.menu = 0
+            project.export_async(r, e, &buf[0..n], code)
+        }
+    }
+}
+
+fn book_press(e: &mut Editor, r: &mut project.Recovery, id: u8, reverse: bool) {
+    let code = ed.print_control(e, id, reverse)
+    if code == ed.BOOK_CLOSE {
+        e.printing.editing = false
+        e.menu = 0
+    } else if code >= ed.PUBLISH { publishing_command(e, r, code) }
+}
+
+fn book_key(e: &mut Editor, r: &mut project.Recovery, key: Key, ctrl: bool, shift: bool, repeat: bool) {
+    let p = &mut e.printing
+    e.modifier = ctrl
+    e.skip_text = ctrl
+    if ctrl {
+        if key == Key.S && !repeat { book_press(e, r, ed.PRINT_SAVE, false)
+            return }
+        if key == Key.O && !repeat { book_press(e, r, ed.PRINT_LOAD, false)
+            return }
+        if (key == Key.Return || key == Key.PadEnter) && !repeat { book_press(e, r, ed.PRINT_PACKAGE, false)
+            return }
+        if !p.editing { return }
+        match key {
+            Key.A => { p.selected = true }
+            Key.C | Key.X => {
+                win.clipboard_set(&p.input)
+                if key == Key.X {
+                    p.selected = true
+                    ed.print_replace(p, "", true, false)
+                }
+            }
+            Key.V => {
+                var paste: [u8; 2201] = undefined
+                let n = win.clipboard_get(&mut paste)
+                if n != 0 && n < paste.len() { ed.print_replace(p, &paste[0..n], false, false) }
+            }
+            _ => {}
+        }
+        return
+    }
+    if key == Key.Escape {
+        if p.editing {
+            p.editing = false
+            p.selected = false
+            p.message.clear()
+        } else { e.menu = 0 }
+        return
+    }
+    if key == Key.Tab || key == Key.Return || key == Key.PadEnter {
+        e.skip_text = true
+        if !ed.print_commit(p) { return }
+        ed.refresh_printing(e)
+        if key == Key.Tab { ed.print_tab(p, shift) }
+        return
+    }
+    if !p.editing {
+        if key == Key.Left || key == Key.Right { book_press(e, r, ed.BOOK_NEXT, key == Key.Left) }
+        return
+    }
+    match key {
+        Key.Backspace | Key.Delete => ed.print_replace(p, "", true, key == Key.Delete),
+        Key.Left | Key.Right | Key.Home | Key.End => {
+            if key == Key.Home || (key == Key.Left && p.selected) { p.caret = 0 }
+            else if key == Key.End || p.selected { p.caret = p.input.len() }
+            else if key == Key.Left { p.caret = grapheme.prev(&p.input, p.caret) }
+            else { p.caret = grapheme.next(&p.input, p.caret) }
+            p.selected = false
+        }
+        _ => {}
+    }
+}
+
+fn publishing_event(e: &mut Editor, r: &mut project.Recovery, event: Event) -> bool {
+    match event {
+        Event.MouseMove { x, y } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+        }
+        Event.MouseDown { button, x, y, mods, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if let Button.Left = button { book_press(e, r, ui.publishing_hit(e), mods.shift) }
+            if let Button.Right = button { book_press(e, r, ed.BOOK_CLOSE, false) }
+        }
+        Event.Scroll { dy, .. } => {
+            let code = ui.publishing_hit(e)
+            if dy != 0.0 && (code == ed.BOOK_PAPER || code == ed.BOOK_PREV || code == ed.BOOK_NEXT) {
+                book_press(e, r, code, dy > 0.0)
+            }
+        }
+        Event.MouseUp { .. } | Event.Preedit { .. } => {}
+        Event.KeyDown { key, mods, repeat } => book_key(e, r, key, mods.ctrl || mods.cmd, mods.shift, repeat),
+        Event.KeyUp { mods, .. } => {
+            e.modifier = mods.ctrl || mods.cmd
+            e.skip_text = false
+        }
+        Event.Text(data) => {
+            if !e.skip_text { ed.print_replace(&mut e.printing, &data, false, false) }
+            e.skip_text = false
+        }
+        _ => return false,
+    }
+    true
+}

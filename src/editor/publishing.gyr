@@ -1,5 +1,7 @@
 use publish as books
 use str
+use circuit as c
+use fmt
 
 pub const PUBLISH: u8 = 116
 pub const PRINT_PDF: u8 = 117
@@ -11,7 +13,8 @@ pub const PRINT_PACKAGE: u8 = 122
 pub const PRINT_PROJECT: u8 = 123
 pub const PRINT_LOAD: u8 = 124
 pub const PRINT_RESET: u8 = 125
-pub const PRINT_LAST: u8 = PRINT_RESET
+pub const PRINT_SAVE: u8 = 126
+pub const PRINT_LAST: u8 = PRINT_SAVE
 
 pub fn publishing_title(k: u8) -> &[u8] {
     match k {
@@ -25,6 +28,7 @@ pub fn publishing_title(k: u8) -> &[u8] {
         PRINT_PROJECT => "Publish project PDF",
         PRINT_LOAD => "Load publishing settings",
         PRINT_RESET => "Reset publishing settings",
+        PRINT_SAVE => "Save publishing settings",
         _ => "",
     }
 }
@@ -46,16 +50,17 @@ pub fn publishing_kind(k: u8) -> u8 {
 pub struct Printing {
     pub ticket: books.Ticket,
     names: [books.Key; ..1024],
-    pub focus: usize,
-    pub message: [u8; ..128],
-    pub input: [u8; ..256],
-    pub editing: bool, pub selected: bool,
+    pub focus: u8, pub tab: u8, pub caret: usize,
+    pub message: [u8; ..640],
+    pub input: PrintInput,
+    pub editing: bool, pub selected: bool, pub draft: bool,
+    pub adjustment: books.Adjustment, pub proof: books.Preview,
 }
 
 pub fn printing() -> Printing {
-    Printing { ticket: books.DEFAULT_TICKET, names: [], focus: 0, message: [], input: [], editing: false, selected: false }
+    Printing { ticket: books.DEFAULT_TICKET, names: [], focus: 0, tab: BOOK_DRAW, caret: 0, message: [], input: [],
+        editing: false, selected: false, draft: false, adjustment: books.BLANK, proof: books.NO_PREVIEW }
 }
-
 
 pub fn load_printing(p: &mut Printing, path: &[u8]) -> bool {
     var opt = books.settings()
@@ -80,4 +85,174 @@ pub fn step_variant(p: &mut Printing, back: bool) {
     let j = if back { (index + n - 1) % n } else { (index + 1) % n }
     p.ticket.variant.clear()
     if j != 0 { p.ticket.variant = p.names[j - 1] }
+}
+
+pub fn refresh_printing(e: &mut Editor) {
+    let ui = &mut e.printing
+    if !books.preview(&mut ui.proof, &e.sheet, &ui.ticket) && ui.message.len() == 0 {
+        ui.message.extend("Check the loaded settings and variant references for this sheet.")
+    }
+}
+
+fn current_reference(e: &Editor) -> books.Key {
+    var ref: books.Key = []
+    if e.selected < e.sheet.parts.len() {
+        let p = &e.sheet.parts[e.selected]
+        if c.physical(p.kind) {
+            let code = fmt.text(n = 64, "{}{}", c.ref_prefix(p), p.number)
+            ref.extend(fmt.bytes(&code))
+        }
+    }
+    ref
+}
+
+pub fn open_publishing(e: &mut Editor) {
+    finish_field(e)
+    cancel(e)
+    e.menu = PUBLISH
+    e.printing.editing = false
+    e.printing.message.clear()
+    if !e.printing.draft {
+        e.printing.adjustment.variant = e.printing.ticket.variant
+        e.printing.adjustment.reference = current_reference(e)
+        let _ = print_revert(&mut e.printing)
+    }
+    refresh_printing(e)
+}
+
+pub fn use_print_settings(e: &mut Editor, path: &[u8]) -> bool {
+    if !load_printing(&mut e.printing, path) { return false }
+    e.printing.editing = false
+    e.printing.draft = false
+    e.printing.adjustment.variant = e.printing.ticket.variant
+    let _ = print_revert(&mut e.printing)
+    e.printing.message.clear()
+    refresh_printing(e)
+    true
+}
+
+pub fn save_print_settings(e: &mut Editor, path: &[u8]) -> bool {
+    var opt = books.settings()
+    if !books.resolve_ticket(&mut opt, &e.printing.ticket) || !books.save_settings(&opt, path) { return false }
+    use_print_settings(e, path)
+}
+
+fn cycle_paper(v: &mut books.Page, reverse: bool) {
+    let sizes = ["A4","A3","A2","A1","A0","Letter","Legal","Tabloid","A5"]
+    for i in 0..sizes.len() {
+        if str.eq(&v.paper, sizes[i]) {
+            let j = if reverse { (i + sizes.len() - 1) % sizes.len() } else { (i + 1) % sizes.len() }
+            v.paper.clear()
+            v.paper.extend(sizes[j])
+            return
+        }
+    }
+}
+
+fn cycle_flag(value: Option<bool>, reverse: bool) -> Option<bool> {
+    if let Some(flag) = value {
+        if flag == reverse { return None }
+        return Some(reverse)
+    }
+    Some(!reverse)
+}
+
+fn print_apply(p: &mut Printing) -> bool {
+    var known = false
+    for name in &p.names { if str.eq(&name, &p.adjustment.variant) { known = true } }
+    if (!known && p.names.len() >= 1024) || !books.stage(&mut p.ticket, &p.adjustment) {
+        p.message.clear()
+        if p.ticket.pending.len() == books.PENDING {
+            p.message.extend("Save a settings copy to continue editing more parts.")
+        } else {
+            p.message.extend("Enter a variant name and a full reference, such as R12.")
+        }
+        return false
+    }
+    if !known { p.names.push(p.adjustment.variant).unwrap() }
+    p.draft = false
+    true
+}
+
+pub fn print_unapplied(p: &mut Printing) -> bool {
+    if !p.draft { return false }
+    p.message.clear()
+    p.message.extend("Apply or revert the current override before continuing.")
+    true
+}
+
+// Return an application command only after all edits have been validated.
+// A malformed column or an unapplied override must never be published.
+pub fn print_control(e: &mut Editor, id: u8, reverse: bool) -> u8 {
+    let p = &mut e.printing
+    if id == BOOK_CLOSE { return id }
+    if p.editing && id == p.focus {
+        p.selected = !p.selected
+        p.caret = p.input.len()
+        return 0
+    }
+    let edited = p.editing
+    if !print_commit(p) { return 0 }
+    p.message.clear()
+    if id == BOOK_APPLY {
+        if print_apply(p) { refresh_printing(e) }
+        return 0
+    }
+    if id == BOOK_REVERT {
+        if !print_revert(p) { p.message.extend("Settings changed on disk. Reload the file.") }
+        return 0
+    }
+    if (id <= BOOK_BUILD || id == BOOK_PREV || id == BOOK_NEXT || id >= PUBLISH) && print_unapplied(p) { return 0 }
+    if id >= PUBLISH { return id }
+    if id >= BOOK_TITLE && id <= BOOK_FOOTPRINT {
+        print_begin(p, id)
+        if edited { refresh_printing(e) }
+        return 0
+    }
+    let v = &mut p.ticket.page
+    match id {
+        BOOK_DRAW | BOOK_PARTS | BOOK_BUILD => {
+            p.tab = id
+            p.focus = 0
+        }
+        BOOK_PAPER => cycle_paper(v, reverse),
+        BOOK_ORIENTATION => {
+            let tall = str.eq(&v.orientation, "portrait")
+            v.orientation.clear()
+            v.orientation.extend(if tall { "landscape" } else { "portrait" })
+        }
+        BOOK_FRAME => { v.frame = !v.frame }
+        BOOK_COLOR => { v.monochrome = !v.monochrome }
+        BOOK_NAMES => { v.pin_names = !v.pin_names }
+        BOOK_NUMBERS => { v.pin_numbers = !v.pin_numbers }
+        BOOK_DNP => { v.include_dnp = !v.include_dnp }
+        BOOK_ORDER => { v.descending = !v.descending }
+        BOOK_SEPARATOR => {
+            let n = v.separator[0]
+            v.separator[0] = if n == 44 { 59 } else if n == 59 { 9 } else { 44 }
+        }
+        BOOK_INCLUDE => {
+            p.adjustment.exclude_bom = cycle_flag(p.adjustment.exclude_bom, reverse)
+            p.draft = true
+            return 0
+        }
+        BOOK_POPULATION => {
+            p.adjustment.dnp = cycle_flag(p.adjustment.dnp, reverse)
+            p.draft = true
+            return 0
+        }
+        BOOK_PREV | BOOK_NEXT => {
+            if p.names.len() == 0 {
+                p.tab = BOOK_BUILD
+                print_begin(p, BOOK_NAME)
+                return 0
+            }
+            step_variant(p, (id == BOOK_PREV) != reverse)
+            p.adjustment.variant = p.ticket.variant
+            let _ = print_revert(p)
+        }
+        _ => {}
+    }
+    refresh_printing(e)
+    0
 }

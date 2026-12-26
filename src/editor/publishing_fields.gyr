@@ -1,0 +1,226 @@
+use publish as books
+use str
+use str.utf8
+use fmt
+use gfx.grapheme
+
+// Local control IDs are shared with the publishing modal's hit testing.
+pub const BOOK_DRAW: u8 = 1
+pub const BOOK_PARTS: u8 = 2
+pub const BOOK_BUILD: u8 = 3
+pub const BOOK_TITLE: u8 = 4
+pub const BOOK_PROJECT: u8 = 5
+pub const BOOK_COMPANY: u8 = 6
+pub const BOOK_AUTHOR: u8 = 7
+pub const BOOK_REVISION: u8 = 8
+pub const BOOK_DATE: u8 = 9
+pub const BOOK_PAGE: u8 = 10
+pub const BOOK_PAGES: u8 = 11
+pub const BOOK_COLUMNS: u8 = 12
+pub const BOOK_GROUP: u8 = 13
+pub const BOOK_SORT: u8 = 14
+pub const BOOK_NAME: u8 = 15
+pub const BOOK_REF: u8 = 16
+pub const BOOK_VALUE: u8 = 17
+pub const BOOK_MPN: u8 = 18
+pub const BOOK_FOOTPRINT: u8 = 19
+pub const BOOK_PAPER: u8 = 20
+pub const BOOK_ORIENTATION: u8 = 21
+pub const BOOK_FRAME: u8 = 22
+pub const BOOK_COLOR: u8 = 23
+pub const BOOK_NAMES: u8 = 24
+pub const BOOK_NUMBERS: u8 = 25
+pub const BOOK_DNP: u8 = 26
+pub const BOOK_ORDER: u8 = 27
+pub const BOOK_SEPARATOR: u8 = 28
+pub const BOOK_INCLUDE: u8 = 29
+pub const BOOK_POPULATION: u8 = 30
+pub const BOOK_APPLY: u8 = 31
+pub const BOOK_REVERT: u8 = 32
+pub const BOOK_PREV: u8 = 33
+pub const BOOK_NEXT: u8 = 34
+pub const BOOK_CLOSE: u8 = 35
+
+pub type PrintInput = [u8; ..2200]
+
+fn join_columns(out: &mut PrintInput, fields: &books.Columns) {
+    for name in fields {
+        if out.len() > 0 { out.extend(" | ") }
+        out.extend(&name)
+    }
+}
+
+fn read_columns(out: &mut books.Columns, text: &[u8]) -> bool {
+    out.clear()
+    if str.trim(text).len() == 0 { return true }
+    var items = str.split(text, b'|')
+    while let Some(item) = str.next(&mut items) {
+        let v = str.trim(item)
+        if v.len() == 0 || v.len() > 64 { return false }
+        var name: books.Key = []
+        name.extend(v)
+        if out.push(name).is_none() { return false }
+    }
+    true
+}
+
+pub fn print_value(p: &Printing, id: u8) -> PrintInput {
+    let v = &p.ticket.page
+    let edit = &p.adjustment
+    var out: PrintInput = []
+    match id {
+        BOOK_TITLE => out.extend(&v.title),
+        BOOK_PROJECT => out.extend(&v.project),
+        BOOK_COMPANY => out.extend(&v.company),
+        BOOK_AUTHOR => out.extend(&v.author),
+        BOOK_REVISION => out.extend(&v.revision),
+        BOOK_DATE => out.extend(&v.date),
+        BOOK_PAGE | BOOK_PAGES => {
+            let digits = fmt.text(n = 8, "{}", if id == BOOK_PAGE { v.page } else { v.pages })
+            out.extend(fmt.bytes(&digits))
+        }
+        BOOK_COLUMNS => join_columns(&mut out, &v.columns),
+        BOOK_GROUP => join_columns(&mut out, &v.group_by),
+        BOOK_SORT => out.extend(&v.sort_by),
+        BOOK_NAME => out.extend(&edit.variant),
+        BOOK_REF => out.extend(&edit.reference),
+        BOOK_VALUE => out.extend(&edit.value),
+        BOOK_MPN => out.extend(&edit.mpn),
+        BOOK_FOOTPRINT => out.extend(&edit.footprint),
+        _ => {}
+    }
+    out
+}
+
+pub fn print_begin(p: &mut Printing, id: u8) {
+    p.input = print_value(p, id)
+    p.focus = id
+    p.caret = p.input.len()
+    p.editing = true
+    p.selected = true
+    p.message.clear()
+}
+
+pub fn print_tab(p: &mut Printing, back: bool) {
+    let (a,b) = if p.tab == BOOK_DRAW { (BOOK_TITLE, BOOK_PAGES) } else if p.tab == BOOK_PARTS {
+        (BOOK_COLUMNS, BOOK_SORT)
+    } else { (BOOK_NAME, BOOK_FOOTPRINT) }
+    var id = a
+    if back {
+        id = if p.focus <= a || p.focus > b { b } else { p.focus - 1 }
+    } else if p.focus >= a && p.focus < b { id = p.focus + 1 }
+    print_begin(p, id)
+}
+
+pub fn print_replace(p: &mut Printing, bytes: &[u8], erase: bool, forward: bool) {
+    if !p.editing || !utf8.valid(bytes) { return }
+    for ch in bytes { if ch < 32 || ch == 127 { return } }
+    var first = p.caret
+    var end = first
+    if p.selected {
+        first = 0
+        end = p.input.len()
+    } else if erase {
+        if forward { end = grapheme.next(&p.input, first) } else { first = grapheme.prev(&p.input, end) }
+    }
+    if p.input.len() - (end - first) + bytes.len() > 2200 { return }
+    var next: PrintInput = []
+    next.extend(&p.input[0..first])
+    next.extend(bytes)
+    p.caret = next.len()
+    next.extend(&p.input[end..p.input.len()])
+    p.input = next
+    p.selected = false
+}
+
+fn print_set<N: usize>(value: &mut [u8; ..N], bytes: &[u8]) -> bool {
+    if bytes.len() > N { return false }
+    value.clear()
+    value.extend(bytes)
+    true
+}
+
+fn print_page(value: &mut books.Page, code: u8, text: &[u8]) -> bool {
+    match code {
+        BOOK_TITLE => print_set(&mut value.title, text),
+        BOOK_PROJECT => print_set(&mut value.project, text),
+        BOOK_COMPANY => print_set(&mut value.company, text),
+        BOOK_AUTHOR => print_set(&mut value.author, text),
+        BOOK_REVISION => print_set(&mut value.revision, text),
+        BOOK_DATE => print_set(&mut value.date, text),
+        BOOK_PAGE | BOOK_PAGES => {
+            let n = str.parse_u32(text).unwrap_or(0)
+            if n == 0 || n > 65535 { return false }
+            if code == BOOK_PAGE {
+                value.page = n as u16
+                value.pages = value.pages.max(value.page)
+            } else {
+                value.pages = n as u16
+                value.page = value.page.min(value.pages)
+            }
+            true
+        }
+        BOOK_COLUMNS => read_columns(&mut value.columns, text),
+        BOOK_GROUP => read_columns(&mut value.group_by, text),
+        BOOK_SORT => print_set(&mut value.sort_by, str.trim(text)),
+        _ => false,
+    }
+}
+
+pub fn print_revert(p: &mut Printing) -> bool {
+    var opt = books.settings()
+    if !books.resolve_ticket(&mut opt, &p.ticket) { return false }
+    p.adjustment = books.adjustment(&opt, &p.adjustment.variant, &p.adjustment.reference)
+    p.draft = false
+    true
+}
+
+fn print_edit(p: &mut Printing) -> bool {
+    let name = p.focus == BOOK_NAME
+    if name || p.focus == BOOK_REF {
+        let key = str.trim(&p.input)
+        let old = if name { &p.adjustment.variant } else { &p.adjustment.reference }
+        if str.eq(key, old) { return true }
+        if (p.draft && old.len() != 0) || key.len() > 64 { return false }
+        if name { let _ = print_set(&mut p.adjustment.variant, key) }
+        else { let _ = print_set(&mut p.adjustment.reference, key) }
+        if p.draft { return true }
+        return print_revert(p)
+    }
+    let edit = &mut p.adjustment
+    let ok = match p.focus {
+        BOOK_VALUE => print_set(&mut edit.value, &p.input),
+        BOOK_MPN => print_set(&mut edit.mpn, &p.input),
+        BOOK_FOOTPRINT => print_set(&mut edit.footprint, &p.input),
+        _ => false,
+    }
+    if ok { p.draft = true }
+    ok
+}
+
+pub fn print_commit(p: &mut Printing) -> bool {
+    if !p.editing { return true }
+    let before = print_value(p, p.focus)
+    var ok = true
+    if !str.eq(&before, &p.input) {
+        if p.focus >= BOOK_NAME {
+            ok = print_edit(p)
+        } else {
+            var next = p.ticket.page
+            ok = print_page(&mut next, p.focus, &p.input) && books.valid_page(&next)
+            if ok { p.ticket.page = next }
+        }
+    }
+    p.message.clear()
+    if !ok {
+        if p.draft && (p.focus == BOOK_NAME || p.focus == BOOK_REF) {
+            p.message.extend("Apply or revert the current override before choosing another part.")
+        } else {
+            p.message.extend("Check field length, column names and page numbers. Esc restores the previous value.")
+        }
+        return false
+    }
+    p.editing = false
+    p.selected = false
+    true
+}
