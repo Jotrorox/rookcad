@@ -1,0 +1,147 @@
+use symbols as sy
+use str
+
+// Attach a later unit to the first matching package that lacks it. Keep
+// package-level values, part number and assembly flags consistent even when
+// the user edited them after placing the first gate.
+pub fn next_instance(s: &Sheet, p: &mut Part) {
+    p.number = next_number(s, ref_prefix(p))
+    p.package = 0
+    if p.units <= 1 || p.symbol == 0 { return }
+    p.package = p.uid
+    let meta = &entry(s, p).meta
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if v.symbol == 0 || v.package == 0 || v.unit == p.unit || v.units != p.units ||
+            !str.eq(&entry(s, v).meta.id, &meta.id) || !str.eq(ref_prefix(v), ref_prefix(p)) { continue }
+        var missing = true
+        for j in 0..s.parts.len() {
+            if s.parts[j].package == v.package && s.parts[j].unit == p.unit {
+                missing = false
+                break
+            }
+        }
+        if !missing { continue }
+        p.package = v.package
+        p.number = v.number
+        p.value = v.value
+        p.mpn = v.mpn
+        p.footprint = v.footprint
+        p.fields = v.fields
+        p.exclude_bom = v.exclude_bom
+        p.exclude_board = v.exclude_board
+        p.dnp = v.dnp
+        return
+    }
+}
+
+pub fn new_instance(s: &mut Sheet, sym: &sy.Symbol, id: &[u8], uid: u64, at: Point) -> Option<Part> {
+    if sym.power {
+        let flag = str.eq(&sym.name, "PWR_FLAG") || str.eq(&sym.value, "PWR_FLAG")
+        let kind = if flag { POWER_FLAG } else if str.eq(&sym.value, "GND") { GND } else { POWER }
+        var p = make_part(uid, kind, next_number(s, prefix(kind)), at)
+        if !flag { p.value = if sym.value.len() == 0 { sym.name } else { sym.value } }
+        return Some(p)
+    }
+    var p = match from_symbol(s, sym, id, uid, 1, at) { Some(p) => p, None => return None }
+    next_instance(s, &mut p)
+    if p.number > 999999 { return None }
+    Some(p)
+}
+
+pub fn unit_name(unit: u16) -> [u8; ..4] {
+    var n = unit as usize
+    var reversed: [u8; ..4] = []
+    while n != 0 {
+        n -= 1
+        reversed.push(b'A' + (n % 26) as u8).unwrap()
+        n /= 26
+    }
+    var result: [u8; ..4] = []
+    while let Some(b) = reversed.pop() { result.push(b).unwrap() }
+    result
+}
+
+// Locate a pin by pad number and absolute position. Reordering the library
+// pin list is harmless, while changing the contact on a connected pad is not.
+fn equivalent_pin(s: &Sheet, a: &Part, index: usize, b: &Part) -> usize {
+    let q = pin_at(s, a, index)
+    let number = terminal_number(s, a, index)
+    if index < count(b) && same(q, pin_at(s, b, index)) && str.eq(number, terminal_number(s, b, index)) { return index }
+    for i in 0..count(b) {
+        if same(q, pin_at(s, b, i)) && str.eq(number, terminal_number(s, b, i)) { return i }
+    }
+    NONE
+}
+
+fn touches_sheet(s: &Sheet, skip: usize, q: Point) -> bool {
+    for w in &s.wires { if on(w, q) { return true } }
+    for i in 0..s.parts.len() {
+        if i == skip { continue }
+        let p = &s.parts[i]
+        for j in 0..count(p) { if same(pin_at(s, p, j), q) { return true } }
+    }
+    false
+}
+
+fn protect_contacts(s: &Sheet, id: usize, before: &Part, after: &Part) -> bool {
+    for j in 0..count(before) {
+        if equivalent_pin(s, before, j, after) == NONE && touches_sheet(s, id, pin_at(s, before, j)) { return false }
+    }
+    true
+}
+
+fn translate_choice(s: &Sheet, before: &Part, after: &Part, old: usize, new: usize) -> Option<PinChoice> {
+    let v = pin_choice(s, before, old)
+    var result = PinChoice { index: new as u32, alternate: 0, nc: terminal_marked(s, before, old) }
+    if v.alternate == 0 { return Some(result) }
+    let e = entry(s, after)
+    for i in 0..e.alts {
+        let a = &s.library.alternates[e.alt + i]
+        if a.pin == new && str.eq(&a.name, terminal_name(s, before, old)) {
+            result.alternate = i as u32 + 1
+            return Some(result)
+        }
+    }
+    None
+}
+
+// Compare and commit only when every wired pin and every selected pin
+// function still matches. Leave instance-specific field overrides intact.
+pub fn substitute(s: &mut Sheet, id: usize, sym: &sy.Symbol, source: &[u8]) -> bool {
+    if id >= s.parts.len() || s.parts[id].locked || !physical(s.parts[id].kind) || sym.power { return false }
+    let old = s.parts[id]
+    if old.units != sym.units || old.unit != sym.unit { return false }
+    var v = match from_symbol(s, sym, source, old.uid, old.number, old.at) { Some(p) => p, None => return false }
+    v.turn = old.turn
+    v.mirror = old.mirror
+    v.kiid = old.kiid
+    v.package = old.package
+    v.group = old.group
+    v.dnp = old.dnp
+    v.exclude_board = old.exclude_board
+    v.exclude_bom = old.exclude_bom
+    v.refbase = []
+    v.refbase.extend(ref_prefix(&old))
+    v.mpn = old.mpn
+    v.fields = old.fields
+    if old.symbol == 0 || !str.eq(&old.value, &entry(s, &old).meta.value) { v.value = old.value }
+    if old.symbol == 0 || !str.eq(&old.footprint, &entry(s, &old).meta.footprint) { v.footprint = old.footprint }
+    if !protect_contacts(s, id, &old, &v) || !protect_contacts(s, id, &v, &old) { return false }
+    var active: [PinChoice; >..] = []
+    for j in 0..count(&v) {
+        let i = equivalent_pin(s, &v, j, &old)
+        if i == NONE { continue }
+        let t = match translate_choice(s, &old, &v, i, j) { Some(t) => t, None => return false }
+        if t.nc || t.alternate != 0 { active.push(t) }
+    }
+    for j in 0..count(&old) {
+        if (terminal_marked(s, &old, j) || pin_choice(s, &old, j).alternate != 0) && equivalent_pin(s, &old, j, &v) == NONE { return false }
+    }
+    s.parts[id] = v
+    if !set_choices(s, id, &active) || !valid(s) {
+        s.parts[id] = old
+        return false
+    }
+    true
+}
