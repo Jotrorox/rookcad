@@ -1,0 +1,222 @@
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+struct Update {
+    // All indices refer to the unmodified board. An absent row means to
+    // preserve that attribute, net or pad exactly as it was.
+    renames: [usize; >..], pads: [usize; >..], use_group: [bool; >..],
+    codes: [u32; >..], dnp: [usize; >..], bom: [usize; >..], new_parts: [bool; >..],
+}
+fn update_data() -> Update {
+    Update { renames: [], pads: [], use_group: [], codes: [], dnp: [], bom: [], new_parts: [] }
+}
+
+fn selected_rows(q: &mut Update, p: &Plan) {
+    for _i in 0..p.board.nets.len() { q.renames.push(sx.NONE) }
+    for _i in 0..p.board.pads.len() { q.pads.push(sx.NONE) }
+    for _i in 0..p.groups.len() {
+        q.use_group.push(false)
+        q.codes.push(0)
+    }
+    for _i in 0..p.packages.len() { q.new_parts.push(false) }
+    for _i in 0..p.board.placements.len() {
+        q.dnp.push(sx.NONE)
+        q.bom.push(sx.NONE)
+    }
+    for i in 0..p.changes.len() {
+        let v = &p.changes[i]
+        if !v.selected || !v.forward { continue }
+        match v.kind {
+            RENAME_NET => {
+                q.renames[v.target] = v.group
+                q.codes[v.group] = p.board.nets[v.target].id
+                q.use_group[v.group] = true
+            }
+            PAD_NET => {
+                q.pads[v.target] = v.group
+                q.use_group[v.group] = true
+            }
+            ADD => { q.new_parts[v.part] = true }
+            DNP => { q.dnp[v.target] = i }
+            BOM => { q.bom[v.target] = i }
+            _ => {}
+        }
+    }
+    for pin in &p.pins {
+        if q.new_parts[p.packages[pin.part].lead] { q.use_group[pin.group] = true }
+    }
+}
+
+struct Partition { group: usize, changed: bool, mixed: bool }
+fn add_member(table: &mut [map.Slot<&[u8], Partition>; >..], name: &[u8], group: usize, changed: bool) -> bool {
+    if name.len() == 0 { return true }
+    let entry = map.entry(table, name, Partition { group: group, changed: false, mixed: false })
+    if group != entry.group { entry.mixed = true }
+    if changed { entry.changed = true }
+    !entry.mixed || !entry.changed
+}
+
+// Selecting only part of a reference swap or a net split must not create
+// a duplicated designator, a new short or a split between stacked pads.
+fn safe_selection(p: &Plan, q: &Update) -> bool {
+    var table: [map.Slot<&[u8], Partition>; >..] = []
+    var assigned: [map.Slot<usize, &[u8]>; >..] = []
+    for i in 0..p.board.pads.len() {
+        let index = p.pads[i]
+        let group = if index == sx.NONE { sx.NONE } else { p.pins[index].group }
+        let old = p.board.pads[i].net
+        let changed = if q.pads[i] != sx.NONE { q.pads[i] } else { q.renames[old] }
+        let name = if changed == sx.NONE { net_text(&p.board, old) } else { &p.groups[changed].name }
+        if !add_member(&mut table, name, group, changed != sx.NONE) { return false }
+        if index != sx.NONE && q.use_group[group] {
+            if let Some(other) = map.insert(&mut assigned, index, name) {
+                if !str.eq(other, name) { return false }
+            }
+        }
+    }
+    for pin in &p.pins {
+        if !q.new_parts[p.packages[pin.part].lead] { continue }
+        if p.groups[pin.group].conflict || !add_member(&mut table, &p.groups[pin.group].name, pin.group, true) { return false }
+    }
+    true
+}
+
+fn write_net(out: &mut [u8; >..], name: &[u8], numeric: bool, code: u32) {
+    out.extend("(net ")
+    if numeric {
+        str.push_i64(out, code as i64)
+        out.push(32)
+    }
+    quote(out, name)
+    out.push(41)
+}
+fn net_codes(edits: &mut Patches, p: &Plan, q: &mut Update) -> bool {
+    let b = &p.board
+    if !b.numeric { return true }
+    var existing: [map.Slot<&[u8], u32>; >..] = []
+    for i in 1..b.nets.len() {
+        if q.renames[i] == sx.NONE { let _ = map.insert(&mut existing, net_text(b, i), b.nets[i].id) }
+    }
+    var next = b.last_code
+    var defs: [u8; >..] = []
+    for i in 0..q.use_group.len() {
+        if !q.use_group[i] || q.codes[i] > 0 { continue }
+        let name = &p.groups[i].name
+        if name.len() == 0 { continue }
+        if let Some(id) = map.get(&existing, name) { q.codes[i] = id
+            continue }
+        if next + 1 >= 0x7FFFFFFF || !defs.try_reserve(552) { return false }
+        next += 1
+        q.codes[i] = next
+        write_net(&mut defs, name, true, next)
+        defs.extend("\n\t")
+    }
+    if defs.len() > 0 {
+        let t = &b.src.tree
+        let first = sx.child(t, sx.ROOT, "footprint")
+        if first == sx.NONE { insert(edits, t, sx.ROOT, &defs) }
+        else {
+            let (at, _end) = sx.span(t, first)
+            replace(edits, at, at, &defs)
+        }
+    }
+    true
+}
+
+fn rename_all(edits: &mut Patches, p: &Plan, q: &Update) {
+    let b = &p.board
+    let t = &b.src.tree
+    for i in 1..b.nets.len() {
+        let group = q.renames[i]
+        if group != sx.NONE && b.numeric { set_string(edits, t, b.nets[i].name, &p.groups[group].name) }
+    }
+    for use_net in &b.uses {
+        let group = q.renames[use_net.net]
+        if group == sx.NONE { continue }
+        let name = &p.groups[group].name
+        if use_net.name != sx.NONE { set_string(edits, t, use_net.name, name) }
+        let field = sx.child(t, use_net.owner, "net_name")
+        if field != sx.NONE { set_string(edits, t, sx.nth(t, field, 1), name) }
+    }
+}
+fn assign_pad(edits: &mut Patches, t: &sx.Tree, node: usize, p: &Plan, q: &Update, group: usize) {
+    let net = sx.child(t, node, "net")
+    let name = &p.groups[group].name
+    var payload: [u8; >..] = []
+    if name.len() != 0 {
+        if net == sx.NONE { payload.push(32) }
+        write_net(&mut payload, name, p.board.numeric, q.codes[group])
+    }
+    if net != sx.NONE { change(edits, t, net, &payload) }
+    else if payload.len() > 0 { insert(edits, t, node, &payload) }
+}
+
+fn set_flags(edits: &mut Patches, t: &sx.Tree, node: usize, dnp: Option<bool>, bom: Option<bool>) {
+    let attr = sx.child(t, node, "attr")
+    var additions: [u8; >..] = []
+    if attr == sx.NONE { additions.extend(" (attr") }
+    for i in 0..2 {
+        let key: &[u8] = if i == 0 { "dnp" } else { "exclude_from_bom" }
+        let desired = if i == 0 { dnp } else { bom }
+        if let Some(enabled) = desired {
+            let field = flag_node(t, attr, key)
+            if field == sx.NONE && enabled {
+                additions.push(32)
+                additions.extend(key)
+            } else if field != sx.NONE && !enabled { change(edits, t, field, "") }
+        }
+    }
+    if attr != sx.NONE {
+        if additions.len() > 0 { insert(edits, t, attr, &additions) }
+    } else if additions.len() > 6 {
+        additions.push(41)
+        insert(edits, t, node, &additions)
+    }
+}
+fn board_field(edits: &mut Patches, t: &sx.Tree, node: usize, key: &[u8], value: &[u8], back: bool) {
+    let field = board_prop(t, node, key)
+    if field != sx.NONE { set_string(edits, t, field, value)
+        return }
+    var data: [u8; >..] = []
+    data.extend(" (property ")
+    quote(&mut data, key)
+    data.push(32)
+    quote(&mut data, value)
+    data.extend(" (at 0 0 0) (layer ")
+    quote(&mut data, if back { "B.Fab" } else { "F.Fab" })
+    data.extend(") (hide yes) (effects (font (size 1 1) (thickness 0.15))))")
+    insert(edits, t, node, &data)
+}
+fn link_symbol(edits: &mut Patches, t: &sx.Tree, node: usize, id: &[u8]) {
+    let path = sx.child(t, node, "path")
+    var data: [u8; >..] = []
+    data.extend(" (path \"/")
+    data.extend(id)
+    data.extend("\")")
+    if path == sx.NONE { insert(edits, t, node, &data) }
+    else { change(edits, t, path, &data) }
+}
+fn patch_properties(edits: &mut Patches, p: &Plan, q: &Update) {
+    let b = &p.board
+    let t = &b.src.tree
+    for i in 0..b.placements.len() {
+        if q.dnp[i] == sx.NONE && q.bom[i] == sx.NONE { continue }
+        let dnp = if q.dnp[i] != sx.NONE { Some(str.eq(&p.changes[q.dnp[i]].schematic, "yes")) } else { None }
+        let bom = if q.bom[i] != sx.NONE { Some(str.eq(&p.changes[q.bom[i]].schematic, "yes")) } else { None }
+        set_flags(edits, t, b.placements[i].node, dnp, bom)
+    }
+    for v in &p.changes {
+        if !v.selected || !v.forward { continue }
+        if v.kind == PAD_NET {
+            assign_pad(edits, t, b.pads[v.target].node, p, q, v.group)
+        } else if v.kind == LINK {
+            link_symbol(edits, t, b.placements[v.target].node, &v.schematic)
+        } else if v.kind == REFERENCE || v.kind == VALUE || v.kind == MPN || v.kind == PROPERTY {
+            let key: &[u8] = if v.kind == PROPERTY { &v.field } else { title(v.kind) }
+            let a = &b.placements[v.target]
+            board_field(edits, t, a.node, key, &v.schematic, a.back)
+        }
+    }
+}

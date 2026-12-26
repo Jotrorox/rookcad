@@ -1,0 +1,217 @@
+use circuit as c
+use interchange as ix
+use footprints as fp
+use os.file
+use os.dir
+use os.temp
+use str
+use handoff
+
+fn exchange_data(file_name: &[u8], out: &mut [u8]) -> usize {
+    var f = file.open(file_name).unwrap()
+    let n = file.read_all(&mut f, out).unwrap()
+    file.close(f).unwrap()
+    n
+}
+
+fn exchange_pcb(out: &mut [u8; >..], numbered: bool) {
+    out.extend("(kicad_pcb ")
+    if numbered { out.extend("(version 20241229)(net 0 \"\")(net 5 \"OLD\")") } else { out.extend("(version 20260206)") }
+    out.extend("(footprint \"Test:BGA\"(layer \"B.Cu\")(at 30.25 21 90)(uuid \"88888888-0000-0000-0000-000000000001\")")
+    out.extend("(path \"/12345678-2222-3333-4444-555555555556\")(property \"Reference\" \"IC42\")(property \"Value\" \"Rev B\")")
+    out.extend("(property \"MPN\" \"ABC-1\")(vendor_annotation \"retained exactly\")(attr smd)(pad \"A1\" smd rect (at 1.25 2)")
+    if numbered { out.extend("(net 5 \"OLD\")") } else { out.extend("(net \"OLD\")") }
+    out.extend(")(pad \"A2\" smd rect(at 0 2))(pad \"B1\" smd rect(at -1 2)))")
+    if numbered { out.extend("(segment (net 5))(zone(net 5)(net_name \"OLD\"))") }
+    else { out.extend("(segment (net \"OLD\"))(zone(net \"OLD\"))") }
+    out.extend("(gr_text \"OLD\"(at 10 5)))")
+}
+
+#[test]
+fn interchange_review_and_apply_both_net_formats() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-", &mut root).unwrap()
+    let schem = exchange_file(&root, "src.kicad_sch")
+    let pcb = exchange_file(&root, "src.kicad_pcb")
+    var src: [u8; >..] = []
+    exchange_symbol(&mut src)
+    file.write_all(&schem, &src).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    var p = ix.plan()
+    let roots = fp.roots()
+    for numbered in [true, false] {
+        let out = exchange_file(&root, if numbered { "v9.kicad_pcb" } else { "v10.kicad_pcb" })
+        var data: [u8; >..] = []
+        exchange_pcb(&mut data, numbered)
+        file.write_all(&pcb, &data).unwrap()
+        assert(ix.read(&mut s, &schem, &mut r))
+        assert(ix.compare_with(&mut p, &s, &pcb, &roots))
+        assert(p.conflicts == 0 && p.matched == 1 && p.changes.len() == 5)
+        assert(ix.selected(&p, true) == 5 && ix.selected(&p, false) == 5)
+        let q = ix.probe(&p, &s, "ic1.A1").unwrap()
+        assert(str.eq(&q.layer, "B.Cu") && str.eq(&q.net, "OLD") && str.eq(&q.reference, "IC1"))
+        assert(q.part == 0 && c.same(q.board, c.nm(32250000, 19750000)))
+        assert(c.same(q.schematic, c.pin_at(&s, &s.parts[0], 0)))
+        assert(ix.probe(&p, &s, "IC42.B1").unwrap().part == 1)
+        assert(ix.probe(&p, &s, "IC42.A3").is_none())
+        assert(ix.probe(&p, &s, "88888888-0000-0000-0000-000000000001").is_some())
+        assert(!ix.forward(&p, &s, &pcb))
+        assert(ix.forward(&p, &s, &out) && !ix.forward(&p, &s, &out))
+        var bytes: [u8; 8192] = undefined
+        let n = exchange_data(&out, &mut bytes)
+        assert(str.contains(&bytes[0..n], "(vendor_annotation \"retained exactly\")"))
+        assert(str.contains(&bytes[0..n], "(gr_text \"OLD\"(at 10 5))"))
+        if numbered {
+            assert(str.contains(&bytes[0..n], "(zone(net 5)(net_name \"VREF\"))"))
+        } else { assert(str.contains(&bytes[0..n], "(segment (net \"VREF\"))")) }
+        let m = exchange_data(&pcb, &mut bytes)
+        assert(str.eq(&bytes[0..m], &data))
+        var check = ix.plan()
+        assert(ix.compare_with(&mut check, &s, &out, &roots) && check.changes.len() == 0)
+        let uid = s.parts[0].uid
+        assert(ix.back(&p, &mut s))
+        for j in 0..2 {
+            assert(s.parts[j].number == 42 && str.eq(&s.parts[j].value, "Rev B") && !s.parts[j].dnp)
+            assert(str.eq(&s.parts[j].mpn, "ABC-1"))
+        }
+        assert(uid == s.parts[0].uid && str.eq(&s.parts[2].value, "OLD"))
+        assert(!ix.back(&p, &mut s))
+        assert(ix.compare_with(&mut check, &s, &pcb, &roots) && check.changes.len() == 0)
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn interchange_partial_selection_stale_preview_and_routed_split() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-", &mut root).unwrap()
+    let schem = exchange_file(&root, "src.kicad_sch")
+    let pcb = exchange_file(&root, "src.kicad_pcb")
+    let out = exchange_file(&root, "new.kicad_pcb")
+    var src: [u8; >..] = []
+    exchange_symbol(&mut src)
+    file.write_all(&schem, &src).unwrap()
+    var data: [u8; >..] = []
+    exchange_pcb(&mut data, false)
+    file.write_all(&pcb, &data).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    var p = ix.plan()
+    assert(ix.read(&mut s, &schem, &mut r) && ix.compare(&mut p, &s, &pcb))
+    for i in 0..p.changes.len() { p.changes[i].selected = p.changes[i].kind == ix.MPN }
+    assert(ix.selected(&p, true) == 1)
+    data.push(10)
+    file.write_all(&pcb, &data).unwrap()
+    assert(!ix.forward(&p, &s, &out) && !file.exists(&out) && !ix.back(&p, &mut s))
+    assert(ix.compare(&mut p, &s, &pcb))
+    for i in 0..p.changes.len() { p.changes[i].selected = p.changes[i].kind == ix.MPN }
+    assert(ix.back(&p, &mut s) && str.eq(&s.parts[0].mpn, "ABC-1") && s.parts[0].number == 1)
+    assert(s.parts[0].dnp && str.eq(&s.parts[2].value, "VREF"))
+    assert(!ix.forward(&p, &s, &out) && !file.exists(&out))
+
+    // Same board net, two disconnected schematic pins. Existing copper is
+    // retained until the physical split is reviewed in the board editor.
+    let mark = "(pad \"A2\" smd rect(at 0 2)"
+    let index = str.find_str(&data, mark).unwrap() + mark.len()
+    var changed: [u8; >..] = []
+    changed.extend(&data[0..index])
+    changed.extend("(net \"OLD\")")
+    changed.extend(&data[index..data.len()])
+    file.write_all(&pcb, &changed).unwrap()
+    assert(ix.compare(&mut p, &s, &pcb) && p.conflicts == 2)
+    for row in &p.changes {
+        assert(row.kind != ix.RENAME_NET)
+        if row.kind == ix.COPPER { assert(!row.selected && !row.forward && !row.back) }
+    }
+    assert(ix.forward(&p, &s, &out))
+    var board = ix.board()
+    assert(ix.read_board(&mut board, &out, &mut r))
+    assert(str.eq(ix.pad_net(&board, 0), "OLD") && str.eq(ix.pad_net(&board, 1), "OLD"))
+    dir.remove_all(&root).unwrap()
+}
+
+fn exchange_resistors(s: &mut c.Sheet) {
+    for i in 0..2 {
+        var v = c.make_part(101 + i as u64, c.RES, 1 + i as u32, c.pt(20 * i as i32, 0))
+        v.footprint.clear()
+        v.footprint.extend("Lab:R")
+        s.parts.push(v)
+    }
+    let a = c.pin_at(s, &s.parts[0], 0)
+    let b = c.pin_at(s, &s.parts[1], 0)
+    var label = c.make_part(104, c.LABEL, 1, a)
+    label.value.clear()
+    label.value.extend("SIGNAL")
+    s.parts.push(label)
+    label.uid = 105
+    label.at = b
+    s.parts.push(label)
+}
+
+#[test]
+fn interchange_stage_real_pads_and_swap_references_atomically() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-", &mut root).unwrap()
+    let lib = exchange_file(&root, "Lab.pretty")
+    dir.create(&lib).unwrap()
+    let package = exchange_file(&lib, "R.kicad_mod")
+    var roots = fp.roots()
+    assert(fp.add_root(&mut roots, &root))
+    let source = exchange_file(&root, "empty.kicad_pcb")
+    file.write_all(&source, "(kicad_pcb (version 20241229)(net 0 \"\")(net 5 \"VCC\"))").unwrap()
+    let out = exchange_file(&root, "placed.kicad_pcb")
+    let swapped = exchange_file(&root, "swapped.kicad_pcb")
+    var footprint: [u8; >..] = []
+    footprint.extend("(footprint \"R\" (version 20260206)(layer \"F.Cu\")(attr smd)(property \"Reference\" \"REF**\")(property \"Value\" \"R\")")
+    footprint.extend("(pad \"1\" smd rect (at 0 -1)(size 1 1)(layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))")
+    footprint.extend("(pad \"2\" smd rect (at 0 1)(size 1 1)(layers \"F.Cu\" \"F.Paste\" \"F.Mask\")))")
+    file.write_all(&package, &footprint).unwrap()
+    var s = c.empty()
+    exchange_resistors(&mut s)
+    var p = ix.plan()
+    assert(ix.compare_with(&mut p, &s, &source, &roots))
+    assert(p.conflicts == 0 && p.changes.len() == 2 && p.changes[0].kind == ix.ADD)
+    file.write_all(&package, "(footprint \"other\")").unwrap()
+    assert(!ix.forward(&p, &s, &out) && !file.exists(&out))
+    file.write_all(&package, &footprint).unwrap()
+    assert(ix.forward(&p, &s, &out))
+    assert(ix.compare_with(&mut p, &s, &out, &roots) && p.changes.len() == 0)
+    assert(p.board.placements.len() == 2 && p.board.placements[0].pads == 2)
+    assert(str.eq(&p.board.placements[0].symbol, &handoff.symbol_uuid(s.project, &s.parts[0])))
+    assert(!str.eq(&p.board.placements[0].uuid, &p.board.placements[1].uuid))
+    assert(str.eq(ix.pad_net(&p.board, 0), "/SIGNAL") && str.eq(ix.pad_net(&p.board, 2), "/SIGNAL"))
+    assert(!c.same(p.board.placements[0].at, p.board.placements[1].at))
+    s.parts[0].number = 2
+    s.parts[1].number = 1
+    assert(ix.compare_with(&mut p, &s, &out, &roots) && p.changes.len() == 2)
+    p.changes[0].selected = false
+    assert(!ix.back(&p, &mut s) && s.parts[0].number == 2 && s.parts[1].number == 1)
+    assert(!ix.forward(&p, &s, &swapped) && !file.exists(&swapped))
+    p.changes[0].selected = true
+    assert(ix.forward(&p, &s, &swapped))
+    assert(ix.back(&p, &mut s) && s.parts[0].number == 1 && s.parts[1].number == 2)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn interchange_mismatched_paths_require_manual_review() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-", &mut root).unwrap()
+    let pcb = exchange_file(&root, "src.kicad_pcb")
+    let out = exchange_file(&root, "new.kicad_pcb")
+    var s = c.empty()
+    s.parts.push(c.make_part(23, c.RES, 1, c.pt(0, 0)))
+    var p = ix.plan()
+    let roots = fp.roots()
+    file.write_all(&pcb, "(kicad_pcb(version 20260206)(footprint \"Lib:A\" (at 20 30)(property \"Reference\" \"R1\")(path \"/99999999-1111-2222-3333-444444444444\")))").unwrap()
+    assert(ix.compare_with(&mut p, &s, &pcb, &roots) && p.conflicts == 1)
+    assert(p.changes.len() == 1 && p.changes[0].kind == ix.WRONG_LINK && p.matched == 0)
+    assert(!ix.forward(&p, &s, &out) && !file.exists(&out))
+    file.write_all(&pcb, "(kicad_pcb(version 20260206)(footprint \"Lib:A\" (at 20 30)(property \"Reference\" \"R1\")(pad \"1\" smd rect)(pad \"2\" smd rect)))").unwrap()
+    assert(ix.compare_with(&mut p, &s, &pcb, &roots) && p.matched == 1 && p.changes[0].kind == ix.LINK)
+    assert(ix.forward(&p, &s, &out))
+    assert(ix.compare_with(&mut p, &s, &out, &roots))
+    assert(str.eq(&p.board.placements[0].symbol, &handoff.symbol_uuid(s.project, &s.parts[0])))
+    dir.remove_all(&root).unwrap()
+}

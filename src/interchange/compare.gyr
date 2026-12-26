@@ -1,0 +1,131 @@
+use circuit as c
+use str
+use footprints as fp
+use sexpr as sx
+use collections.map
+
+fn yes(v: bool) -> &[u8] { if v { "yes" } else { "no" } }
+fn excluded(b: &Board, index: usize) -> bool {
+    let t = &b.src.tree
+    let attr = sx.child(t, b.placements[index].node, "attr")
+    flag_node(t, attr, "exclude_from_bom") != sx.NONE
+}
+fn different(p: &mut Plan, s: &c.Sheet, i: usize, k: u8, a: &[u8], b: &[u8], forward: bool, back: bool) -> bool {
+    if str.eq(a, b) { return true }
+    record_change(p, k, i, &ref_name(&s.parts[i]), "", a, b, forward,
+        back && !p.packages[i].locked, p.packages[i].match_id, 0)
+}
+fn compare_properties(p: &mut Plan, s: &c.Sheet, i: usize) -> bool {
+    let v = &s.parts[i]
+    let id = p.packages[i].match_id
+    let b = p.board.placements[id]
+    let ref = ref_name(v)
+    let target = split_ref(&b.reference)
+    let can_name = if let Some((n, _num)) = target {
+        v.symbol != 0 || str.eq(&b.reference[0..n], c.ref_prefix(v))
+    } else { false }
+    if !different(p, s, i, REFERENCE, &ref, &b.reference, true, can_name) ||
+        !different(p, s, i, VALUE, &v.value, &b.value, true, b.val_node != sx.NONE) ||
+        !different(p, s, i, DNP, yes(v.dnp), yes(b.dnp), true, true) ||
+        !different(p, s, i, BOM, yes(v.exclude_bom), yes(excluded(&p.board, id)), true, true) { return false }
+    // A footprint swap must change real pad geometry. A renamed library
+    // string is not a swap. Bring verified assignments back to the sheet.
+    if !different(p, s, i, FOOTPRINT, &v.footprint, &b.footprint, false, p.packages[i].compatible && fp.valid_id(&b.footprint)) {
+        return false
+    }
+    let mpn = property(&p.board.src.tree, b.node, "MPN")
+    let text = sx.arg(&p.board.src.tree, mpn, 2)
+    if !different(p, s, i, MPN, &v.mpn, text, v.mpn.len() != 0, mpn != sx.NONE && text.len() <= 96) { return false }
+    for f in &v.fields {
+        let node = property(&p.board.src.tree, b.node, &f.name)
+        if node == sx.NONE { continue }
+        let val = sx.arg(&p.board.src.tree, node, 2)
+        if str.eq(val, &f.value) { continue }
+        if !different(p, s, i, PROPERTY, &f.value, val, true, val.len() <= 64 && v.units == 1) { return false }
+        p.changes[p.changes.len() - 1].field = f.name
+    }
+    true
+}
+
+struct Tray { x: i64, y: i64, width: i64 }
+fn staging_area(b: &Board) -> Tray {
+    var edge: i64 = 80000000
+    let t = &b.src.tree
+    var node = sx.first(t, sx.ROOT)
+    while node != sx.NONE {
+        var item = sx.first(t, node)
+        while item != sx.NONE {
+            let tag = sx.head(t, item)
+            if str.eq(tag, "at") || str.eq(tag, "start") || str.eq(tag, "end") || str.eq(tag, "mid") ||
+                str.eq(tag, "center") { edge = edge.max(sx.nm(t, item, 1).unwrap_or(0).min(2000000000)) }
+            item = sx.next(t, item)
+        }
+        node = sx.next(t, node)
+    }
+    Tray { x: edge + 20000000, y: 20000000, width: 0 }
+}
+
+fn stage_addition(p: &mut Plan, s: &c.Sheet, roots: &fp.Roots, i: usize, tray: &mut Tray) -> bool {
+    let v = &s.parts[i]
+    let name = ref_name(v)
+    var path: fp.Path = []
+    var reason = fp.locate(&mut path, roots, &v.footprint)
+    var model = fp.model()
+    var data: [u8; >..<] = []
+    if reason == fp.OK {
+        if path.len() > 2048 || !load_bytes(&mut data, &path) || !fp.parse(&mut model, &data) { reason = fp.INVALID_FILE }
+        else { reason = fp.compare(&model, s, i).code }
+    }
+    if reason != fp.OK {
+        return record_change(p, UNRESOLVED, i, &name, "", &v.footprint, fp.message(reason), false, false, sx.NONE, 0)
+    }
+    let width = ((model.right - model.left) * 1000000.0).round() as i64
+    let height = ((model.bottom - model.top) * 1000000.0).round() as i64
+    if tray.y + height > 260000000 && tray.y > 20000000 {
+        tray.y = 20000000
+        tray.x += tray.width + 5000000
+        tray.width = 0
+    }
+    let at = c.nm(tray.x - (model.left * 1000000.0).round() as i64,
+        tray.y - (model.top * 1000000.0).round() as i64)
+    if tray.x + width > 2000000000 || tray.y + height > 2000000000 || !p.additions.try_reserve(1) {
+        return record_change(p, UNRESOLVED, i, &name, "", &v.footprint, "Outside placement area", false, false, sx.NONE, 0)
+    }
+    tray.width = tray.width.max(width)
+    tray.y += height + 5000000
+    let digest = bytes(1, &data)
+    var a = Addition { part: i, file: [], digest: digest, at: at }
+    a.file.extend(&path)
+    p.fingerprint = mix(p.fingerprint, digest)
+    p.additions.push(a)
+    record_change(p, ADD, i, &name, "", &v.footprint, "Unplaced", true, false, p.additions.len() - 1, 0)
+}
+
+pub fn compare_with(p: &mut Plan, s: &c.Sheet, path: &[u8], roots: &fp.Roots) -> bool {
+    reset_plan(p)
+    if !c.valid(s) { return fail(&mut p.report, "Invalid native schematic", "") }
+    if !read_board(&mut p.board, path, &mut p.report) { return false }
+    p.signature = signature(s)
+    p.fingerprint = bytes(p.signature, &p.board.src.data)
+    if !match_packages(p, s) { return false }
+    var pins: [map.Slot<PinKey, usize>; >..] = []
+    if !compare_signals(p, s, &mut pins) { return false }
+    var tray = staging_area(&p.board)
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        let pack = p.packages[i]
+        if !c.physical(v.kind) || v.exclude_board || pack.lead != i { continue }
+        if pack.match_id != sx.NONE {
+            if !compare_properties(p, s, i) { return false }
+        } else if !pack.missing && !stage_addition(p, s, roots, i, &mut tray) { return false }
+    }
+    for v in &p.changes {
+        p.fingerprint = mix(bytes(bytes(p.fingerprint, &v.schematic), &v.board), v.kind as u64)
+    }
+    p.ready = true
+    true
+}
+pub fn compare(p: &mut Plan, s: &c.Sheet, path: &[u8]) -> bool {
+    let roots = fp.discover()
+    compare_with(p, s, path, &roots)
+}

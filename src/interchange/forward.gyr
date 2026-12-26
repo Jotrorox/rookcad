@@ -1,0 +1,153 @@
+use circuit as c
+use str
+use sexpr as sx
+use handoff
+use collections.map
+
+fn placement_id(s: &c.Sheet, i: usize, k: usize) -> [u8; ..36] {
+    var v = s.parts[i]
+    v.kiid.clear()
+    // A placed object has its own identity, separate from its schematic
+    // path. Reusing the same library file must not duplicate child UUIDs.
+    handoff.symbol_uuid(s.project ^ mix(0x4B49434144504342, k as u64), &v)
+}
+
+fn insert_placement(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet, a: &Addition,
+    pins: &[map.Slot<PinKey, usize>; >..]) -> bool {
+    var src = document()
+    if !load_bytes(&mut src.data, &a.file) || bytes(1, &src.data) != a.digest || !sx.parse(&mut src.tree, &src.data) { return false }
+    let t = &src.tree
+    let layer = sx.child(t, sx.ROOT, "layer")
+    if !str.eq(sx.head(t, sx.ROOT), "footprint") || !str.eq(sx.arg(t, layer, 1), "F.Cu") ||
+        sx.child(t, sx.ROOT, "group") != sx.NONE || sx.child(t, sx.ROOT, "at") != sx.NONE { return false }
+    let v = &s.parts[a.part]
+    var changes = patches()
+    set_string(&mut changes, t, sx.nth(t, sx.ROOT, 1), &v.footprint)
+    var id: [u8; >..] = []
+    id.extend(if p.board.version >= 20240101 { " (uuid " } else { " (tstamp " })
+    quote(&mut id, &placement_id(s, a.part, sx.ROOT))
+    id.extend(") (at ")
+    mm(&mut id, a.at.x)
+    id.push(32)
+    mm(&mut id, a.at.y)
+    id.push(41)
+    let (_start, at) = sx.span(t, layer)
+    replace(&mut changes, at, at, &id)
+    link_symbol(&mut changes, t, sx.ROOT, &handoff.symbol_uuid(s.project, v))
+    set_flags(&mut changes, t, sx.ROOT, Some(v.dnp), Some(v.exclude_bom))
+    board_field(&mut changes, t, sx.ROOT, "Reference", &ref_name(v), false)
+    board_field(&mut changes, t, sx.ROOT, "Value", &v.value, false)
+    if v.mpn.len() > 0 { board_field(&mut changes, t, sx.ROOT, "MPN", &v.mpn, false) }
+    for f in &v.fields { board_field(&mut changes, t, sx.ROOT, &f.name, &f.value, false) }
+    var n = sx.first(t, sx.ROOT)
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        let tag = sx.head(t, k)
+        if str.eq(tag, "version") || str.eq(tag, "generator") || str.eq(tag, "generator_version") ||
+            str.eq(tag, "uuid") || str.eq(tag, "tstamp") {
+            change(&mut changes, t, k, "")
+            continue
+        }
+        let uuid = sx.child(t, k, "uuid")
+        let stamp = sx.child(t, k, "tstamp")
+        if uuid != sx.NONE { set_string(&mut changes, t, sx.nth(t, uuid, 1), &placement_id(s, a.part, k)) }
+        if stamp != sx.NONE { set_string(&mut changes, t, sx.nth(t, stamp, 1), &placement_id(s, a.part, k)) }
+        if !str.eq(tag, "pad") { continue }
+        let number = sx.arg(t, k, 1)
+        if number.len() == 0 { continue }
+        let pin_id = match map.get(pins, pin_key(a.part, number)) { Some(index) => index, None => return false }
+        let pin = p.pins[pin_id]
+        assign_pad(&mut changes, t, k, p, q, pin.group)
+        let unit = &s.parts[pin.part]
+        let function = c.terminal_name(s, unit, pin.number)
+        var meta: [u8; >..] = []
+        if function.len() > 0 && !str.eq(function, "~") {
+            meta.extend(" (pinfunction ")
+            quote(&mut meta, function)
+            meta.push(41)
+        }
+        meta.extend(" (pintype ")
+        quote(&mut meta, c.role_name(c.terminal_role(s, unit, pin.number)))
+        meta.push(41)
+        insert(&mut changes, t, k, &meta)
+    }
+    var output: [u8; >..] = []
+    output.extend("\n\t")
+    if !patch_bytes(&mut changes, &src.data, &mut output) { return false }
+    insert(edits, &p.board.src.tree, sx.ROOT, &output)
+    !edits.failed
+}
+
+fn new_placements(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet) -> bool {
+    if p.additions.len() == 0 { return true }
+    var pins: [map.Slot<PinKey, usize>; >..] = []
+    for i in 0..p.pins.len() {
+        let pin = p.pins[i]
+        let lead = p.packages[pin.part].lead
+        if q.new_parts[lead] { let _ = map.insert(&mut pins, pin_key(lead, number_of(s, pin)), i) }
+    }
+    for a in &p.additions {
+        if q.new_parts[a.part] && !insert_placement(edits, p, q, s, &a, &pins) { return false }
+    }
+    true
+}
+
+fn verified_copy(b: &Board, p: &Plan, q: &Update, s: &c.Sheet) -> bool {
+    var refs: [map.Slot<[u8; 32], bool>; >..] = []
+    var ids: [map.Slot<[u8; 36], bool>; >..] = []
+    for i in 0..b.placements.len() {
+        let v = &b.placements[i]
+        if v.uuid.len() != 0 && map.insert(&mut ids, uuid_key(&v.uuid), true).is_some() { return false }
+        if !v.board_only && map.insert(&mut refs, designator(&v.reference), true).is_some() { return false }
+    }
+    var index = p.board.placements.len()
+    for a in &p.additions {
+        if !q.new_parts[a.part] { continue }
+        if index >= b.placements.len() { return false }
+        let v = &b.placements[index]
+        let source = &s.parts[a.part]
+        if !str.eq(&v.symbol, &handoff.symbol_uuid(s.project, source)) || !str.eq(&v.reference, &ref_name(source)) ||
+            !str.eq(&v.footprint, &source.footprint) || !str.eq(&v.value, &source.value) || !c.same(v.at, a.at) { return false }
+        index += 1
+    }
+    if index != b.placements.len() || b.pads.len() < p.board.pads.len() { return false }
+    for i in 0..p.board.placements.len() {
+        let a = &p.board.placements[i]
+        let v = &b.placements[i]
+        if !str.eq(&a.uuid, &v.uuid) || !str.eq(&a.footprint, &v.footprint) || !c.same(a.at, v.at) ||
+            a.angle != v.angle || a.back != v.back || a.pads != v.pads || a.locked != v.locked { return false }
+    }
+    for i in 0..p.board.pads.len() {
+        let group = if q.pads[i] == sx.NONE { q.renames[p.board.pads[i].net] } else { q.pads[i] }
+        let expected = if group == sx.NONE { pad_net(&p.board, i) } else { &p.groups[group].name }
+        if !str.eq(expected, pad_net(b, i)) || !str.eq(pad_number(&p.board, i), pad_number(b, i)) { return false }
+    }
+    true
+}
+
+pub fn forward_report(p: &Plan, s: &c.Sheet, path: &[u8], r: &mut Report) -> bool {
+    r = report()
+    if selected(p, false) == 0 { return fail(r, "No forward changes selected", "") }
+    if !current(p, s) { return fail(r, "Schematic or board changed after review", "") }
+    var q = update_data()
+    selected_rows(&mut q, p)
+    if !safe_selection(p, &q) { return fail(r, "Selection would short nets or split one pin between nets", "") }
+    var edits = patches()
+    if !net_codes(&mut edits, p, &mut q) { return fail(r, "Cannot allocate board net numbers", "") }
+    rename_all(&mut edits, p, &q)
+    patch_properties(&mut edits, p, &q)
+    if !new_placements(&mut edits, p, &q, s) { return fail(r, "Library footprint changed or cannot be placed", "") }
+    var copy = board()
+    if !patch_bytes(&mut edits, &p.board.src.data, &mut copy.src.data) || !sx.parse(&mut copy.src.tree, &copy.src.data) ||
+        !parse_board(&mut copy, r) || !verified_copy(&copy, p, &q, s) {
+        return fail(r, "Board verification failed. Check references and selected changes.", "")
+    }
+    if !write_new(path, &copy.src.data) { return fail(r, "Choose a new writable output path", path) }
+    true
+}
+
+pub fn forward(p: &Plan, s: &c.Sheet, path: &[u8]) -> bool {
+    var r = report()
+    forward_report(p, s, path, &mut r)
+}

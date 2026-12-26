@@ -1,0 +1,118 @@
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+// Update a staged copy and publish once. In particular a pair of swapped
+// references should be valid even though the intermediate state is not.
+fn back_field(part: &mut c.Part, row: &Change) -> bool {
+    let v = &row.board
+    match row.kind {
+        REFERENCE => {
+            let (n, num) = match split_ref(v) { Some(pair) => pair, None => return false }
+            if !str.eq(c.ref_prefix(part), &v[0..n]) {
+                if part.symbol == 0 { return false }
+                part.refbase.clear()
+                part.refbase.extend(&v[0..n])
+            }
+            part.number = num
+        }
+        VALUE => {
+            if v.len() > 192 { return false }
+            part.value.clear()
+            part.value.extend(v)
+        }
+        FOOTPRINT => { part.footprint = row.board }
+        MPN => {
+            if v.len() > 96 { return false }
+            part.mpn.clear()
+            part.mpn.extend(v)
+        }
+        DNP => { part.dnp = str.eq(v, "yes") }
+        BOM => { part.exclude_bom = str.eq(v, "yes") }
+        PROPERTY => {
+            if v.len() > 64 { return false }
+            for i in 0..part.fields.len() {
+                if str.eq(&row.field, &part.fields[i].name) {
+                    part.fields[i].value.clear()
+                    part.fields[i].value.extend(v)
+                    return true
+                }
+            }
+            return false
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn selected(p: &Plan, reverse: bool) -> usize {
+    var count: usize = 0
+    for v in &p.changes {
+        if v.selected && ((reverse && v.back) || (!reverse && v.forward)) { count += 1 }
+    }
+    count
+}
+
+pub fn back(p: &Plan, s: &mut c.Sheet) -> bool {
+    if selected(p, true) == 0 || !current(p, s) { return false }
+    var next = c.empty()
+    c.copy(&mut next, s)
+    var renames: [map.Slot<usize, usize>; >..] = []
+    var modified: [bool; >..] = []
+    for _i in 0..s.parts.len() { modified.push(false) }
+    for i in 0..p.changes.len() {
+        let v = &p.changes[i]
+        if !v.back || !v.selected { continue }
+        if v.kind == RENAME_NET {
+            if map.insert(&mut renames, v.group, i).is_some() { return false }
+        } else {
+            if v.part >= s.parts.len() || p.packages[v.part].locked { return false }
+            var part = next.parts[v.part]
+            if !back_field(&mut part, v) { return false }
+            next.parts[v.part] = part
+            modified[v.part] = true
+        }
+    }
+    var refs: [map.Slot<[u8; 32], bool>; >..] = []
+    var labels: [map.Slot<&[u8], bool>; >..] = []
+    for i in 0..next.parts.len() {
+        let part = &s.parts[i]
+        if c.named(part.kind) {
+            let group = p.labels[i]
+            if group != sx.NONE && map.contains(&renames, group) { continue }
+            let _ = map.insert(&mut labels, &part.value, true)
+        }
+    }
+    for i in 0..next.parts.len() {
+        let part = &s.parts[i]
+        let lead = p.packages[i].lead
+        if c.named(part.kind) {
+            let group = p.labels[i]
+            if let Some(idx) = map.get(&renames, group) {
+                let row = &p.changes[idx]
+                let prefix: usize = if p.groups[group].local { 1 } else { 0 }
+                if row.board.len() <= prefix { return false }
+                let name = &row.board[prefix..row.board.len()]
+                if name.len() > 192 || part.locked || map.contains(&labels, name) { return false }
+                next.parts[i].value.clear()
+                next.parts[i].value.extend(name)
+            }
+        } else if c.physical(part.kind) {
+            if lead != i && modified[lead] {
+                let src = next.parts[lead]
+                next.parts[i].number = src.number
+                next.parts[i].refbase = src.refbase
+                next.parts[i].value = src.value
+                next.parts[i].footprint = src.footprint
+                next.parts[i].mpn = src.mpn
+                next.parts[i].dnp = src.dnp
+                next.parts[i].exclude_bom = src.exclude_bom
+            }
+            if lead == i && map.insert(&mut refs, designator(&ref_name(&next.parts[i])), true).is_some() { return false }
+        }
+    }
+    if !c.valid(&next) || !c.preserves_pins(s, &next) { return false }
+    c.copy(s, &next)
+    true
+}

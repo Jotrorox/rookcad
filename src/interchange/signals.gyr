@@ -1,0 +1,217 @@
+use circuit as c
+use str
+use fmt
+use sexpr as sx
+use collections.map
+
+struct PinKey { part: usize, number: [u8; 32] }
+struct Original { group: usize, divided: bool, unknown: bool }
+
+fn pin_key(part: usize, number: &[u8]) -> PinKey {
+    var key = PinKey { part: part, number: [0; 32] }
+    for i in 0..number.len().min(32) { key.number[i] = number[i] }
+    key
+}
+fn number_of(s: &c.Sheet, pin: Pin) -> &[u8] {
+    c.terminal_number(s, &s.parts[pin.part], pin.number)
+}
+fn signal_pins(p: &mut Plan, s: &c.Sheet, pins: &mut [map.Slot<PinKey, usize>; >..]) -> bool {
+    var graph = c.graph()
+    c.update_graph(&mut graph, s)
+    var groups: [map.Slot<u32, usize>; >..] = []
+    if !p.pins.try_reserve(c.total_pins(s)) || !p.labels.try_reserve(s.parts.len()) {
+        return fail(&mut p.report, "Too many terminals", "")
+    }
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        p.labels.push(sx.NONE)
+        if v.exclude_board || !c.physical(v.kind) { continue }
+        let lead = p.packages[i].lead
+        for j in 0..c.count(v) {
+            let at = c.pin_at(s, v, j)
+            let net = c.graph_net(&mut graph, at)
+            let group = map.get(&groups, net).unwrap_or(p.groups.len())
+            if net == 0 { return fail(&mut p.report, "Could not resolve a schematic pin", &ref_name(v)) }
+            if group == p.groups.len() {
+                if !p.groups.try_reserve(1) { return fail(&mut p.report, "Too many schematic nets", "") }
+                p.groups.push(Group { name: [], first: p.pins.len(), pins: 0, old: 0, labeled: false,
+                    local: false, split: false, conflict: false, priority: 0, editable: true })
+                let _ = map.insert(&mut groups, net, group)
+            }
+            let number = c.terminal_number(s, v, j)
+            let key = pin_key(lead, number)
+            if let Some(first) = map.get(pins, key) {
+                if p.pins[first].group != group {
+                    return fail(&mut p.report, "One pad belongs to two schematic nets", &ref_name(v))
+                }
+                continue
+            }
+            let _ = map.insert(pins, key, p.pins.len())
+            p.groups[group].pins += 1
+            p.pins.push(Pin { part: i, number: j, group: group, pad: sx.NONE })
+        }
+    }
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if !c.named(v.kind) { continue }
+        if let Some(group) = map.get(&groups, c.graph_net(&mut graph, v.at)) {
+            p.labels[i] = group
+            let g = &mut p.groups[group]
+            // KiCad power and global names take precedence over local
+            // aliases. Never let a local alias silently rename a supply.
+            let priority: u8 = match v.kind { c.LABEL => 1, c.PORT => 2, c.GLOBAL_LABEL => 3, _ => 4 }
+            if g.labeled && !str.eq(&g.name, &v.value) { g.editable = false }
+            if v.locked || v.kind == c.GND || v.kind == c.PORT { g.editable = false }
+            if priority == g.priority && !str.eq(&g.name, &v.value) { g.conflict = true }
+            if priority > g.priority {
+                g.priority = priority
+                g.conflict = false
+                g.local = priority <= 2
+                g.labeled = true
+                g.name = []
+                g.name.extend(&v.value)
+            }
+        }
+    }
+    true
+}
+
+fn signal_pads(p: &mut Plan, s: &c.Sheet, pins: &[map.Slot<PinKey, usize>; >..], old: &mut [Original; >..]) -> bool {
+    if !old.try_reserve(p.board.nets.len()) || !p.pads.try_reserve(p.board.pads.len()) {
+        return fail(&mut p.report, "Too many board nets or pads", "")
+    }
+    for _i in 0..p.board.nets.len() { old.push(Original { group: sx.NONE, divided: false, unknown: false }) }
+    for i in 0..p.board.pads.len() {
+        let pad = p.board.pads[i]
+        let lead = p.owners[pad.owner]
+        p.pads.push(sx.NONE)
+        if lead == sx.NONE { old[pad.net].unknown = true
+            continue }
+        let number = pad_number(&p.board, i)
+        if number.len() == 0 { old[pad.net].unknown = true
+            continue }
+        let key = pin_key(lead, number)
+        if number.len() > 32 || !one_line(number) { return fail(&mut p.report, "Invalid PCB pad number", number) }
+        let index = map.get(pins, key).unwrap_or(sx.NONE)
+        if index == sx.NONE {
+            old[pad.net].unknown = true
+            p.packages[lead].compatible = false
+            var no: [u8; ..32] = []
+            no.extend(number)
+            if !record_change(p, PIN_MISMATCH, lead, &ref_name(&s.parts[lead]), &no, "", "No matching pin", false, false, i, 0) { return false }
+            continue
+        }
+        let group = p.pins[index].group
+        p.pads[i] = index
+        if p.pins[index].pad == sx.NONE { p.pins[index].pad = i }
+        if pad.net == 0 { continue }
+        let v = &mut old[pad.net]
+        if v.group == sx.NONE { v.group = group } else if v.group != group { v.divided = true }
+        let g = &mut p.groups[group]
+        if g.old == 0 { g.old = pad.net } else if g.old != pad.net { g.split = true }
+    }
+    for i in 0..p.pins.len() {
+        let pin = p.pins[i]
+        let lead = p.packages[pin.part].lead
+        if pin.pad == sx.NONE && p.packages[lead].match_id != sx.NONE {
+            p.packages[lead].compatible = false
+            if !record_change(p, PIN_MISMATCH, pin.part, &ref_name(&s.parts[lead]), number_of(s, pin),
+                "No matching pad", "", false, false, i, 0) { return false }
+        }
+    }
+    true
+}
+
+fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
+    var names: [map.Slot<&[u8], usize>; >..] = []
+    for i in 1..p.board.nets.len() {
+        let name = net_text(&p.board, i)
+        if name.len() > 256 || !one_line(name) { return fail(&mut p.report, "Invalid or oversized board net name", name) }
+        let _ = map.insert(&mut names, name, i)
+    }
+    for i in 0..p.groups.len() {
+        var v = p.groups[i]
+        let existing = net_text(&p.board, v.old)
+        let divided = old[v.old].divided || old[v.old].unknown
+        if v.labeled {
+            if v.local && !str.eq(existing, &v.name) {
+                let name = v.name
+                v.name.clear()
+                v.name.push(b'/').unwrap()
+                v.name.extend(&name)
+            }
+        } else if v.old != 0 && !divided && !v.split {
+            // Generated net names belong to the PCB if the partition agrees.
+            v.name.extend(existing)
+        } else if v.pins > 1 {
+            let pin = p.pins[v.first]
+            let part = &s.parts[pin.part]
+            var name: [u8; 112] = undefined
+            let n = fmt.write(&mut name, "Net-({}-Pad{})", &ref_name(part), number_of(s, pin)).unwrap()
+            v.name.extend(&name[0..n])
+            if map.contains(&names, &v.name) {
+                v.name.clear()
+                let m = fmt.write(&mut name, "Net-(Rook-{}-{})", part.uid, pin.number).unwrap()
+                v.name.extend(&name[0..m])
+                if map.contains(&names, &v.name) { v.conflict = true }
+            }
+        }
+        p.groups[i] = v
+    }
+    var requested: [map.Slot<&[u8], usize>; >..] = []
+    for i in 0..p.groups.len() {
+        if p.groups[i].name.len() != 0 {
+            if let Some(j) = map.insert(&mut requested, &p.groups[i].name, i) {
+                p.groups[j].conflict = true
+                p.groups[i].conflict = true
+            }
+        }
+    }
+    for i in 0..p.groups.len() {
+        let v = p.groups[i]
+        let pin = p.pins[v.first]
+        let item = &s.parts[pin.part]
+        let prior = net_text(&p.board, v.old)
+        if v.conflict {
+            var name: [u8; ..256] = []
+            name.extend(prior)
+            if !record_change(p, MERGE, pin.part, &ref_name(item), number_of(s, pin), &v.name, &name, false, false, v.old, i) { return false }
+        } else if v.old != 0 && !old[v.old].divided && !old[v.old].unknown && !v.split &&
+            v.labeled && !map.contains(&names, &v.name) && !str.eq(prior, &v.name) {
+            // A one-to-one rename updates every pad, track, via and zone
+            // together. A routed net is never split by this operation.
+            let prefix: usize = if v.local { 1 } else { 0 }
+            let reverse = v.editable && str.starts_with(prior, "/") == v.local && prior.len() > prefix &&
+                prior.len() - prefix <= 192 && !str.starts_with(prior, "Net-(") &&
+                !str.starts_with(prior, "unconnected-(")
+            var name: [u8; ..256] = []
+            name.extend(prior)
+            if !record_change(p, RENAME_NET, pin.part, &ref_name(item), number_of(s, pin),
+                &v.name, &name, true, reverse, v.old, i) { return false }
+        }
+    }
+    true
+}
+
+fn compare_signals(p: &mut Plan, s: &c.Sheet, pins: &mut [map.Slot<PinKey, usize>; >..]) -> bool {
+    var old: [Original; >..] = []
+    if !signal_pins(p, s, pins) || !signal_pads(p, s, pins, &mut old) || !prepare_names(p, s, &old) { return false }
+    var renamed: [bool; >..] = []
+    for _i in 0..p.board.nets.len() { renamed.push(false) }
+    for v in &p.changes { if v.kind == RENAME_NET { renamed[v.target] = true } }
+    for i in 0..p.pads.len() {
+        let index = p.pads[i]
+        if index == sx.NONE { continue }
+        let pad = p.board.pads[i]
+        let pin = p.pins[index]
+        let g = p.groups[pin.group]
+        if g.conflict || renamed[pad.net] || str.eq(&g.name, pad_net(&p.board, i)) { continue }
+        let routed = p.board.nets[pad.net].routed
+        let kind = if routed { COPPER } else { PAD_NET }
+        var prior: [u8; ..256] = []
+        prior.extend(pad_net(&p.board, i))
+        if !record_change(p, kind, pin.part, &ref_name(&s.parts[pin.part]), number_of(s, pin),
+            &g.name, &prior, !routed, false, i, pin.group) { return false }
+    }
+    true
+}

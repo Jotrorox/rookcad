@@ -1,0 +1,288 @@
+use circuit as c
+use str
+use collections.map
+use handoff
+use sexpr as sx
+use math.scalar64
+
+pub const REFERENCE: u8 = 1
+pub const VALUE: u8 = 2
+pub const FOOTPRINT: u8 = 3
+pub const MPN: u8 = 4
+pub const DNP: u8 = 5
+pub const PROPERTY: u8 = 6
+pub const LINK: u8 = 7
+pub const PAD_NET: u8 = 8
+pub const RENAME_NET: u8 = 9
+pub const ADD: u8 = 10
+pub const BOM: u8 = 11
+pub const ORPHAN: u8 = 12
+pub const WRONG_LINK: u8 = 13
+pub const PIN_MISMATCH: u8 = 14
+pub const COPPER: u8 = 15
+pub const UNRESOLVED: u8 = 16
+pub const MERGE: u8 = 17
+
+pub fn title(kind: u8) -> &[u8] {
+    match kind {
+        REFERENCE => "Reference",
+        VALUE => "Value",
+        FOOTPRINT => "Footprint",
+        MPN => "MPN",
+        DNP => "DNP",
+        PROPERTY => "Property",
+        LINK => "Link symbol",
+        PAD_NET => "Pad net",
+        RENAME_NET => "Rename net",
+        ADD => "Add footprint",
+        BOM => "Exclude from BOM",
+        ORPHAN => "Extra footprint",
+        WRONG_LINK => "Different symbol",
+        PIN_MISMATCH => "Pin/pad mismatch",
+        COPPER => "Routed net",
+        UNRESOLVED => "Missing footprint",
+        MERGE => "Ambiguous net",
+        _ => "Review",
+    }
+}
+
+pub struct Change {
+    pub kind: u8, pub part: usize, pub reference: [u8; ..32], pub pad: [u8; ..32],
+    pub schematic: [u8; ..256], pub board: [u8; ..256], pub field: [u8; ..24],
+    pub forward: bool, pub back: bool, pub selected: bool,
+    target: usize, group: usize,
+}
+
+pub struct Probe {
+    pub part: usize, pub placement: usize, pub reference: [u8; ..32], pub uuid: [u8; ..36],
+    pub layer: [u8; ..8], pub schematic: c.Point, pub board: c.Point,
+    pub pad: [u8; ..32], pub net: [u8; ..256],
+}
+
+struct Package {
+    lead: usize, match_id: usize, missing: bool, locked: bool, compatible: bool,
+}
+struct Pin { part: usize, number: usize, group: usize, pad: usize }
+struct Group {
+    name: [u8; ..256], first: usize, pins: usize, old: usize,
+    labeled: bool, local: bool, split: bool, conflict: bool, priority: u8, editable: bool,
+}
+struct Addition { part: usize, file: [u8; ..2048], digest: u64, at: c.Point }
+
+pub struct Plan {
+    pub report: Report, pub board: Board, pub changes: [Change; >..<],
+    pub conflicts: usize, pub fingerprint: u64, pub matched: usize,
+    packages: [Package; >..<], owners: [usize; >..<], pins: [Pin; >..<],
+    groups: [Group; >..<], labels: [usize; >..<], pads: [usize; >..<], additions: [Addition; >..<],
+    signature: u64, ready: bool,
+}
+pub fn plan() -> Plan {
+    Plan { report: report(), board: board(), changes: [], conflicts: 0, matched: 0,
+        packages: [], owners: [], pins: [], groups: [], labels: [], pads: [], additions: [],
+        fingerprint: 0, signature: 0, ready: false }
+}
+
+fn reset_plan(p: &mut Plan) {
+    p.ready = false
+    p.report = report()
+    p.conflicts = 0
+    p.matched = 0
+    p.changes.clear()
+    p.packages.clear()
+    p.owners.clear()
+    p.pins.clear()
+    p.groups.clear()
+    p.labels.clear()
+    p.pads.clear()
+    p.additions.clear()
+}
+
+fn mix(h: u64, x: u64) -> u64 { (h ^ x) *% 1099511628211 }
+fn bytes(h: u64, text: &[u8]) -> u64 {
+    var v = mix(h, text.len() as u64)
+    for b in text { v = mix(v, b as u64) }
+    v
+}
+fn position(h: u64, q: c.Point) -> u64 {
+    mix(mix(h, q.x as u64), q.y as u64)
+}
+fn flag(h: u64, v: bool) -> u64 { mix(h, if v { 1 } else { 0 }) }
+
+// Capture all inputs that can affect the suggested changes. The GUI also
+// checks the editor revision and the writer re-reads the exact board bytes.
+fn signature(s: &c.Sheet) -> u64 {
+    var h = bytes(s.project, &s.kiid)
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        h = mix(mix(mix(h, v.uid), v.package), v.kind as u64)
+        h = mix(mix(h, v.unit as u64), v.units as u64)
+        h = bytes(bytes(bytes(h, &v.kiid), &v.value), &v.footprint)
+        h = bytes(bytes(h, &v.mpn), &ref_name(v))
+        h = flag(flag(flag(flag(h, v.locked), v.dnp), v.exclude_board), v.exclude_bom)
+        h = position(h, v.at)
+        for f in &v.fields { h = bytes(bytes(h, &f.name), &f.value) }
+        for j in 0..c.count(v) {
+            h = position(h, c.pin_at(s, v, j))
+            h = bytes(bytes(h, c.terminal_number(s, v, j)), c.terminal_name(s, v, j))
+            h = flag(mix(h, c.terminal_role(s, v, j) as u64), c.terminal_marked(s, v, j))
+        }
+    }
+    for w in &s.wires { h = position(position(h, w.a), w.b) }
+    h
+}
+fn current(p: &Plan, s: &c.Sheet) -> bool {
+    if !p.ready || !c.valid(s) || signature(s) != p.signature { return false }
+    var data: [u8; >..<] = []
+    load_bytes(&mut data, &p.board.path) && str.eq(&p.board.src.data, &data)
+}
+
+fn record_change(p: &mut Plan, kind: u8, part: usize, reference: &[u8], pad: &[u8],
+    schematic: &[u8], board: &[u8], forward: bool, back: bool, target: usize, group: usize) -> bool {
+    if !p.changes.try_reserve(1) { return fail(&mut p.report, "Too many changes to review", reference) }
+    if reference.len() > 32 || pad.len() > 32 || schematic.len() > 256 || board.len() > 256 ||
+        !one_line(reference) || !one_line(pad) || !one_line(schematic) || !one_line(board) {
+        return fail(&mut p.report, "Invalid or oversized board field", reference)
+    }
+    var row = Change { kind: kind, part: part, reference: [], pad: [], field: [], schematic: [], board: [],
+        forward: forward, back: back, selected: forward || back, target: target, group: group }
+    row.reference.extend(reference)
+    row.pad.extend(pad)
+    row.schematic.extend(schematic)
+    row.board.extend(board)
+    if !forward && !back { p.conflicts += 1 }
+    p.changes.push(row)
+    true
+}
+
+fn designator(s: &[u8]) -> [u8; 32] {
+    var key: [u8; 32] = [0; 32]
+    for i in 0..s.len().min(32) { key[i] = str.lower(s[i]) }
+    key
+}
+fn uuid_key(s: &[u8]) -> [u8; 36] {
+    var key: [u8; 36] = [0; 36]
+    for i in 0..s.len().min(36) { key[i] = str.lower(s[i]) }
+    key
+}
+
+fn match_packages(p: &mut Plan, s: &c.Sheet) -> bool {
+    var packages: [map.Slot<u64, usize>; >..] = []
+    var units: [map.Slot<UnitKey, bool>; >..] = []
+    var refs: [map.Slot<[u8; 32], usize>; >..] = []
+    var symbols: [map.Slot<[u8; 36], usize>; >..] = []
+    if !p.packages.try_reserve(s.parts.len()) || !p.owners.try_reserve(p.board.placements.len()) {
+        return fail(&mut p.report, "Too many components", "")
+    }
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        p.packages.push(Package { lead: i, match_id: sx.NONE, missing: false, locked: v.locked, compatible: true })
+        if !c.physical(v.kind) || v.exclude_board { continue }
+        let name = ref_name(v)
+        let package = if v.package == 0 { v.uid } else { v.package }
+        let first = map.get(&packages, package).unwrap_or(i)
+        if first == i {
+            let _ = map.insert(&mut packages, package, i)
+            if map.insert(&mut refs, designator(&name), i).is_some() {
+                return fail(&mut p.report, "Duplicate schematic reference", &name)
+            }
+        } else {
+            let a = &s.parts[first]
+            if !c.same_package(a, v) || !str.eq(&ref_name(a), &name) || !str.eq(&a.value, &v.value) ||
+                !str.eq(&a.footprint, &v.footprint) || !str.eq(&a.mpn, &v.mpn) || a.dnp != v.dnp ||
+                a.exclude_bom != v.exclude_bom {
+                return fail(&mut p.report, "Inconsistent multi-unit package", &name)
+            }
+            p.packages[i].lead = first
+            if v.locked { p.packages[first].locked = true }
+        }
+        let key = UnitKey { package: package, unit: v.unit as u64 }
+        if map.insert(&mut units, key, true).is_some() {
+            return fail(&mut p.report, "Duplicate schematic unit", &name)
+        }
+        let id = uuid_key(&handoff.symbol_uuid(s.project, v))
+        if map.insert(&mut symbols, id, first).is_some() {
+            return fail(&mut p.report, "Duplicate schematic symbol UUID", &name)
+        }
+    }
+    var board_refs: [map.Slot<[u8; 32], bool>; >..] = []
+    var board_ids: [map.Slot<[u8; 36], bool>; >..] = []
+    for i in 0..p.board.placements.len() {
+        let v = p.board.placements[i]
+        p.owners.push(sx.NONE)
+        if v.uuid.len() != 0 && map.insert(&mut board_ids, uuid_key(&v.uuid), true).is_some() {
+            return fail(&mut p.report, "Duplicate board footprint UUID", &v.reference)
+        }
+        if v.board_only { continue }
+        let key = designator(&v.reference)
+        if map.insert(&mut board_refs, key, true).is_some() { return fail(&mut p.report, "Duplicate board reference", &v.reference) }
+        let by_name = map.get(&refs, key).unwrap_or(sx.NONE)
+        let part = if v.symbol.len() == 0 { by_name } else { map.get(&symbols, uuid_key(&v.symbol)).unwrap_or(sx.NONE) }
+        if part == sx.NONE {
+            if by_name != sx.NONE {
+                p.packages[by_name].missing = true
+                let id = handoff.symbol_uuid(s.project, &s.parts[by_name])
+                if !record_change(p, WRONG_LINK, by_name, &v.reference, "", &id, &v.symbol, false, false, i, 0) { return false }
+            } else if !record_change(p, ORPHAN, c.NONE, &v.reference, "", "", &v.footprint, false, false, i, 0) { return false }
+            continue
+        }
+        if p.packages[part].match_id != sx.NONE { return fail(&mut p.report, "Multiple footprints link to one component", &v.reference) }
+        p.owners[i] = part
+        p.packages[part].match_id = i
+        p.matched += 1
+        if v.symbol.len() == 0 {
+            let id = handoff.symbol_uuid(s.project, &s.parts[part])
+            if !record_change(p, LINK, part, &v.reference, "", &id, "", true, false, i, 0) { return false }
+        }
+    }
+    true
+}
+
+pub fn locate(p: &Plan, s: &c.Sheet, i: usize) -> Option<Probe> {
+    if !p.ready || i >= p.owners.len() { return None }
+    let part = p.owners[i]
+    if part >= s.parts.len() { return None }
+    let v = &p.board.placements[i]
+    var result = Probe { part: part, placement: i, reference: ref_name(&s.parts[part]), uuid: v.uuid,
+        layer: [], schematic: s.parts[part].at, board: v.at, pad: [], net: [] }
+    result.layer.extend(if v.back { "B.Cu" } else { "F.Cu" })
+    Some(result)
+}
+
+pub fn probe(p: &Plan, s: &c.Sheet, name: &[u8]) -> Option<Probe> {
+    if !p.ready || name.len() == 0 || !c.valid(s) || signature(s) != p.signature { return None }
+    let end = str.rfind(name, b'.').unwrap_or(name.len())
+    if end == 0 || end + 1 == name.len() { return None }
+    let reference = &name[0..end]
+    var match_id = sx.NONE
+    for i in 0..p.owners.len() {
+        let id = p.owners[i]
+        if id == sx.NONE { continue }
+        let v = &p.board.placements[i]
+        if str.eq_ignore_case(&ref_name(&s.parts[id]), reference) || str.eq_ignore_case(&v.uuid, reference) ||
+            str.eq_ignore_case(&v.symbol, reference) {
+            match_id = i
+            break
+        }
+        if str.eq_ignore_case(&v.reference, reference) { match_id = i }
+    }
+    var result = match locate(p, s, match_id) { Some(v) => v, None => return None }
+    if end == name.len() { return Some(result) }
+    let number = &name[end + 1..name.len()]
+    let v = &p.board.placements[match_id]
+    for j in v.first..v.first + v.pads {
+        if !str.eq(pad_number(&p.board, j), number) || p.pads[j] == sx.NONE { continue }
+        let idx = p.pads[j]
+        let q = match board_position(&p.board.src.tree, p.board.pads[j].node) { Some(q) => q, None => return None }
+        let (sn, cs) = scalar64.sincos_f64(v.angle * scalar64.PI_F64 / 180.0)
+        result.board.x += (cs * q.x as f64 + sn * q.y as f64).round() as i64
+        result.board.y += (cs * q.y as f64 - sn * q.x as f64).round() as i64
+        result.part = p.pins[idx].part
+        result.schematic = c.pin_at(s, &s.parts[result.part], p.pins[idx].number)
+        let net = pad_net(&p.board, j)
+        if number.len() > 32 || net.len() > 256 { return None }
+        result.pad.extend(number)
+        result.net.extend(net)
+        return Some(result)
+    }
+    None
+}
