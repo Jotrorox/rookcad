@@ -14,37 +14,56 @@ pub fn compatible(p: &c.Part, x: &Component) -> bool {
 
 fn approved(x: &Component) -> bool { str.eq(&x.state, "approved") && !str.eq(&x.lifecycle, "obsolete") }
 
-// A new assignment must refer to the current approved revision. The
-// embedded ID + revision distinguish it from a manually typed part number.
-fn bind(s: &mut c.Sheet, p: &mut c.Part, x: &Component) -> bool {
-    var rev: [u8; 10] = undefined
-    let n = fmt.write(&mut rev, "{}", x.revision).unwrap()
-    if p.locked || !compatible(p, x) || !c.set_field(s, p, "Manufacturer", &x.manufacturer) ||
-        !c.set_field(s, p, "ManagedID", &x.id) || !c.set_field(s, p, "ManagedRevision", &rev[0..n]) { return false }
+fn assignment_field(name: &[u8], value: &[u8]) -> c.FieldChange {
+    var f = c.CustomField { name: [], value: [] }
+    f.name.extend(name)
+    f.value.extend(value)
+    c.FieldChange { field: f, remove: false }
+}
+
+fn can_bind(s: &c.Sheet, p: &c.Part, x: &Component, changes: &[c.FieldChange]) -> bool {
+    if p.locked || !compatible(p, x) || !c.valid_instance_fields(s, p) { return false }
+    var n = c.field_count(s, p)
+    if n + changes.len() <= c.MAX_FIELDS { return true }
+    for edit in changes {
+        if c.field_index(s, p, &edit.field.name) == c.NONE { n += 1 }
+    }
+    n <= c.MAX_FIELDS
+}
+
+fn bind(s: &mut c.Sheet, p: &mut c.Part, x: &Component, changes: &[c.FieldChange]) -> bool {
+    if !c.change_fields(s, p, changes) { return false }
     p.mpn = x.mpn
     p.footprint = x.footprint
     p.value = x.value
-    c.valid_instance_fields(s, p)
+    true
 }
 
+// A new assignment must refer to the current approved revision. The
+// embedded ID + revision distinguish it from a manually typed part number.
 fn assign_index(s: &mut c.Sheet, index: usize, db: &Catalog, id: usize) -> bool {
     if index >= s.parts.len() || id >= db.components.len() { return false }
     let x = &db.components[id]
     if !approved(x) || find(db, &x.id, 0).unwrap_or(db.components.len()) != id { return false }
-    // Validate every member first. A full properties table on unit C
-    // must not leave the other units assigned to a different package.
+    let rev = fmt.text(n = 10, "{}", x.revision)
+    let changes = [assignment_field("Manufacturer", &x.manufacturer), assignment_field("ManagedID", &x.id),
+        assignment_field("ManagedRevision", fmt.bytes(&rev))]
     var key = s.parts[index]
     if key.package == 0 {
-        if !bind(s, &mut key, x) { return false }
+        if !can_bind(s, &key, x, &changes) || !bind(s, &mut key, x, &changes) { return false }
         s.parts[index] = key
         return true
     }
+    // Validate every member before allocating any property revisions. A
+    // later locked or full unit must leave the entire package untouched.
     var staged: [(usize, c.Part); >..] = []
     for i in 0..s.parts.len() {
         if !c.same_package(&s.parts[i], &key) { continue }
-        var copy = s.parts[i]
-        if !bind(s, &mut copy, x) || !staged.try_reserve(1) { return false }
-        staged.push((i, copy))
+        if !can_bind(s, &s.parts[i], x, &changes) || !staged.try_reserve(1) { return false }
+        staged.push((i, s.parts[i]))
+    }
+    for j in 0..staged.len() {
+        if !bind(s, &mut staged[j].1, x, &changes) { return false }
     }
     for (i, part) in &staged { s.parts[i] = part }
     true
