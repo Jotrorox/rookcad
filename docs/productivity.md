@@ -10,6 +10,8 @@ Open **Commands** with **Mod+K** and start typing an action name. Mod means Comm
 - **Net navigator** (Mod+Shift+F) lists pin connections grouped by electrical net, including unnamed and wire-only nets. Search by label, reference, pin name or reference with a pin number such as `C1.1`. Highlight centers the selected pin. Use F6 and Shift+F6 on the canvas to step through terminals. **Select net wires** selects wire segments on the same electrical net. The navigator waits for the current connectivity analysis before showing results.
 - Alt+Left and Alt+Right move through jump history. Mod+Shift+1 through Mod+Shift+4 store four views of this sheet. Mod+1 through Mod+4 return to those views. Views survive zoom and window size changes. Opening a different sheet clears the bookmarks.
 
+**Project navigator** (Mod+Shift+P) opens the hierarchy. Mod+Shift+H probes a highlighted net across the open project. Use H on a pin or wire to highlight before probing.
+
 ## Editing the component table
 
 **Edit component properties table** (Mod+T) shows one row per physical package. All units of that package receive the same edit. **Selected only** includes packages with at least one selected unit. Filter packages by their text fields and click column headers to sort.
@@ -25,7 +27,7 @@ Each paste, fill or replacement is one undo step. Invalid data, a duplicate refe
 
 ## Selection and arrangement
 
-**Selection filters** controls components, wires, labels and ports, power symbols, notes and locked items. Click a category or press Space on its row. The filter applies to clicks, cycling, box selection, lasso and Mod+A. Electrical snapping remains available on filtered objects. **Lasso selection** uses a freehand loop. Hold Shift to extend the current selection.
+**Selection filters** controls components, wires, labels and ports, power symbols, notes, drawings and locked items. Click a category or press Space on its row. The filter applies to clicks, cycling, box selection, lasso and Mod+A. Electrical snapping remains available on filtered objects. **Lasso selection** uses a freehand loop. Hold Shift to extend the current selection.
 
 **Select similar symbols or net wires** matches a symbol's kind and reference prefix or selects the wires of a net. **Select matching value and footprint** also checks those two properties. Mod+G groups selected symbols. Mod+Shift+G ungroups them. Mod+L locks or unlocks positions. Locked symbols can still have their properties edited.
 
@@ -35,8 +37,20 @@ Use the alignment commands on two or more symbols and distribution on three or m
 
 Drag a wire segment to slide it perpendicular to its direction. Drag near a free end or a bend to reposition it. **Add wire jog** and **Add opposite wire jog** offset a section of a selected wire by two grid steps in either direction. Choose the middle segment and run **Remove wire jog** to restore a straight path. **Flip wire bend** switches an isolated elbow to the opposite corner. Pins and branches constrain which bends can move. Connected moves are checked against the original pin connectivity. Escape cancels an active drag or pending check. F4 repeats the most recent repeatable tool, arrangement or duplicate operation.
 
+## Transferring a selection
+
+Mod+C copies the current selection to the system clipboard as a marked native sheet. Mod+V pastes a copied selection into the current sheet, including library definitions and pin overrides. The upper-left anchor moves to the cursor. Copies get fresh references, package IDs and group IDs. Mod+X verifies the complete clipboard write before removing the copied items.
+
+A group copy includes the wire paths between its members. Use Mod+Shift+C to include connecting wires between ungrouped symbols too. Dangling branches stay behind unless explicitly selected. A shared net name alone never pulls in a distant wire.
+
+The system clipboard accepts marked selections up to 32 MiB. Mod+Shift+V pastes the editor's last local copy even if the system clipboard has changed or the selection was too large. Clipboard copies are single sheets. To move a multi-sheet design use project export.
+
 ## Preferences
 
 Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
 
-Changes take effect in the running editor immediately. **Save preferences** writes shortcuts and selection filters together to `~/.rookcad/editor.json`. Interactive launches read that file. **Reset shortcuts** restores the built-in keys, and **Enable all** restores the default selection filters. Save again to persist a reset.
+**Canvas theme and grid preferences** (F8) offers Dark, Blueprint, High contrast and Paper themes. Choose dots, lines, crosses or a hidden grid. The major grid cycles through 2, 5 and 10 steps. Stroke weight changes the display of symbols and wires. Drawing objects retain their own stroke colors and widths. The panel and inspector chrome keep their dark background.
+
+Enter a snap spacing in millimetres, precise to one nanometre, or cycle through presets with **Next preset**. Apply changes the current sheet's grid and the session's display settings. Existing objects stay in place. Undo restores the previous sheet grid. Save defaults also records the chosen spacing for new sheets. Escape discards unapplied changes.
+
+Keyboard and filter changes take effect immediately. **Save preferences** writes shortcuts, selection filters, canvas settings and the default grid together to `~/.rookcad/editor.json`. Interactive launches read that file. **Reset shortcuts** restores the built-in keys, and **Enable all** restores the default selection filters. Save again to persist a reset.
