@@ -51,8 +51,12 @@ through the project navigator.
 - Colors use six hexadecimal RGB digits. The palette provides common inks.
 - Use a width from 0.01 to 2.55 mm. The canvas rounds to 0.01 mm for
   display. PDF and SVG preserve the specified width.
-- Line styles include solid, dashed, dotted and dash-dot. Rectangles and
-  circles can have a solid fill in the pen color.
+- Line styles include solid, dashed, dotted and dash-dot. Open **Paint**
+  for a rectangle, circle, polyline or text box. Choose a separate fill
+  color, match the border, or leave the interior hollow. Turning off the
+  border of a shape leaves its fill visible. A text box can also have
+  neither. A filled polyline connects the last point to the first for the
+  interior. The outline only follows the segments you placed.
 - Text size ranges from 0.01 to 20 mm. Each drawing supports 32 lines,
   256 UTF-8 bytes per line and 2048 bytes overall. Text stays readable
   when a shape rotates through a half turn. PDF and SVG expand variables
@@ -151,7 +155,8 @@ null properties are rejected.
 | `text_color`, `margins` | For text boxes, a separate `#RRGGBB` text color and an array of four nonnegative mm values in left, top, right, bottom order. |
 | `width` | Stroke width or bitmap pixel pitch in mm. Omit for plain text. |
 | `style` | `solid`, `dashed`, `dotted` or `dash_dot` on stroked paths and boxes. |
-| `color`, `fill` | Any object accepts `#RRGGBB`. Only rectangles and circles accept a Boolean fill. |
+| `color`, `fill` | Any object accepts a `#RRGGBB` pen color. Rectangles, circles, polylines and text boxes accept a Boolean fill. |
+| `fill_color`, `outline` | An optional `#RRGGBB` interior color enables fill. Use `"outline": false` for a borderless shape. Choose a different text color for a filled text box. |
 | `image`, `threshold`, `invert` | A bitmap requires a path relative to the plan file or an absolute path. Threshold defaults to 128 and accepts 1 through 255. Inversion defaults to false. |
 | `group`, `locked` | Equal positive group numbers create one group within the plan. Locking is optional and defaults to false. |
 
@@ -173,7 +178,9 @@ leader. Grouping keeps the class flag and border together. Define
 
 [Publishing](publishing.md) preserves the same geometry in PDF, SVG and
 the page preview. PDF and SVG draw solid fills and image runs as vector
-shapes, keeping the result sharp at print resolution. KiCad export uses
+shapes, keeping the result sharp at print resolution. Filled contours
+use the even-odd rule. PDF and SVG place fills behind the circuit and
+omit text box backgrounds in monochrome mode. KiCad export uses
 native graphic lines, polylines, rectangles, circles, arcs, text, text
 boxes, rule areas and directive labels.
 Arrowheads and bitmap runs become separate polylines. Keep the native

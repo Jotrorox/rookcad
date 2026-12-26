@@ -7,6 +7,7 @@ use sexpr as sx
 use gfx.grapheme
 
 pub fn graphic_field(a: &Artwork, code: u8) -> bool {
+    if a.surface { return code == ART_COLOR || code == ART_WIDTH || code == ART_FILL_COLOR }
     if a.typography { return type_field(a, code) }
     let kind = a.item.kind
     match code {
@@ -26,8 +27,8 @@ pub fn graphic_value(a: &Artwork, code: u8) -> dr.Content {
     if code == ART_TEXT { return v.text }
     if type_field(a, code) { return type_value(v, code) }
     var out: dr.Content = []
-    if code == ART_COLOR {
-        let color = fmt.text(n = 8, "#{:06x}", v.style.color)
+    if code == ART_COLOR || code == ART_FILL_COLOR {
+        let color = fmt.text(n = 8, "#{:06x}", if code == ART_FILL_COLOR { dr.brush(&v.style) } else { v.style.color })
         out.extend(fmt.bytes(&color))
     } else if code == ART_THRESHOLD {
         let t = fmt.text(n = 8, "{}", a.threshold)
@@ -59,7 +60,7 @@ pub fn graphic_focus(a: &mut Artwork, code: u8) {
 }
 
 pub fn graphic_tab(a: &mut Artwork, reverse: bool) {
-    let n = if a.typography { ART_MARGINS } else { ART_THRESHOLD }
+    let n = if a.surface { ART_FILL_COLOR } else if a.typography { ART_MARGINS } else { ART_THRESHOLD }
     var i = a.focus
     for _step in 0..n as usize {
         if reverse { i = if i <= 1 { n } else { i - 1 } } else { i = i % n + 1 }
@@ -148,11 +149,11 @@ pub fn graphic_commit(a: &mut Artwork) -> bool {
     } else if code == ART_TEXT && dr.flag_kind(v.kind) {
         v.text.clear()
         v.text.extend(bytes)
-    } else if code == ART_TEXT { v.text = a.field } else if code == ART_COLOR {
+    } else if code == ART_TEXT { v.text = a.field } else if code == ART_COLOR || code == ART_FILL_COLOR {
         let start: usize = if bytes.len() == 7 && bytes[0] == 35 { 1 } else { 0 }
         let color = str.parse_hex(&bytes[start..bytes.len()]).unwrap_or(0xFFFFFFF)
         if bytes.len() - start != 6 || color > 0xFFFFFF { return graphic_error(a, "Use six RGB digits, for example #599bc4.") }
-        v.style.color = color
+        if code == ART_COLOR { v.style.color = color } else if color != dr.brush(&v.style) { fill_color(v, color) }
     } else if code == ART_THRESHOLD {
         let n = str.parse_u32(bytes).unwrap_or(0)
         if n == 0 || n > 255 { return graphic_error(a, "Threshold must be between 1 and 255.") }
@@ -219,16 +220,23 @@ pub fn graphic_control(e: &mut Editor, code: u8, back: bool) {
     if code == a.focus && code != 0 { a.mark = a.caret
         return }
     if !graphic_commit(a) { return }
+    if paint_control(a, code) { return }
     if code >= ART_CONTENT && code <= ART_AUTO_MARGIN {
         if graphic_field(a, code) { graphic_focus(a, code) } else { type_control(a, code, back) }
         return
     }
     if code == GRAPHIC_FLAG { graphic_choose(a, dr.FLAG_DOT) } else if code == GRAPHIC_AREA { graphic_choose(a, dr.RULE_AREA) } else if code == ART_PATH && a.index == c.NONE && a.stage == 0 && (a.item.kind == dr.LINE || a.item.kind == dr.RULE_AREA) {
         a.path_mode = !a.path_mode
+        if !a.path_mode { a.item.style.fill = false
+            a.item.style.outline = None
+            a.item.style.fill_color = None }
         a.fixed = false
     } else if dr.flag_kind(a.item.kind) && code == ART_PATTERN {
         a.item.kind = dr.FLAG_DOT + ((a.item.kind - dr.FLAG_DOT + if back { 3 } else { 1 }) % 4)
     } else if dr.flag_kind(a.item.kind) && code == ART_FILL { a.item.hidden = !a.item.hidden } else if code >= GRAPHIC_LINE && code <= GRAPHIC_BITMAP { graphic_choose(a, code - GRAPHIC_LINE + 1) } else if graphic_field(a, code) { graphic_focus(a, code) } else if code == ART_PATTERN {
         a.item.style.pattern = (a.item.style.pattern + if back { 3 } else { 1 }) % 4
-    } else if code == ART_FILL { a.item.style.fill = !a.item.style.fill } else if code == ART_INVERT { a.invert = !a.invert } else if code == ART_FIXED && !a.path_mode { a.fixed = !a.fixed } else if code >= ART_SWATCH && code < ART_SWATCH + 8 { a.item.style.color = ART_COLORS[(code - ART_SWATCH) as usize] }
+    } else if code == ART_INVERT { a.invert = !a.invert } else if code == ART_FIXED && !a.path_mode { a.fixed = !a.fixed } else if code >= ART_SWATCH && code < ART_SWATCH + 8 {
+        let tint = ART_COLORS[(code - ART_SWATCH) as usize]
+        if a.surface { fill_color(&mut a.item, tint) } else { a.item.style.color = tint }
+    }
 }

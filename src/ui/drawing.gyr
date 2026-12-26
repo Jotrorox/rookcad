@@ -24,11 +24,14 @@ fn art_buttons(e: &Editor) -> Buttons {
     }
     add(&mut b, ed.GRAPHIC_FLAG, x + 16.0, y + 344.0, 148.0, 32.0)
     add(&mut b, ed.GRAPHIC_AREA, x + 16.0, y + 378.0, 148.0, 32.0)
-    if ed.graphic_text(a) {
-        add(&mut b, ed.ART_CONTENT, x + 482.0, y + 13.0, 121.0, 32.0)
-        add(&mut b, ed.ART_STYLE, x + 617.0, y + 13.0, 121.0, 32.0)
-        if a.typography {
-            type_buttons(&mut b, x, y, kind == dr.BOX)
+    let paint = ed.paintable(a)
+    if ed.graphic_text(a) || paint {
+        let start = if kind == dr.BOX { x + 347.0 } else { x + 482.0 }
+        add(&mut b, ed.ART_CONTENT, start, y + 13.0, 121.0, 32.0)
+        if paint { add(&mut b, ed.ART_PAINT, start + 135.0, y + 13.0, 121.0, 32.0) }
+        if ed.graphic_text(a) { add(&mut b, ed.ART_STYLE, x + 617.0, y + 13.0, 121.0, 32.0) }
+        if a.typography || a.surface {
+            if a.surface { paint_buttons(&mut b, x, y) } else { type_buttons(&mut b, x, y, kind == dr.BOX) }
             add(&mut b, ed.ART_CANCEL, x + 483.0, y + 439.0, 94.0, 32.0)
             add(&mut b, ed.ART_APPLY, x + 589.0, y + 439.0, 149.0, 32.0)
             return b
@@ -183,19 +186,22 @@ fn art_control(d: &mut Draw, e: &Editor, b: Button) {
     }
     if k >= ed.ART_SWATCH && k < ed.ART_SWATCH + 8 {
         let tint = ed.ART_COLORS[(k - ed.ART_SWATCH) as usize]
-        if tint == item.style.color || contains(b, e) {
+        let color = if a.surface { dr.brush(&item.style) } else { item.style.color }
+        if tint == color || contains(b, e) {
             gfx.ring(d.r, (b.x + 13.0) * d.scale, (b.y + 13.0) * d.scale, 13.0 * d.scale, 1.35 * d.scale, gfx.rgb(FG))
         }
         gfx.circle(d.r, (b.x + 13.0) * d.scale, (b.y + 13.0) * d.scale, 10.0 * d.scale, gfx.rgb(tint))
         return
     }
-    let name = art_label(k, item.kind)
+    let name: &[u8] = if k == ed.ART_FILL_COLOR { "Fill color" } else if a.surface && k == ed.ART_COLOR { "Border color" } else if k == ed.ART_OUTLINE { "Border" } else { art_label(k, item.kind) }
     if name.len() != 0 { text(d, b.x, b.y - 7.0, 12.0, name, MUTED) }
     if ed.graphic_field(a, k) { art_input(d, e, b)
         return }
     let label = match k {
         ed.ART_APPLY => if edit { "Apply changes" } else if a.fixed { "Place on sheet" } else if a.stage != 0 { "Continue drawing" } else { "Draw on sheet" },
-        ed.ART_CANCEL => "Cancel",
+        ed.ART_CANCEL => "Cancel", ed.ART_PAINT => "Paint",
+        ed.ART_OUTLINE => if dr.outlined(&item.style) { "Visible" } else { "Hidden" },
+        ed.ART_LINK => if item.style.fill_color.is_none() { "Fill follows border" } else { "Match border color" },
         ed.ART_PATH => if item.kind == dr.RULE_AREA { if a.path_mode { "Shape   ·   Polygon" } else { "Shape   ·   Rectangle" } } else if a.path_mode { "Shape   ·   Polyline" } else { "Shape   ·   Line" },
         ed.ART_FIXED => if a.fixed { "Use exact dimensions" } else { "Set size on the canvas" },
         ed.ART_FILE => "Choose image…",
@@ -205,6 +211,8 @@ fn art_control(d: &mut Draw, e: &Editor, b: Button) {
         _ => "",
     }
     if k == ed.ART_APPLY || k == ed.ART_CANCEL { symbol_button(d, e, b.x, b.y, b.w, label, k == ed.ART_APPLY) } else { project_button(d, e, b.x, b.y, b.w, label, (k == ed.ART_FILL && item.style.fill) ||
+        (k == ed.ART_PAINT && a.surface) || (k == ed.ART_OUTLINE && dr.outlined(&item.style)) ||
+        (k == ed.ART_LINK && item.style.fill_color.is_none()) ||
         (k == ed.ART_PATH && a.path_mode) || (k == ed.ART_FIXED && a.fixed) || (k == ed.ART_INVERT && a.invert)) }
 }
 
@@ -218,14 +226,15 @@ fn drawing_panel(d: &mut Draw, e: &Editor) {
     rect(d, x - 1.0, y - 1.0, ART_W + 2.0, ART_H + 2.0, 12.0, 0x485569)
     rect(d, x, y, ART_W, ART_H, 11.0, BAR)
     text(d, x + 20.0, y + 36.0, 18.0, if edit { "Edit drawing" } else { "Drawing tools" }, MINT)
-    text(d, x + 200.0, y + 35.0, 13.0, if ed.graphic_text(a) { if a.typography { "Alignment and lettering" } else if v.kind == dr.BOX { "Box dimensions and text" } else { "Text and placement" } } else if dr.flag_kind(v.kind) { "Attach to a wire, bus, pin or rule area border" } else if v.kind == dr.RULE_AREA { "Place a net class flag on the border to assign the nets inside" } else if edit { "Change the selected object" } else { "Place graphics and flags on the schematic" }, MUTED)
+    let subhead = if ed.graphic_text(a) || ed.paintable(a) { paint_caption(a) } else if dr.flag_kind(v.kind) { "Attach to a wire, bus, pin or rule area border" } else if v.kind == dr.RULE_AREA { "Place a net class flag on the border to assign the nets inside" } else if edit { "Change the selected object" } else { "Place graphics and flags on the schematic" }
+    text(d, x + 200.0, y + 35.0, 13.0, subhead, MUTED)
     rect(d, x, y + 57.0, ART_W, 1.0, 0.0, EDGE)
     rect(d, x + 180.0, y + 75.0, 1.0, 324.0, 0.0, EDGE)
     rect(d, x, y + 419.0, ART_W, 1.0, 0.0, EDGE)
     art_sample(d, e, x + 482.0, y + 76.0, 256.0, 159.0)
     let buttons = art_buttons(e)
     for b in &buttons { art_control(d, e, b) }
-    if a.typography && ed.graphic_text(a) {
+    if a.surface && ed.paintable(a) { paint_hint(d, e, x, y) } else if a.typography && ed.graphic_text(a) {
         if v.kind == dr.BOX {
             text(d, x + 482.0, y + 328.0, 12.0, "Enter one or four values with spaces.", MUTED)
         } else {
@@ -259,6 +268,6 @@ fn drawing_panel(d: &mut Draw, e: &Editor) {
     } else if v.kind != dr.BOX && edit {
         text(d, x + 200.0, y + 369.0, 13.0, if dr.contour_kind(v.kind) { "Resize from the first point. Each corner keeps its relative position." } else { "Offsets use the object's local coordinates before rotation or reflection." }, MUTED)
     }
-    let hint = if a.typography && ed.graphic_text(a) { "Set width or thickness to 0 for automatic lettering." } else if v.kind == dr.ARC { "Click the start, a point on the arc, then the end." } else if v.kind == dr.CIRCLE { "Click the center, then choose a point on the circle." } else if v.kind == dr.TEXT || v.kind == dr.BOX { "Enter  New line      Ctrl or Cmd + Enter  Apply" } else if v.kind == dr.BITMAP { "Adjust the threshold to reveal lighter details." } else if edit || a.fixed { "Tab  Next field       Enter  Apply       Esc  Cancel" } else { "Hold Shift to constrain the shape on the canvas." }
+    let hint = if a.surface { "Use six RGB digits. Click a pattern to cycle through styles." } else if a.typography && ed.graphic_text(a) { "Set width or thickness to 0 for automatic lettering." } else if v.kind == dr.ARC { "Click the start, a point on the arc, then the end." } else if v.kind == dr.CIRCLE { "Click the center, then choose a point on the circle." } else if v.kind == dr.TEXT || v.kind == dr.BOX { "Enter  New line      Ctrl or Cmd + Enter  Apply" } else if v.kind == dr.BITMAP { "Adjust the threshold to reveal lighter details." } else if edit || a.fixed { "Tab  Next field       Enter  Apply       Esc  Cancel" } else { "Hold Shift to constrain the shape on the canvas." }
     project_text(d, x + 20.0, y + 460.0, 452.0, 12.5, if a.message.len() != 0 { &a.message } else { hint }, if a.message.len() != 0 { WARM } else { MUTED })
 }

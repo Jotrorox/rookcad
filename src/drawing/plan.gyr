@@ -18,6 +18,7 @@ struct Item {
     align: Option<[u8; ..8]>, valign: Option<[u8; ..8]>, bold: Option<bool>, italic: Option<bool>,
     exclude_sim: Option<bool>, text_color: Option<[u8; ..7]>, face: Option<[u8; ..128]>,
     margins: Option<[f64; 4]>, font_width: Option<f64>, thickness: Option<f64>,
+    fill_color: Option<[u8; ..7]>, outline: Option<bool>,
 }
 
 fn fail(issue: &mut Issue, msg: &[u8]) -> bool {
@@ -34,7 +35,7 @@ fn recognized(v: json.Value) -> bool {
         let key = json.key(item)
         var bit: u64 = 1
         var found = false
-        var names = str.split("kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden align valign bold italic exclude_sim text_color face margins font_width thickness", 32)
+        var names = str.split("kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden align valign bold italic exclude_sim text_color face margins font_width thickness fill_color outline", 32)
         while let Some(name) = str.next(&mut names) {
             if json.eq(key, name) {
                 if seen & bit != 0 || json.is_null(item) { return false }
@@ -124,7 +125,7 @@ fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], grou
         (path_given && !contour_kind(kind)) || (!path_given && kind == POLYLINE) ||
         label != o.text.is_some() || image != o.image.is_some() ||
         (!image && (o.threshold.is_some() || o.invert.is_some())) ||
-        (!label && o.size.is_some()) || (o.fill.is_some() && kind != RECT && kind != CIRCLE) ||
+        (!label && o.size.is_some()) || ((o.fill.is_some() || o.fill_color.is_some() || o.outline.is_some()) && !interior(kind)) ||
         (o.style.is_some() && (image || flag || kind == TEXT)) || (o.width.is_some() && kind == TEXT) {
         return fail(issue, "Missing or incompatible geometry, image, text or pen setting for this kind.")
     }
@@ -168,7 +169,16 @@ fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], grou
         }
     }
     if let Some(size) = o.size { v.style.size = metric(size).unwrap_or(-1) }
-    if let Some(fill) = o.fill { v.style.fill = fill }
+    v.style.fill = o.fill.unwrap_or(o.fill_color.is_some())
+    if let Some(rgb) = o.fill_color {
+        if rgb.len() != 7 || rgb[0] != 35 || !v.style.fill { return fail(issue, "Expected a #RRGGBB color and enabled fill.") }
+        v.style.fill_color = str.parse_hex(&rgb[1..7])
+        if v.style.fill_color.is_none() { return fail(issue, "Expected a #RRGGBB fill color.") }
+    }
+    if o.outline == Some(false) { v.style.outline = Some(false) }
+    if v.kind == BOX && v.style.fill && v.typeface.ink.unwrap_or(v.style.color) == brush(&v.style) {
+        return fail(issue, "Choose different text and fill colors.")
+    }
     if image { v.style.width = PITCH }
     if let Some(pen) = o.width { v.style.width = metric(pen).unwrap_or(-1) }
     if v.style.width < 10000 || v.style.width > 2550000 || v.style.color > 0xFFFFFF {
