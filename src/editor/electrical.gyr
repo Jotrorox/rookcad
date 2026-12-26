@@ -1,0 +1,219 @@
+use circuit as c
+use str
+use gfx.grapheme
+use win.Key
+
+pub const ERC_SETTINGS: u8 = 240
+pub const ERC_PAIRS: u8 = 241
+pub const ERC_REVIEW: u8 = 242
+pub const ERC_EXCLUSIONS: u8 = 243
+pub const ERC_IMPORT: u8 = 244
+pub const ERC_EXPORT: u8 = 245
+pub const ERC_REPORT: u8 = 246
+pub const ERC_TABS: [u8; 4] = [ERC_SETTINGS, ERC_PAIRS, ERC_REVIEW, ERC_EXCLUSIONS]
+
+pub fn erc_title(k: u8) -> &[u8] {
+    match k {
+        ERC_SETTINGS => "Configure electrical rules",
+        ERC_PAIRS => "Pin conflict matrix",
+        ERC_REVIEW => "Review and exclude electrical issues",
+        ERC_EXCLUSIONS => "Manage electrical exclusions",
+        ERC_IMPORT => "Import electrical rule settings",
+        ERC_EXPORT => "Export electrical rule settings",
+        ERC_REPORT => "Save electrical report",
+        _ => "",
+    }
+}
+
+pub struct Electrical {
+    pub side: usize, pub filter: u8, pub editing: bool, pub caret: usize, pub reason: [u8; ..256],
+    pub message: [u8; ..140], pub subject: usize, pub revision: u64,
+}
+
+fn electrical() -> Electrical {
+    Electrical { side: 0, filter: 0, editing: false, caret: 0, reason: [], message: [], subject: c.NONE, revision: 0 }
+}
+
+pub fn erc_note(e: &mut Editor, message: &[u8]) {
+    e.rules.message.clear()
+    e.rules.message.extend(message)
+}
+
+pub fn erc_menu(menu: u8) -> bool { menu >= ERC_SETTINGS && menu <= ERC_EXCLUSIONS }
+pub fn erc_total(e: &Editor) -> usize {
+    if e.menu == ERC_SETTINGS { return c.RULES }
+    if e.menu == ERC_PAIRS { return c.ROLES }
+    if e.menu == ERC_EXCLUSIONS { return e.sheet.policy.count as usize }
+    let r = c.report()
+    if e.rules.filter == 1 { r.errors } else if e.rules.filter == 2 { r.warnings } else { r.errors + r.warnings }
+}
+
+pub fn erc_index(e: &Editor, row: usize) -> usize {
+    if e.rules.filter == 2 { c.report().errors + row } else { row }
+}
+
+pub fn open_rules(e: &mut Editor, mode: u8) {
+    if !erc_menu(mode) || e.verifying { return }
+    let from_results = e.menu == CHECKS && mode == ERC_REVIEW
+    let row = e.row
+    if !erc_menu(e.menu) {
+        finish_field(e)
+        cancel(e)
+        e.rules = electrical()
+        if !c.background() { let _ = c.check(&e.sheet) }
+    }
+    e.rules.editing = false
+    e.rules.message.clear()
+    e.rules.reason.clear()
+    e.menu = mode
+    e.row = if from_results && row < erc_total(e) { row } else { 0 }
+    if mode == ERC_PAIRS {
+        e.row = c.OUTPUT as usize
+        e.rules.side = c.OUTPUT as usize
+    }
+}
+
+fn erc_changed(e: &mut Editor, message: &[u8]) {
+    publish(e, Changes.Grid)
+    erc_note(e, message)
+}
+
+pub fn erc_level(e: &mut Editor, level: u8) {
+    if e.row >= erc_total(e) || level > c.ERROR { return }
+    if e.menu == ERC_SETTINGS {
+        if e.sheet.policy.levels[e.row] == level || !c.configure(&mut e.sheet.policy, e.row as u8 + 1, level) { return }
+    } else if e.menu == ERC_PAIRS {
+        let a = e.row as u8
+        let b = e.rules.side as u8
+        if e.rules.side >= c.ROLES || e.sheet.policy.pairs[c.pair_index(a, b)] == level ||
+            !c.configure_pair(&mut e.sheet.policy, a, b, level) { return }
+    } else { return }
+    erc_changed(e, "Rule updated. Undo restores the previous setting.")
+}
+
+pub fn erc_reset(e: &mut Editor) {
+    if c.same_settings(&e.sheet.policy, &c.DEFAULT_POLICY) { return }
+    e.sheet.policy.levels = c.DEFAULT_POLICY.levels
+    e.sheet.policy.pairs = c.DEFAULT_POLICY.pairs
+    erc_changed(e, "Default severities and pin checks restored. Exclusions kept.")
+}
+
+pub fn erc_filter(e: &mut Editor, filter: u8) {
+    e.row = 0
+    e.rules.filter = filter
+    e.rules.message.clear()
+    e.rules.editing = false
+}
+
+pub fn erc_begin(e: &mut Editor) {
+    if e.menu != ERC_REVIEW || e.row >= erc_total(e) || c.pending() { return }
+    e.rules.editing = true
+    e.rules.reason.clear()
+    e.rules.caret = 0
+    e.rules.subject = erc_index(e, e.row)
+    e.rules.revision = e.revision
+    e.rules.message.clear()
+}
+
+pub fn erc_end(e: &mut Editor, save: bool) {
+    if !e.rules.editing { return }
+    if save {
+        let r = c.report()
+        if e.revision != e.rules.revision || c.pending() || e.rules.subject >= r.errors + r.warnings {
+            erc_note(e, "This result changed. Select a current issue.")
+            e.rules.editing = false
+            return
+        }
+        let v = c.issue(e.rules.subject)
+        if str.trim(&e.rules.reason).len() == 0 { erc_note(e, "Record why this exception is intentional.")
+            return }
+        if !c.waive(&mut e.sheet, &v, &e.rules.reason) {
+            erc_note(e, "Could not store this exception. Check the target or sheet limits.")
+            return
+        }
+        erc_changed(e, "Issue excluded. Review or restore it in Exclusions.")
+        if e.row >= erc_total(e) && e.row > 0 { e.row -= 1 }
+    }
+    e.rules.editing = false
+    e.rules.reason.clear()
+}
+
+pub fn erc_text(e: &mut Editor, text: &[u8]) {
+    let v = &mut e.rules
+    if !v.editing || text.len() + v.reason.len() > 256 { return }
+    let old = v.reason
+    v.reason.clear()
+    v.reason.extend(&old[0..v.caret])
+    v.reason.extend(text)
+    v.reason.extend(&old[v.caret..old.len()])
+    v.caret += text.len()
+    v.message.clear()
+}
+
+pub fn erc_activate(e: &mut Editor) {
+    let n = erc_total(e)
+    if e.row >= n { return }
+    if e.menu == ERC_REVIEW {
+        let i = erc_index(e, e.row)
+        e.menu = CHECKS
+        let _ = choose(e, i)
+    } else if e.menu == ERC_EXCLUSIONS {
+        if c.restore_issue(&mut e.sheet, e.row) {
+            if e.row + 1 >= n && e.row > 0 { e.row -= 1 }
+            erc_changed(e, "Exclusion removed. The next check includes this target.")
+        }
+    } else if e.menu == ERC_SETTINGS {
+        erc_level(e, (e.sheet.policy.levels[e.row] + 1) % 4)
+    } else if e.menu == ERC_PAIRS {
+        let i = c.pair_index(e.row as u8, e.rules.side as u8)
+        erc_level(e, (e.sheet.policy.pairs[i] + 1) % 4)
+    }
+}
+
+pub fn erc_scroll(e: &mut Editor, down: bool) {
+    if e.rules.editing { return }
+    if down {
+        if e.row + 1 < erc_total(e) { e.row += 1 }
+    } else if e.row > 0 { e.row -= 1 }
+    e.rules.message.clear()
+}
+
+fn erc_key(e: &mut Editor, k: Key) -> u8 {
+    if e.rules.editing {
+        let v = &mut e.rules
+        match k {
+            Key.Return | Key.PadEnter => erc_end(e, true),
+            Key.Escape => erc_end(e, false),
+            Key.Left => { v.caret = grapheme.prev(&v.reason, v.caret) }
+            Key.Right => { v.caret = grapheme.next(&v.reason, v.caret) }
+            Key.Home => { v.caret = 0 }
+            Key.End => { v.caret = v.reason.len() }
+            Key.Backspace | Key.Delete => {
+                let a = if k == Key.Backspace { grapheme.prev(&v.reason, v.caret) } else { v.caret }
+                let b = if k == Key.Delete { grapheme.next(&v.reason, v.caret) } else { v.caret }
+                let old = v.reason
+                v.reason.clear()
+                v.reason.extend(&old[0..a])
+                v.reason.extend(&old[b..old.len()])
+                v.caret = a
+            }
+            _ => {}
+        }
+        return 0
+    }
+    match k {
+        Key.Tab => open_rules(e, ERC_SETTINGS + (e.menu - ERC_SETTINGS + 1) % 4),
+        Key.Left => { if e.menu == ERC_PAIRS && e.rules.side > 0 { e.rules.side -= 1 } }
+        Key.Right => { if e.menu == ERC_PAIRS && e.rules.side + 1 < c.ROLES { e.rules.side += 1 } }
+        Key.Up => erc_scroll(e, false),
+        Key.Down => erc_scroll(e, true),
+        Key.PageDown | Key.PageUp => { for _i in 0..10 { erc_scroll(e, k == Key.PageDown) } }
+        Key.Home => { e.row = 0 }
+        Key.End => { e.row = erc_total(e).max(1) - 1 }
+        Key.Escape => { e.menu = 0 }
+        Key.Return | Key.PadEnter | Key.Space => erc_activate(e),
+        Key.X => { if e.menu == ERC_REVIEW { erc_begin(e) } }
+        _ => {}
+    }
+    0
+}
