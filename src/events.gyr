@@ -27,7 +27,7 @@ fn run_command(e: &mut Editor, r: &mut project.Recovery, code: u8) {
         managed_command(e, code)
     } else if code == ed.NEW || code == ed.OPEN || code == ed.SAVE || code == ed.AS || code == ed.KICAD || code == ed.BUNDLE || code == ed.CSV {
         project.command(e, r, code)
-    } else if code > 0 && (!e.blocked || code == ed.FIT || code == ed.FRAME || code == ed.MINUS || code == ed.PLUS || code == ed.BACK || code == ed.FORWARD || code == ed.PANEL) {
+    } else if code > 0 && (!e.blocked || code == ed.FILE_MENU || code == ed.FIT || code == ed.FRAME || code == ed.MINUS || code == ed.PLUS || code == ed.BACK || code == ed.FORWARD || code == ed.PANEL) {
         ed.action(e, code)
     }
 }
@@ -82,6 +82,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
         }
         Event.ScaleChanged(scale) => { e.scale = scale }
         Event.Focus(false) => {
+            if e.menu == ed.FILE_MENU { e.menu = 0 }
             e.pan = false
             e.modifier = false
             e.selecting_text = false
@@ -105,12 +106,17 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
         }
         Event.MouseMove { x, y } => {
             ed.motion(e, x / e.scale, y / e.scale)
+            if e.menu == ed.FILE_MENU { e.row = ui.file_row(e) }
             if e.selecting_text {
                 if ed.productivity_menu(e.menu) { ui.productivity_motion(e, true) } else { ui.field_motion(e) }
             }
         }
         Event.MouseDown { button, x, y, clicks, mods } => {
             ed.motion(e, x / e.scale, y / e.scale)
+            if e.menu == ed.FILE_MENU && button != Button.Left {
+                e.menu = 0
+                return true
+            }
             if let Button.Left = button {
                 if ui.field_click(e, clicks, mods.shift) { return true }
             }
@@ -151,6 +157,14 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
         }
         Event.MouseUp { button, x, y, .. } => {
             ed.motion(e, x / e.scale, y / e.scale)
+            if e.menu == ed.FILE_MENU {
+                // Support pressing File and dragging directly onto an item.
+                if button == Button.Left && ui.file_row(e) < ed.FILE_ITEMS.len() {
+                    let code = ui.menu_click(e)
+                    run_command(e, r, code)
+                }
+                return true
+            }
             if e.selecting_text {
                 if ed.productivity_menu(e.menu) { ui.productivity_motion(e, true) } else { ui.field_motion(e) }
                 e.selecting_text = false
@@ -212,6 +226,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
 
 fn refresh_pointer(e: &mut Editor) -> win.Cursor {
     if e.designer.active { return ui.symbol_design_cursor(e) }
+    if e.menu == ed.FILE_MENU { return win.Cursor.Arrow }
     if ed.symbol_menu(e.menu) { return win.Cursor.Arrow }
     if e.menu == ed.SIMULATE { return win.Cursor.Arrow }
     e.hover = if e.menu == 0 && e.tool == ed.SELECT && !e.dragging && !e.pan { ed.pick(e) } else { circuit.NONE }
@@ -323,7 +338,32 @@ fn smoke_step(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, frame: u
         ed.cancel(e)
         assert(!ed.dirty(e))
     } else if frame < 30 { chart_smoke(e, r, w, frame) }
-    else { appearance_smoke(e, r, w, frame) }
+    else if frame < 35 { appearance_smoke(e, r, w, frame) }
+    else if frame == 35 {
+        field_press(e, r, w, ed.RAIL * 0.5, ed.TOP + 110.0, 1)
+        assert(e.tool == ed.WIRE && !ed.canvas(e) && e.start.is_none())
+        field_press(e, r, w, ed.RAIL * 0.5, ed.TOP + 24.0, 1)
+        assert(e.tool == ed.SELECT)
+    } else if frame == 36 {
+        field_press(e, r, w, e.w - 28.0, ed.TOP * 0.5, 1)
+        assert(e.hidden)
+        field_press(e, r, w, e.w - 28.0, ed.TOP * 0.5, 1)
+        assert(!e.hidden && !ed.dirty(e))
+    } else if frame == 37 {
+        field_press(e, r, w, 139.0, 22.0, 1)
+        assert(e.menu == ed.FILE_MENU)
+        assert(handle(e, r, w, Event.MouseMove { x: 200.0 * a, y: 310.0 * a }))
+        assert(ed.FILE_ITEMS[e.row] == ed.BUNDLE)
+        // Check the export command without presenting a system file dialog.
+        assert(ui.menu_click(e) == ed.BUNDLE && e.menu == 0)
+        field_press(e, r, w, 139.0, 22.0, 1)
+        field_press(e, r, w, 510.0, 130.0, 1)
+        assert(e.menu == 0 && !ed.dirty(e))
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Left, x: 139.0 * a, y: 22.0 * a, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseUp { button: Button.Left, x: 200.0 * a, y: 403.0 * a, clicks: 1, mods: win.NO_MODS }))
+        assert(e.menu == ed.PUBLISH)
+        ed.cancel(e)
+    }
 }
 
 // Collapse only adjacent moves. Always deliver the final coordinates

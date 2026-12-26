@@ -1,6 +1,6 @@
 # Drawing tools
 
-Open **Drawing tools** beside the sheet name or choose **Commands → Drawing
+Open **Drawing tools** on the left toolbar or choose **Commands → Drawing
 tools**. A drawing is an editable object on the schematic. It has no pins
 and contributes no nets, ERC contacts, packages or board footprints.
 Crossing an arrow with a wire leaves the wire intact.

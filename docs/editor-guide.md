@@ -7,6 +7,15 @@ display sync enabled and sleeps between events when no work is pending.
 
 ## Editing
 
+The header shows the active sheet. An orange dot beside its name means you
+have unsaved changes. Hover over a tool on the left to see its name and
+shortcut. Project navigation, simulation and canvas preferences are at the
+bottom of that toolbar.
+
+Use **Quick place** in the right inspector to add common symbols. Select a
+part to see its properties there. The button at the top right toggles the
+inspector, leaving more room for the schematic.
+
 | Action | Input |
 | --- | --- |
 | Find a command | Cmd/Ctrl + K or **Commands**. Type a search, use the arrows and press Enter. B toggles the right inspector. |
@@ -23,7 +32,7 @@ display sync enabled and sleeps between events when no work is pending.
 | Connect | J toggles a junction at a crossing. Insulated crossings stay separate. A pin or wire end on one conductor splits it. Q toggles a no-connect on a pin. |
 | Annotate | L places a net label. T places a non-electrical text note. Edit a power symbol's value to name its net. Names are case-sensitive. |
 | Inspect | H over a pin or wire highlights its net. Orange dots mark open ends. I or the bottom check count opens electrical checks. Click an issue to center its target. |
-| Files | Cmd/Ctrl + N, O and S create, open and save. Shift + Cmd/Ctrl + S saves a copy. You can also drop a sheet on the window. |
+| Files | Click **File** or press Alt/Option + F. Use the arrow keys and Enter to choose an action. Escape closes the menu. Cmd/Ctrl + N, O and S create, open and save. Shift + Cmd/Ctrl + S saves a copy. You can also drop a sheet on the window. |
 | History | Cmd/Ctrl + Z undoes. Shift + Cmd/Ctrl + Z redoes. Text fields have their own undo and clipboard operations. |
 
 For wiring and electrical labels, the closest eligible pin within six logical
@@ -130,10 +139,11 @@ Built-in footprint assignments are editable starting points.
 
 ## Checks and KiCad handoff
 
-Choose **Export KiCad project** and give the new directory a name.
+Choose **File → Export KiCad project and BOM** and give the new
+directory a name.
 Open `RookCAD.kicad_pro` in KiCad 10. Keep the schematic, project library,
 `sym-lib-table` and CSV together. Existing destinations are refused.
-**Commands** also offers separate schematic and BOM exports. A standalone
+**File** also offers separate schematic and BOM exports. A standalone
 schematic embeds the symbols. KiCad can warn about a missing RookCAD
 library when the project-local table is absent.
 

@@ -98,7 +98,7 @@ The system clipboard accepts marked selections up to 32 MiB. Mod+Shift+V pastes 
 
 Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. Available actions include symbol and footprint tools, drawing, project navigation, ERC review, simulation and publishing. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
 
-**Canvas theme and grid preferences** (F8) offers Dark, Blueprint, High contrast and Paper themes. Choose dots, lines, crosses or a hidden grid. The major grid cycles through 2, 5 and 10 steps. Stroke weight changes the display of symbols and wires. Drawing objects retain their own stroke colors and widths. The panel and inspector chrome keep their dark background.
+**Canvas theme and grid preferences** (F8) offers Min Dark, Blueprint, High contrast and Paper themes. Choose dots, lines, crosses or a hidden grid. The major grid cycles through 2, 5 and 10 steps. Stroke weight changes the display of symbols and wires. Drawing objects retain their own stroke colors and widths. The panel and inspector chrome keep their dark background.
 
 Enter a snap spacing in millimetres, precise to one nanometre, or cycle through presets with **Next preset**. Apply changes the current sheet's grid and the session's display settings. Existing objects stay in place. Undo restores the previous sheet grid. Save defaults also records the chosen spacing for new sheets. Escape discards unapplied changes.
 

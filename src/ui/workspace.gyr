@@ -1,0 +1,112 @@
+use editor as ed
+use editor.{Editor, TOP, FOOT, RAIL}
+use circuit as c
+use fmt
+use gfx
+use presentation
+
+// File operations stay in the header. The tool strip remains in place
+// when the library or inspector opens and the canvas changes size.
+fn workspace_controls(b: &mut Buttons, e: &Editor) {
+    add(b, ed.FILE_MENU, FILE_X, 8.0, 54.0, 28.0)
+    let files = [ed.NEW, ed.OPEN, ed.SAVE, ed.BACK, ed.FORWARD]
+    for i in 0..files.len() {
+        let x = 176.0 + 30.0 * i as f32 + if i > 2 { 14.0 } else { 0.0 }
+        add(b, files[i], x, 8.0, 28.0, 28.0)
+    }
+    add(b, ed.COMMANDS, e.w - 362.0, 8.0, 146.0, 28.0)
+    add(b, ed.MINUS, e.w - 203.0, 8.0, 28.0, 28.0)
+    add(b, ed.PLUS, e.w - 125.0, 8.0, 28.0, 28.0)
+    add(b, ed.FIT, e.w - 94.0, 8.0, 28.0, 28.0)
+    add(b, ed.PANEL, e.w - 44.0, 8.0, 32.0, 28.0)
+    let tools = [ed.PICK, ed.SYMBOLS, ed.DRAW, ed.DOT, ed.NC, c.LABEL, c.NOTE, ed.DRAWING]
+    for i in 0..tools.len() {
+        let y = TOP + 8.0 + i as f32 * 36.0 + (if i >= 2 { 14.0 } else { 0.0 }) + (if i >= 6 { 14.0 } else { 0.0 })
+        add(b, tools[i], 6.0, y, 32.0, 32.0)
+    }
+    add(b, ed.PROJECT, 6.0, e.h - FOOT - 112.0, 32.0, 32.0)
+    add(b, ed.SIMULATE, 6.0, e.h - FOOT - 76.0, 32.0, 32.0)
+    add(b, ed.DISPLAY, 6.0, e.h - FOOT - 40.0, 32.0, 32.0)
+}
+
+fn workspace_frame(d: &mut Draw, e: &Editor) {
+    rect(d, 0.0, 0.0, e.w, TOP, 0.0, BAR)
+    rect(d, 0.0, TOP - 1.0, e.w, 1.0, 0.0, EDGE)
+    rect(d, 0.0, TOP, RAIL, e.h - TOP - FOOT, 0.0, PANEL)
+    rect(d, RAIL - 1.0, TOP, 1.0, e.h - TOP - FOOT, 0.0, EDGE)
+    for y in [TOP + 85.0, TOP + 243.0, e.h - FOOT - 121.0] {
+        rect(d, 11.0, y, 22.0, 1.0, 0.0, EDGE)
+    }
+    mark(d, 10.0)
+    text(d, 40.0, 27.0, 14.0, "RookCAD", BRIGHT)
+    let dividers: [f32; 3] = [107.0, 271.0, e.w - 55.0]
+    for x in dividers { rect(d, x, 12.0, 1.0, 20.0, 0.0, EDGE) }
+    // Reserve room on either side for the tools, even for long paths.
+    let name = filename(e)
+    let dirty = ed.dirty(e)
+    let space = e.w - 756.0
+    let width = (run_width(d.face, 13.0 * d.scale, name) / d.scale).min(space)
+    let x = ((e.w - width) * 0.5).min(e.w - 385.0 - width).round()
+    sheet_icon(d, x - 16.0, 22.0, MINT)
+    fitted_label(d, d.face, 13.0, x, 26.0, width + 1.0, name, FG)
+    if dirty { rect(d, x + width + 6.0, 19.0, 6.0, 6.0, 3.0, WARM) }
+    var buf: [u8; 20] = undefined
+    let n = fmt.write(&mut buf, "{}%", (e.zoom / ed.BASE * 100.0).round() as u32).unwrap_or(0)
+    mono(d, e.w - 150.0, 26.0, 12.0, &buf[0..n], FG, true)
+}
+
+fn workspace_button(d: &mut Draw, e: &Editor, b: Button, hot: bool) {
+    let k = b.code
+    let y = b.y + b.h * 0.5
+    if k == ed.FILE_MENU {
+        let open = e.menu == ed.FILE_MENU
+        if open || hot { rect(d, b.x, b.y, b.w, b.h, 4.0, if open { EDGE } else { HOVER }) }
+        text(d, b.x + 9.0, y + 4.5, 13.0, "File", if open || hot { BRIGHT } else { FG })
+        ln(d, b.x + 36.0, y - 1.5, b.x + 40.0, y + 2.0, 1.3, TOOL_INK)
+        ln(d, b.x + 40.0, y + 2.0, b.x + 44.0, y - 1.5, 1.3, TOOL_INK)
+        return
+    }
+    if k == ed.COMMANDS {
+        rect(d, b.x, b.y, b.w, b.h, 4.0, if hot { EDGE } else { FIELD })
+        search_icon(d, b.x + 15.0, y, MUTED)
+        text(d, b.x + 30.0, y + 4.0, 12.0, "Commands", if hot { BRIGHT } else { TOOL_INK })
+        let w = run_width(d.face, 11.0 * d.scale, presentation.COMMAND_KEY) / d.scale
+        text(d, b.x + b.w - w - 10.0, y + 4.0, 11.0, presentation.COMMAND_KEY, MUTED)
+        return
+    }
+    let active = match k {
+        ed.PICK => e.tool == ed.SELECT && !e.work.lasso,
+        ed.DRAW => e.tool == ed.WIRE,
+        ed.DOT => e.tool == ed.JOIN,
+        ed.NC => e.tool == ed.NC,
+        ed.DRAWING => e.tool == ed.SKETCH,
+        c.LABEL | c.NOTE => e.tool == ed.PLACE && e.ghost.kind == k,
+        ed.SYMBOLS => e.tool == ed.PLACE && e.ghost.kind != c.LABEL && e.ghost.kind != c.NOTE,
+        _ => false,
+    }
+    let disabled = (k == ed.BACK && e.first == e.current) || (k == ed.FORWARD && e.last == e.current)
+    if active || (hot && !disabled) {
+        rect(d, b.x, b.y, b.w, b.h, 4.0, if active { TOOL_BG } else { HOVER })
+    }
+    let color = if disabled { DISABLED } else if active { MINT } else if hot { BRIGHT } else { TOOL_INK }
+    let x = b.x + b.w * 0.5
+    icon(d, x, y, k, color)
+    if k == ed.PANEL && !e.hidden { rect(d, x + 3.0, y - 5.0, 4.0, 10.0, 0.0, color) }
+}
+
+fn tool_tip(d: &mut Draw, e: &Editor, b: Button) {
+    let name: &[u8] = match b.code {
+        ed.DISPLAY => "Canvas preferences", ed.SIMULATE => "Simulate",
+        ed.SYMBOLS => "Symbol browser", ed.DRAWING => "Drawing tools",
+        _ => ed.title(b.code),
+    }
+    let key = ed.shortcut_text(e, b.code)
+    let label = run_width(d.face, 12.0 * d.scale, name) / d.scale
+    let extra = if key.len() > 0 { 14.0 + run_width(d.mono, 11.0 * d.scale, &key) / d.scale } else { 0.0 }
+    let w = (label + extra).round() + 20.0
+    let x = RAIL + 6.0
+    rect(d, x - 1.0, b.y + 2.0, w + 2.0, 28.0, 5.0, FRAME)
+    rect(d, x, b.y + 3.0, w, 26.0, 4.0, STRIPE)
+    text(d, x + 10.0, b.y + 20.0, 12.0, name, BRIGHT)
+    mono(d, x + label + 24.0, b.y + 20.0, 11.0, &key, MUTED, false)
+}

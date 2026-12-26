@@ -1,0 +1,58 @@
+use gfx
+use gfx.path
+use gfx.svg
+use gfx.xform.Transform
+use win
+
+// Embed the shapes from assets/rookcad.svg so the standalone binary can
+// launch from any directory.
+const LOGO: &[u8] = "<svg viewBox='0 0 128 128'><path fill='#FFFFFF' d='M22 12H43V26H54V12H74V26H85V12H106V38L94 51L101 89L114 103V116H68.5V71.81A13.75 13.75 0 1 0 59.5 71.81V116H14V103L27 89L34 51L22 38Z'/><circle fill='#00D7B5' cx='64' cy='58.817' r='7.25'/></svg>"
+struct LogoLayer { shape: path.Path, color: u32 }
+static var logo_layers: [LogoLayer; ..2] = []
+
+fn prepare_logo() {
+    if logo_layers.len() != 0 { return }
+    var reader = svg.open(LOGO).unwrap()
+    var shape = path.new()
+    while let Some(paint) = svg.next(&mut reader, &mut shape).unwrap() {
+        logo_layers.push(LogoLayer { shape: shape, color: paint.fill.unwrap() }).unwrap()
+    }
+}
+
+fn mark(d: &mut Draw, y: f32) {
+    prepare_logo()
+    let saved = gfx.camera_of(d.r)
+    let scale = d.scale * 0.1875
+    let local = Transform { a: scale, b: 0.0, c: 0.0, d: scale, tx: 10.0 * d.scale, ty: y * d.scale }
+    gfx.camera(d.r, &local)
+    for layer in &logo_layers {
+        let _ = gfx.fill_path(d.r, &layer.shape, 0.0, 0.0, gfx.rgb(layer.color))
+    }
+    gfx.camera(d.r, &saved)
+}
+
+// The native window can retain the RGBA buffer for its lifetime.
+const ICON_SIZE: usize = 256
+static var icon_pixels: [u8; ICON_SIZE * ICON_SIZE * 4] = [0; ICON_SIZE * ICON_SIZE * 4]
+
+pub fn set_app_icon(w: &win.Window) {
+    prepare_logo()
+    var mask: [u8; ICON_SIZE * ICON_SIZE] = undefined
+    for layer in &logo_layers {
+        let m = path.coverage(&layer.shape, ICON_SIZE as f32 / 128.0, &mut mask).unwrap()
+        for y in 0..m.h as usize {
+            for x in 0..m.w as usize {
+                let i = ((y + m.y as usize) * ICON_SIZE + x + m.x as usize) * 4
+                // The via sits in the rook's cutout. Each shape supplies
+                // its own alpha, including the antialiased edges.
+                let a = mask[y * m.w as usize + x]
+                if a == 0 { continue }
+                icon_pixels[i] = (layer.color >> 16) as u8
+                icon_pixels[i + 1] = ((layer.color >> 8) & 255) as u8
+                icon_pixels[i + 2] = (layer.color & 255) as u8
+                icon_pixels[i + 3] = a
+            }
+        }
+    }
+    win.set_icon(w, ICON_SIZE as u32, ICON_SIZE as u32, &icon_pixels)
+}

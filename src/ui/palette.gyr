@@ -10,6 +10,12 @@ fn left(e: &Editor) -> f32 { (e.w - 476.0) * 0.5 }
 fn top(e: &Editor) -> f32 { (e.h * 0.15).min(142.0) }
 
 pub fn menu_click(e: &mut Editor) -> u8 {
+    if e.menu == ed.FILE_MENU {
+        let row = file_row(e)
+        if row < ed.FILE_ITEMS.len() { return ed.choose(e, row) }
+        if !inside_file_menu(e) { e.menu = 0 }
+        return 0
+    }
     if ed.erc_menu(e.menu) { return ed.erc_click(e) }
     if e.menu == ed.CHECKS && e.my >= top(e) + 32.0 && e.my < top(e) + 65.0 && e.mx >= left(e) + 290.0 && e.mx < left(e) + 458.0 { return ed.ERC_REVIEW }
     if ed.symbol_menu(e.menu) { return browser_click(e) }
@@ -36,6 +42,8 @@ pub fn menu_click(e: &mut Editor) -> u8 {
 }
 
 fn palette(d: &mut Draw, e: &Editor) {
+    if e.menu == ed.FILE_MENU { file_menu(d, e)
+        return }
     if ed.erc_menu(e.menu) { erc_panel(d, e)
         return }
     if ed.symbol_menu(e.menu) { browser_panel(d, e)
@@ -66,13 +74,14 @@ fn palette(d: &mut Draw, e: &Editor) {
     let a = first(e).min(n)
     let b = (a + ROWS).min(n)
     let height = 114.0 + (b - a).max(1) as f32 * 35.0
-    rect(d, x - 1.0, y - 1.0, 478.0, height + 2.0, 12.0, 0x4B596C)
-    rect(d, x, y, 476.0, height, 11.0, BAR)
+    gfx.rect(d.r, 0.0, 0.0, e.w * d.scale, e.h * d.scale, gfx.rgba(SCRIM, 0.5))
+    rect(d, x - 1.0, y - 1.0, 478.0, height + 2.0, 7.0, FRAME)
+    rect(d, x, y, 476.0, height, 6.0, BAR)
     let heading: &[u8] = if e.menu == ed.CHECKS { "Electrical checks" } else { "Commands" }
-    text(d, x + 20.0, y + 26.0, 14.0, heading, MINT)
+    text(d, x + 18.0, y + 23.0, 13.0, heading, BRIGHT)
     var buf: [u8; 170] = undefined
     let size = fmt.write(&mut buf, "{} / {}", (e.row + 1).min(n), n).unwrap()
-    mono(d, x + 428.0, y + 25.0, 11.5, &buf[0..size], MUTED, true)
+    mono(d, x + 428.0, y + 23.0, 11.5, &buf[0..size], MUTED, true)
     if e.menu == ed.CHECKS { erc_button(d, x + 290.0, y + 33.0, 168.0, "Review and configure", false, MINT) }
     if e.menu == ed.CHECKS && c.pending() {
         text(d, x + 20.0, y + 55.0, 16.0, "Updating nets…", WARM)
@@ -80,21 +89,28 @@ fn palette(d: &mut Draw, e: &Editor) {
         let r = c.report()
         let m = fmt.write(&mut buf, "{} errors     {} warnings", r.errors, r.warnings).unwrap()
         text(d, x + 20.0, y + 55.0, 16.0, &buf[0..m], FG)
-    } else if e.query.len() == 0 {
-        text(d, x + 20.0, y + 55.0, 16.0, "Type to search…", MUTED)
-    } else { mono(d, x + 20.0, y + 55.0, 15.0, &e.query, FG, false) }
-    rect(d, x + 14.0, y + 67.0, 448.0, 1.0, 0.0, EDGE)
+    } else {
+        rect(d, x + 12.0, y + 32.0, 452.0, 33.0, 4.0, FIELD)
+        search_icon(d, x + 29.0, y + 48.0, MUTED)
+        let w = run_width(d.mono, 13.0 * d.scale, &e.query) / d.scale
+        let start = x + (452.0 - w).min(45.0)
+        work_clip(d, x + 44.0, y + 32.0, 412.0, 33.0)
+        if e.query.len() == 0 { text(d, start + 3.0, y + 53.0, 13.0, "Search commands", MUTED) }
+        else { mono(d, start, y + 53.0, 13.0, &e.query, FG, false) }
+        rect(d, start + w, y + 41.0, 1.0, 15.0, 0.0, MINT)
+        gfx.pop_clip(d.r)
+    }
     if n == 0 && (e.menu != ed.CHECKS || !c.pending()) {
         text(d, x + 20.0, y + 97.0, 14.0, if e.menu == ed.CHECKS { "No electrical issues found" } else { "No results" }, FG)
     }
     for i in a..b {
         let t = y + 74.0 + (i - a) as f32 * 35.0
         let hot = e.mx >= x && e.mx < x + 476.0 && e.my >= t && e.my < t + 35.0
-        if hot || i == e.row { rect(d, x + 9.0, t, 458.0, 34.0, 5.0, if i == e.row { ACTIVE } else { HOVER }) }
+        if hot || i == e.row { rect(d, x + 9.0, t, 458.0, 34.0, 3.0, if i == e.row { TOOL_BG } else { HOVER }) }
         if e.menu == ed.CHECKS {
             let v = c.issue(i)
             let error = i < c.report().errors
-            text(d, x + 20.0, t + 22.0, 12.5, if error { "Error" } else { "Warn" }, if error { 0xFFABA0 } else { WARM })
+            text(d, x + 20.0, t + 22.0, 12.5, if error { "Error" } else { "Warn" }, if error { RED } else { WARM })
             text(d, x + 78.0, t + 22.0, 14.0, c.rule(v.code), FG)
             if v.id < e.sheet.parts.len() {
                 let p = &e.sheet.parts[v.id]
@@ -103,14 +119,15 @@ fn palette(d: &mut Draw, e: &Editor) {
             }
         } else {
             let k = entries[i]
-            if k <= c.IC { icon(d, x + 27.0, t + 17.0, k, BLUE) }
+            let offset: f32 = if k <= c.IC { 50.0 } else { 20.0 }
+            if k <= c.IC { icon(d, x + 28.0, t + 17.0, k, TOOL_INK) }
             let hint = ed.shortcut_text(e, k)
             let hint_w = run_width(d.mono, 12.0 * d.scale, &hint) / d.scale
-            work_clip(d, x + 48.0, t, 394.0 - hint_w, 35.0)
-            text(d, x + 49.0, t + 22.0, 14.0, ed.title(k), FG)
-            gfx.pop_clip(d.r)
+            fitted_label(d, d.face, 13.0, x + offset, t + 22.0, 439.0 - offset - hint_w, ed.title(k), if i == e.row { MINT } else { FG })
             mono(d, x + 451.0 - hint_w, t + 21.0, 12.0, &hint, MUTED, false)
         }
     }
-    text(d, x + 20.0, y + height - 13.0, 12.0, "↑ ↓   Navigate           Enter   Choose           Esc   Close", MUTED)
+    rect(d, x, y + height - 34.0, 476.0, 1.0, 0.0, EDGE)
+    text(d, x + 20.0, y + height - 12.0, 11.5, "↑ ↓  Navigate       Enter  Choose", MUTED)
+    text(d, x + 401.0, y + height - 12.0, 11.5, "Esc  Close", MUTED)
 }
