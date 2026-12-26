@@ -765,3 +765,58 @@ fn hierarchy_input_driver_uses_whole_net() {
     assert(!hierarch_mentions(&p, "Undriven input"))
     dir.remove_all(&root).unwrap()
 }
+
+use symbols as sy
+
+#[test]
+fn hierarchy_multigate_kicad_and_package_references() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookgates-", &mut root).unwrap()
+    let source = hierarch_location(&root, "shared.rooksch")
+    let target = hierarch_location(&root, "board")
+    var sheet = c.empty()
+    var sym = sy.empty()
+    sym.name.extend("Split")
+    sym.value.extend("Two terminals")
+    sym.prefix.extend("J")
+    sym.footprint.extend("Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical")
+    sym.units = 2
+    for i in 0..2 {
+        sym.unit = (i + 1) as u16
+        sym.pins.clear()
+        var pin = sy.Pin { at: sy.Point { x: -3 * c.GRID, y: 0 }, number: [], name: [],
+            length: c.GRID, angle: 0, role: sy.PASSIVE, shape: 0, hidden: false }
+        pin.number.push(49 + i as u8).unwrap()
+        pin.name.extend("Contact")
+        sym.pins.push(pin)
+        assert(sy.redraw_pins(&mut sym))
+        let part = c.new_instance(&mut sheet, &sym, "Local:Split", 300 + i as u64, c.pt(0, i as i32 * 12)).unwrap()
+        assert(c.place(&mut sheet, part))
+        hierarch_label(&mut sheet, c.LABEL, c.pin_at(&sheet, &part, 0), if i == 0 { "SENSOR" } else { "GND" })
+    }
+    assert(c.same_package(&sheet.parts[0], &sheet.parts[2]))
+    hierarch_resistor(&mut sheet, 1, 15, "SENSOR", "GND")
+    assert(project.write(&sheet, &source))
+    assert(h.add_sheet(&mut p, "left", &source, 100) && h.add_sheet(&mut p, "right", &source, 200))
+    assert(h.add_global(&mut p, "GND"))
+    assert(h.set_ref(&mut p, 1, "J1", "J300"))
+    assert(h.set_field(&mut p, 1, "J1", "Value", "Right channel"))
+    let ok = h.bundle(&mut p, &target)
+    if !ok {
+        fmt.println("Multi-unit bundle failed in {}. {}", &root, &p.error)
+        for issue in &p.issues { fmt.println("{}", &issue.message) }
+    }
+    assert(ok)
+    assert(p.components[3].number == 300 && p.components[4].number == 300)
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) {
+        hierarch_kicad_cli(&target, false)
+        hierarch_kicad_cli(&target, true)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&target, "nets.xml"), &mut xml).unwrap()
+        hierarch_partition(&p, &xml)
+        assert(str.contains(&xml, "<comp ref=\"J300\">") && str.contains(&xml, "<value>Right channel</value>"))
+    }
+    dir.remove_all(&root).unwrap()
+}
