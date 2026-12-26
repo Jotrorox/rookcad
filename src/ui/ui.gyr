@@ -57,28 +57,28 @@ fn refdes(p: &Part, buf: &mut [u8]) -> usize {
 fn screen_x(e: &Editor, x: i64) -> f32 { (e.ox + c.units(x) * e.zoom) as f32 }
 fn screen_y(e: &Editor, y: i64) -> f32 { (e.oy + c.units(y) * e.zoom) as f32 }
 
-fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) {
-    if p.kind == c.OPEN_END { return }
+fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) -> bool {
+    if p.kind == c.OPEN_END { return true }
     if c.sheet_contact(p) {
         if selected { rect(d, screen_x(e, p.at.x) - 3.5, screen_y(e, p.at.y) - 3.5, 7.0, 7.0, 3.5, WARM) }
-        return
+        return true
     }
     let z = e.zoom as f32
     let x = screen_x(e, p.at.x)
     let y = screen_y(e, p.at.y)
-    if p.symbol == 0 && !c.signal_caption(p) && !p.captions.reference.fixed && !p.captions.value.fixed && (x < ed.left(e) - 40.0 * z || x > ed.width(e) + 40.0 * z || y < TOP - 10.0 * z || y > e.h - FOOT + 10.0 * z) { return }
+    if p.symbol == 0 && p.layout_count == 0 && !c.signal_caption(p) && !p.captions.reference.fixed && !p.captions.value.fixed && (x < ed.left(e) - 40.0 * z || x > ed.width(e) + 40.0 * z || y < TOP - 10.0 * z || y > e.h - FOOT + 10.0 * z) { return true }
     let fs = (0.9 * z).min(42.0).max(10.0)
     var buf: [u8; 40] = [0; 40]
     let editing = e.edit && selected && e.selected < e.sheet.parts.len() && p.uid == e.sheet.parts[e.selected].uid
     if p.kind == c.NOTE {
         if editing { d.entry = Some((x, y, false))
-            return }
+            return true }
         text(d, x, y, fs * 1.15, &p.value, if selected { WARM } else { FG })
-        return
+        return true
     }
     if c.signal_caption(p) {
         signal_text(d, e, p, c.signal_size(p, e.zoom) as f32, selected, editing)
-        return
+        return true
     }
     if c.named(p.kind) || p.kind == c.POWER_FLAG {
         let q = c.world(p, 0, if p.kind == c.GND { 3 } else { -2 })
@@ -89,14 +89,14 @@ fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) {
             tx += if q.x < p.at.x { -width * 0.5 } else { width * 0.5 }
         }
         if editing { d.entry = Some((tx, screen_y(e, q.y) + off, true))
-            return }
+            return true }
         mono(d, tx, screen_y(e, q.y) + off, fs, &p.value, if selected { WARM } else { MINT }, true)
-        return
+        return true
     }
     if p.symbol != 0 {
         terminal_labels(d, e, p, selected, false)
         terminal_labels(d, e, p, selected, true)
-        if p.kind == c.ART { return }
+        if p.kind == c.ART { return true }
     } else if p.kind == c.IC {
         if z >= 12.0 || selected {
             let small = (0.62 * z).max(8.0).min(24.0)
@@ -126,6 +126,7 @@ fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) {
         mono(d, screen_x(e, g.x), screen_y(e, g.y) + small * 0.35, small, "GND", BLUE, true)
     }
     dnp_mark(d, e, p, area)
+    if p.layout_count > 0 { return placed_labels(d, e, p, selected, editing) }
     let (a, b) = c.caption_centers(&e.sheet, p)
     let moving = ed.moving_caption(e) && e.selected < e.sheet.parts.len() && p.uid == e.sheet.parts[e.selected].uid
     let move_ref = moving && e.tool == ed.MOVE_REFERENCE
@@ -147,11 +148,20 @@ fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) {
     else if !p.captions.value.hidden && !move_value {
         mono(d, vx, if e.property == ed.REF { vy + shift } else { vy }, fs * 0.94, &p.value, if selected { WARM } else { FG }, true)
     }
+    true
 }
 
 fn caption_preview(d: &mut Draw, e: &Editor) {
     if e.selected >= e.sheet.parts.len() { return }
     let p = &e.sheet.parts[e.selected]
+    if p.layout_count > 0 || e.tool == ed.MOVE_PROPERTY {
+        let slot = ed.moving_slot(e)
+        if slot < c.display_count(&e.sheet, p) {
+            let item = c.field_layout(&e.sheet, p, slot)
+            let _ = placed_label(d, e, p, &item, true, false, true)
+        }
+        return
+    }
     let q = ed.caption_target(e)
     let x = screen_x(e, q.x)
     let y = screen_y(e, q.y)
@@ -204,7 +214,8 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
                 complete = false
                 break
             }
-            labels(d, e, &e.sheet.parts[i], ed.selected(e, i), c.area_mask(&area_masks, i))
+            if !labels(d, e, &e.sheet.parts[i], ed.selected(e, i), c.area_mask(&area_masks, i)) { complete = false
+                break }
         }
         canvas_theme = 0
     } else {
@@ -252,7 +263,7 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
         let y = screen_y(e, b.y)
         if ed.moving_caption(e) { caption_preview(d, e) }
         else if e.tool == ed.PLACE {
-            labels(d, e, &e.ghost, true, 0)
+            if !labels(d, e, &e.ghost, true, 0) { complete = false }
         } else {
             if let Some(start) = e.start {
                 let m = c.waypoint(start, b, e.vertical, e.route_mode)

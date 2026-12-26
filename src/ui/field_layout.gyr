@@ -1,0 +1,57 @@
+use editor as ed
+use circuit as c
+use drawing as dr
+use gfx
+
+// Compute the visible centre from the measured glyph run. The world point
+// remains the alignment anchor when a property is moved, rotated or mirrored.
+fn placed_label(d: &mut Draw, e: &ed.Editor, p: &c.Part, item: &c.FieldLayout, selected: bool, editing: bool, preview: bool) -> bool {
+    let v = c.display_text(&e.sheet, p, item)
+    if v.len() == 0 && !editing { return true }
+    let at = if preview { ed.caption_target(e) } else { c.display_position(&e.sheet, p, item) }
+    let x = screen_x(e, at.x)
+    let y = screen_y(e, at.y)
+    let fs = ed.label_height(item, e.zoom) as f32
+    let t = c.page_style(p, item.style)
+    let k = if t.width > 0 { t.width as f64 / t.height as f64 } else { 1.0 }
+    let w = (run_width(d.mono, (fs * d.scale).round(), &v) / d.scale) as f64 * k
+    let (a, b) = c.display_midpoint(&t, x as f64, y as f64, w, fs as f64)
+    let cx = a as f32
+    let cy = b as f32
+    let hw = (if t.rotated { fs } else { w as f32 }) * 0.5 + 5.0
+    let hh = (if t.rotated { w as f32 } else { fs }) * 0.5 + 4.0
+    if editing {
+        d.entry = Some((cx, cy + fs * 0.32, true))
+        return true
+    }
+    if cx - hw > ed.width(e) || cx + hw < ed.left(e) || cy - hh > e.h - ed.FOOT || cy + hh < ed.TOP { return true }
+    if gfx.quads(d.r) + 4096 + v.len() * 2 >= gfx.capacity(d.r) { return false }
+    if preview {
+        ln(d, screen_x(e, p.at.x), screen_y(e, p.at.y), x, y, 1.0, MUTED)
+        rect(d, cx - hw, cy - hh, hw * 2.0, hh * 2.0, 3.0, ACTIVE)
+        rect(d, x - 2.0, y - 2.0, 4.0, 4.0, 2.0, WARM)
+    }
+    var color = if item.slot == c.FIELD_REF { WARM } else if item.slot == c.FIELD_VALUE { FG } else { BLUE }
+    if let Some(rgb) = t.ink { color = drawing_ink(rgb) }
+    if selected { color = WARM }
+    if preview { color = MINT }
+    let paint = dr.TextPaint { color: color, horizontal: dr.CENTER, bold: t.bold, italic: t.italic, scale: k }
+    let base = fs * 0.32
+    oriented_label(d, if t.rotated { cx + base } else { cx }, if t.rotated { cy } else { cy + base }, fs, &v, &paint, t.rotated)
+    true
+}
+
+fn placed_labels(d: &mut Draw, e: &ed.Editor, p: &c.Part, selected: bool, editing: bool) -> bool {
+    let moving = if ed.moving_caption(e) && e.selected < e.sheet.parts.len() && p.uid == e.sheet.parts[e.selected].uid { ed.moving_slot(e) } else { c.NONE }
+    let active = if editing { ed.editing_slot(e) } else { c.NONE }
+    for slot in 0..c.FIELD_FOOTPRINT {
+        let v = c.field_layout(&e.sheet, p, slot)
+        if slot == moving || (v.anchor.hidden && slot != active) { continue }
+        if !placed_label(d, e, p, &v, selected, slot == active, false) { return false }
+    }
+    for v in c.field_layouts(&e.sheet, p) {
+        if v.slot < c.FIELD_FOOTPRINT || v.anchor.hidden || v.slot == moving { continue }
+        if !placed_label(d, e, p, &v, selected, v.slot == active, false) { return false }
+    }
+    true
+}

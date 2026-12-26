@@ -1,6 +1,7 @@
 use circuit as c
 use publish as books
 
+pub const MOVE_PROPERTY: u8 = 129
 pub const MOVE_REFERENCE: u8 = 89
 pub const MOVE_VALUE: u8 = 90
 pub const SHOW_REFERENCE: u8 = 91
@@ -8,7 +9,7 @@ pub const SHOW_VALUE: u8 = 92
 pub const ARRANGE_FIELDS: u8 = 93
 pub const RESET_FIELDS: u8 = 94
 
-pub fn moving_caption(e: &Editor) -> bool { e.tool == MOVE_REFERENCE || e.tool == MOVE_VALUE }
+pub fn moving_caption(e: &Editor) -> bool { e.tool == MOVE_REFERENCE || e.tool == MOVE_VALUE || e.tool == MOVE_PROPERTY }
 
 fn caption_action(e: &mut Editor, code: u8) {
     if code == MOVE_REFERENCE || code == MOVE_VALUE {
@@ -66,41 +67,124 @@ pub fn caption_target(e: &Editor) -> c.Point {
     c.nm(e.last_drag.x + q.x - e.grab.x, e.last_drag.y + q.y - e.grab.y)
 }
 
-fn begin_caption(e: &mut Editor, id: usize, code: u8) {
+pub fn moving_slot(e: &Editor) -> usize {
+    if e.tool == MOVE_REFERENCE { return c.FIELD_REF }
+    if e.tool == MOVE_VALUE { return c.FIELD_VALUE }
+    if e.tool == MOVE_PROPERTY { return e.caption_slot }
+    c.NONE
+}
+
+pub fn editing_slot(e: &Editor) -> usize {
+    if !e.edit { return c.NONE }
+    if custom(e.property) { return c.FIELD_CUSTOM + field_offset(e) + (e.property - CUSTOM) as usize }
+    match e.property {
+        REF => c.FIELD_REF, VALUE => c.FIELD_VALUE, FOOTPRINT => c.FIELD_FOOTPRINT,
+        MPN => c.FIELD_MPN, _ => c.NONE,
+    }
+}
+
+fn edit_caption(e: &mut Editor, id: usize, slot: usize) {
+    e.selected = id
+    let code = match slot {
+        c.FIELD_REF => REF, c.FIELD_VALUE => VALUE, c.FIELD_FOOTPRINT => FOOTPRINT,
+        c.FIELD_MPN => MPN,
+        _ => {
+            e.fields_for = e.sheet.parts[id].uid
+            e.field_page = (slot - c.FIELD_CUSTOM) / 8
+            CUSTOM + ((slot - c.FIELD_CUSTOM) % 8) as u8
+        }
+    }
+    action(e, code)
+}
+
+fn begin_caption(e: &mut Editor, id: usize, slot: usize) {
     e.selected = id
     let p = &e.sheet.parts[id]
     if p.locked { lock_warning(e)
         return }
-    let (a, b) = c.caption_centers(&e.sheet, p)
-    e.tool = if code == REF { MOVE_REFERENCE } else { MOVE_VALUE }
+    let item = c.field_layout(&e.sheet, p, slot)
+    e.caption_slot = slot
+    e.tool = if slot == c.FIELD_REF { MOVE_REFERENCE } else if slot == c.FIELD_VALUE { MOVE_VALUE } else { MOVE_PROPERTY }
     e.caption_drag = true
     e.grab = grid_snap(e)
-    e.last_drag = if code == REF { a } else { b }
+    e.last_drag = c.display_position(&e.sheet, p, &item)
 }
 
 fn place_caption(e: &mut Editor) {
     let id = e.selected
-    let ref = e.tool == MOVE_REFERENCE
+    let slot = moving_slot(e)
     let q = caption_target(e)
     let moved = !e.caption_drag || !c.same(e.grab, grid_snap(e))
     e.caption_drag = false
     e.tool = SELECT
     if !moved || !canvas(e) || !c.inside(q) || id >= e.sheet.parts.len() { return }
-    let p = &e.sheet.parts[id]
-    if !c.physical(p.kind) || p.locked { return }
-    var next = p.captions
-    let anchor = c.position_field(p, q)
-    if ref { next.reference = anchor } else { next.value = anchor }
-    if !c.same_captions(next, p.captions) {
-        e.sheet.parts[id].captions = next
-        publish(e, Changes.Property(id))
+    var p = e.sheet.parts[id]
+    if p.locked || slot >= c.display_count(&e.sheet, &p) { return }
+    let old = c.field_layout(&e.sheet, &p, slot)
+    var v = old
+    v.anchor = c.position_field(&p, q)
+    if c.same_field_layout(&old, &v) { return }
+    if slot == c.FIELD_REF { p.captions.reference = v.anchor } else if slot == c.FIELD_VALUE { p.captions.value = v.anchor } else if !c.set_layout(&mut e.sheet, &mut p, v) {
+        note(e, "Could not move this field")
+        return
     }
+    e.sheet.parts[id] = p
+    publish(e, Changes.Property(id))
+}
+
+pub fn label_height(v: &c.FieldLayout, z: f64) -> f64 {
+    if c.same_field_style(&v.style, &c.DEFAULT_FIELD_STYLE) {
+        let fs = (z * 0.9).max(10.0).min(42.0)
+        return if v.slot == c.FIELD_VALUE { fs * 0.94 } else { fs }
+    }
+    (z * c.units(v.style.height) * 1.10).max(6.0).min(240.0)
+}
+
+// Match the letter height on the editor canvas, including the minimum
+// legible size and cap at high zoom. Convert to the text's readable axes
+// before testing the anchor, so a left-justified field cannot grab its
+// empty left side or a pin underneath it.
+fn placed_hit(s: &c.Sheet, p: &c.Part, item: &c.FieldLayout, x: f64, y: f64, z: f64) -> bool {
+    if item.anchor.hidden { return false }
+    let t = c.page_style(p, item.style)
+    let q = c.display_position(s, p, item)
+    let dx = x - c.units(q.x)
+    let dy = y - c.units(q.y)
+    let along = if t.rotated { -dy } else { dx }
+    let across = if t.rotated { dx } else { dy }
+    let height = label_height(item, z) / z
+    let pad = 1.5 / z
+    if (across - c.field_shift(t.vertical, height)).abs() > height * 0.5 + pad { return false }
+    let text = c.display_text(s, p, item)
+    if text.len() == 0 { return false }
+    var count: usize = 0
+    for ch in &text {
+        if ch < 128 || ch >= 192 { count += 1 }
+    }
+    let scale = if t.width > 0 { t.width as f64 / t.height as f64 } else { 1.0 }
+    let width = height * count as f64 * 0.62 * scale
+    (along - c.field_shift(t.horizontal, width)).abs() <= width * 0.5 + pad
 }
 
 // Caption picking is independent of pin and wire targeting. Below the
 // normal label threshold, invisible text cannot steal a canvas click.
-fn field_hit(s: &c.Sheet, p: &c.Part, x: f64, y: f64, z: f64) -> u8 {
-    if z * 0.9 < 8.0 || !c.physical(p.kind) { return 0 }
+fn field_hit(s: &c.Sheet, p: &c.Part, x: f64, y: f64, z: f64) -> usize {
+    if z * 0.9 < 8.0 || !c.physical(p.kind) { return c.NONE }
+    if p.layout_count > 0 {
+        // Test in reverse paint order, skipping all implicit hidden fields.
+        let rows = c.field_layouts(s, p)
+        var k = rows.len()
+        while k > 0 {
+            k -= 1
+            if rows[k].slot < c.FIELD_FOOTPRINT { break }
+            if placed_hit(s, p, &rows[k], x, y, z) { return rows[k].slot }
+        }
+        for i in 0..2 {
+            let item = c.field_layout(s, p, 1 - i)
+            if placed_hit(s, p, &item, x, y, z) { return item.slot }
+        }
+        return c.NONE
+    }
     let (a, b) = c.caption_centers(s, p)
     for k in 0..2 {
         let anchor = if k == 0 { p.captions.reference } else { p.captions.value }
@@ -109,12 +193,12 @@ fn field_hit(s: &c.Sheet, p: &c.Part, x: f64, y: f64, z: f64) -> u8 {
         let height = (0.9 * z).max(10.0).min(42.0) / z
         if (y - c.units(q.y)).abs() > 0.56 * height { continue }
         let radius = c.units(c.field_half_width(p, k == 0)) * height / 0.9
-        if (x - c.units(q.x)).abs() <= radius { return if k == 0 { REF } else { VALUE } }
+        if (x - c.units(q.x)).abs() <= radius { return k }
     }
-    0
+    c.NONE
 }
 
-fn caption_under_pointer(e: &Editor, id: usize) -> u8 {
-    if id >= e.sheet.parts.len() { return 0 }
+fn caption_under_pointer(e: &Editor, id: usize) -> usize {
+    if id >= e.sheet.parts.len() { return c.NONE }
     field_hit(&e.sheet, &e.sheet.parts[id], (e.mx as f64 - e.ox) / e.zoom, (e.my as f64 - e.oy) / e.zoom, e.zoom)
 }
