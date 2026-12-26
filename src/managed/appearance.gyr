@@ -1,0 +1,74 @@
+use circuit as c
+use str
+use encoding.json
+
+// Appearance belongs to a placed unit. Coordinates are page offsets from
+// its origin, independent of the rotation in its library definition.
+struct Appearance {
+    field: [u8; ..64], reset: Option<bool>, visible: Option<bool>, show_name: Option<bool>,
+    align: Option<[u8; ..8]>, valign: Option<[u8; ..8]>, vertical: Option<bool>,
+    follow: Option<bool>, manual: Option<bool>, bold: Option<bool>, italic: Option<bool>,
+    height_nm: Option<i64>, width_nm: Option<i64>, stroke_nm: Option<i64>,
+    face: Option<[u8; ..128]>, color: Option<[u8; ..7]>,
+    x_nm: Option<i64>, y_nm: Option<i64>, auto: Option<bool>,
+}
+
+fn read_appearance(v: json.Value) -> Option<Appearance> {
+    if !strict(v, "field reset visible show_name align valign vertical follow manual bold italic height_nm width_nm stroke_nm face color x_nm y_nm auto") || json.len(v) < 2 { return None }
+    let a = match json.decode<Appearance>(v) { Ok(a) => a, Err(_) => return None }
+    if a.field.len() == 0 || !a.auto.unwrap_or(true) || !a.reset.unwrap_or(true) { return None }
+    if a.x_nm.is_some() != a.y_nm.is_some() || (a.auto.is_some() && a.x_nm.is_some()) { return None }
+    Some(a)
+}
+
+fn field_alignment(value: &[u8], vertical: bool) -> Option<u8> {
+    if str.eq(value, "center") { return Some(c.ALIGN_CENTER) }
+    if str.eq(value, if vertical { "top" } else { "left" }) { return Some(c.ALIGN_START) }
+    if str.eq(value, if vertical { "bottom" } else { "right" }) { return Some(c.ALIGN_END) }
+    None
+}
+
+fn apply_appearance(s: &mut c.Sheet, i: usize, a: &Appearance) -> bool {
+    var p = s.parts[i]
+    if p.locked || !c.physical(p.kind) { return false }
+    let slot = c.display_slot(s, &p, &a.field)
+    if slot == c.NONE { return false }
+    let prior = c.field_layout(s, &p, slot)
+    var v = if a.reset.is_some() { c.default_layout(slot) } else { prior }
+    let visible = a.visible.unwrap_or(!v.anchor.hidden)
+    if a.auto.is_some() { v.anchor = c.AUTO_ANCHOR }
+    if let Some(dx) = a.x_nm {
+        let dy = a.y_nm.unwrap()
+        if dx < -2 * c.LIMIT || dx > 2 * c.LIMIT || dy < -2 * c.LIMIT || dy > 2 * c.LIMIT { return false }
+        let q = c.nm(p.at.x + dx, p.at.y + dy)
+        if !c.inside(q) { return false }
+        v.anchor = c.position_field(&p, q)
+    }
+    v.anchor.hidden = !visible
+    var t = c.page_style(&p, v.style)
+    let follow = a.follow.unwrap_or(v.style.follows)
+    t.show_name = a.show_name.unwrap_or(t.show_name)
+    t.bold = a.bold.unwrap_or(t.bold)
+    t.italic = a.italic.unwrap_or(t.italic)
+    t.manual = a.manual.unwrap_or(t.manual)
+    t.rotated = a.vertical.unwrap_or(t.rotated)
+    t.height = a.height_nm.unwrap_or(t.height)
+    t.width = a.width_nm.unwrap_or(t.width)
+    t.thickness = a.stroke_nm.unwrap_or(t.thickness)
+    if let Some(face) = a.face { t.face = face }
+    if let Some(value) = a.align { t.horizontal = match field_alignment(&value, false) { Some(v) => v, None => return false } }
+    if let Some(value) = a.valign { t.vertical = match field_alignment(&value, true) { Some(v) => v, None => return false } }
+    if let Some(color) = a.color {
+        if color.len() == 0 { t.ink = None } else {
+            let start: usize = if color[0] == 35 { 1 } else { 0 }
+            if color.len() != start + 6 { return false }
+            t.ink = str.parse_hex(&color[start..color.len()])
+            if t.ink.is_none() { return false }
+        }
+    }
+    v.style = if follow { c.symbol_style(&p, t) } else { t }
+    if c.same_field_layout(&prior, &v) { return true }
+    if !c.set_layout(s, &mut p, v) { return false }
+    s.parts[i] = p
+    true
+}
