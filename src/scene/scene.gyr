@@ -4,9 +4,10 @@ use circuit.{PARTS, WIRES, NONE}
 use editor as ed
 use editor.Editor
 
-// Two writable slots. At most three records per wire (line plus both
-// endpoints) and 32 per symbol. A ghost reserves one extra symbol.
-const CAPACITY: usize = WIRES * 3 + (PARTS + 1) * 32
+// Each owner page is padded to the next 64-record draw block. Full
+// wire pages need no padding. Reserve a tail for a ghost or drag leads.
+const EXTRA: usize = c.MAX_STROKES
+const CAPACITY: usize = WIRES * 3 + c.SYMBOL_BUDGET + PARTS + 64 + EXTRA
 
 const WORDS: usize = (NONE + 32) / 32
 
@@ -134,7 +135,6 @@ affine struct Slot {
     directory: gpu.Buffer<u32>,
     revision: u64,
     count: usize,
-    restore: Restore,
     group_version: u64,
 }
 
@@ -154,7 +154,7 @@ fn allocate(dev: &gpu.Gpu, capacity: usize) -> Result<Slot, gpu.Error> {
         Ok(b) => b, Err(err) => { gpu.release(buf)
             return Err(err) }
     }
-    Ok(Slot { group_version: 0, directory: directory, restore: [], buf: buf, revision: 0, count: 0 })
+    Ok(Slot { group_version: 0, directory: directory, buf: buf, revision: 0, count: 0 })
 }
 
 pub fn open(dev: &mut gpu.Gpu) -> Result<Scene, gpu.Error> {
@@ -209,12 +209,13 @@ fn sync_range(out: &mut mapped [Stroke], prior: &mut [Stroke], old_count: usize,
     written
 }
 
-fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], e: &Editor) {
+fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], restore: &mut Restore, e: &Editor) {
+    if slot.revision == 0 { restore.clear() }
     if slot.revision == 0 { if scene.second { second.clear() } else { first.clear() } }
     let mutbuf = gpu.values_mut(&mut slot.buf)
-    for i in &slot.restore { mutbuf[i] = prior[i] }
-    let restored = slot.restore.len()
-    slot.restore = []
+    for i in restore { mutbuf[i] = prior[i] }
+    let restored = restore.len()
+    restore.clear()
     if slot.revision != scene.serial {
         if slot.revision == 0 || scene.serial - slot.revision > 2 {
             scene.uploaded = sync_range(mutbuf, prior, slot.count, 0, scene.packed)
@@ -238,19 +239,19 @@ fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], e: &Editor)
     var n = slot.count
     scene.uploaded += restored
     if e.preview && e.valid {
-        draft(mutbuf, prior, &mut slot.restore, &mut n, e)
-        scene.uploaded += slot.restore.len() + n - slot.count
+        draft(mutbuf, prior, restore, &mut n, e)
+        scene.uploaded += restore.len() + n - slot.count
     }
     if e.tool == ed.PLACE && ed.canvas(e) {
-        symbol(&mut scratch, &mut n, &e.ghost, NONE + 1, 4)
+        symbol(&mut scratch, &mut n, &e.sheet, &e.ghost, NONE + 1, 4)
         for i in slot.count..n { mutbuf[i] = scratch[i] }
         scene.uploaded += n - slot.count
     }
     let out = gpu.values_mut(&mut slot.directory)
     let (visible, bytes) = if scene.second {
-        cull(out, &mut second, &slot.restore, e, scene.packed, n)
+        cull(out, &mut second, restore, e, scene.packed, n)
     } else {
-        cull(out, &mut first, &slot.restore, e, scene.packed, n)
+        cull(out, &mut first, restore, e, scene.packed, n)
     }
     scene.range_bytes = bytes
     // Store group membership after the block directory. A large marquee
@@ -298,9 +299,10 @@ fn ensure(slot: Slot, dev: &mut gpu.Gpu, n: usize) -> Slot {
     larger
 }
 
-fn resize(input: Scene, dev: &mut gpu.Gpu) -> Scene {
+fn resize(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
     let Scene { a, b, second, sh, view, serial, revision, epoch, pending, packed, growths, allocated, .. } = input
-    let n = packed + 32
+    let ghost = if e.tool == ed.PLACE && e.ghost.symbol != 0 { c.entry(&e.sheet, &e.ghost).strokes } else { 32 }
+    let n = packed + ghost.max(e.leads.len() * 2)
     let left = if second { a } else { ensure(a, dev, n) }
     let right = if second { ensure(b, dev, n) } else { b }
     let bytes = (gpu.len(&left.buf) + gpu.len(&right.buf)) * 32 + (gpu.len(&left.directory) + gpu.len(&right.directory)) * 4
@@ -317,7 +319,7 @@ pub fn update(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
     if staged.revision != e.revision || staged.pending != c.pending() || (!c.pending() && staged.epoch != c.epoch()) {
         stage(&mut staged, e)
     }
-    resize(staged, dev)
+    resize(staged, dev, e)
 }
 
 pub fn draw(scene: &mut Scene, e: &Editor) {
@@ -344,7 +346,7 @@ pub fn draw(scene: &mut Scene, e: &Editor) {
         hover: e.hover as u32, net: net, group_offset: 0,
     }
     scene.uploaded = 0
-    if scene.second { prepare(scene, &mut scene.b, &mut prior_b, e) } else { prepare(scene, &mut scene.a, &mut prior_a, e) }
+    if scene.second { prepare(scene, &mut scene.b, &mut prior_b, &mut saved_b, e) } else { prepare(scene, &mut scene.a, &mut prior_a, &mut saved_a, e) }
     scene.second = !scene.second
 }
 
