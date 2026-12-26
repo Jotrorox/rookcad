@@ -1,0 +1,150 @@
+// Rebuild the edit in scratch space so an allocation failure or the last
+// row/column constraint leaves the original entirely unchanged.
+fn adjust_axis(v: &mut Measures, at: usize, add: bool) {
+    if add {
+        let n = v.len()
+        let next = v[at.min(n - 1)]
+        v.push(next).unwrap()
+        for i in 0..n - at { v[n - i] = v[n - i - 1] }
+        v[at] = next
+    } else {
+        for i in at + 1..v.len() { v[i - 1] = v[i] }
+        let _ = v.pop()
+    }
+}
+
+fn projection(k: usize, at: usize, insert: bool) -> usize {
+    if insert { k + if k >= at { 1 } else { 0 } } else { k - if k > at { 1 } else { 0 } }
+}
+
+// Insert immediately before the given coordinate or delete it. Inserting
+// inside a merged cell enlarges the span. When the original anchor is
+// deleted, its label moves to the first surviving position.
+pub fn change_axis(g: &mut Grid, horizontal: bool, at: usize, add: bool) -> bool {
+    var index: Owners = []
+    if !owners(&mut index, g) { return false }
+    let columns = g.format.widths.len()
+    let rows = g.format.heights.len()
+    let n = if horizontal { columns } else { rows }
+    if at > n || (!add && (at == n || n == 1)) || (add && n == MAX_AXIS) { return false }
+    let count = if add { n + 1 } else { n - 1 }
+    let w = if horizontal { count } else { columns }
+    let h = if horizontal { rows } else { count }
+    var next = grid()
+    if !new_grid(&mut next, w, h) { return false }
+    next.format = g.format
+    if horizontal { adjust_axis(&mut next.format.widths, at, add) } else { adjust_axis(&mut next.format.heights, at, add) }
+    let size = grid_extent(&next)
+    if size.x == 0 || size.y == 0 { return false }
+    for i in 0..g.cells.len() {
+        let pos = if horizontal { i % columns } else { i / columns }
+        let cross = if horizontal { i / columns } else { i % columns }
+        let target = projection(pos, at, add)
+        if pos == at && !add { continue }
+        let j = if horizontal { cross * w + target } else { target * w + cross }
+        next.cells[j] = g.cells[i]
+    }
+    for i in 0..g.cells.len() {
+        let cell = &g.cells[i]
+        if cell.columns == 0 || (cell.columns == 1 && cell.rows == 1) { continue }
+        let pos = if horizontal { i % columns } else { i / columns }
+        let extent = if horizontal { cell.columns } else { cell.rows }
+        if at < pos || at >= pos + extent || (add && at == pos) || (!add && extent == 1) { continue }
+        let length = if add { extent + 1 } else { extent - 1 }
+        let dx = if horizontal { length } else { cell.columns }
+        let dy = if horizontal { cell.rows } else { length }
+        let first = (i / columns) * w + i % columns
+        for y in 0..dy {
+            for x in 0..dx {
+                let j = first + y * w + x
+                if j == first {
+                    next.cells[j] = cell
+                    next.cells[j].columns = dx
+                    next.cells[j].rows = dy
+                } else {
+                    next.cells[j].columns = 0
+                    next.cells[j].rows = 0
+                }
+            }
+        }
+    }
+    if !owners(&mut index, &next) { return false }
+    clone_grid(g, &next)
+}
+
+fn transpose_axis(v: &mut Measures, sizes: &Measures, flip: bool) {
+    v.clear()
+    for i in 0..sizes.len() { v.push(sizes[if flip { sizes.len() - 1 - i } else { i }]).unwrap() }
+}
+
+fn grid_slot(x: usize, y: usize, w: usize, h: usize, turn: u8, mirror: bool) -> usize {
+    let a = if mirror { w - x - 1 } else { x }
+    match turn {
+        1 => a * h + (h - y - 1),
+        2 => (h - y - 1) * w + (w - a - 1),
+        3 => (w - a - 1) * h + y,
+        _ => y * w + a,
+    }
+}
+
+// KiCad tables have no overall rotation or mirror field. Put the cells in
+// physical row-major order on export. A merged owner's label and ID travel
+// together even when another position becomes the new top-left corner.
+pub fn oriented_grid(out: &mut Grid, g: &Grid, turn: u8, mirror: bool) -> bool {
+    if !valid_grid(g) || turn > 3 { return false }
+    if turn == 0 && !mirror { return clone_grid(out, g) }
+    let w = g.format.widths.len()
+    let h = g.format.heights.len()
+    let transpose = turn % 2 == 1
+    let n = if transpose { h } else { w }
+    let m = if transpose { w } else { h }
+    if !new_grid(out, n, m) { return false }
+    out.format = g.format
+    let reverse_x = (turn == 2 || turn == 3) != mirror
+    let reverse_y = turn == 1 || turn == 2
+    if transpose {
+        out.format.rows = g.format.columns
+        out.format.columns = g.format.rows
+        transpose_axis(&mut out.format.widths, &g.format.heights, reverse_y)
+        transpose_axis(&mut out.format.heights, &g.format.widths, reverse_x)
+    } else {
+        transpose_axis(&mut out.format.widths, &g.format.widths, reverse_x)
+        transpose_axis(&mut out.format.heights, &g.format.heights, reverse_y)
+    }
+    // A header belongs only to the first row in the interchange format.
+    if reverse_y || transpose { out.format.header = false }
+    for i in 0..g.cells.len() {
+        var cell = g.cells[i]
+        if transpose {
+            cell.columns = g.cells[i].rows
+            cell.rows = g.cells[i].columns
+            cell.vertical = !cell.vertical
+        }
+        let r = if g.cells[i].vertical { (turn + 3 + if mirror { 2 } else { 0 }) % 4 } else { turn }
+        orient(&mut cell.typeface, r, mirror)
+        if r == 1 || r == 2 {
+            if let Some(insets) = cell.typeface.margins {
+                cell.typeface.margins = Some([insets[2], insets[3], insets[0], insets[1]])
+            }
+        }
+        if mirror {
+            if let Some(insets) = cell.typeface.margins {
+                cell.typeface.margins = Some([insets[2], insets[1], insets[0], insets[3]])
+            }
+        }
+        out.cells[grid_slot(i % w, i / w, w, h, turn, mirror)] = cell
+    }
+    for i in 0..g.cells.len() {
+        let v = &g.cells[i]
+        if v.columns == 0 || (v.columns == 1 && v.rows == 1) { continue }
+        let a = grid_slot(i % w, i / w, w, h, turn, mirror)
+        let b = grid_slot(i % w + v.columns - 1, i / w + v.rows - 1, w, h, turn, mirror)
+        let first = (a / n).min(b / n) * n + (a % n).min(b % n)
+        if a != first {
+            let swap = out.cells[first]
+            out.cells[first] = out.cells[a]
+            out.cells[a] = swap
+        }
+    }
+    valid_grid(out)
+}

@@ -1,0 +1,199 @@
+use circuit as c
+use str
+use str.utf8
+
+// Tables are drawings. A cell never becomes an electrical label, pin
+// or separate component, including when its text looks like a net name.
+pub const TABLE: u8 = 16
+const TABLE_TAG: &[u8] = "RookCAD:table"
+pub const MAX_AXIS: usize = 256
+pub const MAX_CELLS: usize = 4096
+pub type Measures = [i64; ..MAX_AXIS]
+pub type Owners = [usize; ..MAX_CELLS]
+
+pub struct Pen { pub color: u32, pub width: i64, pub pattern: u8 }
+pub const GRID_PEN: Pen = Pen { color: 0x486684, width: 0, pattern: SOLID }
+
+pub struct GridFormat {
+    pub widths: Measures, pub heights: Measures,
+    pub outer: bool, pub header: bool, pub rows: bool, pub columns: bool,
+    pub border: Pen, pub dividers: Pen,
+}
+pub const GRID_FORMAT: GridFormat = GridFormat { widths: [], heights: [],
+    outer: true, header: true, rows: true, columns: true, border: GRID_PEN, dividers: GRID_PEN }
+
+pub struct Cell {
+    pub text: Content, pub columns: usize, pub rows: usize,
+    pub size: i64, pub typeface: Typeface, pub fill: Option<u32>,
+    pub vertical: bool, pub kiid: [u8; ..36],
+}
+pub const CELL: Cell = Cell { text: [], columns: 1, rows: 1, size: 1270000,
+    typeface: Typeface { horizontal: START, margins: Some([952500; 4]), ..TYPE },
+    fill: None, vertical: false, kiid: [] }
+
+pub struct Grid { pub format: GridFormat, pub cells: [Cell; >..<] }
+pub fn grid() -> Grid { Grid { format: GRID_FORMAT, cells: [] } }
+pub fn table_part(p: &c.Part) -> bool { p.kind == c.ART && str.eq(&p.value, TABLE_TAG) }
+
+pub fn dimensions_ok(cols: usize, rows: usize) -> bool {
+    cols > 0 && rows > 0 && cols <= MAX_AXIS && rows <= MAX_AXIS && cols * rows <= MAX_CELLS
+}
+
+pub fn new_grid(g: &mut Grid, cols: usize, rows: usize) -> bool {
+    if !dimensions_ok(cols, rows) || !g.cells.try_reserve((cols * rows).max(g.cells.len()) - g.cells.len()) { return false }
+    g.format = GRID_FORMAT
+    g.cells.clear()
+    for _i in 0..cols { g.format.widths.push(25400000).unwrap() }
+    for y in 0..rows {
+        g.format.heights.push(5080000).unwrap()
+        var cell = CELL
+        cell.typeface.bold = y == 0
+        for _x in 0..cols { g.cells.push(cell) }
+    }
+    true
+}
+
+pub fn clone_grid(out: &mut Grid, g: &Grid) -> bool {
+    if !out.cells.try_reserve(g.cells.len().max(out.cells.len()) - out.cells.len()) { return false }
+    out.format = g.format
+    out.cells.clear()
+    for cell in &g.cells { out.cells.push(cell) }
+    true
+}
+
+pub fn table_sum(sizes: &[i64]) -> i64 {
+    var total: i64 = 0
+    for v in sizes {
+        if v < 10000 || v > c.LIMIT - total { return 0 }
+        total += v
+    }
+    total
+}
+
+pub fn grid_extent(g: &Grid) -> c.Point {
+    c.nm(table_sum(&g.format.widths), table_sum(&g.format.heights))
+}
+
+pub fn grid_origin(g: &Grid, i: usize) -> c.Point {
+    let n = g.format.widths.len()
+    c.nm(table_sum(&g.format.widths[0..i % n]), table_sum(&g.format.heights[0..i / n]))
+}
+
+pub fn cell_extent(g: &Grid, i: usize) -> c.Point {
+    let n = g.format.widths.len()
+    let x = i % n
+    let y = i / n
+    let cell = &g.cells[i]
+    c.nm(table_sum(&g.format.widths[x..x + cell.columns]), table_sum(&g.format.heights[y..y + cell.rows]))
+}
+
+// A covered position retains its style, text and optional foreign ID for
+// unmerging. Only the top-left owner has a nonzero span in both directions.
+pub fn owners(out: &mut Owners, g: &Grid) -> bool {
+    let n = g.format.widths.len()
+    let m = g.format.heights.len()
+    if !dimensions_ok(n, m) || g.cells.len() != n * m { return false }
+    out.clear()
+    for _i in 0..n * m { out.push(c.NONE).unwrap() }
+    for i in 0..n * m {
+        let v = &g.cells[i]
+        if v.columns == 0 || v.rows == 0 {
+            if v.columns != 0 || v.rows != 0 || out[i] == c.NONE { return false }
+            continue
+        }
+        let col = i % n
+        let row = i / n
+        if v.columns > n - col || v.rows > m - row { return false }
+        for y in row..row + v.rows {
+            for x in col..col + v.columns {
+                let k = y * n + x
+                if out[k] != c.NONE { return false }
+                out[k] = i
+            }
+        }
+    }
+    true
+}
+
+pub fn valid_pen(p: Pen) -> bool {
+    p.width >= 0 && p.width <= 2550000 && p.color <= 0xFFFFFF && p.pattern <= DASH_DOT
+}
+
+fn valid_cell(v: &Cell) -> bool {
+    if v.size < 10000 || v.size > 20000000 || !valid_type(&v.typeface) || v.fill.unwrap_or(0) > 0xFFFFFF ||
+        !utf8.valid(&v.text) || !c.valid_kiid(&v.kiid) { return false }
+    var lines: usize = 1
+    var chars: usize = 0
+    for b in &v.text {
+        if b == 10 { lines += 1
+            chars = 0 } else {
+            if (b < 32 && b != 9) || b == 127 { return false }
+            chars += 1
+            if chars > 256 { return false }
+        }
+    }
+    lines <= MAX_LINES
+}
+
+pub fn valid_grid(g: &Grid) -> bool {
+    var index: Owners = []
+    let extent = grid_extent(g)
+    if extent.x == 0 || extent.y == 0 || !owners(&mut index, g) ||
+        !valid_pen(g.format.border) || !valid_pen(g.format.dividers) { return false }
+    for i in 0..g.cells.len() {
+        let v = &g.cells[i]
+        if !valid_cell(v) { return false }
+        if v.rows == 0 || v.text.len() == 0 { continue }
+        if let Some(insets) = v.typeface.margins {
+            let size = cell_extent(g, i)
+            let w = if v.vertical { size.y } else { size.x }
+            let h = if v.vertical { size.x } else { size.y }
+            if insets[0] + insets[2] >= w || insets[1] + insets[3] >= h { return false }
+        }
+    }
+    true
+}
+
+pub fn grid_range(g: &Grid, a: usize, b: usize) -> (usize, usize, usize, usize) {
+    let n = g.format.widths.len()
+    ((a % n).min(b % n), (a / n).min(b / n), (a % n).max(b % n) + 1, (a / n).max(b / n) + 1)
+}
+
+pub fn merge_cells(g: &mut Grid, a: usize, b: usize) -> bool {
+    if a >= g.cells.len() || b >= g.cells.len() || a == b { return false }
+    var index: Owners = []
+    if !owners(&mut index, g) { return false }
+    let n = g.format.widths.len()
+    let (left, top, right, bottom) = grid_range(g, a, b)
+    // Refuse to cut through an existing region in any direction.
+    for y in top..bottom {
+        for x in left..right {
+            let k = index[y * n + x]
+            let v = &g.cells[k]
+            if k % n < left || k / n < top || k % n + v.columns > right || k / n + v.rows > bottom { return false }
+        }
+    }
+    for y in top..bottom {
+        for x in left..right {
+            g.cells[y * n + x].columns = 0
+            g.cells[y * n + x].rows = 0
+        }
+    }
+    g.cells[top * n + left].columns = right - left
+    g.cells[top * n + left].rows = bottom - top
+    true
+}
+
+pub fn split_cell(g: &mut Grid, i: usize) -> bool {
+    var index: Owners = []
+    if !owners(&mut index, g) || i >= index.len() { return false }
+    let k = index[i]
+    if g.cells[k].columns == 1 && g.cells[k].rows == 1 { return false }
+    for j in 0..index.len() {
+        if index[j] == k {
+            g.cells[j].columns = 1
+            g.cells[j].rows = 1
+        }
+    }
+    true
+}

@@ -1,0 +1,82 @@
+use str
+use fmt
+use circuit as c
+
+pub fn cell_address(row: usize, column: usize) -> [u8; ..24] {
+    var name: [u8; ..24] = []
+    if column >= MAX_AXIS { return name }
+    if column >= 26 { name.push(64 + (column / 26) as u8).unwrap() }
+    name.push(65 + (column % 26) as u8).unwrap()
+    let suffix = fmt.text(n = 20, "{}", row)
+    name.extend(fmt.bytes(&suffix))
+    name
+}
+
+fn reference_index(g: &Grid, key: &[u8]) -> usize {
+    if !str.starts_with(key, "CELL(") || !str.ends_with(key, ")") { return c.NONE }
+    let at = match str.find(key, 44) { Some(k) => k, None => return c.NONE }
+    let row = str.parse_u32(str.trim(&key[5..at])).unwrap_or(0xFFFFFFFF) as usize
+    let col = str.parse_u32(str.trim(&key[at + 1..key.len() - 1])).unwrap_or(0xFFFFFFFF) as usize
+    let n = g.format.widths.len()
+    if col >= n || row >= g.format.heights.len() { return c.NONE }
+    row * n + col
+}
+
+fn append_value(out: &mut Content, value: &[u8]) -> bool {
+    if out.len() + value.len() > 2048 { return false }
+    out.extend(value)
+    true
+}
+
+struct Expansion { index: usize, pos: usize }
+
+// Resolve the local KiCad table variables without mutating their source.
+// Cycles and unknown references remain visible. Sheet variables are left
+// intact for the publishing stage. Bound both nesting and total work.
+pub fn cell_value(g: &Grid, index: usize) -> Content {
+    if index >= g.cells.len() || g.format.widths.len() == 0 { return [] }
+    let n = g.format.widths.len()
+    var out: Content = []
+    var pending: [Expansion; ..24] = []
+    pending.push(Expansion { index: index, pos: 0 }).unwrap()
+    var steps: usize = 0
+    while pending.len() != 0 {
+        steps += 1
+        if steps > 4096 { return g.cells[index].text }
+        let last = pending.len() - 1
+        let now = pending[last]
+        let raw = &g.cells[now.index].text
+        let rest = &raw[now.pos..raw.len()]
+        let start = str.find_str(rest, "${").unwrap_or(rest.len())
+        if !append_value(&mut out, &rest[0..start]) { return g.cells[index].text }
+        if start == rest.len() { let _ = pending.pop()
+            continue }
+        let offset = start + 2
+        let end = offset + str.find(&rest[offset..rest.len()], 125).unwrap_or(rest.len() - offset)
+        if end == rest.len() {
+            if !append_value(&mut out, &rest[start..rest.len()]) { return g.cells[index].text }
+            let _ = pending.pop()
+            continue
+        }
+        let key = &rest[offset..end]
+        pending[last].pos = now.pos + end + 1
+        let row = now.index / n
+        let col = now.index % n
+        if str.eq(key, "ADDR") {
+            if !append_value(&mut out, &cell_address(row, col)) { return g.cells[index].text }
+        } else if str.eq(key, "ROW") || str.eq(key, "COL") {
+            let digits = fmt.text(n = 8, "{}", if str.eq(key, "ROW") { row } else { col })
+            if !append_value(&mut out, fmt.bytes(&digits)) { return g.cells[index].text }
+        } else {
+            let k = reference_index(g, key)
+            var descend = k < g.cells.len() && pending.len() < 24
+            if descend {
+                for frame in &pending { if frame.index == k { descend = false } }
+            }
+            if descend {
+                pending.push(Expansion { index: k, pos: 0 }).unwrap()
+            } else if !append_value(&mut out, &rest[start..end + 1]) { return g.cells[index].text }
+        }
+    }
+    out
+}
