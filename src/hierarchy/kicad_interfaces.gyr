@@ -1,0 +1,227 @@
+use circuit as c
+use drawing as dr
+use editor as ed
+use collections.map
+use str
+use fmt.{Writer, add_str}
+
+// Native interfaces use retained drawing groups and named terminals.
+// KiCad has dedicated bus entries and sheet pins. Recover these only for
+// complete, unmodified layouts whose electrical arms are safe to insert.
+struct Placement {
+    uid: u64, group: u64, child: usize, a: c.Point, b: c.Point,
+    first: usize, end: usize,
+}
+
+struct Arm {
+    uid: u64, name: Name, tap: c.Point, pin: c.Point, terminal: c.Point,
+}
+
+struct Placements {
+    enabled: bool, groups: [Placement; >..], arms: [Arm; >..],
+    children: [map.Slot<usize, usize>; >..],
+    angles: [map.Slot<u64, u16>; >..],
+}
+
+fn empty_placements() -> Placements {
+    Placements { enabled: false, groups: [], arms: [], children: [], angles: [] }
+}
+
+fn placement(placed: &Placements, child: usize) -> Option<usize> {
+    if placed.enabled { map.get(&placed.children, child) } else { None }
+}
+
+fn direction(pin: c.Point, end: c.Point) -> u16 {
+    if pin.x > end.x { 180 } else if pin.x < end.x { 0 } else if pin.y > end.y { 90 } else { 270 }
+}
+
+fn terminal_angle(placed: &Placements, uid: u64) -> u16 {
+    if placed.enabled { map.get(&placed.angles, uid).unwrap_or(0) } else { 0 }
+}
+
+fn page_point(q: c.Point) -> c.Point { c.nm(q.x + 115 * c.GRID, q.y + 80 * c.GRID) }
+
+fn group_point(anchor: &c.Part, offset: c.Point, sheet: bool) -> c.Point {
+    let y: i32 = (offset.y / c.GRID) as i32
+    c.world(anchor, (offset.x / c.GRID) as i32, if sheet { y } else { y + 1 })
+}
+
+fn group_pitch(s: &c.Sheet, marker: &c.Part, m: &Marker, n: usize) -> Option<i32> {
+    let drawing = match dr.read(s, marker) { Some(v) => v, None => return None }
+    let h = drawing.delta.y / c.GRID
+    if h < 0 || h > 65536 || drawing.delta.y != h * c.GRID { return None }
+    if m.sheet && drawing.kind != dr.RECT { return None }
+    if !m.sheet && (drawing.kind != dr.LINE || n < 2) { return None }
+    if m.sheet && n == 0 { return Some(5) }
+    let pitch = if m.sheet { (h - 9) / n as i64 } else { (h - 2) / (n as i64 - 1) }
+    if pitch < 4 || pitch > 40 { return None }
+    Some(pitch as i32)
+}
+
+fn piece_matches(s: &c.Sheet, v: &c.Part, item: &ed.HierarchyPiece, b: c.Point) -> bool {
+    if item.kind == ed.H_CONTACT {
+        return (v.kind == c.LABEL || v.kind == c.GLOBAL_LABEL || v.kind == c.PORT) && str.eq(&v.value, &item.text)
+    }
+    let spec = match dr.read(s, v) { Some(q) => q, None => return false }
+    if item.kind == ed.H_TEXT { return spec.kind == dr.TEXT && str.eq(&spec.text, &item.text) }
+    if spec.kind != (if item.kind == ed.H_LINE { dr.LINE } else { dr.RECT }) { return false }
+    if spec.delta.x % c.GRID != 0 || spec.delta.y % c.GRID != 0 { return false }
+    c.same(c.world(v, (spec.delta.x / c.GRID) as i32, (spec.delta.y / c.GRID) as i32), b)
+}
+
+fn group_matches(s: &c.Sheet, v: &c.Part, m: &Marker, plan: &ed.Hierarchy,
+    positions: &[map.Slot<(i64, i64), usize>; >..], size: usize) -> bool {
+    if plan.plan.len() != size { return false }
+    for item in &plan.plan {
+        let q = group_point(v, item.a, m.sheet)
+        let k = match map.get(positions, (q.x, q.y)) { Some(k) => k, None => return false }
+        let b = group_point(v, item.b, m.sheet)
+        if !piece_matches(s, &s.parts[k], &item, b) { return false }
+    }
+    true
+}
+
+// New punctuation in an expression must not acquire a second meaning when
+// KiCad parses the emitted bus. Complex literal names keep graphical entries
+// and scalar labels, with their original electrical names.
+fn literal_member(signal: &[u8]) -> bool {
+    for ch in signal {
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
+            ch == 46 || ch == 95 || ch == 43 || ch == 45 { continue }
+        return false
+    }
+    signal.len() > 0
+}
+
+fn recover_group(p: &Project, parent: usize, s: &c.Sheet, index: usize, m: &Marker, first: usize,
+    next: &[usize], placed: &mut Placements) {
+    let anchor = &s.parts[index]
+    let child = if m.sheet { child_id(p, parent, &m.key).unwrap_or(NONE) } else { NONE }
+    if m.sheet && (child == NONE || map.contains(&placed.children, child)) { return }
+    var members: [Contact; >..<] = []
+    if !contacts(p, m, parent, &mut members) || member_stamp(&members) != m.signature { return }
+    if !m.sheet {
+        for item in &members { if !literal_member(&item.signal) { return } }
+    }
+    let pitch = match group_pitch(s, anchor, m, members.len()) { Some(k) => k, None => return }
+    var positions: [map.Slot<(i64, i64), usize>; >..] = []
+    var i = first
+    var count: usize = 0
+    while i != NONE {
+        let q = s.parts[i].at
+        if map.insert(&mut positions, (q.x, q.y), i).is_some() { return }
+        count += 1
+        i = next[i]
+    }
+    var layout = ed.hierarchy()
+    let sides: [i32; 2] = [1, -1]
+    for sign in sides {
+        layout.plan.clear()
+        if m.sheet { sheet_geometry(&mut layout, m, [], &members, sign, pitch) }
+        else { bus_geometry(&mut layout, m, [], &members, sign, pitch, c.LABEL) }
+        if !group_matches(s, anchor, m, &layout, &positions, count) { continue }
+        let start = placed.arms.len()
+        for j in 0..layout.plan.len() {
+            if layout.plan[j].kind != ed.H_CONTACT { continue }
+            let terminal = group_point(anchor, layout.plan[j].a, m.sheet)
+            let pin = group_point(anchor, layout.plan[j - 1].a, m.sheet)
+            let tap = if m.sheet { pin } else { group_point(anchor, layout.plan[j - 2].a, false) }
+            let owner = map.get(&positions, (terminal.x, terminal.y)).unwrap()
+            let part = &s.parts[owner]
+            placed.arms.push(Arm { uid: part.uid, name: part.value, tap: tap, pin: pin, terminal: terminal })
+            let _ = map.insert(&mut placed.angles, part.uid, direction(pin, terminal))
+        }
+        let end = group_point(anchor, layout.plan[0].b, m.sheet)
+        if m.sheet { let _ = map.insert(&mut placed.children, child, placed.groups.len()) }
+        placed.groups.push(Placement { uid: anchor.uid, group: anchor.group, child: child,
+            a: anchor.at, b: end, first: start, end: placed.arms.len() })
+        return
+    }
+}
+
+// Staging is per page. A changed caption, rotated member, or collision with
+// existing wiring must never cause us to erase a drawing or join two nets.
+fn recover_interfaces(p: &Project, page: usize, s: &mut c.Sheet, placed: &mut Placements) {
+    var markers: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        if decode_marker(&s.parts[i]).is_some() { markers.push(i) }
+    }
+    if markers.len() == 0 { return }
+    var heads: [map.Slot<u64, usize>; >..] = []
+    var next: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        let group = s.parts[i].group
+        next.push(if group == 0 { NONE } else { map.insert(&mut heads, group, i).unwrap_or(NONE) })
+    }
+    for index in &markers {
+        let v = &s.parts[index]
+        if v.group == 0 { continue }
+        let m = decode_marker(v).unwrap()
+        recover_group(p, page, s, index, &m, map.get(&heads, v.group).unwrap(), &next, placed)
+    }
+    if placed.groups.len() == 0 || placed.arms.len() > c.WIRES - s.wires.len() { return }
+    var used: [map.Slot<u64, bool>; >..] = []
+    for v in &placed.groups { let _ = map.insert(&mut used, v.group, true) }
+    var staged = c.empty()
+    c.copy(&mut staged, s)
+    var retained: usize = 0
+    for i in 0..staged.parts.len() {
+        let v = &staged.parts[i]
+        if v.kind == c.ART && map.contains(&used, v.group) { continue }
+        if retained != i { staged.parts[retained] = staged.parts[i] }
+        retained += 1
+    }
+    while staged.parts.len() > retained { let _ = staged.parts.pop() }
+    var pins: [map.Slot<(i64, i64), bool>; >..] = []
+    var g = c.graph()
+    c.update_graph(&mut g, s)
+    for pin in &placed.arms {
+        if c.graph_net(&mut g, pin.pin) != 0 || map.insert(&mut pins, (pin.pin.x, pin.pin.y), true).is_some() { return }
+        let id = str.hash_seeded("RookCAD:terminal", pin.uid).max(1)
+        staged.wires.push(c.Wire { uid: id, a: pin.pin, b: pin.terminal })
+    }
+    if !c.valid(&staged) || !c.preserves_pins(s, &staged) { return }
+    c.copy(s, &staged)
+    placed.enabled = true
+}
+
+fn bus_line(w: &mut Writer, a: c.Point, b: c.Point, uid: Uuid) {
+    let x = page_point(a)
+    let y = page_point(b)
+    add_str(w, "\n (bus (pts (xy ")
+    at(w, x.x, x.y)
+    add_str(w, ") (xy ")
+    at(w, y.x, y.y)
+    emit(w, ")) (stroke (width 0) (type default)) (uuid \"{}\"))", &uid)
+}
+
+fn native_buses(w: &mut Writer, b: &Book, instance: &Instance, placed: &Placements) {
+    if !placed.enabled { return }
+    for obj in &placed.groups {
+        if obj.child != NONE { continue }
+        let key = identity(instance, obj.uid)
+        let a = page_point(obj.a)
+        add_str(w, "\n (label \"{")
+        for i in obj.first..obj.end {
+            if i != obj.first { add_str(w, " ") }
+            add_str(w, &placed.arms[i].name)
+        }
+        add_str(w, "}\" (at ")
+        at(w, a.x, a.y)
+        emit(w, " 0) (effects (font (size 1.27 1.27)) (justify left)) (uuid \"{}\"))", &identifier(b.project, key, 810))
+        var previous = obj.a
+        for i in obj.first..obj.end {
+            let item = &placed.arms[i]
+            let id = identity(instance, item.uid)
+            bus_line(w, previous, item.tap, identifier(b.project, id, 811))
+            previous = item.tap
+            let q = page_point(item.tap)
+            add_str(w, "\n (bus_entry (at ")
+            at(w, q.x, q.y)
+            add_str(w, ") (size ")
+            at(w, item.pin.x - item.tap.x, item.pin.y - item.tap.y)
+            emit(w, ") (stroke (width 0) (type default)) (uuid \"{}\"))", &identifier(b.project, id, 812))
+        }
+        bus_line(w, previous, obj.b, identifier(b.project, key, 813))
+    }
+}

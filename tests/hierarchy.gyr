@@ -1085,3 +1085,68 @@ fn hierarchy_channel_properties_use_the_full_arena() {
     assert(project.load(&mut s, &source) && c.field_count(&s, &s.parts[0]) == 1)
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn hierarchy_placed_blocks_export_as_native_sheets_and_bus_entries() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-placed-", &mut root).unwrap()
+    let target = hierarch_location(&root, "board")
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0 && p.links.len() == 4)
+    let ok = h.bundle(&mut p, &target)
+    if !ok { fmt.println("Placed interfaces bundle failed in {}. {}", &root, &p.error) }
+    assert(ok)
+    var content: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(&target, "RookCAD.kicad_sch"), &mut content).unwrap()
+    assert(str.contains(&content, "(bus_entry (at ") && str.contains(&content, "(label \"{IN1 IN2 OUT1 OUT2}\""))
+    assert(str.contains(&content, "(sheet (at 158.750000 74.930000) (size 27.940000 24.130000)"))
+    assert(str.contains(&content, "(pin \"INPUT\" input (at 158.750000 86.360000 180)"))
+    assert(!str.contains(&content, "(text \"filter1\""))
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) {
+        hierarch_kicad_cli(&target, false)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&target, "nets.xml"), &mut xml).unwrap()
+        hierarch_partition(&p, &xml)
+        hierarch_kicad_cli(&target, true)
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_rotated_interfaces_and_safe_wiring_fallback() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rotated-", &mut root).unwrap()
+    let source = hierarch_location(&root, "changed.rooksch")
+    let rotated = hierarch_location(&root, "rotated")
+    let unsafe_route = hierarch_location(&root, "collision")
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    for j in 0..s.parts.len() {
+        let v = &mut s.parts[j]
+        if v.group == 0 { continue }
+        v.at = c.nm(40 * c.GRID - v.at.y, v.at.x)
+        v.turn = (v.turn + 1) % 4
+    }
+    assert(project.write(&s, &source))
+    p.sheets[0].file = source
+    assert(h.bundle(&mut p, &rotated))
+    var content: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(&rotated, "RookCAD.kicad_sch"), &mut content).unwrap()
+    assert(str.contains(&content, "(size -2.540000 2.540000)"))
+    assert(str.contains(&content, "(pin \"INPUT\" input (at 212.090000 114.300000 90)"))
+    // A real terminal at the inner end of a graphical stroke must never
+    // be silently shorted by generated KiCad wiring.
+    hierarch_label(&mut s, c.LABEL, c.pt(52, 10), "OTHER")
+    assert(project.write(&s, &source))
+    assert(h.bundle(&mut p, &unsafe_route))
+    assert(h.find_net(&p, "headers:OTHER").unwrap() != h.find_net(&p, "headers:IN1").unwrap())
+    var fallback: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(&unsafe_route, "RookCAD.kicad_sch"), &mut fallback).unwrap()
+    assert(!str.contains(&fallback, "(bus_entry (at ") && str.contains(&fallback, "(label \"OTHER\""))
+    assert(!str.contains(&fallback, "(pin \"INPUT\" input (at 212.090000 114.300000 90)"))
+    dir.remove_all(&root).unwrap()
+}

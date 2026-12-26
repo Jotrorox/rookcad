@@ -43,11 +43,18 @@ hierarchical sheet symbols with input and output pins for each filter.
 The bundle includes the local symbol library, symbol table, BOM and
 `RookCAD.net.json` with expanded port connections and constraints.
 
+The [canvas example](../examples/hierarchy/blocks.rookpro) adds an
+`@IO` bus and two linked sheet blocks to the same circuit. Open it and
+double-click **filter2** to edit the shared channel drawing. Use the
+navigator to return to **headers**.
+
 ## Using the navigator
 
 | Task | Control |
 | --- | --- |
 | Open commands | Cmd/Ctrl+K |
+| Project navigator | Cmd/Ctrl+Shift+P |
+| Probe the highlighted net across sheets | Cmd/Ctrl+Shift+H |
 | Change navigator tab | Tab, Shift+Tab or Left/Right |
 | Filter by name, sheet or details | Type text, Backspace to remove a character |
 | Move through results | Up/Down, Page Up/Down, Home/End |
@@ -91,7 +98,8 @@ edit the original shorthand later.
 - A regular label is local to one instance, including on flat projects.
   A second instance of the same file starts with independent local nets.
 - Power, ground and global-label objects connect to other globally scoped
-  occurrences of the same spelling. A regular label in another instance
+  occurrences of the same spelling. Hidden power-input pins with a
+  supply name also participate as global contacts. A regular label in another instance
   stays local. A name in `globals` makes every occurrence global.
 - Each child port binds one local scalar signal or ordered group to its
   immediate parent's labelled signals. Ordinary child net labels may also
@@ -110,10 +118,11 @@ edit the original shorthand later.
 
 ### Buses, groups and harnesses
 
-Use the following expressions in port bindings and net-class assignments.
-Place individual electrical labels on each conductor. An interface
-expression describes the mapping between conductors. The drawing editor
-currently displays these conductors as individual wires.
+Use **Place signal bus or harness** to place a bus on any drawing. Enter
+an expression, choose the breakout side and a spacing of 4 to 40 grid
+steps, then choose local, global or port labels. Click the canvas to
+place the complete group. Use Esc to cancel or undo the placement in
+one step. The same expressions work in port bindings and class assignments.
 
 | Expression | Expanded order |
 | --- | --- |
@@ -129,6 +138,19 @@ Spaces and commas separate group members. Empty groups, duplicate scalar
 members, alias cycles, malformed ranges and unequal widths are rejected.
 An expression is limited to 512 bytes, 4096 members and 16 nested levels.
 A scalar name can contain up to 192 bytes.
+
+To show an existing child on the canvas, open its parent drawing and
+choose **Place hierarchical sheet block**. Each pin shows its direction
+and child signal. The contact outside the box uses its parent name.
+Double-click the block to enter the child sheet. A repeated parent resolves
+the relative child name inside the selected channel.
+
+Wire to the snaps at the named contacts. The spine, diagonals and pin
+strokes are grouped graphics. Touching a stroke with a wire does not make
+a connection. The contacts are ordinary electrical labels, so each bus
+member remains a separate net. Move the whole group to keep these together.
+If an alias or binding has changed, **Checks** identifies a stale group.
+Delete the old group and place it again with the new definition.
 
 ## Manifest example
 
@@ -171,8 +193,10 @@ unique project references. For example, `[{"from":"R1","to":"R220"}]`
 takes precedence over the offset. A mapping must retain the reference
 prefix. Multi-unit packages get one reference and their fields are updated
 together. `overrides` supports `Value`, `Footprint`, `MPN`, `DNP`,
-`ExcludeBOM` and custom field names. Boolean values use strings such as
-`"true"` or `"false"`.
+`ExcludeBOM`, `ExcludeBoard` and custom field names. Boolean values use
+strings such as `"true"` or `"false"`. Each part can carry up to 256 custom
+fields with names up to 64 bytes and values up to 512 bytes. The JSON
+netlist records the resolved properties for each instance.
 
 ## Rules and checks
 
@@ -200,6 +224,14 @@ and invalid pairs. Checks on each drawing still cover wiring, symbols,
 footprints and no-connect markers. A warning can identify an interface
 whose declared direction lacks a corresponding source. Run
 `--project-check` again after changing a binding.
+
+Driver conflicts, pin compatibility, input drive and power checks use the
+complete project net. Each diagnostic follows the rule severity, pin-pair
+matrix and exclusions on the drawing that owns the reported terminal.
+Conflicting pairs are checked in manifest order and then in drawing order.
+The later terminal receives the most severe applicable conflict. Power
+flags count as sources in that same order. Repeated instances inherit the
+drawing's exclusions by persistent component ID and pad number.
 
 ## Terminal authoring
 
@@ -262,12 +294,20 @@ Every command below requires a new output file or directory.
   It verifies a one-to-one mapping between the original and flattened
   connections. A qualified name must fit a 192-byte label. Name collisions,
   coordinate overflow and excess single-sheet geometry fail the export.
+  The combined drawing uses the first top-level drawing's grid and ERC
+  settings. The exporter remaps exclusions to each instance, warns about
+  differing rule settings and skips stale exclusions with a warning.
 - **KiCad bundle** uses a new directory, includes each instance as a distinct
   downstream sheet, and checks the combined circuit and footprints first.
   The combined model must fit single-sheet limits. A flat design with
   multiple top-level sheets gets a generated root page. Native project
-  buses become ordered scalar sheet pins. Shared native drawings remain
-  separate downstream pages so each can carry its own values.
+  port groups become ordered scalar sheet pins. Complete placed blocks
+  keep their locations. Compatible bus groups become KiCad buses and
+  entries. Modified layouts, complex literal names and wiring collisions
+  retain separate scalar contacts and graphical strokes. Any child without
+  a compatible placed block receives a generated sheet symbol. Shared
+  native drawings remain separate downstream pages so each can carry its
+  own values.
 - **Project PDF** uses `--project-pdf DESIGN.rookpro NEW.pdf` to print all
   instances with their resolved references and values.
 

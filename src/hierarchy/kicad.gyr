@@ -135,14 +135,14 @@ fn at(w: &mut Writer, x: i64, y: i64) {
     emit(w, "{:.6} {:.6}", x as f64 / 1000000.0, y as f64 / 1000000.0)
 }
 
-fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, left: bool) {
+fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, angle: u16) {
     add_str(w, if label.global { "\n (global_label " } else { "\n (label " })
     quoted(w, &label.name)
     if label.global { add_str(w, " (shape bidirectional)") }
     add_str(w, " (at ")
     at(w, x, y)
     emit(w, " {}) (effects (font (size 1.27 1.27)) (justify {})) (uuid \"{}\"))",
-        if left { 180 } else { 0 }, if left { "right" } else { "left" }, &id)
+        angle, if angle == 180 || angle == 270 { "right" } else { "left" }, &id)
 }
 
 // Off-sheet connections use ordinary KiCad hierarchical pins and labels.
@@ -172,23 +172,33 @@ fn lead(w: &mut Writer, p: &Project, b: &Book, index: usize, x: i64, y: i64, par
         emit(w, " 180) (effects (font (size 1.27 1.27)) (justify right)) (uuid \"{}\"))", &identifier(b.project, key, 804))
     }
     let n = if parent { link.parent } else { link.local }
-    k_label(w, &p.labels[n], endpoint * c.GRID, y * c.GRID, identifier(b.project, key, if parent { 805 } else { 806 }), parent)
+    k_label(w, &p.labels[n], endpoint * c.GRID, y * c.GRID, identifier(b.project, key, if parent { 805 } else { 806 }), if parent { 180 } else { 0 })
 }
 
-fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], x: i64, y: i64, width: i64) {
+fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], x: i64, y: i64, width: i64,
+    placed: &Placements) {
     let page = &b.pages[i]
-    let height = (page.count as i64 * 5 + 6).max(16)
+    var corner = c.nm(x * c.GRID, y * c.GRID)
+    var size = c.nm(width * c.GRID, (page.count as i64 * 5 + 6).max(16) * c.GRID)
+    let native = placement(placed, i)
+    var arm = NONE
+    if let Some(k) = native {
+        let v = &placed.groups[k]
+        corner = page_point(c.nm(v.a.x.min(v.b.x), v.a.y.min(v.b.y)))
+        size = c.nm((v.b.x - v.a.x).abs(), (v.b.y - v.a.y).abs())
+        arm = v.first
+    }
     add_str(w, "\n (sheet (at ")
-    at(w, x * c.GRID, y * c.GRID)
+    at(w, corner.x, corner.y)
     add_str(w, ") (size ")
-    at(w, width * c.GRID, height * c.GRID)
+    at(w, size.x, size.y)
     emit(w, ") (stroke (width 0.254) (type default)) (fill (color 0 0 0 0)) (uuid \"{}\")", &page.symbol)
     add_str(w, "\n  (property \"Sheetname\" ")
     quoted(w, path.basename(&p.sheets[i].id))
     add_str(w, " (at ")
-    at(w, x * c.GRID, (y - 1) * c.GRID)
+    at(w, corner.x, corner.y - c.GRID)
     emit(w, " 0) (effects (font (size 1.27 1.27)) (justify left bottom)))\n  (property \"Sheetfile\" \"{}\" (at ", &page.file)
-    at(w, x * c.GRID, (y + height + 1) * c.GRID)
+    at(w, corner.x, corner.y + size.y + c.GRID)
     add_str(w, " 0) (effects (font (size 1.27 1.27)) (justify left top)))")
     var j = page.first_link
     var py = y + 5
@@ -199,12 +209,21 @@ fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
         add_str(w, "\n  (pin ")
         quoted(w, &label.name)
         emit(w, " {} (at ", k_direction(p.ports[link.port].direction))
-        at(w, x * c.GRID, py * c.GRID)
-        emit(w, " 180) (effects (font (size 1.27 1.27)) (justify left)) (uuid \"{}\"))", &pin_id)
+        var angle: u16 = 180
+        if arm != NONE {
+            let item = &placed.arms[arm]
+            let pin = page_point(item.pin)
+            at(w, pin.x, pin.y)
+            angle = direction(item.pin, item.terminal)
+            arm += 1
+        } else { at(w, x * c.GRID, py * c.GRID) }
+        emit(w, " {}) (effects (font (size 1.27 1.27)) (justify {})) (uuid \"{}\"))",
+            angle, if angle == 0 || angle == 90 { "right" } else { "left" }, &pin_id)
         py += 5
         j = b.next_link[j]
     }
     emit(w, "\n  (instances (project \"RookCAD\" (path \"{}\" (page \"{}\")))))", hierarchy, page.number)
+    if native.is_some() { return }
     j = page.first_link
     py = y + 5
     while j != NONE {
@@ -214,7 +233,7 @@ fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
     }
 }
 
-fn interfaces(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8]) -> (i64, i64) {
+fn interfaces(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], placed: &Placements) -> (i64, i64) {
     let page = &b.pages[i]
     var right = page.right
     var bottom = page.bottom
@@ -247,10 +266,12 @@ fn interfaces(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8])
             j = b.next_link[j]
         }
         x = (page.right + 10).max(25) + left
-        sheet_box(w, p, b, k, hierarchy, x, y, width)
-        y += (b.pages[k].count as i64 * 5 + 6).max(16) + 10
-        right = right.max(x + width)
-        bottom = bottom.max(y)
+        sheet_box(w, p, b, k, hierarchy, x, y, width, placed)
+        if placement(placed, k).is_none() {
+            y += (b.pages[k].count as i64 * 5 + 6).max(16) + 10
+            right = right.max(x + width)
+            bottom = bottom.max(y)
+        }
         k = b.pages[k].sibling
     }
     (right + 20, bottom + 30)
@@ -273,11 +294,12 @@ fn k_symbol(w: &mut Writer, t: &sx.Tree, source: &[u8], k: usize, hierarchy: &[u
     true
 }
 
-fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], t: &sx.Tree, source: &[u8]) -> bool {
+fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], t: &sx.Tree, source: &[u8],
+    placed: &Placements) -> bool {
     emit(w, "(kicad_sch (version 20250114) (generator \"rookcad\") (uuid \"{}\")", &b.pages[i].doc)
     var dry: [u8; 1] = undefined
     var dummy = fmt.writer(&mut dry)
-    let (width, height) = interfaces(&mut dummy, p, b, i, hierarchy)
+    let (width, height) = interfaces(&mut dummy, p, b, i, hierarchy, placed)
     if width <= 233 && height <= 165 { add_str(w, " (paper \"A4\")") } else {
         emit(w, " (paper \"User\" {:.2} {:.2})", (width as f64 * 1.27).max(297.0), (height as f64 * 1.27).max(210.0))
     }
@@ -317,10 +339,11 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
             // A global label preserves its named connection without a wire.
             if label.implicit && map.insert(&mut written, (label.at.x, label.at.y), true).is_some() { continue }
             k_label(w, label, label.at.x + 115 * c.GRID, label.at.y + 80 * c.GRID,
-                identifier(b.project, interface_key(instance, label), if label.implicit { 809 } else { 808 }), false)
+                identifier(b.project, interface_key(instance, label), if label.implicit { 809 } else { 808 }), terminal_angle(placed, label.uid))
         }
+        native_buses(w, b, instance, placed)
     }
-    let _ = interfaces(w, p, b, i, hierarchy)
+    let _ = interfaces(w, p, b, i, hierarchy, placed)
     if i == b.root { add_str(w, "\n (sheet_instances (path \"/\" (page \"1\")))") }
     add_str(w, "\n)\n")
     true
@@ -328,8 +351,10 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
 
 fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8]) -> bool {
     var page = c.empty()
+    var placed = empty_placements()
     if i < p.sheets.len() {
         if !reload(p, i, &mut page) { return false }
+        recover_interfaces(p, i, &mut page, &mut placed)
         remap_ids(&p.sheets[i], &mut page)
     }
     page.kiid = b.pages[i].doc
@@ -342,12 +367,12 @@ fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8]) -> bool 
     section_path(p, b, i, &mut hierarchy)
     var dry: [u8; 1] = undefined
     var measure = fmt.writer(&mut dry)
-    if !draw_page(&mut measure, p, b, i, &hierarchy, &tree, &raw) { return fail(p, "Cannot resolve symbol paths") }
+    if !draw_page(&mut measure, p, b, i, &hierarchy, &tree, &raw, &placed) { return fail(p, "Cannot resolve symbol paths") }
     let size = fmt.written(&measure)
     var encoded: [u8; >..] = []
     if size > 240 * 1024 * 1024 || !storage.grow(&mut encoded, size) { return fail(p, "KiCad sheet exceeds the size limit") }
     var w = fmt.writer(&mut encoded)
-    if !draw_page(&mut w, p, b, i, &hierarchy, &tree, &raw) || fmt.written(&w) != size {
+    if !draw_page(&mut w, p, b, i, &hierarchy, &tree, &raw, &placed) || fmt.written(&w) != size {
         return fail(p, "KiCad page changed during export")
     }
     if i == b.root { return file.write_atomic_mode(destination, &encoded, 0x180).is_ok() }
