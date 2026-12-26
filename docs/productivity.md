@@ -30,9 +30,9 @@ Each paste, fill or replacement is one undo step. Invalid data, a duplicate refe
 
 **Selection filters** controls components, wires, labels and ports, power symbols, notes, drawings and locked items. Click a category or press Space on its row. The filter applies to clicks, cycling, box selection, lasso and Mod+A. Electrical snapping remains available on filtered objects. **Lasso selection** uses a freehand loop. Hold Shift to extend the current selection.
 
-**Select similar symbols or net wires** matches a symbol's kind and reference prefix or selects the wires of a net. **Select matching value and footprint** also checks those two properties. Mod+G groups selected symbols. Mod+Shift+G ungroups them. Mod+L locks or unlocks positions. Locked symbols can still have their properties edited.
+**Select similar symbols or net wires** matches a symbol's kind, reference prefix and library ID. On drawings it matches the shape type. On a wire it selects the wires of that net. **Select matching value and footprint** also checks those two properties. Mod+G groups selected symbols. Mod+Shift+G ungroups them. Mod+L locks or unlocks positions. Locked symbols can still have their properties edited.
 
-R rotates selected symbols and wires around the active symbol or a selected wire end. **Mirror** flips left to right and **Mirror vertically** flips top to bottom. Wires between moving anchors follow the selection, and connections to stationary branches get new leads.
+R rotates selected symbols and wires around the active symbol or a selected wire end. **Mirror** flips left to right and **Mirror vertically** flips top to bottom. Wires between moving anchors follow the selection. In a saved group, bends along the paths between members rotate and mirror with them. Connections to stationary branches get new leads.
 
 Use the alignment commands on two or more symbols and distribution on three or more. Attached wires follow the symbols. Mod+D duplicates a selection. **Create rectangular array** (Mod+Shift+D) uses signed offsets in snap-grid steps. Counts include the source cell. Each copy receives new component identities, references and group identities. Copies of the same label name remain electrically connected. Use a different label name if the circuits must be independent.
 
