@@ -1,0 +1,67 @@
+use collections.map
+use str
+
+// A hidden power input is an implicit global label in KiCad libraries.
+// Preserve the physical degree at the anchor so it does not create an
+// artificial dot, and join its logical net exactly like a written label.
+// Library pin and alternate indices are document-local and immutable.
+const PIN_LABEL: usize = 0x40000000
+const ALT_LABEL: usize = 0x80000000
+
+pub fn implicit_supply(s: &Sheet, p: &Part, j: usize) -> bool {
+    if p.symbol == 0 || j >= count(p) || !s.library.pins[entry(s, p).pin + j].hidden ||
+        terminal_role(s, p, j) != SUPPLY { return false }
+    let name = terminal_name(s, p, j)
+    name.len() != 0 && !str.eq(name, "~")
+}
+
+fn implicit_key(s: &Sheet, p: &Part, j: usize) -> usize {
+    let a = pin_choice(s, p, j).alternate as usize
+    if a == 0 { PIN_LABEL + entry(s, p).pin + j } else { ALT_LABEL + entry(s, p).alt + a - 1 }
+}
+
+pub fn label_text(s: &Sheet, key: usize) -> &[u8] {
+    if key < s.parts.len() { return &s.parts[key].value }
+    if key >= ALT_LABEL && key - ALT_LABEL < s.library.alternates.len() {
+        return &s.library.alternates[key - ALT_LABEL].name
+    }
+    if key >= PIN_LABEL && key - PIN_LABEL < s.library.pins.len() {
+        return &s.library.pins[key - PIN_LABEL].name
+    }
+    ""
+}
+
+fn join_hidden(g: &mut Graph, s: &Sheet, mask: usize) {
+    if s.library.pins.len() == 0 { return }
+    var sources: [map.Slot<&[u8], usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if p.symbol == 0 { continue }
+        for j in 0..count(p) {
+            if !implicit_supply(s, p, j) { continue }
+            let name = terminal_name(s, p, j)
+            let k = conductor(g, g.pin_slots[g.pin_start[i] + j])
+            if g.table[k].label == NONE {
+                g.named_roots.push(k)
+                g.table[k].label = implicit_key(s, p, j)
+            }
+            var key: usize = 0
+            for b in name { key = (key * 31 + b as usize) & mask }
+            while g.names[key] != NONE && !str.eq(&s.parts[g.names[key]].value, name) { key = (key + 1) & mask }
+            if g.names[key] != NONE {
+                let other = conductor(g, slot(g, s.parts[g.names[key]].at))
+                merge_names(g, other, k)
+            } else if let Some(other) = map.get(&sources, name) { merge_names(g, other, k) }
+            else { let _ = map.insert(&mut sources, name, k) }
+        }
+    }
+}
+
+pub fn graph_name_key(g: &mut Graph, at: Point) -> usize {
+    let n = graph_net(g, at)
+    if n == 0 { NONE } else { g.table[n as usize - 1].label }
+}
+
+pub fn graph_name(g: &mut Graph, s: &Sheet, at: Point) -> &[u8] {
+    label_text(s, graph_name_key(g, at))
+}
