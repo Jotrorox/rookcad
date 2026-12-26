@@ -534,3 +534,78 @@ fn managed_comparison_identifies_embedded_pin_and_property_edits() {
     assert(str.contains(&data, "A1 CLK_IN") && str.contains(&data, "· NC") && str.contains(&data, "A1 IO"))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn managed_comparison_reports_policy_overrides_and_waiver_reasons() {
+    var a = c.empty()
+    var b = c.empty()
+    c.demo(&mut a)
+    var x = c.Exclusion { uid: a.parts[4].uid, code: c.OPEN_PIN, pin: [], endpoint: 0, reason: [] }
+    x.pin.extend("1")
+    x.reason.extend("Approved")
+    var y = x
+    y.pin[0] = 50
+    y.reason.clear()
+    y.reason.extend("Pending")
+    assert(c.load_policy(&mut a, c.DEFAULT_POLICY, &[x, y]))
+    c.copy(&mut b, &a)
+    assert(c.load_policy(&mut b, c.DEFAULT_POLICY, &[y, x]))
+    var d = m.delta()
+    assert(m.compare(&mut d, &a, &b) && !d.policy)
+    y.reason.clear()
+    y.reason.extend("Confirmed <open>")
+    assert(c.load_policy(&mut b, c.DEFAULT_POLICY, &[y]))
+    assert(m.compare(&mut d, &a, &b) && d.policy && d.edits.len() == 0)
+    assert(c.configure(&mut b.policy, c.DRIVERS, c.WARNING))
+    assert(c.configure_pair(&mut b.policy, c.INPUT, c.OUTPUT, c.ERROR))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-settings-", &mut root).unwrap()
+    let path = work(&root, "settings.html")
+    assert(m.diff(&a, &b, &path))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "Sheet settings") && str.contains(&bytes, "1 changed"))
+    assert(str.contains(&bytes, "Multiple output drivers") && str.contains(&bytes, "output + input"))
+    assert(str.contains(&bytes, "Confirmed &lt;open&gt;") && str.contains(&bytes, "Approved") && str.contains(&bytes, "Pending"))
+    assert(!str.contains(&bytes, "No object changes"))
+    dir.remove_all(&root).unwrap()
+}
+
+use drawing as art
+
+#[test]
+fn managed_drawings_keep_geometry_and_never_enter_procurement() {
+    var a = c.empty()
+    var b = c.empty()
+    var spec = art.spec(art.BOX)
+    spec.delta = c.pt(14, 8)
+    spec.text.extend("Original <text>")
+    let item = art.make(&mut a, &spec, 2, c.pt(10, 4)).unwrap()
+    assert(c.place(&mut a, item))
+    c.copy(&mut b, &a)
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    assert(!m.compatible(&a.parts[0], &db.components[0]))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-artwork-", &mut root).unwrap()
+    let script = work(&root, "move.json")
+    file.write_atomic(&script, "{\"version\":1,\"steps\":[{\"select\":{\"all\":true},\"expect\":0},{\"select\":{\"kind\":\"drawing\",\"id\":\"2\"},\"move\":{\"turn\":1,\"dx_nm\":2540000}}]}").unwrap()
+    assert(m.apply(&mut b, &db, &script) && b.parts[0].turn == 1 && b.parts[0].at.x == a.parts[0].at.x + 2540000)
+    file.write_atomic(&script, "{\"version\":1,\"steps\":[{\"select\":{\"kind\":\"drawing\"},\"set\":{\"value\":\"x\"}}]}").unwrap()
+    assert(!m.apply(&mut b, &db, &script))
+    spec.style.color = 0xff0022
+    spec.style.pattern = art.DASH
+    spec.text.clear()
+    spec.text.extend("New & revised")
+    assert(art.replace(&mut b, 0, &spec))
+    var d = m.delta()
+    assert(m.compare(&mut d, &a, &b) && d.changed == 1 && d.edits[0].symbol && !d.edits[0].terminals && d.pins.len() == 0)
+    let report = work(&root, "drawing.html")
+    assert(m.diff(&a, &b, &report))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&report, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "Original &lt;text&gt;") && str.contains(&bytes, "New &amp; revised"))
+    assert(str.contains(&bytes, "Artwork changed") && str.contains(&bytes, "rotate(-90)") && str.contains(&bytes, "#ff0022"))
+    assert(str.contains(&bytes, "Dashed") && str.contains(&bytes, "style='stroke-width:"))
+    dir.remove_all(&root).unwrap()
+}

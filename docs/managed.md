@@ -113,6 +113,7 @@ Each step uses `select` with exact matches. Combine any of the following
 selectors to narrow the match.
 
 * `kind` defaults to `part`. Use `note` or `label` for text or named nets.
+  Use `drawing` or `flag` to count or move artwork or power flags.
 * `id` is the permanent decimal object ID as a string. `ref` is the full
   reference, for example `R1`. `prefix`, `unit`, `value`, `mpn`, `footprint`
   and `dnp` match their corresponding properties.
@@ -131,7 +132,7 @@ Omit the operation for a count assertion. Otherwise specify one operation.
   property inside `fields`. Write `"unlink":true` before changing a managed
   value, footprint, MPN or manufacturer. It removes the managed ID and
   revision. Notes and labels allow only a value edit.
-* `move` requires exactly one matching symbol unit. Set relative `dx_nm`
+* `move` requires exactly one matching object or symbol unit. Set relative `dx_nm`
   and `dy_nm` offsets, absolute quarter-turn `turn` (0–3) or `mirror`.
   Wiring follows the symbol. Edits that change pin connectivity fail.
 
@@ -246,7 +247,10 @@ permanent object IDs so reference changes and moves remain edits. It treats
 reordered objects, reordered custom fields and reversed wire endpoints as
 equivalent. It compares placed symbol graphics and metadata, terminal names,
 roles, alternate functions, no-connect marks, instance fields, flags,
-package membership and grid settings. A separate connectivity comparison matches
+package membership and grid settings. Drawing entries also detail changed
+text, geometry, color and line styles. A sheet settings entry details changes
+to electrical rule levels, pin pair overrides and the reasons for individual
+exclusions. A separate connectivity comparison matches
 physical terminals by object ID and pin number, so changes in net membership
 or net labels can flag parts that did not move. A deleted and newly drawn
 object has a different identity and appears as a removal and an addition.

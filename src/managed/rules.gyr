@@ -1,0 +1,75 @@
+use circuit as c
+use str
+use fmt
+use fmt.{Writer, add_str}
+
+// Exclusions are sorted by permanent owner ID. Within one owner the order
+// depends on when each pin was waived, which has no electrical significance.
+fn exception_reason(s: &c.Sheet, key: &c.Exclusion) -> &[u8] {
+    var lo: usize = 0
+    var hi = s.policy.count as usize
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.exclusion(s, mid).uid < key.uid { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < s.policy.count as usize {
+        let v = c.exclusion(s, lo)
+        if v.uid != key.uid { break }
+        if v.code == key.code && v.endpoint == key.endpoint && str.eq(&v.pin, &key.pin) { return &v.reason }
+        lo += 1
+    }
+    ""
+}
+
+fn same_rules(a: &c.Sheet, b: &c.Sheet) -> bool {
+    if c.same_policy(a, b) { return true }
+    if a.policy.count != b.policy.count || !c.same_settings(&a.policy, &b.policy) { return false }
+    for i in 0..a.policy.count as usize {
+        let v = c.exclusion(a, i)
+        if !str.eq(&v.reason, exception_reason(b, v)) { return false }
+    }
+    true
+}
+
+fn exception_change(w: &mut Writer, key: &c.Exclusion, old: &[u8], new: &[u8]) {
+    if str.eq(old, new) { return }
+    emit(w, "<div><dt>Exclusion · {}<br>", key.uid)
+    html(w, c.rule(key.code))
+    if key.endpoint != 0 { emit(w, " · end {}", key.endpoint) }
+    if key.pin.len() != 0 {
+        add_str(w, " · pin ")
+        html(w, &key.pin)
+    }
+    add_str(w, "</dt><dd><del>")
+    datum(w, old)
+    add_str(w, "</del> → <ins>")
+    datum(w, new)
+    add_str(w, "</ins></dd></div>")
+}
+
+fn sheet_settings(w: &mut Writer, a: &c.Sheet, b: &c.Sheet, d: &Delta) {
+    add_str(w, "<article class='changed' id='item-sheet' data-kind='changed'><button data-focus='sheet'><span>changed</span>Sheet settings</button><dl>")
+    if d.grid { delta_number(w, "Snap grid (nm)", a.grid as u64, b.grid as u64) }
+    if d.policy {
+        for i in 0..c.RULES {
+            difference(w, c.rule((i + 1) as u8), c.level_name(a.policy.levels[i]), c.level_name(b.policy.levels[i]))
+        }
+        for i in 0..c.ROLES {
+            for j in 0..i + 1 {
+                let k = c.pair_index(i as u8, j as u8)
+                if a.policy.pairs[k] == b.policy.pairs[k] { continue }
+                let pair = fmt.text(n = 96, "{} + {}", c.role_name(i as u8), c.role_name(j as u8))
+                difference(w, fmt.bytes(&pair), c.level_name(a.policy.pairs[k]), c.level_name(b.policy.pairs[k]))
+            }
+        }
+        for i in 0..a.policy.count as usize {
+            let v = c.exclusion(a, i)
+            exception_change(w, v, &v.reason, exception_reason(b, v))
+        }
+        for i in 0..b.policy.count as usize {
+            let v = c.exclusion(b, i)
+            if exception_reason(a, v).len() == 0 { exception_change(w, v, "", &v.reason) }
+        }
+    }
+    add_str(w, "</dl></article>\n")
+}
