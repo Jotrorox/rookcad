@@ -1,0 +1,313 @@
+// The visual editor rewrites only the selected entry and changed fields.
+// Unrelated model libraries, extra sources and long, read-only values retain
+// their JSON representation. A failed edit leaves the previous setup intact.
+use encoding.json
+use str
+use fmt
+
+pub const ANALYSIS_TAB: u8 = 0
+pub const DEVICES_TAB: u8 = 1
+pub const SOURCES_TAB: u8 = 2
+pub const MODELS_TAB: u8 = 3
+pub const PLOTS_TAB: u8 = 4
+pub const TEXT_LIMIT: usize = 2048
+pub const NEW_ENTRY: usize = 1024
+pub struct Input {
+    pub text: [u8; ..TEXT_LIMIT], pub changed: bool, pub readonly: bool,
+}
+pub const NO_INPUT: Input = Input { text: [], changed: false, readonly: false }
+pub struct Form {
+    pub tab: u8, pub index: usize, pub key: [u8; ..64], pub names: [[u8; ..64]; ..1024],
+    pub fields: [Input; 6], pub exists: bool,
+}
+pub const NO_FORM: Form = Form { tab: 0, index: 0, key: [], names: [], fields: [NO_INPUT; 6], exists: false }
+
+pub fn form_length(tab: u8) -> usize {
+    match tab { ANALYSIS_TAB | DEVICES_TAB => 6, SOURCES_TAB => 4, MODELS_TAB => 3, _ => 0 }
+}
+fn section(tab: u8) -> &[u8] {
+    match tab { DEVICES_TAB => "parts", SOURCES_TAB => "sources", MODELS_TAB => "models", _ => "" }
+}
+fn member(tab: u8, index: usize) -> &[u8] {
+    let a: [&[u8]; 6] = ["analysis", "probes", "sweep", "ground", "temperature", "title"]
+    let b: [&[u8]; 6] = ["device", "pins", "value", "model", "initial", "enabled"]
+    let d: [&[u8]; 4] = ["name", "positive", "negative", "value"]
+    let m: [&[u8]; 3] = ["name", "type", "parameters"]
+    match tab { ANALYSIS_TAB => a[index], DEVICES_TAB => b[index], SOURCES_TAB => d[index], _ => m[index] }
+}
+
+fn form_tape(data: &[u8], tape: &mut [json.Node; >..]) -> Result<json.Value, Status> {
+    let n = (data.len() / 2 + 8).min(300000)
+    if data.len() > 2 * 1024 * 1024 || !tape.try_reserve(n) { return Err(fail("The simulation setup exceeds 2 MiB.")) }
+    for _i in 0..n { tape.push(json.NODE) }
+    match json.parse(data, tape) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let (line, col) = json.line_col(data, e.at)
+            var buf: [u8; 180] = undefined
+            let count = fmt.write(&mut buf, "Setup line {}, column {}. {}", line, col, json.describe(e.fault)).unwrap()
+            Err(fail(&buf[0..count]))
+        }
+    }
+}
+
+fn form_keys(cfg: json.Value) -> bool {
+    options(cfg, "version title ground parts models subcircuits sources probes sweep temperature analysis") &&
+        json.as_u8(json.get(cfg, "version")).unwrap_or(0) == 1
+}
+
+fn input_append(v: &mut Input, value: &[u8]) {
+    if v.readonly { return }
+    if v.text.len() + value.len() > TEXT_LIMIT {
+        v.readonly = true
+        v.text.clear()
+        return
+    }
+    v.text.extend(value)
+}
+
+fn load_value(v: &mut Input, entry: json.Value) {
+    var buf: [u8; TEXT_LIMIT] = undefined
+    if let Some(text) = json.text(entry, &mut buf) { input_append(v, text) } else if let Some(x) = json.number_text(entry) { input_append(v, x) } else if json.is_bool(entry) { input_append(v, json.raw(entry)) } else { v.readonly = true }
+}
+
+fn load_list(v: &mut Input, seq: json.Value) {
+    if !json.is_array(seq) { v.readonly = true
+        return }
+    var it = json.iter(seq)
+    while let Some(item) = json.next(&mut it) {
+        if v.text.len() > 0 { input_append(v, " ") }
+        load_value(v, item)
+    }
+}
+
+fn load_input(f: &mut Form, cfg: json.Value, i: usize) {
+    let v = &mut f.fields[i]
+    if f.tab == MODELS_TAB && i == 0 { input_append(v, &f.key)
+        return }
+    let item = json.get(cfg, member(f.tab, i))
+    if !json.exists(item) { return }
+    if (f.tab == ANALYSIS_TAB && i == 1) || (f.tab == DEVICES_TAB && i == 1 && json.is_array(item)) {
+        load_list(v, item)
+    } else if f.tab == ANALYSIS_TAB && i == 2 {
+        load_value(v, json.get(item, "component"))
+        load_list(v, json.get(item, "values"))
+    } else if f.tab == MODELS_TAB && i == 2 {
+        if !json.is_object(item) { v.readonly = true
+            return }
+        var params = json.iter(item)
+        while let Some(p) = json.next(&mut params) {
+            if v.text.len() > 0 { input_append(v, " ") }
+            load_value(v, json.key(p))
+            input_append(v, "=")
+            load_value(v, p)
+        }
+    } else { load_value(v, item) }
+}
+
+pub fn inspect_form(data: &[u8], tab: u8, index: usize, key: &[u8], out: &mut Form) -> Status {
+    var tape: [json.Node; >..] = []
+    let cfg = match form_tape(data, &mut tape) { Ok(v) => v, Err(e) => return e }
+    if !form_keys(cfg) { return fail("Expected version 1 simulation settings. Check for unknown or duplicate keys.") }
+    var form = NO_FORM
+    form.tab = tab
+    form.index = index
+    form.key = name(key)
+    var entry = cfg
+    if tab == DEVICES_TAB {
+        entry = json.get(json.get(cfg, "parts"), key)
+    } else if tab == SOURCES_TAB || tab == MODELS_TAB {
+        let table = json.get(cfg, section(tab))
+        if json.exists(table) && !(if tab == SOURCES_TAB { json.is_array(table) } else { json.is_object(table) }) {
+            return fail("Check the sources array and named models object.")
+        }
+        let max: usize = if tab == SOURCES_TAB { 256 } else { 1024 }
+        if json.len(table) > max { return fail("Too many sources or models.") }
+        var it = json.iter(table)
+        entry = json.get(cfg, "")
+        while let Some(item) = json.next(&mut it) {
+            let id = json.as_str(if tab == SOURCES_TAB { json.get(item, "name") } else { json.key(item) }).unwrap_or("")
+            if !identifier(id) { return fail("Source and model names must be identifiers.") }
+            if index == form.names.len() {
+                entry = item
+                form.key = name(id)
+            }
+            form.names.push(name(id)).unwrap()
+        }
+        if index >= form.names.len() { form.index = NEW_ENTRY }
+    }
+    form.exists = json.exists(entry)
+    if form.exists {
+        for i in 0..form_length(tab) { load_input(&mut form, entry, i) }
+    }
+    out = form
+    OK
+}
+
+pub fn dirty_form(f: &Form) -> bool {
+    for v in &f.fields { if v.changed { return true } }
+    false
+}
+
+fn separator(out: &mut [u8; >..]) {
+    if out.len() > 0 && out[out.len() - 1] != 123 && out[out.len() - 1] != 91 { out.push(44) }
+}
+
+fn property(out: &mut [u8; >..], key: &[u8]) {
+    separator(out)
+    string(out, key)
+    out.extend(": ")
+}
+
+fn write_list(out: &mut [u8; >..], raw: &[u8], probes: bool) -> Result<(), Status> {
+    out.push(91)
+    if probes {
+        var rest = str.trim(raw)
+        var count: usize = 0
+        while rest.len() > 0 {
+            let end = str.find(rest, b')').ok_or(fail("Enter probes such as V(OUT) V(OUT,IN) I(R1)."))? + 1
+            separator(out)
+            string(out, &rest[0..end])
+            rest = str.trim(&rest[end..rest.len()])
+            count += 1
+            if count > MAX_PROBES { return Err(fail("Choose up to 96 probes.")) }
+        }
+    } else {
+        var words = str.fields(raw)
+        var count: usize = 0
+        while let Some(x) = words.next() {
+            if positive(x).is_none() { return Err(fail("Use positive sweep values, for example R1 470 1k 2k2.")) }
+            separator(out)
+            string(out, x)
+            count += 1
+        }
+        if count == 0 || count > MAX_CASES { return Err(fail("Use a component followed by 1 to 32 sweep values.")) }
+    }
+    out.push(93)
+    Ok(())
+}
+
+fn write_field(out: &mut [u8; >..], tab: u8, i: usize, value: &[u8]) -> Result<(), Status> {
+    if tab == ANALYSIS_TAB && i == 1 {
+        write_list(out, value, true)?
+    } else if tab == ANALYSIS_TAB && i == 2 {
+        var words = str.fields(value)
+        let id = words.next().unwrap_or("")
+        if !identifier(id) { return Err(fail("Use a component and sweep values such as R1 470 1k 2k2.")) }
+        out.extend("{\"component\": ")
+        string(out, id)
+        out.extend(", \"values\": ")
+        write_list(out, words.rest(), false)?
+        out.push(125)
+    } else if tab == DEVICES_TAB && i == 5 {
+        if !str.eq_ignore_case(value, "false") && !str.eq_ignore_case(value, "true") { return Err(fail("Enabled accepts true, false or a blank value to follow DNP.")) }
+        str.push_lower(out, value)
+    } else if tab == MODELS_TAB && i == 2 {
+        var words = str.fields(value)
+        out.push(123)
+        while let Some(item) = words.next() {
+            let msg = fail("Use model parameters such as IS=1p N=2 RS=8.")
+            let (key, x) = str.split_once(item, b'=').ok_or(msg)?
+            if !identifier(key) || number(x).is_none() { return Err(msg) }
+            property(out, key)
+            string(out, x)
+        }
+        out.push(125)
+    } else { string(out, value) }
+    Ok(())
+}
+
+fn updated(f: &Form, key: &[u8]) -> bool {
+    for i in 0..form_length(f.tab) {
+        if f.fields[i].changed && str.eq(member(f.tab, i), key) { return true }
+    }
+    false
+}
+
+fn edit_object(out: &mut [u8; >..], form: &Form, cfg: json.Value) -> Result<(), Status> {
+    out.push(123)
+    if json.exists(cfg) {
+        if !json.is_object(cfg) { return Err(fail("Expected an object. Check this setup entry.")) }
+        var it = json.iter(cfg)
+        while let Some(item) = json.next(&mut it) {
+            let key = json.as_str(json.key(item)).ok_or(fail("Use plain simulation setting names."))?
+            if updated(form, key) { continue }
+            property(out, key)
+            out.extend(json.raw(item))
+        }
+    }
+    for i in 0..form_length(form.tab) {
+        if !form.fields[i].changed || (form.tab == MODELS_TAB && i == 0) { continue }
+        let v = str.trim(&form.fields[i].text)
+        if v.len() == 0 { continue }
+        property(out, member(form.tab, i))
+        write_field(out, form.tab, i, v)?
+    }
+    out.push(125)
+    Ok(())
+}
+
+fn edit_section(out: &mut [u8; >..], f: &Form, cfg: json.Value, remove: bool) -> Result<(), Status> {
+    let section_key = section(f.tab)
+    let sources = f.tab == SOURCES_TAB
+    let table = json.get(cfg, section_key)
+    let id: &[u8] = if f.tab == DEVICES_TAB { &f.key } else { str.trim(&f.fields[0].text) }
+    if !remove && !identifier(id) { return Err(fail("Use an identifier for the reference, source or model name.")) }
+    if !remove && f.tab == SOURCES_TAB {
+        if (str.upper(id[0]) != b'V' && str.upper(id[0]) != b'I') || f.fields[1].text.len() == 0 || f.fields[3].text.len() == 0 {
+            return Err(fail("Start the name with V or I, then set the positive net and a value."))
+        }
+        if !f.exists && json.len(table) >= 256 { return Err(fail("Limit a setup to 256 additional sources.")) }
+    }
+    if !remove && f.tab == MODELS_TAB {
+        if semiconductor(&f.fields[1].text) == 0 { return Err(fail("Choose D, NPN, PNP, NMOS, PMOS, NJF or PJF.")) }
+        if !f.exists && json.len(table) >= 1024 { return Err(fail("Limit a setup to 1024 models.")) }
+    }
+    out.push(123)
+    var top = json.iter(cfg)
+    while let Some(item) = json.next(&mut top) {
+        let k = json.as_str(json.key(item)).unwrap_or("")
+        if str.eq(k, section_key) { continue }
+        property(out, k)
+        out.extend(json.raw(item))
+    }
+    property(out, section_key)
+    out.push(if sources { 91 } else { 123 })
+    var it = json.iter(table)
+    var row: usize = 0
+    var found = false
+    while let Some(item) = json.next(&mut it) {
+        let k = json.as_str(if sources { json.get(item, "name") } else { json.key(item) }).unwrap_or("")
+        let current = if f.tab == DEVICES_TAB { str.eq(k, &f.key) } else { f.index == row }
+        row += 1
+        if current {
+            if found { return Err(fail("Duplicate component assignment.")) }
+            found = true
+            if remove { continue }
+            if sources { separator(out) } else { property(out, id) }
+            edit_object(out, f, item)?
+        } else {
+            if !remove && str.eq_ignore_case(k, id) { return Err(fail("That name is already in use.")) }
+            if sources { separator(out) } else { property(out, k) }
+            out.extend(json.raw(item))
+        }
+    }
+    if !found && !remove {
+        if sources { separator(out) } else { property(out, id) }
+        edit_object(out, f, json.get(cfg, ""))?
+    }
+    out.push(if sources { 93 } else { 125 })
+    out.push(125)
+    Ok(())
+}
+
+pub fn apply_form(data: &[u8], f: &Form, remove: bool, out: &mut [u8; >..]) -> Status {
+    var tape: [json.Node; >..] = []
+    let cfg = match form_tape(data, &mut tape) { Ok(v) => v, Err(e) => return e }
+    if !form_keys(cfg) || f.tab > MODELS_TAB { return fail("Select a simulation setting to edit.") }
+    let result = if f.tab == ANALYSIS_TAB { edit_object(out, f, cfg) } else { edit_section(out, f, cfg, remove) }
+    if let Err(e) = result { return e }
+    out.push(10)
+    if out.len() > 2 * 1024 * 1024 { return fail("Simulation setup exceeds 2 MiB.") }
+    OK
+}

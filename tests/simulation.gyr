@@ -264,3 +264,74 @@ fn simulation_worker_captures_frozen_circuit_and_cancels() {
     assert(sim.result_cases() == 0)
     dir.remove_all(&root).unwrap()
 }
+
+fn sim_test_edit_field(f: &mut sim.Form, index: usize, value: &[u8]) {
+    f.fields[index].text.clear()
+    f.fields[index].text.extend(value)
+    f.fields[index].changed = true
+}
+
+#[test]
+fn simulation_forms_preserve_unedited_model_and_change_analysis() {
+    var s = c.empty()
+    c.demo(&mut s)
+    var cfg: [u8; >..] = []
+    assert(sim.load_settings("examples/simulation/supply-op.json", &mut cfg).ok)
+    var f = sim.NO_FORM
+    assert(sim.inspect_form(&cfg, sim.ANALYSIS_TAB, 0, "", &mut f).ok)
+    assert(str.eq(&f.fields[1].text, "V(+5V) V(+3V3) V(D1.2) I(D1)"))
+    sim_test_edit_field(&mut f, 0, "dc U1 0 5 0.1")
+    sim_test_edit_field(&mut f, 1, "V(+3V3,D1.2) I(D1)")
+    sim_test_edit_field(&mut f, 2, "R1 470 1k 2k2")
+    sim_test_edit_field(&mut f, 4, "27")
+    var next: [u8; >..] = []
+    assert(sim.apply_form(&cfg, &f, false, &mut next).ok)
+    assert(str.contains(&next, "ExampleLED"))
+    assert(sim.inspect_form(&next, sim.DEVICES_TAB, 0, "J1", &mut f).ok)
+    assert(str.eq(&f.fields[1].text, "1 2"))
+    sim_test_edit_field(&mut f, 2, "4.5")
+    var tuned: [u8; >..] = []
+    assert(sim.apply_form(&next, &f, false, &mut tuned).ok)
+    assert(sim.inspect_form(&tuned, sim.MODELS_TAB, 0, "", &mut f).ok)
+    assert(str.eq(&f.fields[0].text, "ExampleLED"))
+    assert(str.contains(&f.fields[2].text, "N=2"))
+    sim_test_edit_field(&mut f, 2, "N=1.5 IS=1p RS=3")
+    var updated: [u8; >..] = []
+    assert(sim.apply_form(&tuned, &f, false, &mut updated).ok)
+    var out: [u8; >..] = []
+    let status = sim.deck(&s, &updated, &mut out)
+    if !status.ok { fmt.eprintln("{}", &status.message) }
+    assert(status.ok)
+    assert(str.contains(&out, ".model ExampleLED D (N=1.5e0") && str.contains(&out, "DC 4.5e0"))
+    assert(str.contains(&out, ".dc VU1") && str.contains(&out, "4.7e2\n") && str.contains(&out, ".temp 2.7e1"))
+    assert(sim.inspect_form(&updated, sim.ANALYSIS_TAB, 0, "", &mut f).ok)
+    assert(str.eq(&f.fields[2].text, "R1 470 1k 2k2"))
+}
+
+#[test]
+fn simulation_forms_add_and_remove_sources_and_models() {
+    let empty: [u8; ..32] = "{\"version\":1}"
+    var f = sim.NO_FORM
+    assert(sim.inspect_form(&empty, sim.SOURCES_TAB, sim.NEW_ENTRY, "", &mut f).ok)
+    assert(!f.exists && f.names.len() == 0)
+    sim_test_edit_field(&mut f, 0, "Vtest")
+    sim_test_edit_field(&mut f, 1, "IN")
+    sim_test_edit_field(&mut f, 3, "AC 1")
+    var cfg: [u8; >..] = []
+    assert(sim.apply_form(&empty, &f, false, &mut cfg).ok)
+    assert(sim.inspect_form(&cfg, sim.SOURCES_TAB, 0, "", &mut f).ok)
+    assert(f.exists && f.names.len() == 1 && str.eq(&f.fields[3].text, "AC 1"))
+    var removed: [u8; >..] = []
+    assert(sim.apply_form(&cfg, &f, true, &mut removed).ok && !str.contains(&removed, "Vtest"))
+    assert(sim.inspect_form(&removed, sim.MODELS_TAB, sim.NEW_ENTRY, "", &mut f).ok)
+    sim_test_edit_field(&mut f, 0, "DExample")
+    sim_test_edit_field(&mut f, 1, "D")
+    sim_test_edit_field(&mut f, 2, "N=2 IS=1p")
+    var model: [u8; >..] = []
+    assert(sim.apply_form(&removed, &f, false, &mut model).ok)
+    assert(sim.inspect_form(&model, sim.MODELS_TAB, 0, "", &mut f).ok)
+    assert(f.exists && f.names.len() == 1 && str.eq(&f.fields[0].text, "DExample"))
+    sim_test_edit_field(&mut f, 2, "IS=1p .include bad")
+    var bad: [u8; >..] = []
+    assert(!sim.apply_form(&model, &f, false, &mut bad).ok)
+}
