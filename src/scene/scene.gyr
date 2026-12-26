@@ -21,6 +21,7 @@ struct View gpu {
     zoom: f32, step: f32, scale: f32, pending: u32,
     cell_x: f32, cell_y: f32, grid_x: f32, grid_y: f32,
     selected: u32, hover: u32, net: u32, group_offset: u32,
+    theme: u32, grid_style: u32, period: f32, weight: f32,
 }
 
 shader copper {
@@ -39,16 +40,33 @@ shader copper {
     fragment grid(pixel: simd<f32, 4>) -> simd<f32, 4> {
         let p = (simd(pixel.x, pixel.y) - simd(cam.grid_x, cam.grid_y)) / cam.step
         let cell = floor(p + 0.5)
-        let d = length((p - cell) * cam.step)
-        let major = length(cell - floor(cell / 5.0 + 0.5) * 5.0) < 0.1
+        let offset = (p - cell) * cam.step
+        let phase = cell - floor(cell / cam.period + 0.5) * cam.period
+        var d = length(offset)
+        var major = length(phase) < 0.1
         var radius = 0.74
         var strength = 0.033
+        if cam.grid_style == 1 {
+            d = min(abs(offset.x), abs(offset.y))
+            major = (abs(offset.x) <= abs(offset.y) && abs(phase.x) < 0.1) ||
+                (abs(offset.y) <= abs(offset.x) && abs(phase.y) < 0.1)
+            radius = 0.36
+            strength = 0.022
+        }
+        if cam.grid_style == 2 && max(abs(offset.x), abs(offset.y)) < 2.6 * cam.scale {
+            d = min(abs(offset.x), abs(offset.y))
+        }
         if major {
             radius = 1.0
             strength = 0.069
         }
+        if cam.grid_style == 3 { strength = 0.0 }
         let a = clamp(radius * cam.scale + 0.5 - d, 0.0, 1.0) * strength
-        simd(0.0055 + a, 0.0085 + a * 1.2, 0.014 + a * 1.6, 1.0)
+        var paper = simd(0.0055 + a, 0.0085 + a * 1.2, 0.014 + a * 1.6, 1.0)
+        if cam.theme == 1 { paper = simd(0.008 + a, 0.036 + a * 1.4, 0.109 + a * 2.6, 1.0) }
+        if cam.theme == 2 { paper = simd(a * 1.6, a * 1.6, a * 1.6, 1.0) }
+        if cam.theme == 3 { paper = simd(0.953 - a * 3.1, 0.948 - a * 3.0, 0.918 - a * 2.5, 1.0) }
+        paper
     }
 
     vertex corner(id: u32, v: u32) -> Position {
@@ -84,19 +102,43 @@ shader copper {
             color = simd(1.0, 0.38, 0.15)
             radius = max(0.171 * cam.zoom, 1.45 * cam.scale)
         }
-        if s.net != 0 && s.net == cam.net {
+        if style != 2 && style != 3 { radius *= cam.weight }
+        var selected_color = simd(1.0, 0.68, 0.2)
+        if cam.theme == 1 {
+            if style == 0 || style == 2 { color = simd(0.18, 0.87, 0.99) }
+            if style == 1 || style >= 6 { color = simd(0.82, 0.92, 1.0) }
+        }
+        if cam.theme == 2 {
+            if style == 0 || style == 2 { color = simd(0.04, 1.0, 0.47) }
+            if style == 1 || style >= 6 { color = simd(1.0, 1.0, 1.0) }
+        }
+        if cam.theme == 3 {
+            color = simd(0.002, 0.166, 0.099)
+            if style == 1 || style >= 6 { color = simd(0.025, 0.041, 0.202) }
+            if style == 3 { color = simd(0.67, 0.02, 0.034) }
+            selected_color = simd(0.82, 0.14, 0.002)
+        }
+        // Non-electrical strokes carry width in 0.01 mm and RGB in the net word.
+        if style == 8 {
+            let srgb = simd(((s.net >> 16) & 255) as f32, ((s.net >> 8) & 255) as f32, (s.net & 255) as f32) / 255.0
+            color = srgb * srgb
+            radius = max((s.net >> 24) as f32 * 0.003937007874 * cam.zoom, 0.46 * cam.scale)
+        }
+        if style != 8 && s.net != 0 && s.net == cam.net {
             color = simd(0.96, 0.80, 0.24)
+            if cam.theme == 3 { color = simd(0.56, 0.007, 0.29) }
             radius += 0.5 * cam.scale
         }
         if s.owner == cam.hover {
             color = simd(0.85, 0.93, 1.0)
+            if cam.theme == 3 { color = simd(0.005, 0.34, 0.85) }
             radius += 0.45 * cam.scale
         }
         if cam.group_offset != 0 {
             let word = visible_blocks[cam.group_offset + s.owner / 32]
-            if (word >> (s.owner % 32)) % 2 == 1 { color = simd(1.0, 0.68, 0.2) }
+            if (word >> (s.owner % 32)) % 2 == 1 { color = selected_color }
         }
-        if s.owner == cam.selected { color = simd(1.0, 0.68, 0.2) }
+        if s.owner == cam.selected { color = selected_color }
         if style == 4 { color = simd(0.2, 0.96, 0.69) }
         var extent = len * 0.5
         var x = extent + radius + 1.0
@@ -326,12 +368,13 @@ pub fn draw(scene: &mut Scene, e: &Editor) {
     if scene.failed { return }
     let z = e.zoom * e.scale as f64
     var spacing = z * c.units(e.sheet.grid)
-    while spacing < 9.0 * e.scale as f64 { spacing *= 5.0 }
+    let period = e.work.display.period as f64
+    while spacing < 9.0 * e.scale as f64 { spacing *= period }
     let ox = e.ox * e.scale as f64
     let oy = e.oy * e.scale as f64
     let x = (-ox / (CELL * z)).floor()
     let y = (-oy / (CELL * z)).floor()
-    let major = spacing * 5.0
+    let major = spacing * period
     var net: u32 = 0
     if let Some(q) = e.highlight { net = c.net(q) } else if e.selected >= PARTS && e.selected < PARTS + e.sheet.wires.len() {
         net = c.net(e.sheet.wires[e.selected - PARTS].a)
@@ -344,6 +387,8 @@ pub fn draw(scene: &mut Scene, e: &Editor) {
         zoom: z as f32, step: spacing as f32, scale: e.scale, pending: if c.pending() { 1 } else { 0 },
         selected: e.selected as u32,
         hover: e.hover as u32, net: net, group_offset: 0,
+        theme: e.work.display.theme as u32, grid_style: e.work.display.grid_style as u32,
+        period: period as f32, weight: ed.line_weight(e.work.display),
     }
     scene.uploaded = 0
     if scene.second { prepare(scene, &mut scene.b, &mut prior_b, &mut saved_b, e) } else { prepare(scene, &mut scene.a, &mut prior_a, &mut saved_a, e) }
@@ -355,8 +400,8 @@ pub fn draw(scene: &mut Scene, e: &Editor) {
 fn displayed(s: Stroke, pending: bool) -> Stroke {
     var v = s
     if pending {
-        v.net = 0
         let style = v.style & 255
+        if style != 8 { v.net = 0 }
         if style == 2 || style == 3 { v.style = (v.style & 0xFFFFFF00) | 5 }
     }
     v

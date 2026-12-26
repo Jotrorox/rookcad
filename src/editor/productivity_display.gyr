@@ -1,0 +1,98 @@
+use circuit as c
+use str
+use fmt
+
+pub const DISPLAY: u8 = 185
+pub const WORK_THEME: u8 = 30
+pub const WORK_PATTERN: u8 = 34
+pub const WORK_SPACING: u8 = 38
+pub const WORK_PERIOD: u8 = 39
+pub const WORK_WEIGHT: u8 = 40
+pub const THEME_NAMES: [&[u8]; 4] = ["Dark", "Blueprint", "High contrast", "Paper"]
+pub const PATTERN_NAMES: [&[u8]; 4] = ["Dots", "Lines", "Crosses", "Hidden"]
+
+pub struct DisplaySettings {
+    pub theme: u8, pub grid_style: u8, pub period: u8, pub weight: u8, pub new_grid: i64,
+}
+
+pub const DEFAULT_DISPLAY: DisplaySettings = DisplaySettings {
+    theme: 0, grid_style: 0, period: 5, weight: 0, new_grid: c.GRID,
+}
+
+fn valid_display(s: DisplaySettings) -> bool {
+    s.theme < 4 && s.grid_style < 4 && (s.period == 2 || s.period == 5 || s.period == 10) &&
+        s.weight < 3 && c.valid_grid(s.new_grid)
+}
+
+pub fn line_weight(s: DisplaySettings) -> f32 {
+    if s.weight == 1 { 1.25 } else if s.weight == 2 { 1.5 } else { 1.0 }
+}
+
+// Accept decimal millimetres. Trailing zeroes are harmless, but never
+// silently round an entered fraction of a nanometre.
+pub fn grid_value(text: &[u8]) -> Option<i64> {
+    let v = str.trim(text)
+    var decimal = false
+    var factor: i64 = 1000000
+    var value: i64 = 0
+    for ch in v {
+        if ch == b'.' && !decimal { decimal = true
+            continue }
+        if ch < b'0' || ch > b'9' { return None }
+        let digit = (ch - b'0') as i64
+        if decimal {
+            factor /= 10
+            if factor == 0 && digit != 0 { return None }
+            value += digit * factor
+        } else { value = value * 10 + digit * 1000000 }
+        if value > c.LIMIT { return None }
+    }
+    if c.valid_grid(value) { Some(value) } else { None }
+}
+
+fn display_spacing(e: &mut Editor, grid: i64) {
+    var b: [u8; 48] = undefined
+    var n = fmt.write(&mut b, "{:.6}", grid as f64 / 1000000.0).unwrap()
+    while n > 0 && b[n - 1] == b'0' { n -= 1 }
+    if n > 0 && b[n - 1] == b'.' { n -= 1 }
+    let _ = set_cell(&mut e.work.panel.input[0], &b[0..n])
+    work_field(e, 0)
+}
+
+fn cycle_spacing(e: &mut Editor) {
+    let steps: [i64; 10] = [c.GRID, 635000, 317500, 254000, 127000, 100000, 250000, 500000, 1000000, 2540000]
+    let value = grid_value(&e.work.panel.input[0]).unwrap_or(0)
+    var next: usize = 0
+    for i in 0..steps.len() { if value == steps[i] { next = (i + 1) % steps.len() } }
+    display_spacing(e, steps[next])
+}
+
+fn display_button(e: &mut Editor, code: u8) {
+    let v = &mut e.work.panel
+    v.message.clear()
+    if code == WORK_RESET {
+        v.display = DEFAULT_DISPLAY
+        display_spacing(e, c.GRID)
+    } else if code >= WORK_THEME && code < WORK_THEME + 4 { v.display.theme = code - WORK_THEME }
+    else if code >= WORK_PATTERN && code < WORK_PATTERN + 4 { v.display.grid_style = code - WORK_PATTERN }
+    else if code == WORK_PERIOD {
+        v.display.period = if v.display.period == 2 { 5 } else if v.display.period == 5 { 10 } else { 2 }
+    } else if code == WORK_WEIGHT { v.display.weight = (v.display.weight + 1) % 3 }
+    else if code == WORK_SPACING { cycle_spacing(e) }
+    else if code == WORK_GO || code == WORK_SAVE {
+        let grid = match grid_value(&v.input[0]) {
+            Some(n) => n,
+            None => { work_message(e, "Use positive millimetres with up to six decimal places.", true)
+                return }
+        }
+        let default_step = if code == WORK_SAVE { grid } else { e.work.display.new_grid }
+        e.work.display = v.display
+        e.work.display.new_grid = default_step
+        set_grid(e, grid)
+        if code == WORK_SAVE {
+            e.menu = DISPLAY
+            work_rows(e)
+            save_work_preferences(e)
+        } else { e.menu = 0 }
+    }
+}
