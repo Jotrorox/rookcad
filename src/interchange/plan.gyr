@@ -1,4 +1,5 @@
 use circuit as c
+use drawing as dr
 use str
 use collections.map
 use handoff
@@ -23,6 +24,7 @@ pub const PIN_MISMATCH: u8 = 14
 pub const COPPER: u8 = 15
 pub const UNRESOLVED: u8 = 16
 pub const MERGE: u8 = 17
+pub const COMPONENT_CLASS: u8 = 18
 
 pub fn title(kind: u8) -> &[u8] {
     match kind {
@@ -43,6 +45,7 @@ pub fn title(kind: u8) -> &[u8] {
         COPPER => "Routed net",
         UNRESOLVED => "Missing footprint",
         MERGE => "Ambiguous net",
+        COMPONENT_CLASS => "Component class",
         _ => "Review",
     }
 }
@@ -73,13 +76,13 @@ struct Addition { part: usize, file: [u8; ..2048], digest: u64, at: c.Point }
 pub struct Plan {
     pub report: Report, pub board: Board, pub changes: [Change; >..<],
     pub conflicts: usize, pub fingerprint: u64, pub matched: usize,
-    packages: [Package; >..<], owners: [usize; >..<], pins: [Pin; >..<],
+    classes: [dr.ComponentClass; >..<], packages: [Package; >..<], owners: [usize; >..<], pins: [Pin; >..<],
     groups: [Group; >..<], labels: [usize; >..<], pads: [usize; >..<], additions: [Addition; >..<],
     signature: u64, ready: bool, pub creating: bool, pub sources: hierarchy.BoardMap,
 }
 pub fn plan() -> Plan {
     Plan { report: report(), board: board(), changes: [], conflicts: 0, matched: 0,
-        packages: [], owners: [], pins: [], groups: [], labels: [], pads: [], additions: [],
+        classes: [], packages: [], owners: [], pins: [], groups: [], labels: [], pads: [], additions: [],
         fingerprint: 0, signature: 0, ready: false, creating: false, sources: hierarchy.board_map() }
 }
 
@@ -91,6 +94,7 @@ fn reset_plan(p: &mut Plan) {
     p.conflicts = 0
     p.matched = 0
     p.changes.clear()
+    p.classes.clear()
     p.packages.clear()
     p.owners.clear()
     p.pins.clear()
@@ -115,6 +119,9 @@ fn flag(h: u64, v: bool) -> u64 { mix(h, if v { 1 } else { 0 }) }
 // checks the editor revision and the writer re-reads the exact board bytes.
 fn signature(s: &c.Sheet) -> u64 {
     var h = bytes(s.project, &s.kiid)
+    var areas = false
+    for p in &s.parts { if dr.component_flag(p) { areas = true
+            break } }
     for i in 0..s.parts.len() {
         let v = &s.parts[i]
         h = mix(mix(mix(h, v.uid), v.package), v.kind as u64)
@@ -123,6 +130,7 @@ fn signature(s: &c.Sheet) -> u64 {
         h = bytes(bytes(h, &v.mpn), &ref_name(v))
         h = flag(flag(flag(flag(h, v.locked), v.dnp), v.exclude_board), v.exclude_bom)
         h = position(h, v.at)
+        if areas { h = class_signature(h, s, v) }
         if s.kiid.len() == 0 && v.symbol != 0 {
             let m = &c.entry(s, v).meta
             h = bytes(bytes(bytes(h, &m.id), &m.description), &m.datasheet)

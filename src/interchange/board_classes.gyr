@@ -1,0 +1,177 @@
+use drawing as dr
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+// KiCad added static footprint classes in the 20240928 board revision.
+// Dynamic assignment rules are independent and are never rewritten here.
+const CLASS_BOARD: u32 = 20240928
+
+fn resolve_component_classes(p: &mut Plan, s: &c.Sheet) -> bool {
+    var owners: [usize; >..] = []
+    for pack in &p.packages { owners.push(pack.lead) }
+    var unused: [dr.UnusedFlag; >..] = []
+    if !dr.collect_classes(s, &owners, &mut p.classes, &mut unused) {
+        return fail(&mut p.report, "Cannot resolve component classes", "")
+    }
+    for f in &unused {
+        let marker = &s.parts[f.part]
+        let name = &c.entry(s, marker).meta.value
+        if !f.attached { return fail(&mut p.report, "Detached component class flag", name) }
+        warn(&mut p.report, "No components in rule area for", name)
+    }
+    dr.order_classes(&mut p.classes)
+    true
+}
+
+fn has_footprint_class(t: &sx.Tree, parent: usize, name: &[u8]) -> bool {
+    let list = sx.child(t, parent, "component_classes")
+    var n = sx.child(t, list, "class")
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), "class") && str.eq(sx.arg(t, n, 1), name) { return true }
+        n = sx.next(t, n)
+    }
+    false
+}
+
+fn compare_component_classes(p: &mut Plan, s: &c.Sheet, i: usize) -> bool {
+    let id = p.packages[i].match_id
+    let (a, b) = dr.class_span(&p.classes, i)
+    let available = p.board.version >= CLASS_BOARD
+    let reference = ref_name(&s.parts[i])
+    if id == sx.NONE {
+        // Classes are part of the footprint addition itself.
+        if a != b && !available {
+            p.packages[i].missing = true
+            return record_change(p, COMPONENT_CLASS, i, &reference, "", &p.classes[a].name, "Upgrade board format", false, false, id, 0)
+        }
+        return true
+    }
+    let t = &p.board.src.tree
+    let parent = p.board.placements[id].node
+    let list = sx.child(t, parent, "component_classes")
+    if a == b && list == sx.NONE { return true }
+    var actual: [map.Slot<&[u8], usize>; >..] = []
+    var desired: [map.Slot<&[u8], bool>; >..] = []
+    var n = sx.child(t, list, "class")
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), "class") {
+            let name = sx.arg(t, n, 1)
+            if name.len() == 0 || map.insert(&mut actual, name, n).is_some() {
+                return fail(&mut p.report, "Invalid or duplicate footprint class", &reference)
+            }
+        }
+        n = sx.next(t, n)
+    }
+    for j in a..b {
+        let name = &p.classes[j].name
+        let _ = map.insert(&mut desired, name, true)
+        if !map.contains(&actual, name) &&
+            !record_change(p, COMPONENT_CLASS, i, &reference, "", name, "", available, false, id, sx.NONE) { return false }
+    }
+    n = sx.child(t, list, "class")
+    while n != sx.NONE {
+        let name = sx.arg(t, n, 1)
+        if str.eq(sx.head(t, n), "class") && !map.contains(&desired, name) &&
+            !record_change(p, COMPONENT_CLASS, i, &reference, "", "", name, available, false, id, n) { return false }
+        n = sx.next(t, n)
+    }
+    true
+}
+
+fn write_class(out: &mut [u8; >..], name: &[u8]) {
+    out.extend(" (class ")
+    quote(out, name)
+    out.push(41)
+}
+
+fn place_component_classes(edits: &mut Patches, p: &Plan, t: &sx.Tree, i: usize) {
+    let (a, b) = dr.class_span(&p.classes, i)
+    let old = sx.child(t, sx.ROOT, "component_classes")
+    var data: [u8; >..] = []
+    if a != b {
+        data.extend(" (component_classes")
+        for j in a..b { write_class(&mut data, &p.classes[j].name) }
+        data.push(41)
+    }
+    if old != sx.NONE { change(edits, t, old, &data) } else if data.len() > 0 { insert(edits, t, sx.ROOT, &data) }
+}
+
+// Each footprint's rows are contiguous. Append once when a new class list
+// is needed. Leave other fields, class order and unchecked rows untouched.
+fn patch_component_classes(edits: &mut Patches, p: &Plan) {
+    let t = &p.board.src.tree
+    var i: usize = 0
+    while i < p.changes.len() {
+        let row = &p.changes[i]
+        if row.kind != COMPONENT_CLASS || row.target == sx.NONE {
+            i += 1
+            continue
+        }
+        let parent = p.board.placements[row.target].node
+        let list = sx.child(t, parent, "component_classes")
+        var data: [u8; >..] = []
+        let first = i
+        var removals: usize = 0
+        while i < p.changes.len() && p.changes[i].kind == COMPONENT_CLASS && p.changes[i].target == row.target {
+            let v = &p.changes[i]
+            i += 1
+            if !v.selected || !v.forward { continue }
+            if v.group == sx.NONE {
+                if list == sx.NONE && data.len() == 0 { data.extend(" (component_classes") }
+                write_class(&mut data, &v.schematic)
+            } else { removals += 1 }
+        }
+        if list == sx.NONE {
+            if data.len() > 0 {
+                data.push(41)
+                insert(edits, t, parent, &data)
+            }
+            continue
+        }
+        if removals > 0 {
+            var n = sx.nth(t, list, 1)
+            var children: usize = 0
+            while n != sx.NONE {
+                children += 1
+                n = sx.next(t, n)
+            }
+            if data.len() == 0 && removals == children {
+                change(edits, t, list, "")
+                continue
+            }
+            for j in first..i {
+                let v = &p.changes[j]
+                if v.selected && v.forward && v.group != sx.NONE { change(edits, t, v.group, "") }
+            }
+        }
+        if data.len() > 0 { insert(edits, t, list, &data) }
+    }
+}
+
+fn verify_component_classes(p: &Plan, b: &Board, index: usize, i: usize) -> bool {
+    let (a, end) = dr.class_span(&p.classes, i)
+    let t = &b.src.tree
+    let parent = b.placements[index].node
+    for j in a..end {
+        if !has_footprint_class(t, parent, &p.classes[j].name) { return false }
+    }
+    true
+}
+
+fn class_signature(original: u64, s: &c.Sheet, p: &c.Part) -> u64 {
+    if c.physical(p.kind) {
+        let bounds = dr.envelope(s, p)
+        return position(position(original, bounds.low), bounds.high)
+    }
+    if p.symbol == 0 { return original }
+    let entry = c.entry(s, p)
+    if dr.component_flag(p) { return bytes(original, &entry.meta.value) }
+    if !dr.rule_area(p) { return original }
+    var digest = mix(original, entry.texts as u64)
+    for i in entry.text..entry.text + entry.texts {
+        digest = position(digest, c.local_to_world(p, s.library.texts[i].at))
+    }
+    digest
+}

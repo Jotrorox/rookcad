@@ -1,0 +1,98 @@
+use circuit as c
+use drawing as dr
+use publish
+use interchange as ix
+use os.temp
+use os.dir
+use os.file
+use str
+
+fn pcb_marker(s: &mut c.Sheet, uid: u64, name: &[u8], anchor: c.Point) {
+    var v = dr.directive(dr.FLAG_DOT, name)
+    v.component = true
+    let flag = dr.make(s, &v, uid, anchor).unwrap()
+    assert(c.place(s, flag))
+}
+
+#[test]
+fn board_creation_and_selective_eco_preserve_package_classes_and_reject_stale_geometry() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-component-board-", &mut root).unwrap()
+    let sch = "examples/exchange/divider.kicad_sch"
+    let output = exchange_file(&root, "staged.kicad_pcb")
+    let partial = exchange_file(&root, "partial.kicad_pcb")
+    let complete = exchange_file(&root, "finished.kicad_pcb")
+    let empty = exchange_file(&root, "cleared.kicad_pcb")
+    var p = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, sch, &mut r))
+    let start = s.parts.len()
+    let center = s.parts[3].at
+    let at = c.nm(center.x - 6 * c.GRID, center.y - 6 * c.GRID)
+    let boundary = dr.make(&mut s, &dr.rectangle_area(c.pt(12, 12)), 271, at).unwrap()
+    assert(c.place(&mut s, boundary))
+    pcb_marker(&mut s, 272, "Bias", at)
+    pcb_marker(&mut s, 273, "Stage 2", c.nm(at.x, center.y))
+    assert(ix.create_plan(&mut p, &s, sch) && p.changes.len() == 3 && p.conflicts == 0)
+    let snapshot = exchange_file(&root, "netlist.json")
+    assert(publish.export(&s, &snapshot, publish.NETLIST))
+    var netlist: [u8; >..] = []
+    let _ = file.read_to(&snapshot, &mut netlist).unwrap()
+    assert(str.contains(&netlist, "\"component_classes\":[\"Bias\",\"Stage 2\"]"))
+    var marker = dr.read(&s, &s.parts[start + 1]).unwrap()
+    marker.text.clear()
+    marker.text.extend("Stage 1")
+    assert(dr.replace(&mut s, start + 1, &marker))
+    assert(!ix.forward(&p, &s, &output) && !file.exists(&output))
+    assert(ix.create_plan(&mut p, &s, sch) && ix.forward(&p, &s, &output))
+    assert(ix.compare(&mut p, &s, &output) && p.changes.len() == 0 && p.matched == 3)
+    var bytes: [u8; 65536] = undefined
+    let n = exchange_data(&output, &mut bytes)
+    assert(str.contains(&bytes[0..n], "(component_classes (class \"Stage 1\") (class \"Stage 2\"))"))
+    marker.text.clear()
+    marker.text.extend("Stage 3")
+    assert(dr.replace(&mut s, start + 1, &marker))
+    assert(ix.compare(&mut p, &s, &output) && p.changes.len() == 2 && p.conflicts == 0)
+    for i in 0..p.changes.len() {
+        let v = &mut p.changes[i]
+        assert(v.kind == ix.COMPONENT_CLASS && v.forward && !v.back && str.eq(&v.reference, "R1"))
+        v.selected = v.board.len() == 0
+    }
+    assert(ix.forward(&p, &s, &partial))
+    assert(ix.compare(&mut p, &s, &partial) && p.changes.len() == 1 && str.eq(&p.changes[0].board, "Stage 1"))
+    s.parts[start].turn = 2
+    assert(!ix.forward(&p, &s, &complete) && !file.exists(&complete))
+    s.parts[start].turn = 0
+    assert(ix.forward(&p, &s, &complete))
+    assert(ix.compare(&mut p, &s, &complete) && p.changes.len() == 0)
+    while s.parts.len() > start { c.erase(&mut s, s.parts.len() - 1) }
+    assert(ix.compare(&mut p, &s, &complete) && p.changes.len() == 2 && ix.forward(&p, &s, &empty))
+    let remaining = exchange_data(&empty, &mut bytes)
+    assert(!str.contains(&bytes[0..remaining], "component_classes"))
+    assert(ix.compare(&mut p, &s, &empty) && p.changes.len() == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn component_classes_never_silently_upgrade_an_older_board() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-older-pcb-", &mut root).unwrap()
+    let sch = "examples/exchange/divider.kicad_sch"
+    let original = exchange_file(&root, "source.kicad_pcb")
+    file.write_all(&original, "(kicad_pcb(version 20240101)(net 0 \"\"))").unwrap()
+    var p = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, sch, &mut r))
+    assert(c.assign_field(&mut s, 3, "Component Class", "RF"))
+    assert(ix.compare_document(&mut p, &s, &original, sch))
+    assert(p.conflicts == 1 && p.changes[0].kind == ix.COMPONENT_CLASS && !p.changes[0].forward)
+    assert(ix.selected(&p, false) == 2)
+    let out = exchange_file(&root, "staged.kicad_pcb")
+    assert(ix.forward(&p, &s, &out))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&out, &mut data).unwrap()
+    assert(!str.contains(&data, "component_classes") && !str.contains(&data, "\"R1\""))
+    dir.remove_all(&root).unwrap()
+}
