@@ -1,3 +1,5 @@
+use win
+use win.Key
 use circuit as c
 use editor as ed
 use str
@@ -326,4 +328,183 @@ fn lasso_obeys_filter_and_selects_crossing_segments() {
     cursor_at(&mut e, -1, 1)
     ed.release(&mut e)
     assert(e.grouped == 1 && e.selected == 0 && !ed.dirty(&e))
+}
+
+fn press_key(e: &mut ed.Editor, k: Key, ctrl: bool, shift: bool) {
+    var mods = win.NO_MODS
+    mods.ctrl = ctrl
+    mods.shift = shift
+    let cmd = ed.key(e, k, mods)
+    if cmd != 0 { ed.action(e, cmd) }
+}
+
+#[test]
+fn find_panel_and_view_navigation() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1280.0, 800.0, 1.0)
+    ed.fit(&mut e)
+    let baseline = e.ox
+    press_key(&mut e, Key.F, true, false)
+    assert(e.menu == ed.FIND_REPLACE && ed.rows(&e) == 9)
+    ed.type_text(&mut e, "10uf")
+    assert(ed.rows(&e) == 2 && ed.work_row(&e, 0).id == 1)
+    ed.work_button(&mut e, ed.WORK_EXACT)
+    ed.work_button(&mut e, ed.WORK_CASE)
+    assert(ed.rows(&e) == 0)
+    ed.work_button(&mut e, ed.WORK_CASE)
+    press_key(&mut e, Key.Return, false, false)
+    assert(e.menu == 0 && e.selected == 1 && e.ox != baseline)
+    press_key(&mut e, Key.F3, false, false)
+    assert(e.selected == 3)
+    let location = e.ox
+    ed.action(&mut e, ed.SAVE_MARK)
+    ed.action(&mut e, ed.PREV_VIEW)
+    assert(e.ox != location)
+    ed.action(&mut e, ed.NEXT_VIEW)
+    assert(e.ox == location)
+    ed.fit(&mut e)
+    ed.action(&mut e, ed.GOTO_MARK)
+    assert(e.ox == location)
+    press_key(&mut e, Key.F3, false, true)
+    assert(e.selected == 1 && !ed.dirty(&e))
+    ed.action(&mut e, ed.FIND_REPLACE)
+    press_key(&mut e, Key.Tab, false, false)
+    ed.type_text(&mut e, "4.7µΩ")
+    press_key(&mut e, Key.Backspace, false, false)
+    ed.type_text(&mut e, "F")
+    assert(str.eq(&e.work.panel.input[1], "4.7µF"))
+    press_key(&mut e, Key.Return, true, false)
+    assert(ed.rows(&e) == 0 && str.eq(&e.sheet.parts[1].value, "4.7µF") && str.eq(&e.sheet.parts[3].value, "4.7µF"))
+    assert(e.current == 1 && ed.patch_size(&e) == 2)
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e))
+}
+
+#[test]
+fn net_navigation_visits_terminals_and_wire_only_nets() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    press_key(&mut e, Key.F, true, true)
+    assert(e.menu == ed.NET_NAVIGATOR && ed.rows(&e) == c.total_pins(&e.sheet))
+    ed.type_text(&mut e, "C1.1")
+    assert(ed.rows(&e) == 1)
+    let row = ed.work_row(&e, 0)
+    assert(row.id == 1 && row.pin == 0 && str.eq(&ed.work_net(&e, row), "+5V"))
+    press_key(&mut e, Key.Return, false, false)
+    assert(e.highlight.is_some() && e.selected == 1)
+    let target = c.net(e.highlight.unwrap())
+    press_key(&mut e, Key.F6, false, false)
+    assert(e.selected != 1 && c.net(e.highlight.unwrap()) == target)
+    press_key(&mut e, Key.F6, false, true)
+    assert(e.selected == 1)
+    ed.action(&mut e, ed.NET_NAVIGATOR)
+    ed.work_button(&mut e, ed.WORK_SELECT)
+    assert(e.grouped > 1 && e.selected >= c.PARTS && !ed.dirty(&e))
+    c.clear(&mut e.sheet)
+    assert(c.append(&mut e.sheet, c.pt(0, 0), c.pt(10, 0)))
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.NET_NAVIGATOR)
+    press_key(&mut e, Key.A, true, false)
+    press_key(&mut e, Key.Backspace, false, false)
+    assert(ed.rows(&e) == 1 && ed.work_row(&e, 0).id == c.PARTS)
+}
+
+#[test]
+fn table_filter_fill_sort_and_keyboard_edit() {
+    var e = ed.init()
+    ed.start(&mut e)
+    press_key(&mut e, Key.T, true, false)
+    assert(e.menu == ed.PART_TABLE && ed.rows(&e) == 6)
+    press_key(&mut e, Key.F, true, false)
+    ed.type_text(&mut e, "10uf")
+    assert(ed.rows(&e) == 2 && ed.work_row(&e, 0).id == 1)
+    press_key(&mut e, Key.Return, false, false)
+    assert(e.work.panel.active == ed.WORK_GRID && e.work.panel.column == 1)
+    ed.type_text(&mut e, "33µF")
+    assert(str.eq(&e.work.panel.input[2], "33µF"))
+    press_key(&mut e, Key.Return, true, false)
+    assert(str.eq(&e.sheet.parts[1].value, "33µF") && str.eq(&e.sheet.parts[3].value, "33µF"))
+    assert(e.current == 1 && ed.rows(&e) == 0)
+    ed.undo(&mut e, false)
+    ed.action(&mut e, ed.PART_TABLE)
+    ed.work_sort(&mut e, 0)
+    assert(ed.work_row(&e, 0).id == 2)
+    ed.work_sort(&mut e, 0)
+    ed.work_click_row(&mut e, 0, 0, true)
+    ed.type_text(&mut e, "C2")
+    press_key(&mut e, Key.Return, false, false)
+    assert(e.work.panel.error && !ed.dirty(&e) && e.work.panel.active == 2)
+    press_key(&mut e, Key.Escape, false, false)
+    assert(ed.paste_work(&mut e, "C7\t2µF\nC8\t3µF", false))
+    assert(e.sheet.parts[1].number == 7 && e.sheet.parts[3].number == 8)
+    ed.work_click_row(&mut e, 0, 4, false)
+    assert(e.sheet.parts[1].dnp)
+    var tsv: [u8; >..] = []
+    assert(ed.copy_table_data(&e, &mut tsv))
+    assert(str.starts_with(&tsv, "C7\t2µF\t"))
+    ed.work_click_row(&mut e, 0, 7, false)
+    ed.type_text(&mut e, "5%")
+    press_key(&mut e, Key.Tab, false, false)
+    assert(e.row == 1 && e.work.panel.column == 0)
+    assert(str.eq(&e.sheet.parts[1].fields[0].name, "Tolerance"))
+}
+
+#[test]
+fn annotation_preview_array_and_filter_panel() {
+    var e = ed.init()
+    pair(&mut e)
+    e.selected = 1
+    ed.action(&mut e, ed.ANNOTATE)
+    ed.type_text(&mut e, "10")
+    assert(ed.rows(&e) == 2 && ed.work_row(&e, 0).proposed == 10 && !ed.dirty(&e))
+    ed.work_button(&mut e, ed.WORK_SELECTED)
+    assert(ed.rows(&e) == 1 && ed.work_row(&e, 0).id == 1)
+    ed.work_button(&mut e, ed.WORK_GO)
+    assert(e.sheet.parts[0].number == 1 && e.sheet.parts[1].number == 10)
+    exercise_work_array(&mut e)
+}
+
+fn exercise_work_array(e: &mut ed.Editor) {
+    ed.action(e, ed.ARRAY)
+    let args: [&[u8]; 4] = ["3", "2", "20", "-20"]
+    for i in 0..args.len() {
+        if i > 0 { press_key(e, Key.Tab, false, false) }
+        ed.type_text(e, args[i])
+    }
+    press_key(e, Key.Return, false, false)
+    assert(e.sheet.parts.len() == 7 && e.grouped == 5 && e.sheet.parts[6].number == 15)
+    ed.action(e, ed.FILTERS)
+    press_key(e, Key.Space, false, false)
+    assert(!ed.selectable(e, 0) && ed.selectable(e, c.PARTS))
+    ed.work_button(e, ed.WORK_RESET)
+    assert(e.work.filter == ed.FILTER_ALL)
+}
+
+#[test]
+fn shortcut_rebinding_preserves_reserved_keys_and_round_trips() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.action(&mut e, ed.SHORTCUTS)
+    ed.type_text(&mut e, "Rotate")
+    assert(ed.rows(&e) == 1 && ed.work_row(&e, 0).field == ed.TURN)
+    press_key(&mut e, Key.Return, false, false)
+    press_key(&mut e, Key.S, true, false)
+    assert(e.work.panel.capturing && e.work.panel.error)
+    press_key(&mut e, Key.X, false, false)
+    assert(!e.work.panel.capturing && str.eq(&ed.shortcut_text(&e, ed.TURN), "X"))
+    assert(str.eq(&ed.shortcut_text(&e, ed.MIRROR), "R"))
+    e.work.filter = ed.FILTER_WIRES
+    var buffer: [u8; 8192] = undefined
+    let size = ed.preferences_data(&e, &mut buffer).unwrap()
+    ed.work_button(&mut e, ed.WORK_RESET)
+    e.work.filter = ed.FILTER_ALL
+    assert(str.eq(&ed.shortcut_text(&e, ed.TURN), "R"))
+    assert(ed.apply_preferences(&mut e, &buffer[0..size]))
+    assert(e.work.filter == ed.FILTER_WIRES && str.eq(&ed.shortcut_text(&e, ed.TURN), "X"))
+    assert(!ed.apply_preferences(&mut e, "{\"version\":1,\"filter\":0,\"bindings\":[{\"command\":18,\"key\":\"Mod+S\"}]}"))
+    assert(e.work.filter == ed.FILTER_WIRES)
+    ed.cancel(&mut e)
+    assert(ed.key(&mut e, Key.X, win.NO_MODS) == ed.TURN && ed.key(&mut e, Key.R, win.NO_MODS) == ed.MIRROR)
 }

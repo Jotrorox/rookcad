@@ -1,0 +1,296 @@
+use editor as ed
+use editor.Editor
+use circuit as c
+use fmt
+use gfx
+use gfx.grapheme
+use gfx.shape
+use str
+use win
+
+const WORK_NORMAL: u8 = 0
+const WORK_PRIMARY: u8 = 1
+const WORK_TOGGLE: u8 = 2
+const WORK_INPUT: u8 = 3
+
+struct WorkControl { area: Button, caption: &[u8], style: u8, active: bool }
+type WorkControls = [WorkControl; ..20]
+
+fn work_box(e: &Editor) -> Button {
+    let small = e.menu == ed.FILTERS || e.menu == ed.ARRAY
+    let w = (e.w - 48.0).min(if small { 684.0 } else { 1032.0 })
+    let h = (e.h - 32.0).min(if small { 450.0 } else { 686.0 })
+    Button { x: ((e.w - w) * 0.5).round(), y: ((e.h - h) * 0.5).round(), w: w, h: h, code: 0 }
+}
+
+fn work_control(items: &mut WorkControls, code: u8, caption: &[u8], x: f32, y: f32, w: f32, style: u8, active: bool) {
+    let area = Button { code: code, x: x, y: y, w: w, h: 32.0 }
+    items.push(WorkControl { area: area, caption: caption, style: style, active: active }).unwrap()
+}
+
+fn work_input(items: &mut WorkControls, index: u8, caption: &[u8], x: f32, y: f32, w: f32) {
+    work_control(items, index, caption, x, y, w, WORK_INPUT, false)
+}
+
+// The same logical rectangles drive paint, keyboard focus and pointer hit
+// tests. Controls are sized for the native window's 900 × 640 minimum.
+fn work_controls(e: &Editor, b: Button) -> WorkControls {
+    var items: WorkControls = []
+    let x = b.x + 22.0
+    let edge = b.x + b.w - 22.0
+    let width = edge - x
+    let y = b.y + 84.0
+    let bottom = b.y + b.h - 68.0
+    let v = &e.work.panel
+    work_control(&mut items, ed.WORK_DONE, "", edge - 28.0, b.y + 12.0, 30.0, WORK_NORMAL, false)
+    match e.menu {
+        ed.FIND_REPLACE => {
+            let w = (width - 384.0) * 0.5
+            work_input(&mut items, 0, "Find", x, y, w)
+            work_input(&mut items, 1, "Replace with", x + w + 10.0, y, w)
+            work_control(&mut items, ed.WORK_SCOPE, ed.column_title(ed.TEXT_FIELDS[v.scope]), edge - 364.0, y, 142.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_EXACT, "Whole field", edge - 214.0, y, 110.0, WORK_TOGGLE, v.exact)
+            work_control(&mut items, ed.WORK_CASE, "Case", edge - 96.0, y, 96.0, WORK_TOGGLE, v.sensitive)
+            work_control(&mut items, ed.WORK_SELECT, "Select matches", edge - 454.0, bottom, 132.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_SINGLE, "Replace", edge - 314.0, bottom, 92.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_ALL, "Replace all", edge - 214.0, bottom, 104.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_GO, "Go to", edge - 102.0, bottom, 102.0, WORK_PRIMARY, false)
+        }
+        ed.NET_NAVIGATOR => {
+            work_input(&mut items, 0, "Find a net, reference or pin", x, y, width - 122.0)
+            work_control(&mut items, ed.WORK_REFRESH, "Refresh", edge - 112.0, y, 112.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_SELECT, "Select net wires", edge - 278.0, bottom, 146.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_GO, "Highlight", edge - 124.0, bottom, 124.0, WORK_PRIMARY, false)
+        }
+        ed.PART_TABLE => {
+            work_input(&mut items, 0, "Filter packages", x, y, width - 452.0)
+            work_input(&mut items, 1, "Custom field name", edge - 442.0, y, 174.0)
+            work_control(&mut items, ed.WORK_SELECTED, "Selected only", edge - 258.0, y, 140.0, WORK_TOGGLE, v.selection_only)
+            work_control(&mut items, ed.WORK_COPY, "Copy rows", edge - 110.0, y, 110.0, WORK_NORMAL, false)
+            work_input(&mut items, 2, "", x + 120.0, bottom, width - 336.0)
+            work_control(&mut items, ed.WORK_ALL, "Fill column", edge - 206.0, bottom, 106.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_SINGLE, "Apply", edge - 92.0, bottom, 92.0, WORK_PRIMARY, false)
+        }
+        ed.ANNOTATE => {
+            work_input(&mut items, 0, "Start each prefix at", x, y, 166.0)
+            work_control(&mut items, ed.WORK_ORDER, if v.vertical { "Top to bottom" } else { "Left to right" }, x + 176.0, y, 152.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_SELECTED, "Selected only", x + 338.0, y, 142.0, WORK_TOGGLE, v.selection_only)
+            work_control(&mut items, ed.WORK_GO, "Apply numbering", edge - 168.0, bottom, 168.0, WORK_PRIMARY, false)
+        }
+        ed.SHORTCUTS => {
+            work_input(&mut items, 0, "Search actions and shortcuts", x, y, width - 314.0)
+            work_control(&mut items, ed.WORK_RESET, "Reset shortcuts", edge - 304.0, y, 142.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_SAVE, "Save preferences", edge - 154.0, y, 154.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_SINGLE, "Clear", edge - 258.0, bottom, 94.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_GO, if v.capturing { "Listening…" } else { "Change shortcut" }, edge - 156.0, bottom, 156.0, WORK_PRIMARY, false)
+        }
+        ed.FILTERS => {
+            work_control(&mut items, ed.WORK_RESET, "Enable all", x, bottom, 112.0, WORK_NORMAL, false)
+            if e.row < 5 { work_control(&mut items, ed.WORK_SINGLE, "Only this type", x + 120.0, bottom, 136.0, WORK_NORMAL, false) }
+            work_control(&mut items, ed.WORK_SAVE, "Save preferences", edge - 260.0, bottom, 154.0, WORK_NORMAL, false)
+            work_control(&mut items, ed.WORK_GO, "Done", edge - 98.0, bottom, 98.0, WORK_PRIMARY, false)
+        }
+        ed.ARRAY => {
+            let w = (width - 30.0) * 0.25
+            work_input(&mut items, 0, "Columns", x, y, w)
+            work_input(&mut items, 1, "Rows", x + w + 10.0, y, w)
+            work_input(&mut items, 2, "X step · grids", x + (w + 10.0) * 2.0, y, w)
+            work_input(&mut items, 3, "Y step · grids", x + (w + 10.0) * 3.0, y, w)
+            work_control(&mut items, ed.WORK_GO, "Create array", edge - 146.0, bottom, 146.0, WORK_PRIMARY, false)
+        }
+        _ => {}
+    }
+    if e.menu != ed.FILTERS && e.menu != ed.ARRAY {
+        work_control(&mut items, ed.WORK_PREVIOUS, "‹", x, bottom, 38.0, WORK_NORMAL, false)
+        work_control(&mut items, ed.WORK_NEXT, "›", x + 44.0, bottom, 38.0, WORK_NORMAL, false)
+    }
+    items
+}
+
+fn work_clip(d: &mut Draw, x: f32, y: f32, w: f32, h: f32) {
+    let a = d.scale
+    gfx.push_clip(d.r, x * a, y * a, w.max(0.0) * a, h * a)
+}
+
+fn work_tick(d: &mut Draw, x: f32, y: f32, on: bool) {
+    rect(d, x, y, 14.0, 14.0, 3.5, if on { MINT } else { MUTED })
+    if on {
+        ln(d, x + 3.0, y + 7.0, x + 6.0, y + 10.0, 1.8, PANEL)
+        ln(d, x + 6.0, y + 10.0, x + 11.0, y + 4.0, 1.8, PANEL)
+    } else { rect(d, x + 1.0, y + 1.0, 12.0, 12.0, 3.0, PANEL) }
+}
+
+struct PanelLine { draft: ed.Cell, stops: [Stop; ..385], caret: f32, y: f32 }
+const BLANK_LINE: PanelLine = PanelLine { draft: [], stops: [], caret: 0.0, y: 0.0 }
+static var panel_lines: [PanelLine; 4] = [BLANK_LINE; 4]
+
+pub fn productivity_motion(e: &mut Editor, shift: bool) {
+    let v = &mut e.work.panel
+    if v.active >= ed.WORK_GRID || e.marked.len() > 0 { return }
+    let line = &panel_lines[v.active]
+    if !str.eq(&line.draft, &v.input[v.active]) { return }
+    var distance: f32 = 1000000.0
+    for stop in &line.stops {
+        let d = (e.mx - stop.x).abs()
+        if d < distance {
+            v.caret = stop.at
+            distance = d
+        }
+    }
+    if !shift { v.anchor = v.caret }
+}
+
+pub fn productivity_ime(e: &Editor, w: &win.Window) {
+    let v = &e.work.panel
+    if v.active < ed.WORK_GRID {
+        let line = &panel_lines[v.active]
+        win.set_ime_rect(w, line.caret * e.scale, (line.y + 4.0) * e.scale, e.scale, 24.0 * e.scale)
+    }
+}
+
+fn work_textbox(d: &mut Draw, e: &Editor, item: WorkControl) {
+    let b = item.area
+    let v = &e.work.panel
+    let index = b.code as usize
+    let active = index == v.active
+    let field = &v.input[index]
+    let line = &mut panel_lines[index]
+    let scale = d.scale
+    let size = 12.5 * scale
+    if item.caption.len() > 0 { text(d, b.x + 1.0, b.y - 7.0, 12.0, item.caption, if active { MINT } else { MUTED }) }
+    rect(d, b.x, b.y, b.w, b.h, 6.0, if active { MINT } else if contains(b, e) { MUTED } else { EDGE })
+    rect(d, b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0, 5.0, 0x101822)
+    work_clip(d, b.x + 6.0, b.y, b.w - 12.0, b.h)
+    let a = if active { v.anchor.min(v.caret).min(field.len()) } else { 0 }
+    let z = if active { v.anchor.max(v.caret).min(field.len()) } else { 0 }
+    let composing = active && e.marked.len() > 0
+    var display: [u8; ..416] = []
+    if composing {
+        display.extend(&field[0..a])
+        display.extend(&e.marked)
+        display.extend(&field[z..field.len()])
+    } else { display.extend(field) }
+    let at = if composing { a + e.marked_caret.min(e.marked.len()) } else if active { v.caret.min(field.len()) } else { 0 }
+    var run: [shape.Glyph; >..] = []
+    let _ = shape.line(d.mono, d.mono, size, &display, shape.Dir.Auto, &mut run)
+    let caret = shape.caret_x(&run, &display, at) / scale
+    let x = b.x + 9.0 - (caret - b.w + 20.0).max(0.0)
+    line.draft = v.input[index]
+    line.caret = x + caret
+    line.y = b.y
+    line.stops.clear()
+    if !composing {
+        var i: usize = 0
+        loop {
+            let px = x + shape.caret_x(&run, &display, i) / scale
+            line.stops.push(Stop { at: i, x: px }).unwrap()
+            if i == display.len() { break }
+            i = grapheme.next(&display, i)
+        }
+    }
+    if active && (a < z || composing) {
+        var spans: [(f32, f32); >..] = []
+        let _ = shape.spans(&run, &display, a, if composing { a + e.marked.len() } else { z }, &mut spans)
+        for (start, width) in &spans {
+            if composing { rect(d, x + start / scale, b.y + 24.0, width / scale, 1.0, 0.0, MINT) }
+            else { rect(d, x + start / scale, b.y + 4.0, width / scale, b.h - 8.0, 2.0, ACTIVE) }
+        }
+    }
+    let _ = gfx.text(d.r, d.mono, size, x * scale, (b.y + 20.0) * scale, &display, gfx.rgb(FG))
+    if active { rect(d, line.caret, b.y + 8.0, 1.0, 16.0, 0.0, MINT) }
+    gfx.pop_clip(d.r)
+}
+
+fn draw_work_control(d: &mut Draw, e: &Editor, item: WorkControl) {
+    if item.style == WORK_INPUT { work_textbox(d, e, item)
+        return }
+    let b = item.area
+    let hot = contains(b, e)
+    if b.code == ed.WORK_DONE {
+        if hot { rect(d, b.x, b.y, b.w, b.h, 6.0, HOVER) }
+        close_mark(d, b.x + 15.0, b.y + 16.0, 4.5, if hot { FG } else { MUTED })
+        return
+    }
+    let page = b.code == ed.WORK_PREVIOUS || b.code == ed.WORK_NEXT
+    let disabled = (b.code == ed.WORK_PREVIOUS && ed.work_start(e) == 0) ||
+        (b.code == ed.WORK_NEXT && ed.work_start(e) + ed.work_page(e) >= ed.work_len(e))
+    let primary = item.style == WORK_PRIMARY
+    let toggle = item.style == WORK_TOGGLE
+    let bg = if primary { if hot { 0x86F8D4 } else { MINT } } else if hot && !disabled { HOVER }
+        else if item.active { ACTIVE } else { 0x262F3C }
+    rect(d, b.x, b.y, b.w, b.h, 6.0, bg)
+    if toggle { work_tick(d, b.x + 10.0, b.y + 9.0, item.active) }
+    let size: f32 = if page { 22.0 } else { 12.5 }
+    let w = run_width(d.face, size * d.scale, item.caption) / d.scale
+    let x = if toggle { b.x + 32.0 } else { b.x + (b.w - w) * 0.5 }
+    text(d, x, b.y + if page { 22.0 } else { 20.0 }, size, item.caption,
+        if primary { 0x102C25 } else if disabled { 0x566579 } else if item.active { MINT } else { FG })
+}
+
+fn work_help(e: &Editor) -> &[u8] {
+    match e.menu {
+        ed.FIND_REPLACE => if e.work.panel.scope == 0 {
+            "All text includes references in results. Choose Reference to change them."
+        } else { "Enter jumps to a result. In Replace with, Enter replaces one and Mod+Enter replaces all." },
+        ed.PART_TABLE => "Arrows move between cells. Type to edit. Enter applies, Mod+Enter fills, Mod+V pastes a table.",
+        ed.NET_NAVIGATOR => "Enter highlights the selected point. F6 and Shift+F6 follow this net. Alt+Left returns to the previous view.",
+        ed.ANNOTATE => "Preview shows changes only. Locked packages and unselected references keep their numbers.",
+        ed.ARRAY => "Counts include the original. A negative step reverses the direction. Identical net labels stay connected.",
+        ed.FILTERS => "Space toggles the current type. Filters affect selection gestures, including lasso and Select all.",
+        ed.SHORTCUTS => "Mod means Command or Control. Binding an assigned key swaps the shortcuts. Save to keep changes.",
+        _ => "",
+    }
+}
+
+fn productivity_draw(d: &mut Draw, e: &Editor) {
+    let b = work_box(e)
+    let v = &e.work.panel
+    let a = d.scale
+    gfx.round_rect(d.r, 0.0, 0.0, e.w * a, e.h * a, 0.0, gfx.rgba(0x040913, 0.62))
+    rect(d, b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0, 13.0, 0x4B596C)
+    rect(d, b.x, b.y, b.w, b.h, 12.0, BAR)
+    let x = b.x + 22.0
+    let right = b.x + b.w - 22.0
+    text(d, x, b.y + 35.0, 18.0, ed.title(e.menu), FG)
+    rect(d, x, b.y + 54.0, b.w - 44.0, 1.0, 0.0, EDGE)
+    if e.menu == ed.ARRAY { array_preview(d, e, b) }
+    else if e.menu == ed.FILTERS { filter_list(d, e, b) }
+    else {
+        let n = ed.work_len(e)
+        var buf: [u8; 64] = undefined
+        let first = (ed.work_start(e) + 1).min(n)
+        let last = (ed.work_start(e) + ed.work_page(e)).min(n)
+        let m = fmt.write(&mut buf, "{}–{} of {}", first, last, n).unwrap()
+        let w = run_width(d.mono, 12.0 * a, &buf[0..m]) / a
+        mono(d, right - 46.0 - w, b.y + 33.0, 12.0, &buf[0..m], MINT, false)
+        if e.menu == ed.FIND_REPLACE { text(d, right - 363.0, b.y + 77.0, 12.0, "Search in", MUTED) }
+        if e.menu == ed.ANNOTATE { text(d, x + 177.0, b.y + 77.0, 12.0, "Reading order", MUTED) }
+        work_grid(d, e, b)
+    }
+    rect(d, x, b.y + b.h - 82.0, b.w - 44.0, 1.0, 0.0, EDGE)
+    for control in work_controls(e, b) { draw_work_control(d, e, control) }
+    let has_message = v.message.len() != 0
+    work_clip(d, x, b.y + b.h - 32.0, b.w - 44.0, 28.0)
+    text(d, x, b.y + b.h - 13.0, 12.0, if has_message { &v.message } else { work_help(e) },
+        if has_message { if v.error { WARM } else { MINT } } else { MUTED })
+    gfx.pop_clip(d.r)
+}
+
+pub fn productivity_click(e: &mut Editor, clicks: u8, shift: bool) {
+    let b = work_box(e)
+    if !contains(b, e) { ed.work_button(e, ed.WORK_DONE)
+        return }
+    for item in work_controls(e, b) {
+        if !contains(item.area, e) { continue }
+        if item.style == WORK_INPUT {
+            let index = item.area.code as usize
+            ed.work_click_field(e, index)
+            if clicks < 2 && e.work.panel.active == index {
+                e.selecting_text = true
+                productivity_motion(e, shift)
+            }
+        } else { ed.work_button(e, item.area.code) }
+        return
+    }
+    work_grid_click(e, b, clicks > 1)
+}

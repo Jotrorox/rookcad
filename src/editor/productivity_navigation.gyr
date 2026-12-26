@@ -1,0 +1,263 @@
+use circuit as c
+use circuit.{Point, PARTS, NONE}
+use collections.map
+use collections.vec
+use fmt
+use str
+
+// A view records the sheet coordinates under the centre of the viewport.
+// This also works across a resize or an inspector visibility change.
+struct ViewPoint { x: f64, y: f64, zoom: f64 }
+
+struct Navigation {
+    session: u64,
+    back: [ViewPoint; ..64], forward: [ViewPoint; ..64],
+    marks: [Option<ViewPoint>; 4],
+    match_id: u64, terminal: Option<Point>,
+}
+
+fn navigation() -> Navigation {
+    Navigation { session: 0, back: [], forward: [], marks: [None; 4], match_id: 0, terminal: None }
+}
+
+fn current_view(e: &Editor) -> ViewPoint {
+    ViewPoint {
+        x: ((width(e) + left(e)) as f64 * 0.5 - e.ox) / e.zoom,
+        y: ((e.h + TOP - FOOT) as f64 * 0.5 - e.oy) / e.zoom,
+        zoom: e.zoom,
+    }
+}
+
+fn save_view(stack: &mut [ViewPoint; ..64], v: ViewPoint) {
+    if stack.len() == 64 {
+        for i in 1..stack.len() { stack[i - 1] = stack[i] }
+        let _ = stack.pop()
+    }
+    stack.push(v).unwrap()
+}
+
+fn leaving_view(e: &mut Editor) {
+    let v = current_view(e)
+    save_view(&mut e.work.nav.back, v)
+    e.work.nav.forward.clear()
+}
+
+fn frame_view(e: &mut Editor, code: u8) {
+    let v = current_view(e)
+    if code >= SAVE_MARK && code < SAVE_MARK + 4 {
+        e.work.nav.marks[(code - SAVE_MARK) as usize] = Some(v)
+        note(e, "View bookmarked for this sheet")
+        return
+    }
+    var next: Option<ViewPoint> = None
+    if code == PREV_VIEW {
+        next = e.work.nav.back.pop()
+        if next.is_some() { save_view(&mut e.work.nav.forward, v) }
+    } else if code == NEXT_VIEW {
+        next = e.work.nav.forward.pop()
+        if next.is_some() { save_view(&mut e.work.nav.back, v) }
+    } else if code >= GOTO_MARK && code < GOTO_MARK + 4 {
+        next = e.work.nav.marks[(code - GOTO_MARK) as usize]
+        if next.is_some() { leaving_view(e) }
+    }
+    if let Some(target) = next {
+        e.zoom = target.zoom
+        e.ox = (width(e) + left(e)) as f64 * 0.5 - e.zoom * target.x
+        e.oy = (e.h + TOP - FOOT) as f64 * 0.5 - e.zoom * target.y
+    } else { note(e, "No stored view for this sheet") }
+}
+
+pub fn work_point(e: &Editor, row: WorkRow) -> Point {
+    if row.id < e.sheet.parts.len() {
+        let p = &e.sheet.parts[row.id]
+        if row.pin < c.count(p) { return c.pin_at(&e.sheet, p, row.pin) }
+        return p.at
+    }
+    if row.id >= PARTS && row.id - PARTS < e.sheet.wires.len() { return e.sheet.wires[row.id - PARTS].a }
+    c.pt(0, 0)
+}
+
+pub fn work_net(e: &Editor, row: WorkRow) -> Cell {
+    var out: Cell = []
+    if row.label < e.sheet.parts.len() { out.extend(&e.sheet.parts[row.label].value) }
+    else {
+        var b: [u8; 32] = undefined
+        let n = fmt.write(&mut b, "Net #{}", row.net).unwrap()
+        out.extend(&b[0..n])
+    }
+    out
+}
+
+pub fn work_reference(e: &Editor, row: WorkRow) -> Cell {
+    var out: Cell = []
+    if row.id >= e.sheet.parts.len() {
+        out.extend("Wire")
+        return out
+    }
+    let p = &e.sheet.parts[row.id]
+    if c.physical(p.kind) {
+        out = reference_text(p)
+        if p.units > 1 {
+            var b: [u8; 24] = undefined
+            let n = fmt.write(&mut b, "/{}", p.unit).unwrap()
+            out.extend(&b[0..n])
+        }
+        if row.pin < c.count(p) {
+            out.extend(".")
+            out.extend(c.terminal_number(&e.sheet, p, row.pin))
+        }
+    } else { out.extend(c.name(p.kind)) }
+    out
+}
+
+fn net_before(s: &c.Sheet, a: WorkRow, b: WorkRow) -> bool {
+    if a.label != b.label {
+        if a.label == NONE { return false }
+        if b.label == NONE { return true }
+        let name = &s.parts[a.label].value
+        let other = &s.parts[b.label].value
+        if !str.eq(name, other) { return str.less(name, other) }
+    }
+    if a.net != b.net { return a.net < b.net }
+    if a.id == b.id { return a.pin < b.pin }
+    if a.id >= PARTS || b.id >= PARTS { return a.id < b.id }
+    row_before(s, a, b)
+}
+
+struct NetMeta { label: usize, total: u32 }
+
+// Build once per connectivity generation. A wire-only net still gets a
+// target. Terminal rows include named ports and no-connect markers.
+fn network_rows(e: &Editor) {
+    let s = &e.sheet
+    var nets: [map.Slot<u32, NetMeta>; >..] = []
+    let blank = NetMeta { label: NONE, total: 0 }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        for j in 0..c.count(p) {
+            let at = c.pin_at(s, p, j)
+            let net = c.net(at)
+            if net == 0 { continue }
+            let item = map.entry(&mut nets, net, blank)
+            item.total += 1
+            if c.named(p.kind) && str.eq(&p.value, c.net_name(s, at)) { item.label = i }
+            source_rows.push(WorkRow { id: i, pin: j, net: net, ..EMPTY_ROW }).unwrap()
+        }
+    }
+    for i in 0..s.wires.len() {
+        let net = c.net(s.wires[i].a)
+        if net == 0 || map.contains(&nets, net) { continue }
+        let _ = map.insert(&mut nets, net, blank)
+        source_rows.push(WorkRow { id: PARTS + i, net: net, ..EMPTY_ROW }).unwrap()
+    }
+    for i in 0..source_rows.len() {
+        let info = nets[map.find(&nets, source_rows[i].net).unwrap()].val
+        source_rows[i].label = info.label
+        source_rows[i].proposed = info.total
+    }
+    vec.sort(&mut source_rows, fn(a: WorkRow, b: WorkRow) -> bool { net_before(s, a, b) })
+}
+
+fn net_matches(e: &Editor, row: WorkRow, q: &[u8]) -> bool {
+    if q.len() == 0 || matches(&work_net(e, row), q) || matches(&work_reference(e, row), q) { return true }
+    if row.id >= e.sheet.parts.len() { return false }
+    let p = &e.sheet.parts[row.id]
+    matches(c.terminal_name(&e.sheet, p, row.pin), q) || matches(&p.value, q)
+}
+
+fn jump_work(e: &mut Editor, row: WorkRow) {
+    if row.id == NONE { return }
+    leaving_view(e)
+    clear_group(e)
+    e.selected = row.id
+    let at = work_point(e, row)
+    focus(e, at)
+    if e.menu == NET_NAVIGATOR {
+        e.highlight = Some(at)
+        e.work.nav.terminal = Some(at)
+    } else if row.id < e.sheet.parts.len() {
+        e.work.nav.match_id = e.sheet.parts[row.id].uid
+    }
+    e.menu = 0
+    e.note.clear()
+}
+
+fn select_work(e: &mut Editor) {
+    if work_len(e) == 0 { return }
+    clear_group(e)
+    e.selected = NONE
+    if e.menu == NET_NAVIGATOR {
+        let row = work_row(e, e.row)
+        for i in 0..e.sheet.wires.len() {
+            if selectable(e, PARTS + i) && c.net(e.sheet.wires[i].a) == row.net { include(e, PARTS + i) }
+        }
+        let at = work_point(e, row)
+        e.highlight = Some(at)
+        e.work.nav.terminal = Some(at)
+    } else {
+        for i in 0..work_len(e) {
+            let id = work_row(e, i).id
+            if selectable(e, id) { include(e, id) }
+        }
+    }
+    if e.selected == NONE {
+        note(e, if e.menu == NET_NAVIGATOR { "No selectable wires on this net" } else { "Selection filters excluded all matches" })
+        return
+    }
+    leaving_view(e)
+    e.menu = 0
+    frame_selection(e)
+}
+
+fn step_search(e: &mut Editor, reverse: bool) {
+    open_work(e, FIND_REPLACE)
+    if e.work.panel.input[0].len() == 0 || work_len(e) == 0 { return }
+    let n = work_len(e)
+    var next = if reverse { n - 1 } else { 0 }
+    for i in 0..n {
+        if e.sheet.parts[work_row(e, i).id].uid != e.work.nav.match_id { continue }
+        next = if reverse { (i + n - 1) % n } else { (i + 1) % n }
+        break
+    }
+    jump_work(e, work_row(e, next))
+}
+
+// Step through every terminal of the last probed net, independent of the
+// navigator's text filter. Use the actual graph partition, not a net name.
+fn step_terminal(e: &mut Editor, reverse: bool) {
+    if !c.background() { let _ = c.check(&e.sheet) }
+    if c.pending() { note(e, "Connectivity is updating. Try again when ready.")
+        return }
+    var at = e.work.nav.terminal
+    if let Some(q) = at { if c.net(q) == 0 { at = None } }
+    if at.is_none() && e.selected < e.sheet.parts.len() && c.count(&e.sheet.parts[e.selected]) > 0 {
+        at = Some(c.pin_at(&e.sheet, &e.sheet.parts[e.selected], 0))
+    } else if at.is_none() && e.selected >= PARTS && e.selected - PARTS < e.sheet.wires.len() {
+        at = Some(e.sheet.wires[e.selected - PARTS].a)
+    }
+    let q = match at { Some(q) => q, None => { open_work(e, NET_NAVIGATOR)
+        return } }
+    let target = c.net(q)
+    if target == 0 { return }
+    var list: [WorkRow; >..] = []
+    var current = MAX_ROWS
+    for i in 0..e.sheet.parts.len() {
+        let p = &e.sheet.parts[i]
+        for j in 0..c.count(p) {
+            let pos = c.pin_at(&e.sheet, p, j)
+            if c.net(pos) == target {
+                if c.same(q, pos) && (current == MAX_ROWS || i == e.selected) { current = list.len() }
+                list.push(WorkRow { id: i, pin: j, net: target, ..EMPTY_ROW })
+            }
+        }
+    }
+    let n = list.len()
+    if n == 0 { note(e, "This net has no terminals")
+        return }
+    let next = if current == MAX_ROWS { 0 } else if reverse { (current + n - 1) % n } else { (current + 1) % n }
+    e.menu = NET_NAVIGATOR
+    jump_work(e, list[next])
+    var msg: [u8; 128] = undefined
+    let len = fmt.write(&mut msg, "Terminal {} of {}    {}", next + 1, n, &work_reference(e, list[next])).unwrap_or(0)
+    note(e, &msg[0..len])
+}

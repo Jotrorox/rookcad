@@ -1,0 +1,319 @@
+use circuit as c
+use str
+use gfx.grapheme
+use win
+use win.Key
+
+fn load_grid_cell(e: &mut Editor) {
+    if e.menu != PART_TABLE { return }
+    let row = work_row(e, e.row)
+    let v = &mut e.work.panel
+    if row.id >= e.sheet.parts.len() { v.input[2].clear() }
+    else { v.input[2] = table_text(&e.sheet.parts[row.id], TABLE_COLUMNS[v.column], &v.input[1]) }
+    if v.active == 2 { work_field(e, 2) }
+}
+
+// The clipboard API reports how many bytes fit. Allow an extra complete
+// UTF-8 scalar so even a truncated last row is rejected before any edits.
+const MATRIX_CAPACITY: usize = 8 * 1024 * 1024
+static var paste_buffer: [u8; MATRIX_CAPACITY + 4] = [0; MATRIX_CAPACITY + 4]
+
+pub fn copy_table_data(e: &Editor, out: &mut [u8; >..]) -> bool {
+    if e.menu != PART_TABLE || work_len(e) == 0 { return false }
+    let name = &e.work.panel.input[1]
+    for i in 0..work_len(e) {
+        let row = work_row(e, i)
+        for col in 0..TABLE_COLUMNS.len() {
+            let item = table_text(&e.sheet.parts[row.id], TABLE_COLUMNS[col], name)
+            if !printable_input(&item) || out.len() + item.len() + 1 > MATRIX_CAPACITY { return false }
+            if col > 0 { out.push(b'\t') }
+            out.extend(&item)
+        }
+        out.push(b'\n')
+    }
+    true
+}
+
+fn copy_table(e: &mut Editor, all: bool) {
+    if work_len(e) == 0 { return }
+    if all {
+        var out: [u8; >..] = []
+        if !copy_table_data(e, &mut out) {
+            work_message(e, "A field contains tabs or newlines, or the result exceeds 8 MiB.", true)
+            return
+        }
+        win.clipboard_set(&out)
+        work_message(e, "Copied filtered rows as tab-separated values.", false)
+    } else {
+        win.clipboard_set(&e.work.panel.input[2])
+        work_message(e, "Copied cell.", false)
+    }
+}
+
+pub fn paste_work(e: &mut Editor, text: &[u8], fill: bool) -> bool {
+    if e.menu != PART_TABLE || work_len(e) == 0 { return false }
+    let v = &e.work.panel
+    var ids: [usize; >..] = []
+    let row = work_row(e, e.row)
+    let start = if fill { 0 } else { e.row }
+    for i in start..work_len(e) { ids.push(work_row(e, i).id) }
+    if let Some(n) = paste_table(e, &ids, v.column, &v.input[1], text, fill) {
+        work_field(e, WORK_GRID)
+        if n > 0 {
+            work_rows(e)
+            for i in 0..work_len(e) { if work_row(e, i).id == row.id { e.row = i
+                break } }
+        }
+        load_grid_cell(e)
+        result_message(e, n)
+        return true
+    }
+    work_message(e, "Check data, reference conflicts and table bounds. No changes applied.", true)
+    false
+}
+
+fn commit_grid_cell(e: &mut Editor, fill: bool) -> bool {
+    let draft = e.work.panel.input[2]
+    paste_work(e, &draft, fill)
+}
+
+fn leave_grid_cell(e: &mut Editor) -> bool {
+    if e.menu != PART_TABLE || e.work.panel.active != 2 || work_len(e) == 0 { return true }
+    let v = &e.work.panel
+    let row = work_row(e, e.row)
+    let value = table_text(&e.sheet.parts[row.id], TABLE_COLUMNS[v.column], &v.input[1])
+    if str.eq(&v.input[2], &value) { work_field(e, WORK_GRID)
+        return true }
+    work_message(e, "Apply the cell with Enter, or press Escape to discard the edit.", true)
+    false
+}
+
+pub fn work_click_field(e: &mut Editor, index: usize) {
+    if index == 2 || leave_grid_cell(e) { work_field(e, index) }
+}
+
+pub fn work_click_row(e: &mut Editor, i: usize, column: usize, activate: bool) {
+    refresh_work(e)
+    if i >= work_len(e) || !leave_grid_cell(e) { return }
+    e.row = i
+    work_field(e, WORK_GRID)
+    if e.menu == FILTERS { toggle_filter(e, i) }
+    else if e.menu == PART_TABLE {
+        if column >= TABLE_COLUMNS.len() { return }
+        e.work.panel.column = column
+        load_grid_cell(e)
+        if column >= 4 && column <= 6 {
+            let text = if str.eq(&e.work.panel.input[2], "Yes") { "No" } else { "Yes" }
+            let _ = paste_work(e, text, false)
+        } else if activate { work_field(e, 2) }
+    } else if activate && e.menu != ANNOTATE { work_button(e, WORK_GO) }
+}
+
+pub fn work_sort(e: &mut Editor, index: usize) {
+    if e.menu != PART_TABLE || index >= TABLE_COLUMNS.len() || !leave_grid_cell(e) { return }
+    let v = &mut e.work.panel
+    v.descending = if v.sort == index { !v.descending } else { false }
+    v.sort = index
+    e.row = 0
+    sort_table(e)
+    keep_work_rows(e)
+}
+
+fn changed_input(e: &mut Editor) {
+    let v = &mut e.work.panel
+    v.message.clear()
+    v.error = false
+    if e.menu == FIND_REPLACE {
+        v.find = v.input[0]
+        v.replacement = v.input[1]
+    } else if e.menu == NET_NAVIGATOR { v.net_query = v.input[0] }
+    else if e.menu == PART_TABLE && v.active == 1 {
+        v.named_field = v.input[1]
+        if v.sort == 7 {
+            sort_table(e)
+            keep_work_rows(e)
+        }
+        load_grid_cell(e)
+    }
+    if v.active != 0 { return }
+    e.row = 0
+    if e.menu == ANNOTATE { work_rows(e) } else { keep_work_rows(e) }
+}
+
+fn splice_work(e: &mut Editor, bytes: &[u8]) {
+    let v = &mut e.work.panel
+    if v.active == WORK_GRID || v.capturing { return }
+    let old = &v.input[v.active]
+    let a = v.caret.min(v.anchor)
+    let b = v.caret.max(v.anchor)
+    if b > old.len() || old.len() - (b - a) + bytes.len() > 384 || !printable_input(bytes) {
+        work_message(e, "Use a single line of up to 384 bytes.", true)
+        return
+    }
+    var tmp: Cell = []
+    tmp.extend(&old[0..a])
+    tmp.extend(bytes)
+    tmp.extend(&old[b..old.len()])
+    v.input[v.active] = tmp
+    v.anchor = a + bytes.len()
+    v.caret = v.anchor
+    changed_input(e)
+}
+
+fn productivity_text(e: &mut Editor, bytes: &[u8]) {
+    e.marked.clear()
+    refresh_work(e)
+    if e.work.panel.capturing { return }
+    if e.work.panel.active == WORK_GRID {
+        if e.menu == PART_TABLE && work_len(e) > 0 { work_field(e, 2) }
+        else if e.menu == FIND_REPLACE || e.menu == NET_NAVIGATOR { work_field(e, 0) }
+        else { return }
+    }
+    splice_work(e, bytes)
+}
+
+fn paste_input(e: &mut Editor) {
+    let n = win.clipboard_get(&mut paste_buffer)
+    if n == 0 { return }
+    if n > MATRIX_CAPACITY {
+        work_message(e, "Clipboard exceeds 8 MiB. Paste a smaller batch.", true)
+        return
+    }
+    let bytes = &paste_buffer[0..n]
+    let active = e.work.panel.active
+    if e.menu == PART_TABLE && (active == WORK_GRID || (active == 2 && !printable_input(bytes))) {
+        let _ = paste_work(e, bytes, false)
+    } else { productivity_text(e, bytes) }
+}
+
+fn copy_input(e: &mut Editor, cut: bool) {
+    let v = &e.work.panel
+    if v.active == WORK_GRID {
+        if e.menu == PART_TABLE { copy_table(e, false) }
+        return
+    }
+    let a = v.caret.min(v.anchor)
+    let b = v.caret.max(v.anchor)
+    if a == b { return }
+    win.clipboard_set(&v.input[v.active][a..b])
+    if cut { splice_work(e, "") }
+}
+
+fn move_input(e: &mut Editor, k: Key, mods: win.Mods) {
+    let v = &mut e.work.panel
+    let a = v.caret.min(v.anchor)
+    let b = v.caret.max(v.anchor)
+    let field = &v.input[v.active]
+    let ctrl = mods.cmd || mods.ctrl
+    match k {
+        Key.Backspace | Key.Delete => {
+            if a == b { v.anchor = if k == Key.Backspace { grapheme.prev(field, a) } else { grapheme.next(field, b) } }
+            splice_work(e, "")
+        }
+        Key.Left | Key.Right | Key.Home | Key.End => {
+            v.caret = match k {
+                Key.Home => 0,
+                Key.End => field.len(),
+                Key.Left => if ctrl { 0 } else if !mods.shift && a < b { a } else { grapheme.prev(field, v.caret) },
+                _ => if ctrl { field.len() } else if !mods.shift && a < b { b } else { grapheme.next(field, v.caret) },
+            }
+            if !mods.shift { v.anchor = v.caret }
+        }
+        _ => {}
+    }
+}
+
+fn grid_side(e: &mut Editor, reverse: bool, wrap: bool) {
+    let v = &mut e.work.panel
+    if reverse {
+        if v.column > 0 { v.column -= 1 }
+        else if wrap && e.row > 0 { v.column = TABLE_COLUMNS.len() - 1
+            e.row -= 1 }
+    } else if v.column + 1 < TABLE_COLUMNS.len() { v.column += 1 }
+    else if wrap && e.row + 1 < work_len(e) { v.column = 0
+        e.row += 1 }
+    work_field(e, WORK_GRID)
+    load_grid_cell(e)
+}
+
+fn tab_work(e: &mut Editor, reverse: bool) {
+    let v = &e.work.panel
+    if e.menu == PART_TABLE && (v.active == WORK_GRID || v.active == 2) {
+        if v.active == 2 && !commit_grid_cell(e, false) { return }
+        grid_side(e, reverse, true)
+        return
+    }
+    let n = work_field_count(e.menu)
+    if n == 0 { return }
+    let next = if v.active == WORK_GRID { 0 } else if reverse { (v.active + n - 1) % n } else { (v.active + 1) % n }
+    work_field(e, next)
+}
+
+fn submit_work(e: &mut Editor, ctrl: bool) {
+    let active = e.work.panel.active
+    if e.menu == PART_TABLE {
+        if active == 2 {
+            if commit_grid_cell(e, ctrl) && !ctrl { work_scroll(e, true) }
+        } else if active == WORK_GRID && work_len(e) != 0 { work_field(e, 2) }
+        else { work_field(e, WORK_GRID) }
+    } else if e.menu == FIND_REPLACE && active == 1 {
+        work_button(e, if ctrl { WORK_ALL } else { WORK_SINGLE })
+    } else { work_button(e, WORK_GO) }
+}
+
+fn work_key(e: &mut Editor, k: Key, mods: win.Mods) {
+    if e.marked.len() > 0 { return }
+    refresh_work(e)
+    let v = &mut e.work.panel
+    if v.capturing { capture_shortcut(e, k, mods)
+        return }
+    let ctrl = mods.ctrl || mods.cmd
+    if ctrl {
+        match k {
+            Key.C | Key.X => {
+                if mods.shift && e.menu == PART_TABLE { copy_table(e, true) }
+                else { copy_input(e, k == Key.X) }
+                return
+            }
+            Key.V => { paste_input(e)
+                return }
+            Key.F => { work_click_field(e, 0)
+                return }
+            Key.A => {
+                if v.active == WORK_GRID { work_field(e, 0) }
+                if v.active < WORK_GRID { v.anchor = 0
+                    v.caret = v.input[v.active].len() }
+                return
+            }
+            _ => {}
+        }
+    }
+    match k {
+        Key.Escape => {
+            if e.menu == PART_TABLE && v.active == 2 {
+                work_field(e, WORK_GRID)
+                load_grid_cell(e)
+                v.message.clear()
+            } else { e.menu = 0 }
+        }
+        Key.Return | Key.PadEnter => submit_work(e, ctrl),
+        Key.Tab => tab_work(e, mods.shift),
+        Key.F2 => if e.menu == PART_TABLE && work_len(e) > 0 { work_field(e, 2) },
+        Key.F3 => if e.menu == FIND_REPLACE { work_scroll(e, !mods.shift) },
+        Key.Down | Key.Up => {
+            if e.menu == PART_TABLE && v.active < 2 { work_field(e, WORK_GRID) }
+            work_scroll(e, k == Key.Down)
+        }
+        Key.PageDown | Key.PageUp => work_button(e, if k == Key.PageDown { WORK_NEXT } else { WORK_PREVIOUS }),
+        Key.Space => if e.menu == FILTERS { toggle_filter(e, e.row) },
+        Key.Backspace | Key.Delete | Key.Left | Key.Right | Key.Home | Key.End => {
+            if v.active < WORK_GRID { move_input(e, k, mods) }
+            else if e.menu == PART_TABLE && (k == Key.Left || k == Key.Right) { grid_side(e, k == Key.Left, false) }
+            else if work_len(e) > 0 && (k == Key.Home || k == Key.End) {
+                e.row = if k == Key.End { work_len(e) - 1 } else { 0 }
+                load_grid_cell(e)
+            } else if e.menu == SHORTCUTS && k == Key.Delete { shortcut_button(e, WORK_SINGLE) }
+        }
+        _ => {}
+    }
+}

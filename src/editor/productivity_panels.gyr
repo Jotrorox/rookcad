@@ -1,0 +1,398 @@
+use circuit as c
+use circuit.{NONE, PARTS}
+use collections.map
+use collections.vec
+use fmt
+use str
+use win
+
+pub const FIND_REPLACE: u8 = 140
+pub const NET_NAVIGATOR: u8 = 141
+pub const PART_TABLE: u8 = 142
+pub const ANNOTATE: u8 = 143
+pub const ARRAY: u8 = 144
+pub const FILTERS: u8 = 145
+pub const SHORTCUTS: u8 = 146
+
+pub const NEXT_MATCH: u8 = 164
+pub const PREV_MATCH: u8 = 165
+pub const NEXT_TERMINAL: u8 = 166
+pub const PREV_TERMINAL: u8 = 167
+pub const PREV_VIEW: u8 = 168
+pub const NEXT_VIEW: u8 = 169
+pub const SAVE_MARK: u8 = 170
+pub const GOTO_MARK: u8 = 174
+
+pub const WORK_DONE: u8 = 1
+pub const WORK_GO: u8 = 2
+pub const WORK_SELECT: u8 = 3
+pub const WORK_SINGLE: u8 = 4
+pub const WORK_ALL: u8 = 5
+pub const WORK_SCOPE: u8 = 6
+pub const WORK_EXACT: u8 = 7
+pub const WORK_CASE: u8 = 8
+pub const WORK_SELECTED: u8 = 9
+pub const WORK_ORDER: u8 = 10
+pub const WORK_PREVIOUS: u8 = 11
+pub const WORK_NEXT: u8 = 12
+pub const WORK_COPY: u8 = 13
+pub const WORK_RESET: u8 = 14
+pub const WORK_SAVE: u8 = 15
+pub const WORK_REFRESH: u8 = 16
+pub const WORK_FILTER: u8 = 20
+
+pub const WORK_GRID: usize = 4
+pub const FILTER_NAMES: [&[u8]; 6] = ["Components", "Wires", "Net labels and ports", "Power symbols", "Notes", "Include locked items"]
+
+pub struct WorkPanel {
+    pub input: [Cell; 4],
+    pub active: usize, pub caret: usize, pub anchor: usize,
+    pub scope: usize, pub exact: bool, pub sensitive: bool,
+    pub column: usize, pub selection_only: bool, pub vertical: bool,
+    pub sort: usize, pub descending: bool,
+    pub capturing: bool, pub message: [u8; ..128], pub error: bool,
+    find: Cell, replacement: Cell, named_field: Cell, net_query: Cell,
+    revision: u64, generation: u64, epoch: u32,
+}
+
+fn work_panel() -> WorkPanel {
+    WorkPanel {
+        input: [[], [], [], []], active: 0, caret: 0, anchor: 0, scope: 0, exact: false, sensitive: false,
+        column: 1, selection_only: false, vertical: false, sort: 0, descending: false,
+        capturing: false, message: [], error: false,
+        find: [], replacement: [], named_field: [], net_query: [], revision: 0, generation: 0, epoch: 0,
+    }
+}
+
+pub fn productivity_menu(k: u8) -> bool { k >= FIND_REPLACE && k <= SHORTCUTS }
+
+// One editor owns the native window. Keep large result sets outside its
+// stack frame. Reopening another sheet or changing history invalidates all
+// cached object IDs, including the table's display-to-sheet mapping.
+const MAX_ROWS: usize = c.TOTAL_PINS + c.WIRES
+static var source_rows: [WorkRow; ..MAX_ROWS] = []
+static var visible_rows: [usize; ..MAX_ROWS] = []
+static var panel_generation: u64 = 0
+
+pub fn work_len(e: &Editor) -> usize {
+    let v = &e.work.panel
+    if !productivity_menu(e.menu) || v.revision != e.revision || v.generation != panel_generation { return 0 }
+    if e.menu == NET_NAVIGATOR && (c.pending() || c.epoch() != v.epoch) { return 0 }
+    visible_rows.len()
+}
+
+pub fn work_row(e: &Editor, index: usize) -> WorkRow {
+    if index < work_len(e) { source_rows[visible_rows[index]] } else { EMPTY_ROW }
+}
+
+fn work_message(e: &mut Editor, message: &[u8], error: bool) {
+    let _ = set_cell(&mut e.work.panel.message, message)
+    e.work.panel.error = error
+}
+
+fn result_message(e: &mut Editor, count: usize) {
+    var msg: [u8; 100] = undefined
+    let n = fmt.write(&mut msg, "Updated {} symbol{}. Undo restores the batch.", count, if count == 1 { "" } else { "s" }).unwrap()
+    work_message(e, &msg[0..n], false)
+}
+
+fn work_field_count(k: u8) -> usize {
+    match k {
+        FIND_REPLACE => 2,
+        PART_TABLE => 3,
+        ANNOTATE | NET_NAVIGATOR | SHORTCUTS => 1,
+        ARRAY => 4,
+        _ => 0,
+    }
+}
+
+pub fn work_field(e: &mut Editor, index: usize) {
+    e.marked.clear()
+    e.selecting_text = false
+    let v = &mut e.work.panel
+    v.capturing = false
+    v.anchor = 0
+    v.active = if index < work_field_count(e.menu) { index } else { WORK_GRID }
+    v.caret = if v.active == WORK_GRID { 0 } else { v.input[v.active].len() }
+}
+
+pub fn work_page(e: &Editor) -> usize {
+    let height = (e.h - 32.0).min(686.0)
+    if height < 290.0 { return 1 }
+    ((height - 258.0) / 30.0) as usize
+}
+
+pub fn work_start(e: &Editor) -> usize {
+    let page = work_page(e)
+    e.row / page * page
+}
+
+fn table_order(e: &Editor, a: WorkRow, b: WorkRow) -> bool {
+    let col = e.work.panel.sort
+    if col > 0 {
+        let pa = &e.sheet.parts[a.id]
+        let pb = &e.sheet.parts[b.id]
+        let name = &e.work.panel.input[1]
+        let x = table_text(pa, TABLE_COLUMNS[col], name)
+        let y = table_text(pb, TABLE_COLUMNS[col], name)
+        if !str.eq(&x, &y) { return str.less(&x, &y) }
+    }
+    row_before(&e.sheet, a, b)
+}
+
+fn sort_table(e: &Editor) {
+    vec.sort(&mut source_rows, fn(a: WorkRow, b: WorkRow) -> bool {
+        if e.work.panel.descending { table_order(e, b, a) } else { table_order(e, a, b) }
+    })
+}
+
+// Sort packages once when the table opens. Typing in the filter only
+// rebuilds the visible index, leaving the spreadsheet's data untouched.
+fn table_rows(e: &Editor) {
+    var seen: [map.Slot<(bool, u64), bool>; >..] = []
+    for i in 0..e.sheet.parts.len() {
+        let p = &e.sheet.parts[i]
+        if !c.physical(p.kind) || (e.work.panel.selection_only && !selected(e, i)) { continue }
+        if map.insert(&mut seen, package_key(p), true).is_none() {
+            source_rows.push(WorkRow { id: i, ..EMPTY_ROW }).unwrap()
+        }
+    }
+    sort_table(e)
+}
+
+fn keep_work_rows(e: &mut Editor) {
+    visible_rows.clear()
+    let v = &e.work.panel
+    let q = &v.input[0]
+    for i in 0..source_rows.len() {
+        let row = source_rows[i]
+        if e.menu == FIND_REPLACE {
+            let field = first_match(&e.sheet.parts[row.id], TEXT_FIELDS[v.scope], q, v.exact, v.sensitive)
+            if field == 0 { continue }
+            source_rows[i].field = field
+        } else if e.menu == PART_TABLE && q.len() > 0 {
+            if first_match(&e.sheet.parts[row.id], TEXT_ALL, q, false, false) == 0 { continue }
+        } else if e.menu == NET_NAVIGATOR {
+            if !net_matches(e, row, q) { continue }
+        } else if e.menu == SHORTCUTS {
+            if !matches(title(row.field), q) && !matches(&shortcut_text(e, row.field), q) { continue }
+        }
+        visible_rows.push(i).unwrap()
+    }
+    e.row = if visible_rows.len() == 0 { 0 } else { e.row.min(visible_rows.len() - 1) }
+    load_grid_cell(e)
+}
+
+fn work_rows(e: &mut Editor) {
+    source_rows.clear()
+    panel_generation +%= 1
+    e.work.panel.revision = e.revision
+    e.work.panel.generation = panel_generation
+    if e.menu == FIND_REPLACE {
+        for i in 0..e.sheet.parts.len() { source_rows.push(WorkRow { id: i, ..EMPTY_ROW }).unwrap() }
+    } else if e.menu == PART_TABLE {
+        table_rows(e)
+    } else if e.menu == NET_NAVIGATOR {
+        if !c.background() { let _ = c.check(&e.sheet) }
+        e.work.panel.epoch = c.epoch()
+        if !c.pending() { network_rows(e) }
+    } else if e.menu == ANNOTATE {
+        var plan: [WorkRow; >..<] = []
+        let first = str.parse_u32(&e.work.panel.input[0]).unwrap_or(0)
+        if annotation_plan(e, first, e.work.panel.vertical, e.work.panel.selection_only, &mut plan) {
+            for row in &plan { source_rows.push(row).unwrap() }
+        } else { work_message(e, "References must fit in the range 1 to 999999.", true) }
+    } else if e.menu == FILTERS {
+        for i in 0..FILTER_NAMES.len() { source_rows.push(WorkRow { id: i, ..EMPTY_ROW }).unwrap() }
+    } else if e.menu == SHORTCUTS {
+        for k in BINDABLE { source_rows.push(WorkRow { field: k, ..EMPTY_ROW }).unwrap() }
+    }
+    keep_work_rows(e)
+}
+
+pub fn refresh_work(e: &mut Editor) {
+    if !productivity_menu(e.menu) { return }
+    let v = &e.work.panel
+    if v.generation != panel_generation || v.revision != e.revision ||
+        (e.menu == NET_NAVIGATOR && !c.pending() && c.epoch() != v.epoch) {
+        if e.menu != NET_NAVIGATOR { work_field(e, WORK_GRID) }
+        work_rows(e)
+    }
+}
+
+fn set_integer(cell: &mut Cell, n: i64) {
+    var b: [u8; 32] = undefined
+    let m = fmt.write(&mut b, "{}", n).unwrap()
+    let _ = set_cell(cell, &b[0..m])
+}
+
+fn open_work(e: &mut Editor, menu: u8) {
+    if menu == ARRAY && e.selected == NONE {
+        note(e, "Select a source for the array first")
+        return
+    }
+    e.menu = menu
+    e.row = 0
+    let v = &mut e.work.panel
+    v.message.clear()
+    v.error = false
+    v.input = [[], [], [], []]
+    v.selection_only = false
+    if menu == FIND_REPLACE {
+        v.input[0] = v.find
+        v.input[1] = v.replacement
+    } else if menu == NET_NAVIGATOR { v.input[0] = v.net_query }
+    else if menu == PART_TABLE {
+        if v.named_field.len() == 0 { v.named_field.extend("Tolerance") }
+        v.input[1] = v.named_field
+    } else if menu == ANNOTATE { v.input[0].extend("1") }
+    else if menu == ARRAY {
+        let pitch = array_dimensions(e)
+        v.input[0].extend("2")
+        v.input[1].extend("1")
+        set_integer(&mut v.input[2], pitch.x)
+        set_integer(&mut v.input[3], pitch.y)
+    }
+    work_field(e, if menu == PART_TABLE { WORK_GRID } else { 0 })
+    work_rows(e)
+}
+
+pub fn work_match(e: &Editor, row: WorkRow) -> Cell {
+    var out: Cell = []
+    if row.id >= e.sheet.parts.len() { return out }
+    let p = &e.sheet.parts[row.id]
+    if row.field == TEXT_CUSTOM {
+        let v = &e.work.panel
+        for f in &p.fields {
+            if find_text(&f.value, &v.input[0], v.exact, v.sensitive).is_some() {
+                out.extend(&f.name)
+                out.extend(" = ")
+                out.extend(&f.value)
+                break
+            }
+        }
+    } else if row.field == TEXT_LABELS || row.field == TEXT_NOTES { out.extend(&p.value) }
+    else { out = table_text(p, row.field, "") }
+    out
+}
+
+fn replace_work(e: &mut Editor, all: bool) {
+    if work_len(e) == 0 { work_message(e, "No matching items.", true)
+        return }
+    let v = &e.work.panel
+    let only = if all { NONE } else { work_row(e, e.row).id }
+    var changed: [usize; >..] = []
+    if v.input[0].len() == 0 { work_message(e, "Enter text to find first.", true)
+        return }
+    if !replace_matching(&mut e.sheet, TEXT_FIELDS[v.scope], &v.input[0], &v.input[1],
+        v.exact, v.sensitive, only, &mut changed) {
+        work_message(e, "Invalid name, conflicting reference or field too long. No changes applied.", true)
+        return
+    }
+    if changed.len() > 0 {
+        publish_records(e, &changed, &[])
+        work_rows(e)
+        result_message(e, changed.len())
+    } else { work_message(e, "No changes. Choose Reference to replace designators.", false) }
+}
+
+pub fn array_parameters(e: &Editor) -> Option<(usize, usize, i64, i64)> {
+    let v = &e.work.panel
+    let cols = str.parse_u32(&v.input[0]).unwrap_or(0) as usize
+    let rows = str.parse_u32(&v.input[1]).unwrap_or(0) as usize
+    let x = match str.parse_i64(&v.input[2]) { Some(n) => n, None => return None }
+    let y = match str.parse_i64(&v.input[3]) { Some(n) => n, None => return None }
+    let limit = 2 * c.LIMIT / e.sheet.grid
+    if cols == 0 || rows == 0 || cols > c.WIRES || rows > c.WIRES / cols || cols * rows < 2 ||
+        (cols > 1 && x == 0) || (rows > 1 && y == 0) ||
+        x < -limit || x > limit || y < -limit || y > limit { return None }
+    Some((cols, rows, x, y))
+}
+
+fn create_work_array(e: &mut Editor) {
+    if let Some((cols, rows, x, y)) = array_parameters(e) {
+        if duplicate_array(e, cols, rows, x, y) { e.menu = 0 }
+        else { work_message(e, &e.note, true) }
+    } else { work_message(e, "Use positive counts and signed grid steps. Repeated axes need nonzero spacing.", true) }
+}
+
+fn apply_annotation(e: &mut Editor) {
+    let v = &e.work.panel
+    let first = str.parse_u32(&v.input[0]).unwrap_or(0)
+    if let Some(n) = annotate_parts(e, first, v.vertical, v.selection_only) {
+        work_rows(e)
+        result_message(e, n)
+    } else { work_message(e, "Invalid number range. No changes applied.", true) }
+}
+
+fn toggle_filter(e: &mut Editor, i: usize) {
+    if i < FILTER_NAMES.len() {
+        e.work.filter = e.work.filter ^ (1 << i as u8)
+        e.row = i
+    }
+}
+
+pub fn work_scroll(e: &mut Editor, down: bool) {
+    refresh_work(e)
+    if work_len(e) == 0 || e.work.panel.capturing { return }
+    if e.menu == PART_TABLE && e.work.panel.active == 2 { return }
+    if down {
+        if e.row + 1 < work_len(e) { e.row += 1 }
+    } else if e.row > 0 { e.row -= 1 }
+    load_grid_cell(e)
+}
+
+pub fn work_button(e: &mut Editor, code: u8) {
+    refresh_work(e)
+    if code != WORK_SINGLE && code != WORK_ALL && code != WORK_COPY && !leave_grid_cell(e) { return }
+    if code == WORK_DONE {
+        e.marked.clear()
+        e.selecting_text = false
+        e.menu = 0
+        return }
+    if code == WORK_NEXT || code == WORK_PREVIOUS {
+        let n = work_len(e)
+        if n == 0 { return }
+        let page = work_page(e)
+        if (code == WORK_NEXT && work_start(e) + page >= n) || (code == WORK_PREVIOUS && work_start(e) == 0) { return }
+        e.row = if code == WORK_NEXT { (work_start(e) + page).min(n - 1) } else { work_start(e).max(page) - page }
+        work_field(e, WORK_GRID)
+        load_grid_cell(e)
+        return
+    }
+    if e.menu == FILTERS {
+        if code == WORK_RESET { e.work.filter = FILTER_ALL }
+        else if code == WORK_GO { e.menu = 0 }
+        else if code >= WORK_FILTER { toggle_filter(e, (code - WORK_FILTER) as usize) }
+        else if code == WORK_SINGLE { e.work.filter = 1 << e.row as u8 }
+        else if code == WORK_SAVE { save_work_preferences(e) }
+        return
+    }
+    let v = &mut e.work.panel
+    if code == WORK_REFRESH { work_rows(e) }
+    else if code == WORK_SCOPE {
+        v.scope = (v.scope + 1) % TEXT_FIELDS.len()
+        e.row = 0
+        keep_work_rows(e)
+    } else if code == WORK_EXACT || code == WORK_CASE {
+        if code == WORK_EXACT { v.exact = !v.exact } else { v.sensitive = !v.sensitive }
+        e.row = 0
+        keep_work_rows(e)
+    } else if code == WORK_SELECTED || code == WORK_ORDER {
+        if code == WORK_SELECTED { v.selection_only = !v.selection_only } else { v.vertical = !v.vertical }
+        e.row = 0
+        if e.menu == PART_TABLE { work_field(e, WORK_GRID) }
+        work_rows(e)
+    } else if code == WORK_SELECT { select_work(e) }
+    else if e.menu == PART_TABLE {
+        if code == WORK_COPY { copy_table(e, true) }
+        else if code == WORK_GO { work_field(e, 2) }
+        else if code == WORK_SINGLE || code == WORK_ALL { let _ = commit_grid_cell(e, code == WORK_ALL) }
+    } else if e.menu == FIND_REPLACE && (code == WORK_SINGLE || code == WORK_ALL) { replace_work(e, code == WORK_ALL) }
+    else if e.menu == SHORTCUTS { shortcut_button(e, code) }
+    else if code == WORK_GO {
+        if e.menu == ANNOTATE { apply_annotation(e) }
+        else if e.menu == ARRAY { create_work_array(e) }
+        else { jump_work(e, work_row(e, e.row)) }
+    }
+}
