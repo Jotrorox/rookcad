@@ -1,0 +1,64 @@
+use circuit as c
+
+fn wire_name(id: u64, kind: u8, name: &[u8], at: c.Point) -> c.Part {
+    var p = c.make_part(id, kind, 1, at)
+    p.value.clear()
+    p.value.extend(name)
+    p
+}
+
+#[test]
+fn label_connectivity_distinguishes_an_open_anchor_from_an_empty_net_and_a_single_pin() {
+    var s = c.empty()
+    var g = c.graph()
+    assert(c.configure(&mut s.policy, c.LABEL_NO_PIN, c.ERROR))
+    assert(c.configure(&mut s.policy, c.ISOLATED_PIN, c.WARNING))
+    let a = c.pt(0, 0)
+    let b = c.pt(6, 0)
+    s.parts.push(wire_name(1, c.LABEL, "VOUT", a))
+    assert(c.analyze(&mut g, &s).errors == 1 && c.graph_issue(&g, 0).code == c.LABEL_NO_PIN)
+    assert(c.route(&mut s, a, b, false))
+    assert(c.analyze(&mut g, &s).errors == 1)
+    var r = c.make_part(5, c.RES, 1, c.pt(6, 3))
+    r.nc = 2
+    s.parts.push(r)
+    let single = c.analyze(&mut g, &s)
+    assert(single.errors == 0 && single.warnings == 1 && c.graph_issue(&g, 0).code == c.ISOLATED_PIN)
+    s.parts.push(wire_name(6, c.LABEL, "VOUT", c.pt(10, 0)))
+    let loose = c.analyze(&mut g, &s)
+    assert(loose.errors == 1 && loose.warnings == 0 && c.graph_issue(&g, 0).uid == 6)
+    s.parts[2].at = b
+    assert(c.analyze(&mut g, &s).errors == 0 && c.analyze(&mut g, &s).warnings == 0)
+    s.parts[2].at = c.pt(13, 0)
+    s.parts[2].label_source = c.SHEET_CONTACT
+    assert(c.analyze(&mut g, &s).errors == 0)
+    assert(c.configure(&mut s.policy, c.UNATTACHED, c.ERROR))
+    assert(c.analyze(&mut g, &s).errors == 0)
+}
+
+#[test]
+fn spelling_and_scope_checks_report_one_pair_and_follow_a_rename() {
+    var s = c.empty()
+    var g = c.graph()
+    for code in [c.SIMILAR_LABELS, c.SIMILAR_RAILS, c.SIMILAR_LABEL_RAIL, c.SCOPE_COLLISION, c.SINGLE_GLOBAL] {
+        assert(c.configure(&mut s.policy, code, c.WARNING))
+    }
+    s.parts.push(wire_name(1, c.LABEL, "ENABLE", c.pt(0, 0)))
+    s.parts.push(wire_name(2, c.GLOBAL_LABEL, "ENABLE", c.pt(2, 0)))
+    s.parts.push(wire_name(3, c.PORT, "Enable", c.pt(4, 0)))
+    s.parts.push(wire_name(4, c.PORT, "Enable", c.pt(6, 0)))
+    s.parts.push(wire_name(5, c.POWER, "VDD", c.pt(8, 0)))
+    s.parts.push(wire_name(6, c.POWER, "Vdd", c.pt(10, 0)))
+    s.parts.push(wire_name(7, c.LABEL, "gnd", c.pt(12, 0)))
+    s.parts.push(wire_name(8, c.GND, "GND", c.pt(14, 0)))
+    let r = c.analyze(&mut g, &s)
+    assert(r.errors == 0 && r.warnings == 5)
+    for code in [c.SINGLE_GLOBAL, c.SCOPE_COLLISION, c.SIMILAR_RAILS, c.SIMILAR_LABELS, c.SIMILAR_LABEL_RAIL] {
+        assert(marker_reports(&g, r, code))
+    }
+    s.parts.push(wire_name(9, c.GLOBAL_LABEL, "ENABLE", c.pt(16, 0)))
+    s.parts[5].value = s.parts[4].value
+    assert(c.analyze(&mut g, &s).warnings == 3)
+    let changed = c.analyze(&mut g, &s)
+    assert(!marker_reports(&g, changed, c.SINGLE_GLOBAL) && !marker_reports(&g, changed, c.SIMILAR_RAILS))
+}

@@ -1,0 +1,121 @@
+use str
+use collections.map
+use collections.intern as words
+
+// A project supplies the resolved pin count and instance-local owner IDs.
+// Borrow names for the duration of a check, never copy or rename the nets.
+pub struct NameSite {
+    pub owner: usize, pub name: &[u8], pub kind: u8, pub net: usize,
+    pub terminals: usize, pub attached: bool, pub marked: bool,
+}
+pub const NO_NAME_SITE: usize = 0xFFFFFFFF
+pub struct NameIssue { pub code: u8, pub owner: usize, pub other: usize }
+
+pub fn generated_contact(source: u8) -> bool { source == SHEET_CONTACT || source == BUS_CONTACT }
+pub fn name_rule(code: u8) -> bool { code >= LABEL_NO_PIN && code <= SIMILAR_LABEL_RAIL }
+pub fn check_names(policy: &Policy) -> bool {
+    for k in LABEL_NO_PIN..SIMILAR_LABEL_RAIL + 1 {
+        if severity(policy, k) > IGNORE { return true }
+    }
+    false
+}
+
+struct Spelling {
+    label: usize, power: usize, local: usize, global: usize, count: usize,
+}
+const UNUSED: Spelling = Spelling { label: NO_NAME_SITE, power: NO_NAME_SITE, local: NO_NAME_SITE, global: NO_NAME_SITE, count: 0 }
+
+fn track(row: &mut Spelling, site: &NameSite, i: usize) {
+    if rail_kind(site.kind) {
+        if row.power == NO_NAME_SITE { row.power = i }
+        return
+    }
+    if site.kind == GLOBAL_LABEL {
+        if row.global == NO_NAME_SITE { row.global = i }
+        row.count += 1
+    }
+    if site.kind == LABEL && row.local == NO_NAME_SITE { row.local = i }
+    if row.label == NO_NAME_SITE { row.label = i }
+}
+
+fn compare_names(list: &[NameSite], a: usize, b: usize, code: u8, out: &mut [NameIssue; >..]) {
+    if a == NO_NAME_SITE || b == NO_NAME_SITE || a == b || str.eq(list[a].name, list[b].name) { return }
+    out.push(NameIssue { code: code, owner: list[a].owner, other: list[b].owner })
+}
+
+pub fn audit_names(list: &[NameSite], out: &mut [NameIssue; >..]) {
+    var counts: [map.Slot<usize, usize>; >..] = []
+    var exact = words.new()
+    var folded = words.new()
+    var original: [Spelling; >..] = []
+    var lower: [Spelling; >..] = []
+    var variants: [usize; >..] = []
+    for i in 0..list.len() {
+        let v = &list[i]
+        let n = map.get(&counts, v.net).unwrap_or(0)
+        let _ = map.insert(&mut counts, v.net, n + 1)
+        let key = words.intern(&mut exact, v.name) as usize
+        if key == original.len() {
+            original.push(UNUSED)
+            var word: [u8; ..192] = []
+            for ch in v.name { word.push(str.lower(ch)).unwrap() }
+            let alias = words.intern(&mut folded, &word) as usize
+            variants.push(alias)
+            if alias == lower.len() { lower.push(UNUSED) }
+        }
+        track(&mut original[key], v, i)
+        track(&mut lower[variants[key]], v, i)
+    }
+    for i in 0..list.len() {
+        let v = &list[i]
+        if rail_kind(v.kind) { continue }
+        if !v.attached || v.terminals == 0 {
+            out.push(NameIssue { code: LABEL_NO_PIN, owner: v.owner, other: NO_NAME_SITE })
+        } else if v.kind == LABEL && v.terminals == 1 && !v.marked && map.get(&counts, v.net).unwrap_or(0) == 1 {
+            out.push(NameIssue { code: ISOLATED_PIN, owner: v.owner, other: NO_NAME_SITE })
+        }
+    }
+    for i in 0..original.len() {
+        let v = &original[i]
+        if v.global != NO_NAME_SITE && v.count == 1 {
+            out.push(NameIssue { code: SINGLE_GLOBAL, owner: list[v.global].owner, other: NO_NAME_SITE })
+        }
+        let other = if v.global != NO_NAME_SITE { v.global } else { v.power }
+        if v.local != NO_NAME_SITE && other != NO_NAME_SITE {
+            out.push(NameIssue { code: SCOPE_COLLISION, owner: list[v.local].owner, other: list[other].owner })
+        }
+        let peer = &lower[variants[i]]
+        compare_names(list, v.label, peer.label, SIMILAR_LABELS, out)
+        compare_names(list, v.power, peer.power, SIMILAR_RAILS, out)
+        compare_names(list, v.label, peer.power, SIMILAR_LABEL_RAIL, out)
+        if v.power != peer.power { compare_names(list, v.power, peer.label, SIMILAR_LABEL_RAIL, out) }
+    }
+}
+
+// Only call after analyze. An ordinary port may terminate entirely on
+// another sheet. A scalar label promoted to a bus port is a local tap.
+// Consumers of that bus elsewhere cannot connect its unused wire stub.
+pub fn attached_label(g: &Graph, p: &Part, index: usize) -> bool {
+    if index >= g.erc.parts.len() || g.erc.parts[index].unknown { return false }
+    let x = &g.erc.pins[g.erc.parts[index].start]
+    if p.label_source == BUS_MEMBER && g.erc.anchors[x.net].terminals == 0 { return false }
+    p.group != 0 || g.erc.anchors[x.slot].degree > 1
+}
+
+fn check_signal_names(g: &mut Graph, s: &Sheet) {
+    if !check_names(&s.policy) { return }
+    var list: [NameSite; >..] = []
+    var out: [NameIssue; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        let v = &g.erc.parts[i]
+        if v.unknown || !named(p.kind) || generated_contact(p.label_source) { continue }
+        let x = &g.erc.pins[v.start]
+        let n = &g.erc.anchors[x.net]
+        let kind = if supply_label(p) { POWER } else { p.kind }
+        list.push(NameSite { owner: i, name: &p.value, kind: kind, net: x.net, terminals: n.terminals as usize,
+            attached: attached_label(g, p, i), marked: n.marked || n.ends > 0 })
+    }
+    audit_names(&list, &mut out)
+    for v in &out { add_issue(g, s, v.code, v.owner, s.parts[v.owner].at, NONE) }
+}

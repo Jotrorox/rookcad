@@ -42,6 +42,13 @@ pub fn rule(k: u8) -> &[u8] {
         ISOLATED_WIRE => "Wire run has no terminals",
         OFF_GRID_ENDPOINT => "Off-grid electrical endpoint",
         FOUR_WAY => "Four-way wire junction",
+        LABEL_NO_PIN => "Label without a connection",
+        ISOLATED_PIN => "Label reaches only one pin",
+        SINGLE_GLOBAL => "Global label used once",
+        SCOPE_COLLISION => "Local and global names coincide",
+        SIMILAR_LABELS => "Labels differ only by case",
+        SIMILAR_RAILS => "Power nets differ only by case",
+        SIMILAR_LABEL_RAIL => "Label and rail differ only by case",
         _ => "Missing value",
     }
 }
@@ -77,10 +84,10 @@ struct AnchorCheck {
     degree: u32, net: u32, open: bool,
     // These fields are meaningful at roots only.
     pass: u32, seen: bool, roles: u16, powered: bool, supporting: bool, rail: bool,
-    terminals: u32, ends: u32,
+    terminals: u32, ends: u32, marked: bool,
 }
 const NEW_ANCHOR: AnchorCheck = AnchorCheck {
-    degree: 0, net: 0, open: false, pass: 0, seen: false, roles: 0, powered: false, supporting: false, rail: false, terminals: 0, ends: 0,
+    degree: 0, net: 0, open: false, pass: 0, seen: false, roles: 0, powered: false, supporting: false, rail: false, terminals: 0, ends: 0, marked: false,
 }
 
 struct Checks {
@@ -112,6 +119,7 @@ fn touch(c: &mut Checks, r: usize) {
     n.powered = false
     n.supporting = false
     n.rail = false
+    n.marked = false
     n.terminals = 0
     n.ends = 0
 }
@@ -379,7 +387,7 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
             add_issue(g, s, OFF_GRID, i, p.at, NONE)
         }
         if named(p.kind) {
-            if c.anchors[c.pins[v.start].slot].degree == 1 { add_issue(g, s, UNATTACHED, i, p.at, NONE) }
+            if !generated_contact(p.label_source) && c.anchors[c.pins[v.start].slot].degree == 1 { add_issue(g, s, UNATTACHED, i, p.at, NONE) }
             let r = c.pins[v.start].net
             if affected(c, r) {
                 if supply_label(p) {
@@ -438,6 +446,7 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
                 x.used = x.nc && ((attached != 1 && !isolated_stack) || implicit_supply(s, p, j))
                 let n = &mut c.anchors[x.net]
                 n.terminals += 1
+                if x.nc { n.marked = true }
                 let (code, level) = conflict(&s.policy, n.roles, x.role)
                 x.conflict = code
                 x.level = level
@@ -540,6 +549,7 @@ fn run_checks(g: &mut Graph, s: &Sheet, full: bool) -> Report {
     collect_errors(g, s)
     collect_warnings(g, s)
     check_connections(g, s)
+    check_signal_names(g, s)
     c.failures = c.count
     for i in 0..c.deferred.len() {
         let next = c.deferred[i]

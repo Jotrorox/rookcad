@@ -18,12 +18,18 @@ fn exclusions(s: &c.Sheet, i: usize, j: usize, at: c.Point) -> u32 {
         let v = c.Issue { uid: s.parts[i].uid, generation: 0, code: code, id: i, at: at, pin_index: j }
         if c.excluded(s, &v) { mask |= 1 << code }
     }
+    if c.named(s.parts[i].kind) {
+        for code in c.LABEL_NO_PIN..c.SIMILAR_LABEL_RAIL + 1 {
+            let v = c.Issue { uid: s.parts[i].uid, generation: 0, code: code, id: i, at: at, pin_index: j }
+            if c.excluded(s, &v) { mask |= 1 << code }
+        }
+    }
     mask
 }
 
 struct Drive {
     first: usize, roles: u16, input_source: bool, opens: usize, power_flag: bool,
-    undriven: usize, unpowered: usize, rail: usize, power_net: bool,
+    undriven: usize, unpowered: usize, rail: usize, power_net: bool, marked: bool, rails: usize,
 }
 
 fn report_net(p: &mut Project, sheet: usize, uid: u64, at: c.Point, net: usize,
@@ -69,7 +75,7 @@ fn validate_nets(p: &mut Project) {
     var drive: [Drive; >..] = []
     var next: [usize; >..] = []
     for _i in 0..p.nets.len() {
-        drive.push(Drive { first: NONE, roles: 0, input_source: false, opens: 0, power_flag: false, undriven: NONE, unpowered: NONE, rail: NONE, power_net: false })
+        drive.push(Drive { first: NONE, roles: 0, input_source: false, opens: 0, power_flag: false, undriven: NONE, unpowered: NONE, rail: NONE, power_net: false, marked: false, rails: 0 })
     }
     var flag: usize = 0
     for i in 0..p.pins.len() + 1 {
@@ -88,6 +94,7 @@ fn validate_nets(p: &mut Project) {
         next.push(d.first)
         d.first = i
         if v.role == c.SUPPLY && !v.nc { d.power_net = true }
+        if v.nc || v.role == c.UNCONNECTED { d.marked = true }
         pair_check(p, d, owner.sheet, owner.uid, v.at, v.net, v.exempt, v.role)
     }
     // A label or wire stub in the parent can terminate a child pin.
@@ -106,11 +113,13 @@ fn validate_nets(p: &mut Project) {
         if v.source != c.RAIL_CONTACT { continue }
         let d = &mut drive[v.net]
         d.power_net = true
+        d.rails += 1
         if p.nets[v.net].powered || d.opens != 0 || (v.exempt & (1 << c.UNPOWERED)) != 0 { continue }
         let level = c.severity(&p.sheets[v.sheet].policy, c.UNPOWERED)
         if level <= c.IGNORE { continue }
         if d.rail == NONE || c.severity(&p.sheets[p.labels[d.rail].sheet].policy, c.UNPOWERED) < level { d.rail = i }
     }
+    check_project_names(p, &drive)
     // Pick the first unwaived terminal at the highest active severity
     // for each net and rule. Excluding one pin never hides another.
     for i in 0..p.pins.len() {
