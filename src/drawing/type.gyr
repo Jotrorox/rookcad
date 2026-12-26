@@ -1,0 +1,94 @@
+use circuit as c
+use str
+use str.utf8
+use fmt
+use symbols as sy
+
+pub const CENTER: u8 = 0
+pub const START: u8 = 1
+pub const END: u8 = 2
+
+// Alignment is local to the editable drawing. START means left or top.
+// Readable text is kept upright when a placement is turned or mirrored.
+// A zero width follows the font height. A missing ink follows the pen.
+pub struct Typeface {
+    pub horizontal: u8, pub vertical: u8,
+    pub bold: bool, pub italic: bool, pub exclude_sim: bool,
+    pub ink: Option<u32>, pub face: [u8; ..128],
+    pub width: i64, pub thickness: i64, pub margins: Option<[i64; 4]>,
+}
+
+pub const TYPE: Typeface = Typeface { horizontal: CENTER, vertical: CENTER, bold: false, italic: false,
+    exclude_sim: false, ink: None, face: [], width: 0, thickness: 0, margins: None }
+
+pub fn valid_type(t: &Typeface) -> bool {
+    if t.horizontal > END || t.vertical > END || t.ink.unwrap_or(0) > 0xFFFFFF ||
+        t.width < 0 || t.width > 20000000 || t.thickness < 0 || t.thickness > 20000000 ||
+        !utf8.valid(&t.face) { return false }
+    for ch in &t.face { if ch < 32 || ch == 127 { return false } }
+    if let Some(insets) = t.margins {
+        for x in &insets { if x < 0 || x > c.LIMIT { return false } }
+    }
+    true
+}
+
+pub fn same_type(a: &Typeface, b: &Typeface) -> bool {
+    if a.horizontal != b.horizontal || a.vertical != b.vertical || a.bold != b.bold || a.italic != b.italic ||
+        a.exclude_sim != b.exclude_sim || a.ink != b.ink || a.width != b.width || a.thickness != b.thickness ||
+        !str.eq(&a.face, &b.face) || a.margins.is_some() != b.margins.is_some() { return false }
+    if let Some(x) = a.margins {
+        let y = b.margins.unwrap()
+        for i in 0..4 { if x[i] != y[i] { return false } }
+    }
+    true
+}
+
+fn opposite(a: u8) -> u8 { if a == START { END } else if a == END { START } else { CENTER } }
+
+pub fn orient(t: &mut Typeface, turn: u8, mirror: bool) {
+    let upside = turn == 1 || turn == 2
+    if upside != mirror { t.horizontal = opposite(t.horizontal) }
+    if upside { t.vertical = opposite(t.vertical) }
+}
+
+pub fn anchor(align: u8, width: f64) -> f64 {
+    if align == START { 0.0 } else if align == END { width } else { width * 0.5 }
+}
+
+pub fn alignment(align: u8, vertical: bool) -> &[u8] {
+    if align == START { return if vertical { "top" } else { "left" } }
+    if align == END { return if vertical { "bottom" } else { "right" } }
+    "center"
+}
+
+// Cache paint beside the pen color to keep the retained UI independent
+// of metadata parsing, even on pages with hundreds of annotations.
+pub struct TextPaint { pub color: u32, pub horizontal: u8, pub bold: bool, pub italic: bool, pub scale: f64 }
+fn cache_type(sym: &mut sy.Symbol, v: &Spec) {
+    let face = &v.typeface
+    if same_type(face, &TYPE) { return }
+    let paint = fmt.text(n = 6, "{:06x}", face.ink.unwrap_or(v.style.color))
+    sym.keywords.extend(fmt.bytes(&paint))
+    sym.keywords.push(48 + face.horizontal).unwrap()
+    sym.keywords.push(if face.bold { 49 } else { 48 }).unwrap()
+    sym.keywords.push(if face.italic { 49 } else { 48 }).unwrap()
+    // Store the relative width as parts per million. Both operands are
+    // validated nanometre counts and the ratio fits a 32-bit word.
+    let width: i64 = if face.width == 0 { 1000000 } else { (face.width * 1000000 + v.style.size / 2) / v.style.size }
+    let factor = fmt.text(n = 8, "{:08x}", width as u32)
+    sym.keywords.extend(fmt.bytes(&factor))
+}
+
+pub fn text_paint(s: &c.Sheet, p: &c.Part) -> TextPaint {
+    var paint = TextPaint { color: color(s, p), horizontal: CENTER, bold: false, italic: false, scale: 1.0 }
+    if p.kind != c.ART || p.symbol == 0 { return paint }
+    let cache = &c.entry(s, p).meta.keywords
+    if cache.len() != 23 || cache[12] < 48 || cache[12] > 50 { return paint }
+    paint.color = str.parse_hex(&cache[6..12]).unwrap_or(paint.color)
+    paint.horizontal = cache[12] - 48
+    if (p.turn == 1 || p.turn == 2) != p.mirror { paint.horizontal = opposite(paint.horizontal) }
+    paint.bold = cache[13] == 49
+    paint.italic = cache[14] == 49
+    paint.scale = str.parse_hex(&cache[15..23]).unwrap_or(1000000).max(1) as f64 / 1000000.0
+    paint
+}
