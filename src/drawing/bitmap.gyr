@@ -93,27 +93,62 @@ fn decode(data: &[u8], rgba: &mut [u8; >..]) -> Option<(usize,usize)> {
 
 // Compute alpha-weighted coverage before the threshold. Transparent
 // pixels contribute no ink, including in an inverted white-on-black mark.
-fn dark(rgba: &[u8], w: usize, a: usize, b: usize, x: usize, y: usize, threshold: u8, invert: bool) -> bool {
+fn coverage(rgba: &[u8], w: usize, a: usize, b: usize, x: usize, y: usize) -> (u8,u8) {
+    var opaque: u64 = 0
     var total: u64 = 0
     for j in b..y {
         for i in a..x {
             let at = 4 * (j * w + i)
             let luminance = (54 * rgba[at] as u32 + 183 * rgba[at + 1] as u32 + 19 * rgba[at + 2] as u32 + 128) / 256
-            let ink = if invert { luminance } else { 255 - luminance }
-            total += (ink * rgba[at + 3] as u32) as u64
+            opaque += rgba[at + 3] as u64 * 255
+            total += (luminance * rgba[at + 3] as u32) as u64
         }
     }
-    total > 255 * (255 - threshold as u64) * (x - a) as u64 * (y - b) as u64
+    let area = 255 * (x - a) as u64 * (y - b) as u64
+    (((opaque - total + area / 2) / area) as u8, ((total + area / 2) / area) as u8)
+}
+
+// A cached, bounded representation supports live threshold and inversion
+// changes without touching the source file again during placement.
+pub struct Raster {
+    pub nx: usize, pub ny: usize,
+    black: [u8; ..25600], white: [u8; ..25600],
+}
+pub fn raster() -> Raster { Raster { nx:0, ny:0, black:[], white:[] } }
+
+pub fn trace(out:&mut Raster, data:&[u8]) -> bool {
+    var rgba: [u8; >..] = []
+    let (w,h) = match decode(data,&mut rgba) { Some(v) => v, None => return false }
+    let scale = w.max(h).max(MAX_EDGE)
+    let nx = ((w * MAX_EDGE + scale / 2) / scale).max(1)
+    let ny = ((h * MAX_EDGE + scale / 2) / scale).max(1)
+    out.nx = nx
+    out.ny = ny
+    out.black.clear()
+    out.white.clear()
+    for j in 0..ny {
+        for i in 0..nx {
+            let (dark,light) = coverage(&rgba,w,i * w / nx,j * h / ny,(i + 1) * w / nx,(j + 1) * h / ny)
+            out.black.push(dark).unwrap()
+            out.white.push(light).unwrap()
+        }
+    }
+    true
+}
+
+pub fn ink(r:&Raster, x:usize, y:usize, threshold:u8, invert:bool) -> bool {
+    if x >= r.nx || y >= r.ny { return false }
+    let i = y * r.nx + x
+    let amount = if invert { r.white[i] } else { r.black[i] }
+    amount > 255 - threshold
 }
 
 // A contiguous horizontal run becomes a single round-ended line. Each
 // drawing fits into 160 by 160 pixels even if the source is much larger.
-pub fn bitmap(s: &mut c.Sheet, style: Style, uid: u64, at: c.Point, data: &[u8], threshold: u8, invert: bool) -> Option<c.Part> {
-    var rgba: [u8; >..] = []
-    let (w,h) = match decode(data,&mut rgba) { Some(v) => v, None => return None }
-    let scale = w.max(h).max(MAX_EDGE)
-    let nx = ((w * MAX_EDGE + scale / 2) / scale).max(1)
-    let ny = ((h * MAX_EDGE + scale / 2) / scale).max(1)
+pub fn traced(s:&mut c.Sheet, style:Style, uid:u64, at:c.Point, r:&Raster, threshold:u8, invert:bool) -> Option<c.Part> {
+    let nx = r.nx
+    let ny = r.ny
+    if nx > MAX_EDGE || ny > MAX_EDGE || r.black.len() != nx * ny || r.white.len() != nx * ny { return None }
     let pitch = if style.width == 0 { PITCH } else { style.width }
     if pitch < 10000 || pitch > 2550000 { return None }
     var v = spec(BITMAP)
@@ -127,7 +162,7 @@ pub fn bitmap(s: &mut c.Sheet, style: Style, uid: u64, at: c.Point, data: &[u8],
     for j in 0..ny {
         var start = nx
         for i in 0..nx + 1 {
-            if i < nx && dark(&rgba,w,i * w / nx,j * h / ny,(i + 1) * w / nx,(j + 1) * h / ny,threshold,invert) {
+            if ink(r,i,j,threshold,invert) {
                 if start == nx { start = i }
             } else if start != nx {
                 let y = j as i64 * pitch + pitch / 2
@@ -142,12 +177,23 @@ pub fn bitmap(s: &mut c.Sheet, style: Style, uid: u64, at: c.Point, data: &[u8],
     instance(s,&mut sym,&v,uid,at)
 }
 
-pub fn import_bitmap(s:&mut c.Sheet, style:Style, uid:u64, at:c.Point, path:&[u8], threshold:u8, invert:bool) -> Option<c.Part> {
+pub fn trace_file(out:&mut Raster, path:&[u8]) -> bool {
     var data: [u8; >..] = []
-    let f = match file.open(path) { Ok(f) => f, Err(_) => return None }
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return false }
     let n = file.size(&f).unwrap_or(0) as usize
     let ok = n > 0 && n <= MAX_BYTES && storage.grow(&mut data,n) && file.read_exact_at(&f,&mut data,0).is_ok()
     let _ = file.close(f)
-    if !ok { return None }
-    bitmap(s,style,uid,at,&data,threshold,invert)
+    ok && trace(out,&data)
+}
+
+pub fn bitmap(s:&mut c.Sheet, style:Style, uid:u64, at:c.Point, data:&[u8], threshold:u8, invert:bool) -> Option<c.Part> {
+    var r = raster()
+    if !trace(&mut r,data) { return None }
+    traced(s,style,uid,at,&r,threshold,invert)
+}
+
+pub fn import_bitmap(s:&mut c.Sheet, style:Style, uid:u64, at:c.Point, path:&[u8], threshold:u8, invert:bool) -> Option<c.Part> {
+    var r = raster()
+    if !trace_file(&mut r,path) { return None }
+    traced(s,style,uid,at,&r,threshold,invert)
 }
