@@ -4,9 +4,20 @@ use fmt
 use os.file
 use os.dir
 
-const FILES: [&[u8]; 6] = ["Schematic.pdf", "Schematic.svg", "BOM.csv", "Netlist.json", "Pins.csv", "Release.json"]
+pub struct Notice { pub sheet: usize, pub uid: u64, pub message: [u8; ..640] }
 
-fn manifest(s: &c.Sheet, opt: &Settings, graph: &c.Graph, warnings: usize, l: &List, d: &Document, out: &mut [u8]) -> usize {
+fn release_name(pages: usize, i: usize) -> [u8; ..64] {
+    match i {
+        0 => "Schematic.pdf",
+        1 => "BOM.csv",
+        2 => "Netlist.json",
+        3 => "Pins.csv",
+        _ => if i == 4 + pages { "Release.json" } else { svg_name(pages, i - 4) },
+    }
+}
+
+fn manifest(s: &c.Sheet, opt: &Settings, graph: &c.Graph, warnings: usize, l: &List,
+    d: &Document, notes: &[Notice], out: &mut [u8]) -> usize {
     let meta = &opt.page
     var w = json.writer(out)
     w.begin_object().key("format").str("RookCAD release").key("version").uint(1)
@@ -21,7 +32,19 @@ fn manifest(s: &c.Sheet, opt: &Settings, graph: &c.Graph, warnings: usize, l: &L
         if s.parts[i].dnp { w.str(&designator(&s.parts[i])) }
     }
     w.end().key("files").begin_array()
-    for i in 0..FILES.len() - 1 { w.str(FILES[i]) }
+    for i in 0..4 + d.pages.len() { w.str(&release_name(d.pages.len(), i)) }
+    w.end().key("drawings").begin_array()
+    for i in 0..d.pages.len() {
+        let p = &d.pages[i]
+        w.begin_object().key("sheet").str(bytes(d, p.name)).key("title").str(bytes(d, p.title))
+        w.key("file").str(&svg_name(d.pages.len(), i)).end()
+    }
+    w.end().key("project_warnings").begin_array()
+    for note in notes {
+        w.begin_object().key("id").str(&object_id(note.uid)).key("message").str(&note.message)
+        if note.sheet < d.pages.len() { w.key("sheet").str(bytes(d, d.pages[note.sheet].name)) }
+        w.end()
+    }
     w.end().key("erc_errors").uint(0).key("erc_warnings").begin_array()
     for i in 0..warnings {
         let v = c.graph_issue(graph, i)
@@ -38,28 +61,47 @@ fn manifest(s: &c.Sheet, opt: &Settings, graph: &c.Graph, warnings: usize, l: &L
     match w.finish() { Ok(n) => n, Err(e) => e.needed }
 }
 
-// Every artifact sees the same populated sheet, analyzed graph and display
-// list. The last file acts as the completion marker for release automation.
+// A project release uses the verified, flattened partition for the
+// production tables while keeping the original sheet geometry in the book.
+pub fn release_book(d: &Document, s: &c.Sheet, path: &[u8], opt: &Settings, notes: &[Notice]) -> bool {
+    if d.failed || d.pages.len() == 0 || path.len() == 0 || path.len() > 2048 || file.exists(path) ||
+        !valid_page(&opt.page) || !c.valid(s) { return false }
+    var graph = c.graph()
+    let erc = c.analyze(&mut graph, s)
+    if erc.errors > 0 { return false }
+    var l = list()
+    connections(&mut l, s, &mut graph) && package(s, path, opt, &graph, erc.warnings, &l, d, notes)
+}
+
 fn release(s: &c.Sheet, path: &[u8], opt: &Settings, graph: &mut c.Graph, warnings: usize, l: &List) -> bool {
     var d = document()
-    if !plot(&mut d, s, graph, opt, "", &[]) || dir.create(path).is_err() { return false }
+    plot(&mut d, s, graph, opt, "", &[]) && package(s, path, opt, graph, warnings, l, &d, &[])
+}
+
+// Every artifact sees the same populated sheet, analyzed graph and display
+// list. The last file acts as the completion marker for release automation.
+fn package(s: &c.Sheet, path: &[u8], opt: &Settings, graph: &c.Graph, warnings: usize, l: &List,
+    d: &Document, notes: &[Notice]) -> bool {
+    if dir.create(path).is_err() { return false }
+    let pages = d.pages.len()
     var buf: [u8; 2100] = undefined
-    for i in 0..FILES.len() {
-        let n = fmt.write(&mut buf, "{}/{}", path, FILES[i]).unwrap()
+    for i in 0..5 + pages {
+        let n = fmt.write(&mut buf, "{}/{}", path, &release_name(pages, i)).unwrap()
         let dest = &buf[0..n]
         let ok = match i {
-            0 => write_pdf(&d, dest),
-            1 => write_svg(&d, dest),
-            2 => parts_list(s, dest, opt),
-            3 => save(dest, fn(data: &mut [u8]) -> usize { netlist(s, l, variant(opt), data) }),
-            4 => save(dest, fn(data: &mut [u8]) -> usize { pin_list(s, l, data) }),
-            _ => save(dest, fn(data: &mut [u8]) -> usize { manifest(s, opt, graph, warnings, l, &d, data) }),
+            0 => write_pdf(d, dest),
+            1 => parts_list(s, dest, opt),
+            2 => save(dest, fn(data: &mut [u8]) -> usize { netlist(s, l, variant(opt), data) }),
+            3 => save(dest, fn(data: &mut [u8]) -> usize { pin_list(s, l, data) }),
+            _ => if i == 4 + pages {
+                save(dest, fn(data: &mut [u8]) -> usize { manifest(s, opt, graph, warnings, l, d, notes, data) })
+            } else { write_svg_page(d, i - 4, dest) },
         }
         if ok { continue }
         // Never recursively remove a destination that might now include a
         // third-party file. Only the files we created belong to the job.
         for j in 0..i {
-            let m = fmt.write(&mut buf, "{}/{}", path, FILES[j]).unwrap()
+            let m = fmt.write(&mut buf, "{}/{}", path, &release_name(pages, j)).unwrap()
             let _ = file.remove(&buf[0..m])
         }
         let _ = dir.remove(path)

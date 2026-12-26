@@ -6,12 +6,14 @@ use footprints as fp
 use fmt
 use os.env
 use os.file
+use os.path
 use str
 
 fn publishing_help() {
     fmt.println("rookcad --pdf | --svg | --parts-list | --netlist | --pin-list INPUT NEW_FILE [SETTINGS_JSON [VARIANT]]")
     fmt.println("rookcad --release INPUT NEW_DIRECTORY [SETTINGS_JSON [VARIANT]]")
     fmt.println("rookcad --project-pdf DESIGN.rookpro NEW_PDF [SETTINGS_JSON [VARIANT]]")
+    fmt.println("rookcad --project-release DESIGN.rookpro NEW_DIRECTORY [SETTINGS_JSON [VARIANT]]")
 }
 
 fn publishing_arg(i: usize) -> [u8; ..2048] {
@@ -24,9 +26,16 @@ fn publishing_arg(i: usize) -> [u8; ..2048] {
 
 // Recheck the compiled source stamps while rendering. References, local
 // labels and channel parameters must all come from the same project graph.
-fn publishing_book(source: &[u8], dest: &[u8], opt: &mut publish.Settings) -> [u8; ..640] {
+fn publishing_book(source: &[u8], dest: &[u8], opt: &mut publish.Settings, release: bool) -> [u8; ..640] {
     var p = h.empty()
-    if !h.load(&mut p, source) || !h.compile(&mut p) { return p.error }
+    if !h.load(&mut p, source) { return p.error }
+    var assembly = c.empty()
+    if release {
+        var flat = c.empty()
+        if !h.flatten(&mut p, &mut flat) { return p.error }
+        if !publish.effective_sheet(&mut assembly, &flat, opt) { return "Check variant references in the compiled project." }
+        if !publishing_checks(&assembly) { return "Check the electrical and footprint errors before releasing this project." }
+    } else if !h.compile(&mut p) { return p.error }
     var book = publish.document()
     var pop = publish.population()
     var s = c.empty()
@@ -52,7 +61,16 @@ fn publishing_book(source: &[u8], dest: &[u8], opt: &mut publish.Settings) -> [u
     }
     if !publish.complete(&pop, opt) { return "A variant override refers to a part missing in the project." }
     if !h.current_project(&p) || cursor != p.labels.len() { return "The project changed. Reload it before publishing." }
-    if !publish.write_pdf(&book, dest) {
+    if release {
+        var notes: [publish.Notice; >..] = []
+        for v in &p.issues {
+            notes.push(publish.Notice { sheet: v.sheet, uid: v.uid, message: v.message })
+        }
+        opt.page.page = 1
+        if !publish.release_book(&book, &assembly, dest, opt, &notes) {
+            return "Cannot publish the project. Choose a new directory and check document or font settings."
+        }
+    } else if !publish.write_pdf(&book, dest) {
         return "Cannot create PDF. Choose a new path and check ROOKCAD_PDF_FONT for missing glyphs."
     }
     []
@@ -86,7 +104,7 @@ fn publishing_cli(op: &[u8]) -> Option<u8> {
         "--netlist" => publish.NETLIST,
         "--pin-list" => publish.PINS,
         "--parts-list" => publish.BOM,
-        "--release" => publish.PACKAGE,
+        "--release" | "--project-release" => publish.PACKAGE,
         _ => return None,
     }
     if env.count() < 4 || env.count() > 6 {
@@ -114,15 +132,23 @@ fn publishing_cli(op: &[u8]) -> Option<u8> {
         for i in 0..publish.variant_count(&opt) { fmt.println("  {}", publish.variant_name(&opt, i)) }
         return Some(2)
     }
-    if str.eq(op, "--project-pdf") {
-        let problem = publishing_book(&src, &dest, &mut opt)
+    let book = str.eq_ignore_case(path.ext(&src), "rookpro")
+    if str.eq(op, "--project-pdf") || str.eq(op, "--project-release") ||
+        (book && (kind == publish.PDF || kind == publish.PACKAGE)) {
+        let problem = publishing_book(&src, &dest, &mut opt, kind == publish.PACKAGE)
         if problem.len() != 0 {
             fmt.println("{}", &problem)
             return Some(1)
         }
     } else {
         var s = c.empty()
-        if str.eq(&src, "--demo") { c.demo(&mut s) } else if !project.load(&mut s, &src) {
+        if book && (kind == publish.NETLIST || kind == publish.PINS || kind == publish.BOM) {
+            var p = h.empty()
+            if !h.load(&mut p, &src) || !h.flatten(&mut p, &mut s) || !h.current_project(&p) {
+                fmt.println("Cannot compile project. {}", &p.error)
+                return Some(1)
+            }
+        } else if str.eq(&src, "--demo") { c.demo(&mut s) } else if !project.load(&mut s, &src) {
             fmt.println("Expected a readable .rooksch file or --demo.")
             return Some(2)
         }

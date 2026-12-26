@@ -1,5 +1,7 @@
 use circuit as c
 use publish
+use project
+use hierarchy as h
 use editor as ed
 use str
 use fmt
@@ -16,8 +18,8 @@ fn release_variants_are_strict_and_do_not_mutate_source() {
     c.demo(&mut s)
     var opt = publish.settings()
     assert(publish.parse_settings(&mut opt, "{\"title\":\"Power\",\"paper\":\"Letter\",\"orientation\":\"portrait\",\"variants\":{\"Quiet\":{\"D1\":{\"dnp\":true},\"R1\":{\"value\":\"10k\",\"mpn\":\"Alt\",\"fields\":{\"Manufacturer\":\"ACME\"}}},\"Removed\":{\"R9\":{\"exclude_bom\":true}}}}"))
-    let (w,h) = publish.dimensions(&opt.page)
-    assert(w == 215.9 && h == 279.4)
+    let (w, height) = publish.dimensions(&opt.page)
+    assert(w == 215.9 && height == 279.4)
     assert(publish.variant_count(&opt) == 2 && publish.select_variant(&mut opt, "Quiet"))
     assert(!publish.select_variant(&mut opt, "Invalid"))
     assert(publish.effective_sheet(&mut out, &s, &opt))
@@ -425,4 +427,81 @@ fn publishing_panel_requires_an_applied_override() {
     assert(!e.printing.draft)
     assert(e.printing.proof.valid && str.eq(&e.printing.ticket.variant, "Testing"))
     assert(ed.print_control(&mut e, ed.PRINT_PDF, false) == ed.PRINT_PDF)
+}
+
+#[test]
+fn export_worker_keeps_original_ticket_and_never_mutates_editor() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-print-job-", &mut root).unwrap()
+    var e = ed.init()
+    ed.start(&mut e)
+    var request = publish.BLANK
+    request.variant.extend("Low power")
+    request.reference.extend("R1")
+    request.value.extend("9k1")
+    assert(publish.stage(&mut e.printing.ticket, &request))
+    var r = project.recovery()
+    let pdf = printed_path(&root, "original.pdf")
+    project.export_async(&mut r, &mut e, &pdf, ed.PRINT_PDF)
+    assert(r.writing)
+    e.printing.ticket = publish.DEFAULT_TICKET
+    project.flush(&mut r, &mut e)
+    var pages: [u8; >..] = []
+    let _ = file.read_to(&pdf, &mut pages).unwrap()
+    check_xref(&pages)
+    assert(str.contains(&pages, "(9k1) Tj") && str.contains(&pages, "(Low power) Tj"))
+    let svg = printed_path(&root,"base.svg")
+    project.export_async(&mut r, &mut e, &svg, ed.PRINT_SVG)
+    project.flush(&mut r, &mut e)
+    var content: [u8; >..] = []
+    let _ = file.read_to(&svg, &mut content).unwrap()
+    assert(str.contains(&content, ">1k</text>") && !str.contains(&content, "9k1"))
+    assert(!ed.dirty(&e) && str.eq(&e.sheet.parts[4].value,"1k"))
+    project.release(&mut r, None)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn project_release_links_each_svg_and_groups_all_channels() {
+    var p = h.empty()
+    var combined = c.empty()
+    var selected = c.empty()
+    var opt = publish.settings()
+    assert(h.load(&mut p,"examples/publishing/channels.rookpro") && h.flatten(&mut p, &mut combined))
+    assert(publish.read_settings(&mut opt,"examples/publishing/channels.json"))
+    assert(publish.select_variant(&mut opt,"Single indicator"))
+    assert(publish.effective_sheet(&mut selected, &combined, &opt))
+    var pop = publish.population()
+    var d = publish.document()
+    var page = c.empty()
+    var effective = c.empty()
+    opt.page.pages = 3
+    for i in 0..3 {
+        assert(h.checked_instance(&mut p, i, &mut page))
+        assert(publish.effective_page(&mut effective, &page, &opt, &mut pop))
+        var routes: [publish.Route; >..] = []
+        for v in &p.labels {
+            if v.sheet == i { routes.push(publish.Route { uid:v.uid, net:v.net }) }
+        }
+        opt.page.page = i as u16 + 1
+        assert(publish.append_scoped(&mut d, &effective, &opt, &p.sheets[i].id, &routes))
+    }
+    assert(publish.complete(&pop, &opt) && h.current_project(&p))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-book-release-", &mut root).unwrap()
+    let path = printed_path(&root, "release")
+    opt.page.page = 1
+    assert(publish.release_book(&d, &selected, &path, &opt, &[]))
+    for name in ["Sheet-001.svg", "Sheet-002.svg", "Sheet-003.svg", "BOM.csv", "Release.json"] {
+        var data: [u8; >..] = []
+        let _ = file.read_to(&printed_path(&path, name), &mut data).unwrap()
+        match name {
+            "Sheet-001.svg" => assert(str.contains(&data, "xlink:href=\"Sheet-003.svg#field-")),
+            "Sheet-002.svg" => assert(str.contains(&data, "Sheet-001.svg#field-") && str.contains(&data, ">Amber<")),
+            "Sheet-003.svg" => assert(str.contains(&data, "Sheet-002.svg#field-") && str.contains(&data, "D201  DNP")),
+            "BOM.csv" => assert(str.contains(&data, "\"R1, R101\",2") && !str.contains(&data, "R201")),
+            _ => assert(str.contains(&data, "\"packages\":10") && str.contains(&data, "\"pages\":3")),
+        }
+    }
+    dir.remove_all(&root).unwrap()
 }
