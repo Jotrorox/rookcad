@@ -1,0 +1,80 @@
+use footprints as fp
+use os.env
+use os.file
+use os.dir
+use os.temp
+use str
+
+fn fp_child(root: &[u8], name: &[u8]) -> fp.Path {
+    var p: fp.Path = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn footprint_catalog_and_resolution() {
+    var dir_name: [u8; >..] = []
+    temp.create_dir("rookcad-fp-", &mut dir_name).unwrap()
+    let a = fp_child(&dir_name, "A.pretty")
+    let b = fp_child(&dir_name, "B.pretty")
+    dir.create(&a).unwrap()
+    dir.create(&b).unwrap()
+    let first = fp_child(&a, "R_0805.kicad_mod")
+    file.write_all(&first, "").unwrap()
+    file.write_all(&fp_child(&a, "R_0603.kicad_mod"), "").unwrap()
+    file.write_all(&fp_child(&a, "R_0805.kicad_mod.bak"), "").unwrap()
+    file.write_all(&fp_child(&b, "C_0805.kicad_mod"), "").unwrap()
+    var r = fp.roots()
+    var p: fp.Path = []
+    assert(fp.locate(&mut p, &r, "A:R_0805") == fp.NO_LIBRARY)
+    assert(fp.add_root(&mut r, &a))
+    assert(fp.add_root(&mut r, &a))
+    assert(fp.add_root(&mut r, &dir_name))
+    assert(fp.add_library(&mut r, &a, "Custom"))
+    assert(fp.root_count(&r) == 3)
+    assert(fp.locate(&mut p, &r, "A:R_0805") == fp.OK && str.eq(&p, &first))
+    assert(fp.locate(&mut p, &r, "Custom:R_0805") == fp.OK && str.eq(&p, &first))
+    assert(fp.locate(&mut p, &r, "B:R_0805") == fp.NOT_FOUND)
+    assert(fp.locate(&mut p, &r, "B:../A.pretty/R_0805") == fp.INVALID_ID)
+    assert(!fp.valid_id("..:R_0805") && !fp.valid_id(":R_0805") && !fp.valid_id("A:"))
+    assert(!fp.valid_id("A:..\\x") && !fp.valid_id("A:B:x") && !fp.valid_id("A:/x"))
+    var index = fp.catalog()
+    assert(fp.scan(&mut index, &r) && fp.count(&index) == 5)
+    assert(fp.search(&mut index, "0805") == 3)
+    assert(str.eq(fp.choice(&index, 0), "A:R_0805"))
+    assert(str.eq(fp.choice(&index, 1), "B:C_0805"))
+    assert(str.eq(fp.choice(&index, 2), "Custom:R_0805"))
+    assert(fp.choice(&index, 3).len() == 0)
+    assert(fp.search(&mut index, "  0805    cusTom ") == 1)
+    assert(fp.search_filtered(&mut index, "0805", "R_* B:C_0603*") == 2)
+    assert(fp.search_filtered(&mut index, "", "B:C_0?05") == 1)
+    assert(fp.search(&mut index, "nonexistent") == 0)
+    file.remove(&first).unwrap()
+    assert(fp.scan(&mut index, &r) && fp.search(&mut index, "0805") == 1)
+    dir.remove_all(&dir_name).unwrap()
+}
+
+#[test]
+fn footprint_environment_and_installed_library() {
+    var dir_name: [u8; >..] = []
+    temp.create_dir("rookcad-fp-path-", &mut dir_name).unwrap()
+    let lab = fp_child(&dir_name, "Lab Folder.pretty")
+    dir.create(&lab).unwrap()
+    let path = fp_child(&lab, "Widget.kicad_mod")
+    file.write_all(&path, "").unwrap()
+    env.set("ROOKCAD_FOOTPRINT_PATH", &lab).unwrap()
+    let r = fp.discover()
+    var resolved: fp.Path = []
+    assert(fp.locate(&mut resolved, &r, "Lab Folder:Widget") == fp.OK)
+    assert(str.eq(&resolved, &path))
+    var index = fp.catalog()
+    assert(fp.scan(&mut index, &r))
+    assert(fp.search(&mut index, "Lab folder widget") == 1)
+    if file.exists("/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints/Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod") {
+        assert(fp.search(&mut index, "Resistor_SMD:R_0805_2012Metric") > 0)
+        assert(fp.locate(&mut resolved, &r, "Resistor_SMD:R_0805_2012Metric") == fp.OK)
+    }
+    dir.remove_all(&dir_name).unwrap()
+}

@@ -1,0 +1,143 @@
+use collections.vec
+use os.dir
+use str
+
+// Keep just the identifiers resident. Opening every .kicad_mod here would
+// parse hundreds of thousands of pads before the first search.
+struct Entry { start: usize, end: usize }
+pub struct Catalog {
+    text: [u8; >..<], names: [Entry; >..<], hits: [usize; >..<],
+}
+pub fn catalog() -> Catalog { Catalog { text: [], names: [], hits: [] } }
+pub fn count(index: &Catalog) -> usize { index.names.len() }
+pub fn results(index: &Catalog) -> usize { index.hits.len() }
+
+fn value(index: &Catalog, e: Entry) -> &[u8] { &index.text[e.start..e.end] }
+
+pub fn choice(index: &Catalog, row: usize) -> &[u8] {
+    if row >= results(index) { return "" }
+    value(index, index.names[index.hits[row]])
+}
+
+fn scan_library(index: &mut Catalog, folder: &[u8], lib: &[u8]) -> bool {
+    var d = match dir.open(folder) { Ok(d) => d, Err(_) => return false }
+    var buf: [u8; 1024] = undefined
+    var ok = true
+    loop {
+        let entry = match dir.next(&mut d, &mut buf) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(_) => { ok = false
+                break }
+        }
+        if entry.kind == dir.Kind.Dir { continue }
+        let name = match str.strip_suffix(&buf[0..entry.len], ".kicad_mod") {
+            Some(name) => name,
+            None => continue,
+        }
+        if !component(name) { continue }
+        let start = index.text.len()
+        if !index.text.try_reserve(lib.len() + name.len() + 1) || !index.names.try_reserve(1) {
+            ok = false
+            break
+        }
+        index.text.extend(lib)
+        index.text.push(b':')
+        index.text.extend(name)
+        index.names.push(Entry { start: start, end: index.text.len() })
+    }
+    dir.close(d).is_ok() && ok
+}
+
+fn scan_folder(index: &mut Catalog, folder: &[u8]) -> bool {
+    var d = match dir.open(folder) { Ok(d) => d, Err(_) => return false }
+    var buf: [u8; 1024] = undefined
+    var path: Path = []
+    var ok = true
+    loop {
+        let entry = match dir.next(&mut d, &mut buf) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(_) => { ok = false
+                break }
+        }
+        if entry.kind == dir.Kind.File { continue }
+        let lib = match str.strip_suffix(&buf[0..entry.len], ".pretty") {
+            Some(name) => name,
+            None => continue,
+        }
+        if !component(lib) { continue }
+        path.clear()
+        path.extend(folder)
+        path.extend("/")
+        path.extend(&buf[0..entry.len])
+        if !scan_library(index, &path, lib) { ok = false }
+    }
+    dir.close(d).is_ok() && ok
+}
+
+// Sort and collapse shadowed names. Resolution always follows root order,
+// regardless of directory enumeration order.
+pub fn scan(index: &mut Catalog, r: &Roots) -> bool {
+    index.names.clear()
+    index.hits.clear()
+    index.text.clear()
+    var ok = ready(r)
+    for i in 0..root_count(r) {
+        let folder = directory(r, i)
+        let alias = nickname(r, i)
+        if alias.len() == 0 {
+            if !scan_folder(index, folder) { ok = false }
+        } else if !scan_library(index, folder, alias) { ok = false }
+    }
+    vec.sort(&mut index.names, fn(a: Entry, b: Entry) -> bool { str.less(value(index, a), value(index, b)) })
+    vec.dedup_by(&mut index.names, fn(a: Entry, b: Entry) -> bool { str.eq(value(index, a), value(index, b)) })
+    if !index.hits.try_reserve(count(index)) { return false }
+    for i in 0..count(index) { index.hits.push(i) }
+    ok
+}
+
+fn matches(text: &[u8], query: &[u8]) -> bool {
+    var terms = str.fields(query)
+    while let Some(term) = terms.next() {
+        if term.len() > text.len() { return false }
+        var hit = false
+        for i in 0..text.len() - term.len() + 1 {
+            if str.lower(text[i]) == term[0] && str.eq_ignore_case(&text[i..i + term.len()], term) {
+                hit = true
+                break
+            }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+// Name searches match all words, in any order. A KiCad symbol filter is
+// instead a space-separated set of glob alternatives, applied to the
+// footprint name unless a pattern also specifies a library.
+pub fn filter_matches(id: &[u8], patterns: &[u8]) -> bool {
+    if str.trim(patterns).len() == 0 { return true }
+    let at = str.find(id, b':')
+    var it = str.fields(patterns)
+    while let Some(pattern) = it.next() {
+        let start = if at.is_some() && str.find(pattern, b':').is_none() { at.unwrap() + 1 } else { 0 }
+        if str.glob(pattern, &id[start..id.len()]) { return true }
+    }
+    false
+}
+
+pub fn search_filtered(index: &mut Catalog, query: &[u8], patterns: &[u8]) -> usize {
+    index.hits.clear()
+    var lowercase: [u8; >..] = []
+    str.push_lower(&mut lowercase, query)
+    for i in 0..count(index) {
+        let name = value(index, index.names[i])
+        if matches(name, &lowercase) && filter_matches(name, patterns) { index.hits.push(i) }
+    }
+    results(index)
+}
+
+pub fn search(index: &mut Catalog, query: &[u8]) -> usize {
+    search_filtered(index, query, "")
+}

@@ -1,0 +1,164 @@
+use os.env
+use os.file
+use os.path
+use os.sys
+use str
+use str.utf8
+
+pub const OK: u8 = 0
+pub const NO_LIBRARY: u8 = 1
+pub const INVALID_ID: u8 = 2
+pub const NOT_FOUND: u8 = 3
+pub const READ_ERROR: u8 = 4
+pub const INVALID_FILE: u8 = 5
+pub const MISSING_PAD: u8 = 6
+pub const EXTRA_PAD: u8 = 7
+pub const UNIT_CONFLICT: u8 = 8
+pub const MISSING_ID: u8 = 9
+
+pub fn message(code: u8) -> &[u8] {
+    match code {
+        OK => "Pin numbers match the footprint",
+        NO_LIBRARY => "No footprint library configured",
+        INVALID_ID => "Expected a Library:Footprint identifier",
+        NOT_FOUND => "Footprint not found in configured libraries",
+        READ_ERROR => "Unable to read footprint",
+        INVALID_FILE => "Invalid or unsupported footprint",
+        MISSING_PAD => "No pad for symbol pin",
+        EXTRA_PAD => "No symbol pin for footprint pad",
+        UNIT_CONFLICT => "Units of one package specify different footprints",
+        MISSING_ID => "Assign a footprint",
+        _ => "Footprint check failed",
+    }
+}
+
+// A root is either a directory containing .pretty libraries or a named
+// library. Keep the structure flat for transfer to the file worker, which
+// must not access the main thread's environment.
+struct Location { start: u16, middle: u16, end: u16 }
+pub struct Roots { entries: [Location; ..64], text: [u8; ..8192] }
+pub const EMPTY_ROOTS: Roots = Roots { entries: [], text: [] }
+pub fn roots() -> Roots { EMPTY_ROOTS }
+pub fn ready(r: &Roots) -> bool { r.entries.len() != 0 }
+pub fn root_count(r: &Roots) -> usize { r.entries.len() }
+
+fn directory(r: &Roots, at: usize) -> &[u8] {
+    let v = r.entries[at]
+    &r.text[(v.start as usize)..(v.middle as usize)]
+}
+
+fn nickname(r: &Roots, at: usize) -> &[u8] {
+    let v = r.entries[at]
+    &r.text[(v.middle as usize)..(v.end as usize)]
+}
+
+// An identifier supplies two file *names*. A schematic cannot select an
+// arbitrary path relative to the configured library.
+fn component(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 255 || str.eq(s, ".") || str.eq(s, "..") || !utf8.valid(s) { return false }
+    for b in s {
+        if b < 32 || b == 127 || b == b'/' || b == b'\\' || b == b':' { return false }
+    }
+    true
+}
+
+pub fn valid_id(id: &[u8]) -> bool {
+    let at = str.find(id, b':').unwrap_or(id.len())
+    at < id.len() && component(&id[0..at]) && component(&id[at + 1..id.len()])
+}
+
+fn append_location(r: &mut Roots, dir_name: &[u8], name: &[u8]) -> bool {
+    var end = dir_name.len()
+    while end > 1 && (dir_name[end - 1] == b'/' || dir_name[end - 1] == b'\\') {
+        if end == 3 && dir_name[1] == b':' { break }
+        end -= 1
+    }
+    let folder = &dir_name[0..end]
+    if end == 0 || end > 3400 || str.find(folder, 0).is_some() || !file.is_dir(folder) { return false }
+    for i in 0..r.entries.len() {
+        if str.eq(directory(r, i), folder) && str.eq(nickname(r, i), name) { return true }
+    }
+    if r.entries.len() == 64 || r.text.len() + end + name.len() > 8192 { return false }
+    let start = r.text.len()
+    r.text.extend(folder)
+    r.text.extend(name)
+    r.entries.push(Location { start: start as u16, middle: (start + end) as u16, end: r.text.len() as u16 }).unwrap()
+    true
+}
+
+pub fn add_library(r: &mut Roots, folder: &[u8], alias: &[u8]) -> bool {
+    component(alias) && append_location(r, folder, alias)
+}
+
+pub fn add_root(r: &mut Roots, folder: &[u8]) -> bool {
+    if let Some(name) = str.strip_suffix(path.basename(folder), ".pretty") {
+        return add_library(r, folder, name)
+    }
+    append_location(r, folder, "")
+}
+
+fn env_folder(r: &mut Roots, key: &[u8], tail: &[u8]) {
+    var buf: [u8; 4096] = undefined
+    let n = env.get(key, &mut buf).unwrap_or(0)
+    if n == 0 || n + tail.len() > 3400 { return }
+    for i in 0..tail.len() { buf[n + i] = tail[i] }
+    let _ = add_root(r, &buf[0..n + tail.len()])
+}
+
+pub fn discover() -> Roots {
+    var r = roots()
+    var buf: [u8; 8193] = undefined
+    let n = env.get("ROOKCAD_FOOTPRINT_PATH", &mut buf).unwrap_or(0)
+    if n > 0 && n < buf.len() {
+        let paths = &buf[0..n]
+        let drives = n > 2 && paths[1] == b':' && (paths[2] == b'/' || paths[2] == b'\\')
+        let sep = if drives || str.find(paths, b';').is_some() { b';' } else { b':' }
+        var it = str.split(paths, sep)
+        while let Some(folder) = it.next() { let _ = add_root(&mut r, folder) }
+    }
+    env_folder(&mut r, "ROOKCAD_FOOTPRINT_DIR", "")
+    env_folder(&mut r, "KICAD10_FOOTPRINT_DIR", "")
+    env_folder(&mut r, "KICAD9_FOOTPRINT_DIR", "")
+    env_folder(&mut r, "KICAD8_FOOTPRINT_DIR", "")
+    env_folder(&mut r, "KISYSMOD", "")
+    env_folder(&mut r, "HOME", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints")
+    env_folder(&mut r, "ProgramFiles", "/KiCad/10.0/share/kicad/footprints")
+    let _ = add_root(&mut r, "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints")
+    let _ = add_root(&mut r, "/Applications/KiCad.app/Contents/SharedSupport/footprints")
+    let _ = add_root(&mut r, "/usr/local/share/kicad/footprints")
+    let _ = add_root(&mut r, "/usr/share/kicad/footprints")
+    let _ = add_root(&mut r, "/app/share/kicad/footprints")
+    let _ = add_root(&mut r, "/snap/kicad/current/usr/share/kicad/footprints")
+    let _ = add_root(&mut r, "C:/Program Files/KiCad/10.0/share/kicad/footprints")
+    r
+}
+
+pub type Path = [u8; ..4096]
+
+pub fn locate(out: &mut Path, r: &Roots, id: &[u8]) -> u8 {
+    out.clear()
+    if id.len() == 0 { return MISSING_ID }
+    if !valid_id(id) { return INVALID_ID }
+    if !ready(r) { return NO_LIBRARY }
+    let split = str.find(id, b':').unwrap()
+    let lib = &id[0..split]
+    for i in 0..r.entries.len() {
+        let alias = nickname(r, i)
+        if alias.len() != 0 && !str.eq(alias, lib) { continue }
+        out.clear()
+        out.extend(directory(r, i))
+        out.extend("/")
+        if alias.len() == 0 {
+            out.extend(lib)
+            out.extend(".pretty/")
+        }
+        out.extend(&id[split + 1..id.len()])
+        out.extend(".kicad_mod")
+        match file.stat(out) {
+            Ok(m) => return if m.kind == file.Kind.File { OK } else { READ_ERROR },
+            Err(e) => if e.code != sys.ENOENT && e.code != sys.ENOTDIR { return READ_ERROR },
+        }
+    }
+    out.clear()
+    NOT_FOUND
+}
