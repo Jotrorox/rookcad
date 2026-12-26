@@ -1,0 +1,178 @@
+use circuit as c
+use str
+use collections.vec
+use collections.map
+use encoding.json.write.Writer
+
+// The caller chooses the package identity. A project can join units on
+// different sheets, whereas the board planner uses the leading part index.
+pub struct ComponentClass {
+    pub package: usize, pub name: [u8; ..512], pub direct: bool, pub graphic: bool,
+}
+pub struct UnusedFlag { pub part: usize, pub attached: bool }
+struct Marker { part: usize, attached: bool, applied: bool }
+pub struct Envelope { pub low: c.Point, pub high: c.Point }
+
+pub fn envelope(s: &c.Sheet, p: &c.Part) -> Envelope {
+    let (a, b) = c.symbol_bounds(s, p)
+    var low = a
+    var high = b
+    if p.symbol == 0 {
+        let lines = c.shape(p)
+        for seg in &lines {
+            let unit = c.GRID as f64
+            low.x = low.x.min((seg.x.min(seg.u) * unit).round() as i64)
+            low.y = low.y.min((seg.y.min(seg.v) * unit).round() as i64)
+            high.x = high.x.max((seg.x.max(seg.u) * unit).round() as i64)
+            high.y = high.y.max((seg.y.max(seg.v) * unit).round() as i64)
+        }
+    }
+    // A symbol includes visible fields. Moving an exposed caption across
+    // a perimeter can therefore change its physical class membership.
+    let (r, v) = c.caption_centers(s, p)
+    for j in 0..2 {
+        let hidden = if j == 0 { p.captions.reference.hidden } else { p.captions.value.hidden || p.value.len() == 0 }
+        if hidden { continue }
+        let q = if j == 0 { r } else { v }
+        let half = c.field_half_width(p, j == 0)
+        low = c.nm(low.x.min(q.x - half), low.y.min(q.y - c.GRID * 2 / 3))
+        high = c.nm(high.x.max(q.x + half), high.y.max(q.y + c.GRID * 2 / 3))
+    }
+    Envelope { low: low, high: high }
+}
+
+// Check both containment directions and edge crossings. An axis-aligned
+// bounding-box test alone accepts the empty notch in a concave region.
+pub fn intersects(area: &Region, body: Envelope) -> bool {
+    let a = body.low
+    let b = body.high
+    if area.vertices.len() < 3 || a.x > area.high.x || a.y > area.high.y || b.x < area.low.x || b.y < area.low.y { return false }
+    let q = area.vertices[0]
+    if q.x >= a.x && q.x <= b.x && q.y >= a.y && q.y <= b.y { return true }
+    let corners = [a, c.nm(b.x, a.y), b, c.nm(a.x, b.y), a]
+    for i in 0..4 {
+        if crosses(area, c.Wire { uid: 0, a: corners[i], b: corners[i + 1] }) { return true }
+    }
+    false
+}
+
+fn add_class(out: &mut [ComponentClass; >..<], package: usize, name: &[u8], graphic: bool) -> bool {
+    if name.len() == 0 { return true }
+    if name.len() > c.MAX_FIELD_VALUE || out.len() >= 262144 || !out.try_reserve(1) { return false }
+    var row = ComponentClass { package: package, name: [], direct: !graphic, graphic: graphic }
+    row.name.extend(name)
+    out.push(row)
+    true
+}
+
+struct Candidate { envelope: Envelope, owner: usize }
+
+pub fn collect_classes(s: &c.Sheet, owners: &[usize], out: &mut [ComponentClass; >..<], unused: &mut [UnusedFlag; >..]) -> bool {
+    if owners.len() != s.parts.len() { return false }
+    var flags: [Marker; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if component_flag(p) {
+            if read(s, p).is_none() { return false }
+            flags.push(Marker { part: i, attached: false, applied: false })
+        } else if c.physical(p.kind) {
+            for j in 0..c.field_count(s, p) {
+                let f = c.field_at(s, p, j)
+                if str.eq_ignore_case(f.name, "Component Class") && !add_class(out, owners[i], f.value, false) { return false }
+            }
+        }
+    }
+    if flags.len() == 0 { return true }
+    var bodies: [Candidate; >..] = []
+    for i in 0..s.parts.len() {
+        if c.physical(s.parts[i].kind) {
+            bodies.push(Candidate { envelope: envelope(s, &s.parts[i]), owner: owners[i] })
+        }
+    }
+    var area = region()
+    var hits: [usize; >..<] = []
+    for boundary in &s.parts {
+        if !rule_area(boundary) { continue }
+        if !outline(&mut area, s, boundary) { return false }
+        hits.clear()
+        for j in 0..flags.len() {
+            if location(&area, s.parts[flags[j].part].at) == BORDER {
+                flags[j].attached = true
+                hits.push(j)
+            }
+        }
+        if hits.len() == 0 { continue }
+        for item in &bodies {
+            if !intersects(&area, item.envelope) { continue }
+            for j in &hits {
+                let p = &s.parts[flags[j].part]
+                if !add_class(out, item.owner, &c.entry(s, p).meta.value, true) { return false }
+                flags[j].applied = true
+            }
+        }
+    }
+    for f in &flags {
+        if !f.applied { unused.push(UnusedFlag { part: f.part, attached: f.attached }) }
+    }
+    true
+}
+
+fn earlier(a: ComponentClass, b: ComponentClass) -> bool {
+    if a.package != b.package { return a.package < b.package }
+    str.less(&a.name, &b.name)
+}
+
+pub fn order_classes(rows: &mut [ComponentClass; >..<]) {
+    if rows.len() <= 1 { return }
+    vec.sort(rows, earlier)
+    var n: usize = 0
+    for i in 0..rows.len() {
+        let v = rows[i]
+        if n > 0 && rows[n - 1].package == v.package && str.eq(&rows[n - 1].name, &v.name) {
+            rows[n - 1].direct = rows[n - 1].direct || v.direct
+            rows[n - 1].graphic = rows[n - 1].graphic || v.graphic
+        } else {
+            if n != i { rows[n] = v }
+            n += 1
+        }
+    }
+    vec.truncate(rows, n)
+}
+
+pub fn class_span(rows: &[ComponentClass], package: usize) -> (usize, usize) {
+    var low: usize = 0
+    var high = rows.len()
+    while low < high {
+        let k = low + (high - low) / 2
+        if rows[k].package < package { low = k + 1 } else { high = k }
+    }
+    var end = low
+    while end < rows.len() && rows[end].package == package { end += 1 }
+    (low, end)
+}
+
+pub fn sheet_classes(s: &c.Sheet, rows: &mut [ComponentClass; >..<]) -> bool {
+    var owners: [usize; >..] = []
+    var packages: [map.Slot<u64, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let key = s.parts[i].package
+        if key == 0 { owners.push(i)
+            continue }
+        let first = map.get(&packages, key).unwrap_or(i)
+        if first == i { let _ = map.insert(&mut packages, key, i) }
+        owners.push(first)
+    }
+    var unused: [UnusedFlag; >..] = []
+    rows.clear()
+    if !collect_classes(s, &owners, rows, &mut unused) { return false }
+    order_classes(rows)
+    true
+}
+
+pub fn write_classes(w: &mut Writer, rows: &[ComponentClass], package: usize) {
+    let (a, b) = class_span(rows, package)
+    if a == b { return }
+    w.key("component_classes").begin_array()
+    for i in a..b { w.str(&rows[i].name) }
+    w.end()
+}

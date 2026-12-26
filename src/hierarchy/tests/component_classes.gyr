@@ -1,0 +1,90 @@
+use hierarchy as h
+use circuit as c
+use drawing as dr
+use project
+use os.temp
+use os.file
+use os.dir
+use os.process
+use str
+
+fn add_package_flag(s: &mut c.Sheet, uid: u64, name: &[u8], anchor: c.Point) {
+    var v = dr.directive(dr.FLAG_ROUND, name)
+    v.component = true
+    let flag = dr.make(s, &v, uid, anchor).unwrap()
+    assert(c.place(s, flag))
+}
+
+#[test]
+fn split_packages_share_direct_and_graphic_classes_across_sheets() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-component-class-", &mut root).unwrap()
+    var p = h.empty()
+    make_split_project(&mut p, &root, false)
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    assert(c.assign_field(&mut s, 0, "Component Class", "Digital"))
+    assert(project.write(&s, &p.sheets[0].file))
+    assert(project.load(&mut s, &p.sheets[1].file))
+    let perimeter = dr.make(&mut s, &dr.rectangle_area(c.pt(20, 20)), 320, c.pt(-10, -10)).unwrap()
+    assert(c.place(&mut s, perimeter))
+    add_package_flag(&mut s, 321, "Analog", c.pt(-10, 0))
+    add_package_flag(&mut s, 322, "Digital", c.pt(-10, -5))
+    assert(project.write(&s, &p.sheets[1].file))
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0)
+    assert(p.component_classes.len() == 2 && p.directives.len() == 0 && p.memberships.len() == 0)
+    assert(str.eq(&p.component_classes[0].name, "Analog") && p.component_classes[0].graphic && !p.component_classes[0].direct)
+    assert(str.eq(&p.component_classes[1].name, "Digital") && p.component_classes[1].graphic && p.component_classes[1].direct)
+    for gate in &p.components {
+        assert(str.contains(&h.component_class_names(&p, gate.package), "Analog, Digital"))
+    }
+    let report = hierarch_location(&root, "netlist.json")
+    assert(h.write_netlist(&mut p, &report))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&report, &mut data).unwrap()
+    var groups = str.split_str(&data, "\"component_classes\"")
+    assert(groups.next().is_some() && groups.next().is_some() && groups.next().is_some() && groups.next().is_none())
+    var cli: [u8; >..] = []
+    if process.find("kicad-cli", &mut cli) {
+        let out = hierarch_location(&root, "out")
+        assert(h.bundle(&mut p, &out))
+        hierarch_kicad_cli(&out, false)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&out, "nets.xml"), &mut xml).unwrap()
+        assert(str.contains(&xml, "<class>Analog</class>") && str.contains(&xml, "<class>Digital</class>"))
+    }
+    for i in 0..s.parts.len() {
+        if dr.component_flag(&s.parts[i]) { s.parts[i].at.x += c.GRID }
+    }
+    assert(h.compile_active(&mut p, 1, &s))
+    assert(p.errors == 2 && p.component_classes.len() == 1 && !p.component_classes[0].graphic)
+    assert(str.contains(&p.issues[0].message, "Detached component class flag"))
+    for i in 0..s.parts.len() {
+        if dr.rule_area(&s.parts[i]) { s.parts[i].at.x += 51 * c.GRID }
+        if dr.component_flag(&s.parts[i]) { s.parts[i].at.x += 50 * c.GRID }
+    }
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 0 && p.warnings == 2)
+    assert(str.contains(&p.issues[0].message, "No components in rule area"))
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0 && p.component_classes.len() == 2)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn component_rule_areas_use_true_polygon_intersections_and_visible_captions() {
+    var s = c.empty()
+    let edges = [c.pt(0, 0), c.pt(10, 0), c.pt(10, 3), c.pt(3, 3), c.pt(3, 10), c.pt(0, 10)]
+    let border = dr.make_contour(&mut s, dr.RULE_AREA, dr.rectangle_area(c.pt(1, 1)).style, 1400, &edges).unwrap()
+    var area = dr.region()
+    assert(dr.outline(&mut area, &s, &border))
+    assert(!dr.intersects(&area, dr.Envelope { low: c.pt(4, 4), high: c.pt(8, 8) }))
+    assert(dr.intersects(&area, dr.Envelope { low: c.pt(4, 1), high: c.pt(5, 2) }))
+    assert(dr.intersects(&area, dr.Envelope { low: c.pt(-1, -1), high: c.pt(11, 11) }))
+    assert(dr.intersects(&area, dr.Envelope { low: c.pt(-1, 5), high: c.pt(15, 6) }))
+    assert(dr.intersects(&area, dr.Envelope { low: c.pt(10, 3), high: c.pt(15, 6) }))
+    var r = c.make_part(1401, c.RES, 1, c.pt(16, 1))
+    r.captions.value.hidden = true
+    r.captions.reference = c.position_field(&r, c.pt(9, 1))
+    assert(dr.intersects(&area, dr.envelope(&s, &r)))
+    r.captions.reference.hidden = true
+    assert(!dr.intersects(&area, dr.envelope(&s, &r)))
+}
