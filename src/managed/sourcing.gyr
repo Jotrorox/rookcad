@@ -1,0 +1,180 @@
+use circuit as c
+use collections.map
+use collections.vec
+use str
+use fmt
+
+pub struct Quote {
+    pub code: u8, pub offer: usize,
+    pub stock: u32, pub order: u32,
+    pub unit_micros: u64, pub total_micros: u64,
+    sku: usize,
+}
+
+const NO_QUOTE: Quote = Quote { code: NO_OFFER, offer: 0, stock: 0, order: 0, unit_micros: 0, total_micros: 0, sku: 0 }
+
+// One inventory pool per supplier SKU, regardless of the number of
+// price breaks. The index is the *first* row in the sorted tier group.
+fn select_quote(db: &Catalog, x: &Component, need: u64, used: &[u32]) -> Option<Quote> {
+    let prices = &db.prices
+    var best = NO_QUOTE
+    var i = vec.partition_point(prices, fn(k: usize) -> bool { str.less(&db.offers[k].mpn, &x.mpn) })
+    while i < prices.len() {
+        let start = i
+        let first = &db.offers[prices[i]]
+        if !str.eq(&first.mpn, &x.mpn) { break }
+        i += 1
+        while i < prices.len() && same_sku(first, &db.offers[prices[i]]) { i += 1 }
+        if !str.eq(&first.manufacturer, &x.manufacturer) { continue }
+        let stock = first.stock - if used.len() == 0 { 0 } else { used[start] }
+        if best.code == NO_OFFER || (best.code == SHORT && stock > best.stock) {
+            best = Quote { code: SHORT, stock: stock, offer: prices[start], ..NO_QUOTE }
+        }
+        if need > stock as u64 { continue }
+        for k in start..i {
+            let offer = &db.offers[prices[k]]
+            let step = offer.multiple as u64
+            let count = need.max(offer.moq as u64).max(offer.minimum as u64)
+            let buy = ((count + step - 1) / step) * step
+            if buy > stock as u64 { continue }
+            // Rounding up a pack can put this order in the next tier.
+            if k + 1 < i && db.offers[prices[k + 1]].minimum as u64 <= buy { continue }
+            let unit = price(&offer.unit_price).unwrap()
+            let total = match unit *? buy { Some(n) => n, None => return None }
+            if best.code == AVAILABLE {
+                let prior = &db.offers[best.offer]
+                if total > best.total_micros || (total == best.total_micros &&
+                    (buy > best.order as u64 || (buy == best.order as u64 && offer.lead_days >= prior.lead_days))) { continue }
+            }
+            best = Quote { code: AVAILABLE, stock: stock, offer: prices[k], order: buy as u32,
+                unit_micros: unit, total_micros: total, sku: start }
+        }
+    }
+    Some(best)
+}
+
+pub fn quote(db: &Catalog, x: &Component, need: u64) -> Option<Quote> {
+    if need == 0 { return None }
+    select_quote(db, x, need, &[])
+}
+
+pub fn amount(micros: u64) -> [u8; ..32] {
+    var buf: [u8; 32] = undefined
+    let n = fmt.write(&mut buf, "{}.{:06}", micros / SCALE, micros % SCALE).unwrap()
+    var out: [u8; ..32] = []
+    out.extend(&buf[0..n])
+    out
+}
+
+fn sort_line(a: &c.Part, b: &c.Part) -> bool {
+    if !str.eq(&a.mpn, &b.mpn) { return str.less(&a.mpn, &b.mpn) }
+    if !str.eq(&a.value, &b.value) { return str.less(&a.value, &b.value) }
+    if !str.eq(&a.footprint, &b.footprint) { return str.less(&a.footprint, &b.footprint) }
+    if !str.eq(c.ref_prefix(a), c.ref_prefix(b)) { return str.less(c.ref_prefix(a), c.ref_prefix(b)) }
+    let names: [&[u8]; 3] = ["Manufacturer", "ManagedID", "ManagedRevision"]
+    for key in names {
+        let first = field(a, key)
+        let second = field(b, key)
+        if !str.eq(first, second) { return str.less(first, second) }
+    }
+    a.number < b.number
+}
+
+fn grouped(a: &c.Part, b: &c.Part) -> bool {
+    str.eq(&a.mpn, &b.mpn) && str.eq(&a.value, &b.value) && str.eq(&a.footprint, &b.footprint) &&
+        str.eq(c.ref_prefix(a), c.ref_prefix(b)) && str.eq(field(a, "Manufacturer"), field(b, "Manufacturer")) &&
+        str.eq(field(a, "ManagedID"), field(b, "ManagedID")) && str.eq(field(a, "ManagedRevision"), field(b, "ManagedRevision"))
+}
+
+fn order_parts(s: &c.Sheet, out: &mut [usize; >..]) -> bool {
+    var packages: [map.Slot<u64, usize>; >..] = []
+    var refs: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        if p.package != 0 {
+            if let Some(first) = map.insert(&mut packages, p.package, i) {
+                let a = &s.parts[first]
+                if a.dnp != p.dnp || a.exclude_bom != p.exclude_bom || a.number != p.number || !grouped(a, p) { return false }
+                continue
+            }
+        }
+        refs.push(i)
+        if !p.dnp && !p.exclude_bom { out.push(i) }
+    }
+    vec.sort(&mut refs, fn(i: usize, j: usize) -> bool {
+        let a = &s.parts[i]
+        let b = &s.parts[j]
+        if str.eq(c.ref_prefix(a), c.ref_prefix(b)) { a.number < b.number } else { str.less(c.ref_prefix(a), c.ref_prefix(b)) }
+    })
+    for i in 1..refs.len() {
+        let a = &s.parts[refs[i - 1]]
+        let b = &s.parts[refs[i]]
+        if a.number == b.number && str.eq(c.ref_prefix(a), c.ref_prefix(b)) { return false }
+    }
+    vec.sort(out, fn(i: usize, j: usize) -> bool { sort_line(&s.parts[i], &s.parts[j]) })
+    true
+}
+
+pub struct Summary {
+    pub lines: usize, pub issues: usize, pub unquoted: usize, pub total_micros: u64,
+}
+const EMPTY_SUMMARY: Summary = Summary { lines: 0, issues: 0, unquoted: 0, total_micros: 0 }
+struct Order {
+    start: usize, end: usize, hit: Match, choice: Quote,
+    alternative: usize, second: Quote, required: u64,
+}
+
+fn alternative(db: &Catalog, p: &c.Part, order: &mut Order, used: &[u32]) -> bool {
+    if order.hit.index >= db.components.len() || order.hit.code == CONFLICT { return true }
+    let x = &db.components[order.hit.index]
+    for id in &x.alternatives {
+        let i = match find(db, &id, 0) { Some(i) => i, None => continue }
+        let alt = &db.components[i]
+        if !compatible(p, alt) || !approved(alt) || !str.eq(&alt.lifecycle, "active") ||
+            (str.eq(&x.mpn, &alt.mpn) && str.eq(&x.manufacturer, &alt.manufacturer)) { continue }
+        let q = match select_quote(db, alt, order.required, used) { Some(q) => q, None => return false }
+        if q.code == AVAILABLE && (order.second.code != AVAILABLE || q.total_micros < order.second.total_micros) {
+            order.alternative = i
+            order.second = q
+        }
+    }
+    true
+}
+
+// Alternatives are advisory. Reserve inventory for the bill of materials
+// first. Never substitute a different order code without an explicit edit.
+fn plan(s: &c.Sheet, db: &Catalog, count: u32, parts: &[usize], orders: &mut [Order; >..]) -> Option<Summary> {
+    var used: [u32; >..] = []
+    for _i in 0..db.offers.len() { used.push(0) }
+    var summary = EMPTY_SUMMARY
+    var i: usize = 0
+    while i < parts.len() {
+        let start = i
+        let p = &s.parts[parts[i]]
+        i += 1
+        while i < parts.len() && grouped(p, &s.parts[parts[i]]) { i += 1 }
+        let hit = resolve(db, p)
+        let required = (i - start) as u64 * count as u64
+        var q = NO_QUOTE
+        summary.lines += 1
+        if hit.code == AVAILABLE || hit.code == REVISED {
+            let x = &db.components[hit.index]
+            q = match select_quote(db, x, required, &used) { Some(q) => q, None => return None }
+            if q.code == AVAILABLE {
+                used[q.sku] += q.order
+                summary.total_micros = match summary.total_micros +? q.total_micros { Some(n) => n, None => return None }
+            }
+        }
+        if q.code != AVAILABLE { summary.unquoted += 1 }
+        if q.code != AVAILABLE || hit.code != AVAILABLE || !str.eq(&db.components[hit.index].lifecycle, "active") {
+            summary.issues += 1
+        }
+        orders.push(Order { start: start, end: i, hit: hit, choice: q, alternative: 0, second: NO_QUOTE, required: required })
+    }
+    for k in 0..orders.len() {
+        let p = &s.parts[parts[orders[k].start]]
+        if !alternative(db, p, &mut orders[k], &used) { return None }
+    }
+    Some(summary)
+}

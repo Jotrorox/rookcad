@@ -1,0 +1,158 @@
+use circuit as c
+use str
+use fmt
+
+fn field(p: &c.Part, key: &[u8]) -> &[u8] {
+    for i in 0..p.fields.len() {
+        let f = &p.fields[i]
+        if str.eq_ignore_case(&f.name, key) { return &f.value }
+    }
+    ""
+}
+
+fn set_field(p: &mut c.Part, key: &[u8], value: &[u8]) -> bool {
+    var f = c.Field { name: [], value: [] }
+    if !copy_text(&mut f.name, key) || !copy_text(&mut f.value, value) { return false }
+    for i in 0..p.fields.len() {
+        if str.eq_ignore_case(&p.fields[i].name, key) {
+            p.fields[i] = f
+            return true
+        }
+    }
+    p.fields.push(f).is_some()
+}
+
+pub fn compatible(p: &c.Part, x: &Component) -> bool {
+    c.physical(p.kind) && str.eq(c.ref_prefix(p), &x.prefix) &&
+        (p.value.len() == 0 || str.eq(&p.value, &x.value)) &&
+        (p.footprint.len() == 0 || str.eq(&p.footprint, &x.footprint))
+}
+
+fn approved(x: &Component) -> bool { str.eq(&x.state, "approved") && !str.eq(&x.lifecycle, "obsolete") }
+
+// A new assignment must refer to the current approved revision. The
+// embedded ID + revision distinguish it from a manually typed part number.
+fn bind(p: &mut c.Part, x: &Component) -> bool {
+    var rev: [u8; 10] = undefined
+    let n = fmt.write(&mut rev, "{}", x.revision).unwrap()
+    if p.locked || !compatible(p, x) || !set_field(p, "Manufacturer", &x.manufacturer) ||
+        !set_field(p, "ManagedID", &x.id) || !set_field(p, "ManagedRevision", &rev[0..n]) { return false }
+    p.mpn = x.mpn
+    p.footprint = x.footprint
+    p.value = x.value
+    c.valid_fields(p)
+}
+
+fn assign_index(s: &mut c.Sheet, index: usize, db: &Catalog, id: usize) -> bool {
+    if index >= s.parts.len() || id >= db.components.len() { return false }
+    let x = &db.components[id]
+    if !approved(x) || find(db, &x.id, 0).unwrap_or(db.components.len()) != id { return false }
+    // Validate every member first. A full properties table on unit C
+    // must not leave the other units assigned to a different package.
+    var key = s.parts[index]
+    if key.package == 0 {
+        if !bind(&mut key, x) { return false }
+        s.parts[index] = key
+        return true
+    }
+    for i in 0..s.parts.len() {
+        if !c.same_package(&s.parts[i], &key) { continue }
+        var copy = s.parts[i]
+        if !bind(&mut copy, x) { return false }
+    }
+    for i in 0..s.parts.len() {
+        if c.same_package(&s.parts[i], &key) { let _ = bind(&mut s.parts[i], x) }
+    }
+    true
+}
+
+pub fn assign(s: &mut c.Sheet, index: usize, db: &Catalog, row: usize) -> bool {
+    row < db.matches.len() && assign_index(s, index, db, db.matches[row])
+}
+
+pub fn assign_id(s: &mut c.Sheet, index: usize, db: &Catalog, id: &[u8], revision: u32) -> bool {
+    let k = match find(db, id, revision) { Some(k) => k, None => return false }
+    assign_index(s, index, db, k)
+}
+
+pub const AVAILABLE: u8 = 0
+pub const UNASSIGNED: u8 = 1
+pub const NO_ITEM: u8 = 2
+pub const AMBIGUOUS: u8 = 3
+pub const STALE: u8 = 4
+pub const CONFLICT: u8 = 5
+pub const UNAPPROVED: u8 = 6
+pub const OBSOLETE: u8 = 7
+pub const REVISED: u8 = 8
+pub const NO_OFFER: u8 = 9
+pub const SHORT: u8 = 10
+pub const RETIRED: u8 = 11
+
+pub fn message(code: u8) -> &[u8] {
+    match code {
+        AVAILABLE => "Approved",
+        UNASSIGNED => "Missing MPN",
+        NO_ITEM => "Not in catalog",
+        AMBIGUOUS => "Ambiguous MPN",
+        STALE => "Missing catalog revision",
+        CONFLICT => "Metadata mismatch",
+        UNAPPROVED => "Not approved",
+        OBSOLETE => "Obsolete",
+        REVISED => "New revision available",
+        NO_OFFER => "No quote",
+        SHORT => "Insufficient stock",
+        RETIRED => "Retired",
+        _ => "Invalid",
+    }
+}
+
+pub struct Match { pub index: usize, pub code: u8 }
+
+// Unmanaged parts can match on exact MPN plus optional manufacturer.
+// Two different managed IDs matching one unqualified MPN are ambiguous.
+fn lookup(db: &Catalog, p: &c.Part) -> Match {
+    let missing = db.components.len()
+    let id = field(p, "ManagedID")
+    let rev = field(p, "ManagedRevision")
+    let manufacturer = field(p, "Manufacturer")
+    if id.len() > 0 || rev.len() > 0 {
+        let r = str.parse_u32(rev).unwrap_or(0)
+        if r == 0 || id.len() == 0 { return Match { index: missing, code: STALE } }
+        if let Some(i) = find(db, id, r) { return Match { index: i, code: AVAILABLE } }
+        return Match { index: missing, code: STALE }
+    }
+    if p.mpn.len() == 0 { return Match { index: missing, code: UNASSIGNED } }
+    var hit = missing
+    for pos in mpn_start(db, &p.mpn)..db.by_mpn.len() {
+        let i = db.by_mpn[pos]
+        let x = &db.components[i]
+        if !str.eq(&p.mpn, &x.mpn) { break }
+        if manufacturer.len() > 0 && !str.eq(manufacturer, &x.manufacturer) { continue }
+        if hit < missing {
+            if !str.eq(&x.id, &db.components[hit].id) { return Match { index: missing, code: AMBIGUOUS } }
+            if !str.eq(&db.components[hit].state, "draft") { continue }
+        }
+        hit = i
+    }
+    Match { index: hit, code: if hit == missing { NO_ITEM } else { AVAILABLE } }
+}
+
+pub fn resolve(db: &Catalog, p: &c.Part) -> Match {
+    let hit = lookup(db, p)
+    if hit.code != AVAILABLE { return hit }
+    let i = hit.index
+    let x = &db.components[i]
+    let m = field(p, "Manufacturer")
+    if !str.eq(c.ref_prefix(p), &x.prefix) || !str.eq(&p.mpn, &x.mpn) || !str.eq(&p.value, &x.value) ||
+        !str.eq(&p.footprint, &x.footprint) || (m.len() > 0 && !str.eq(m, &x.manufacturer)) {
+        return Match { index: i, code: CONFLICT }
+    }
+    let current = find(db, &x.id, 0).unwrap_or(i)
+    let latest = &db.components[current]
+    if str.eq(&latest.state, "retired") || str.eq(&x.state, "retired") { return Match { index: i, code: RETIRED } }
+    if !str.eq(&x.state, "approved") { return Match { index: i, code: UNAPPROVED } }
+    if str.eq(&x.lifecycle, "obsolete") || (str.eq(&latest.mpn, &x.mpn) && str.eq(&latest.lifecycle, "obsolete")) {
+        return Match { index: i, code: OBSOLETE }
+    }
+    Match { index: i, code: if current != i { REVISED } else { AVAILABLE } }
+}

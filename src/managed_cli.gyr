@@ -1,4 +1,7 @@
 use managed
+use project
+use publish
+use circuit as c
 use fmt
 use os.env
 use str
@@ -7,6 +10,7 @@ fn managed_help() {
     fmt.println("rookcad --catalog CATALOG [QUERY]")
     fmt.println("rookcad --revise CATALOG COMPONENT_JSON NEW_CATALOG")
     fmt.println("rookcad --quotes CATALOG QUOTES_CSV NEW_CATALOG")
+    fmt.println("rookcad --source INPUT CATALOG NEW_CSV [COUNT [SETTINGS_JSON [VARIANT]]]")
 }
 
 type ManagedArg = [u8; ..2048]
@@ -37,7 +41,47 @@ fn managed_count(lo: usize, hi: usize) -> bool {
     false
 }
 
+fn managed_input(s: &mut c.Sheet, path: &[u8]) -> bool {
+    if str.eq(path, "--demo") {
+        c.demo(s)
+        return true
+    }
+    if project.load(s, path) { return true }
+    fmt.println("Expected a readable RookCAD sheet or --demo")
+    false
+}
+
+fn managed_source() -> u8 {
+    if !managed_count(5, 8) { return 2 }
+    let count: u32 = if env.count() >= 6 { str.parse_u32(&managed_arg(5)).unwrap_or(0) } else { 1 }
+    if count == 0 {
+        fmt.println("Board count must be a positive integer")
+        return 2
+    }
+    var s = c.empty()
+    var effective = c.empty()
+    var db = managed.catalog()
+    if !managed_input(&mut s, &managed_arg(2)) { return 2 }
+    if !managed.load(&mut db, &managed_arg(3)) { return managed_error(&db) }
+    var settings = publish.settings()
+    if (env.count() >= 7 && !publish.read_settings(&mut settings, &managed_arg(6))) ||
+        (env.count() == 8 && !publish.select_variant(&mut settings, &managed_arg(7))) ||
+        !publish.effective_sheet(&mut effective, &s, &settings) {
+        fmt.println("Invalid settings, unknown variant or stale override")
+        return 2
+    }
+    if let Some(t) = managed.sourcing(&effective, &db, &managed_arg(4), count) {
+        let cost: &[u8] = if t.unquoted == 0 { "Total" } else { "Quoted subtotal" }
+        fmt.println("{} lines, {} needing review, {} unquoted", t.lines, t.issues, t.unquoted)
+        fmt.println("{}  {} {}", cost, &db.currency, &managed.amount(t.total_micros))
+        return 0
+    }
+    fmt.println("Cannot write sourcing report. Check references, units, quantity and output filename.")
+    1
+}
+
 fn managed_cli(op: &[u8]) -> Option<u8> {
+    if str.eq(op, "--source") { return Some(managed_source()) }
     let list = str.eq(op, "--catalog")
     if !list && !str.eq(op, "--revise") && !str.eq(op, "--quotes") { return None }
     if list {

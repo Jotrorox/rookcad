@@ -1,0 +1,123 @@
+use circuit as c
+use encoding.csv
+use encoding.csv.write.Writer
+use storage
+use str
+
+// A CSV imported into a spreadsheet must treat vendor codes and component
+// fields as text, even when they start with a formula introducer.
+fn cell(w: &mut Writer, value: &[u8]) {
+    let v = str.trim(value)
+    if v.len() > 0 && (v[0] == 61 || v[0] == 43 || v[0] == 45 || v[0] == 64) {
+        var safe: [u8; >..] = []
+        safe.push(39)
+        safe.extend(value)
+        w.field(&safe)
+    } else { w.field(value) }
+}
+
+fn blank(w: &mut Writer, n: usize) {
+    for _i in 0..n { w.field("") }
+}
+
+fn references(w: &mut Writer, s: &c.Sheet, ids: &[usize]) {
+    var refs: [u8; >..] = []
+    for i in ids {
+        if refs.len() > 0 { refs.extend(", ") }
+        refs.extend(c.ref_prefix(&s.parts[i]))
+        str.push_u32(&mut refs, s.parts[i].number)
+    }
+    cell(w, &refs)
+}
+
+fn line(w: &mut Writer, db: &Catalog, p: &c.Part, order: &Order) {
+    let hit = order.hit
+    let choice = order.choice
+    w.uint((order.end - order.start) as u64).uint(order.required)
+    cell(w, &p.value)
+    cell(w, &p.footprint)
+    let manufacturer = field(p, "Manufacturer")
+    if manufacturer.len() == 0 && hit.index < db.components.len() {
+        cell(w, &db.components[hit.index].manufacturer)
+    } else { cell(w, manufacturer) }
+    cell(w, &p.mpn)
+    if hit.index < db.components.len() {
+        let x = &db.components[hit.index]
+        cell(w, &x.id)
+        w.uint(x.revision as u64).field(&x.lifecycle)
+    } else {
+        cell(w, field(p, "ManagedID"))
+        cell(w, field(p, "ManagedRevision"))
+        w.field("")
+    }
+    w.field(message(hit.code))
+    if hit.code != AVAILABLE && hit.code != REVISED {
+        w.field("Not quoted")
+    } else if choice.code == AVAILABLE { w.field("In stock") } else { w.field(message(choice.code)) }
+    if choice.code != NO_OFFER {
+        let x = &db.offers[choice.offer]
+        cell(w, &x.supplier)
+        cell(w, &x.sku)
+        w.field(&x.as_of).uint(choice.stock as u64).uint(x.lead_days as u64).uint(x.moq as u64).uint(x.multiple as u64)
+    } else { blank(w, 7) }
+    if choice.code == AVAILABLE {
+        w.uint(choice.order as u64).field(&db.currency).field(&amount(choice.unit_micros)).field(&amount(choice.total_micros))
+    } else { blank(w, 4) }
+    if order.second.code == AVAILABLE {
+        let alt = &db.components[order.alternative]
+        let option = &db.offers[order.second.offer]
+        cell(w, &alt.id)
+        cell(w, &alt.manufacturer)
+        cell(w, &alt.mpn)
+        cell(w, &option.supplier)
+        cell(w, &option.sku)
+        w.field(&option.as_of).uint(order.second.order as u64).field(&amount(order.second.total_micros))
+    } else { blank(w, 8) }
+    w.end_row()
+}
+
+fn write_csv(w: &mut Writer, s: &c.Sheet, db: &Catalog, ids: &[usize], orders: &[Order], summary: Summary) {
+    w.field("References").field("Per board").field("Required").field("Value").field("Footprint")
+    w.field("Manufacturer").field("MPN").field("Managed ID").field("Revision").field("Lifecycle")
+    w.field("Catalog status").field("Availability").field("Supplier").field("SKU").field("As of")
+    w.field("Stock").field("Lead days").field("MOQ").field("Multiple").field("Order quantity")
+    w.field("Currency").field("Unit price").field("Line total").field("Alternative ID")
+    w.field("Alt manufacturer").field("Alt MPN").field("Alt supplier").field("Alt SKU")
+    w.field("Alt as of").field("Alt quantity").field("Alt total").end_row()
+    for i in 0..orders.len() {
+        let row = &orders[i]
+        references(w, s, &ids[row.start..row.end])
+        line(w, db, &s.parts[ids[row.start]], row)
+    }
+    if summary.unquoted == 0 { w.field("Total") } else { w.field("Quoted subtotal") }
+    blank(w, 19)
+    w.field(&db.currency).field("").field(&amount(summary.total_micros))
+    blank(w, 8)
+    w.end_row()
+}
+
+pub fn sourcing(s: &c.Sheet, db: &Catalog, path: &[u8], count: u32) -> Option<Summary> {
+    if !currency(&db.currency) || count == 0 { return None }
+    var ids: [usize; >..] = []
+    if !order_parts(s, &mut ids) { return None }
+    var orders: [Order; >..] = []
+    let totals = match plan(s, db, count, &ids, &mut orders) { Some(v) => v, None => return None }
+    var output: [u8; >..] = []
+    var size = 1024 + orders.len() * 256 + ids.len() * 8
+    loop {
+        if size > MAX_OUT || !storage.grow(&mut output, size) { return None }
+        var w = csv.writer_with(&mut output, 44, true)
+        write_csv(&mut w, s, db, &ids, &orders, totals)
+        match w.finish() {
+            Ok(n) => {
+                if !create(path, &output[0..n]) { return None }
+                return Some(totals)
+            }
+            Err(e) => { size = e.needed }
+        }
+    }
+}
+
+pub fn source(s: &c.Sheet, db: &Catalog, path: &[u8], count: u32) -> bool {
+    sourcing(s, db, path, count).is_some()
+}

@@ -57,3 +57,40 @@ offers remain unchanged. A change of SKU identity, older quote date, unknown
 part or currency mismatch rejects the entire file. Stock and prices are
 snapshots. Refresh them by importing a newer feed. No provider account or
 network connection is required.
+
+## Source an assembly
+
+```sh
+./rookcad --source examples/supply.rooksch priced.json sample.csv 10 examples/managed/population.json sample
+./rookcad --source examples/supply.rooksch priced.json alternate.csv 10 examples/managed/population.json alternate
+```
+
+After the output path you may provide the number of boards (default 1),
+a publishing settings file and a named assembly variant. The sample recipe
+deliberately leaves U1 and J1 without ordering codes so you can see how
+missing quotes affect the subtotal. If you skip the settings, sourcing uses
+the values and MPNs saved in the schematic.
+
+One physical package contributes one part, regardless of how many units
+it spans. Do-not-populate and BOM-excluded parts are omitted. An inconsistent
+multi-unit assignment or duplicate reference rejects the report. References
+are grouped by purchasing metadata and ordered naturally within each line.
+A manual MPN can match a unique catalog entry. Use a `Manufacturer` field
+when vendors share an ordering code. Assigning a managed component also
+stores its `ManagedID` and `ManagedRevision` fields. A changed value, prefix,
+MPN or footprint that disagrees with this revision is marked for review.
+An approved older revision stays visible when a newer one is available.
+
+The report chooses the cheapest in-stock extended cost for a line using a
+single supplier SKU, including MOQ, pack rounding and optional extra units
+at a cheaper price break. Ties favor fewer parts, then shorter lead time.
+The total excludes shipping and taxes. The report lists each quote date
+and reserves available stock for earlier lines. It neither splits orders
+across suppliers nor optimizes a whole purchase order. When any line lacks
+a price the summary is labeled **Quoted subtotal**. Check lifecycle and
+catalog status even when a price is available.
+
+An explicitly listed alternative can appear if its current approved record
+is active, matches prefix, footprint and value, and can supply the line
+from remaining stock. Alternatives are independent suggestions and never
+change the design or total. Verify electrical equivalence before substitution.

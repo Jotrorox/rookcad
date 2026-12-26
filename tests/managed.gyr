@@ -77,15 +77,100 @@ fn managed_rejects_bad_feeds_without_replacing_catalog() {
         "Sample Passives,R1K-OLD,Vendor A,S-01,800,1,1,1,0.013,EUR,2026-10-25,2",
     ]
     for row in bad {
-        var csv: [u8; ..512] = []
-        csv.extend("Manufacturer,MPN,Supplier,SKU,Stock,MOQ,Multiple,Minimum,UnitPrice,Currency,AsOf,LeadDays\r\n")
-        csv.extend(row)
-        file.write_atomic(&patch, &csv).unwrap()
+        var bytes: [u8; ..512] = []
+        bytes.extend("Manufacturer,MPN,Supplier,SKU,Stock,MOQ,Multiple,Minimum,UnitPrice,Currency,AsOf,LeadDays\r\n")
+        bytes.extend(row)
+        file.write_atomic(&patch, &bytes).unwrap()
         assert(!m.quotes(&mut db, &patch, &dest))
         assert(!file.exists(&dest))
         assert(db.offers.len() == 5 && db.offers[0].stock == 300)
     }
     file.write_atomic(&patch, "{\"version\":1,\"currency\":\"EUR\",\"components\":[],\"components\":[]}").unwrap()
     assert(!m.load(&mut db, &patch) && db.components.len() == 6)
+    dir.remove_all(&root).unwrap()
+}
+
+use circuit as c
+
+#[test]
+fn managed_assign_all_units() {
+    var s = c.empty()
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    c.demo(&mut s)
+    assert(m.resolve(&db, &s.parts[4]).code == m.UNASSIGNED)
+    assert(!m.assign_id(&mut s, 4, &db, "RES-001", 1))
+    assert(!m.assign_id(&mut s, 4, &db, "RES-003", 1))
+    assert(!m.assign_id(&mut s, 4, &db, "CAP-010", 1))
+    assert(m.search(&mut db, "R1K-A") == 1)
+    assert(m.assign(&mut s, 4, &db, 0))
+    assert(str.eq(&s.parts[4].mpn, "R1K-A"))
+    assert(m.resolve(&db, &s.parts[4]).code == m.AVAILABLE)
+    s.parts[4].footprint.clear()
+    assert(m.resolve(&db, &s.parts[4]).code == m.CONFLICT)
+    s.parts[1].package = 1
+    s.parts[3].package = 1
+    s.parts[3].locked = true
+    assert(!m.assign_id(&mut s, 1, &db, "CAP-010", 1))
+    assert(s.parts[1].fields.len() == 0)
+    s.parts[3].locked = false
+    assert(m.assign_id(&mut s, 1, &db, "CAP-010", 1))
+    assert(c.same_fields(&s.parts[1], &s.parts[3]))
+    assert(str.eq(&s.parts[3].mpn, "C10U"))
+}
+
+use encoding.csv
+
+#[test]
+fn managed_price_breaks_and_stock() {
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    let x = &db.components[1]
+    let single = m.quote(&db, x, 1).unwrap()
+    assert(single.code == m.AVAILABLE && single.total_micros == 11500)
+    let lot = m.quote(&db, x, 29).unwrap()
+    assert(lot.order == 30 && lot.total_micros == 270000)
+    assert(str.eq(&db.offers[lot.offer].supplier, "Vendor B"))
+    let bulk = m.quote(&db, x, 99).unwrap()
+    assert(bulk.order == 100 && bulk.total_micros == 850000)
+    assert(str.eq(&m.amount(bulk.total_micros), "0.850000"))
+    assert(m.quote(&db, x, 1001).unwrap().code == m.SHORT)
+    assert(m.quote(&db, x, 0).is_none())
+    assert(m.quote(&db, &db.components[5], 5).unwrap().code == m.NO_OFFER)
+}
+
+#[test]
+fn managed_sourcing_report() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sourcing-", &mut root).unwrap()
+    let path = work(&root, "orders.csv")
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    var s = c.empty()
+    c.demo(&mut s)
+    assert(m.assign_id(&mut s, 4, &db, "RES-001", 0))
+    assert(m.assign_id(&mut s, 1, &db, "CAP-010", 1))
+    assert(m.assign_id(&mut s, 3, &db, "CAP-010", 1))
+    s.parts[0].dnp = true
+    s.parts[2].exclude_bom = true
+    let summary = m.sourcing(&s, &db, &path, 10).unwrap()
+    assert(summary.lines == 3 && summary.unquoted == 1 && summary.issues == 1)
+    assert(summary.total_micros == 1515000)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&path, &mut data).unwrap()
+    assert(str.contains(&data, "C1, C2") && str.contains(&data, "Quoted subtotal"))
+    assert(str.contains(&data, "1.515000") && str.contains(&data, "0805-R1K"))
+    assert(!str.contains(&data, "J1") && !str.contains(&data, "U1"))
+    var reader = csv.reader(&data)
+    var n: usize = 0
+    while let Some(row) = csv.next_record(&mut reader).unwrap() {
+        assert(csv.len(&row) == 31)
+        n += 1
+    }
+    assert(n == 5)
+    assert(!m.source(&s, &db, &path, 10))
+    assert(!m.source(&s, &db, &work(&root, "empty.csv"), 0))
+    s.parts[3].number = 1
+    assert(!m.source(&s, &db, &work(&root, "duplicates.csv"), 1))
     dir.remove_all(&root).unwrap()
 }
