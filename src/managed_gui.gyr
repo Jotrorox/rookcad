@@ -1,0 +1,166 @@
+use editor as ed
+use editor.Editor
+use managed as m
+use ui
+use win
+use win.{Event, Button, Key}
+use str
+use fmt
+
+fn managed_command(e: &mut Editor, code: u8) {
+    if e.blocked || e.verifying { return }
+    ed.finish_field(e)
+    var path: [u8; 2048] = undefined
+    if code == ed.REVIEW || code == ed.LOAD_REVIEW {
+        let n = if code == ed.LOAD_REVIEW { win.open_file_dialog(ed.managed_title(code), &mut path) } else { 0 }
+        if n != 0 || code == ed.REVIEW { let _ = ed.managed_review(e, &path[0..n]) }
+    } else if code == ed.CATALOG || code == ed.LOAD_CATALOG || code == ed.SOURCE {
+        let load = code == ed.LOAD_CATALOG || e.managed.db.currency.len() == 0
+        let n = if load { win.open_file_dialog(ed.managed_title(ed.LOAD_CATALOG), &mut path) } else { 0 }
+        if n != 0 || !load { let _ = ed.managed_catalog(e, &path[0..n], code == ed.SOURCE) }
+    } else if code == ed.SCRIPT {
+        let n = win.open_file_dialog(ed.managed_title(code), &mut path)
+        if n != 0 { let _ = ed.managed_run(e, &path[0..n]) }
+    }
+}
+
+fn managed_capture(e: &mut Editor, view: &[u8]) {
+    e.selected = 4
+    if str.eq(view, "catalog") {
+        if ed.managed_catalog(e, "examples/managed/catalog.json", false) {
+            ed.managed_text(e, "1k", false)
+        }
+    } else if str.eq(view, "review") { let _ = ed.managed_review(e, "examples/managed/review.json") }
+}
+
+fn source_gui(e: &mut Editor) {
+    let count = ed.managed_quantity(e)
+    if count == 0 {
+        ed.note(e, "Enter a positive board quantity")
+        return
+    }
+    var path: [u8; 2048] = undefined
+    let n = win.save_file_dialog(ed.managed_title(ed.SOURCE), "Sourcing.csv", &mut path)
+    if n == 0 { return }
+    if let Some(summary) = m.sourcing(&e.sheet, &e.managed.db, &path[0..n], count) {
+        var buf: [u8; 160] = undefined
+        let term: &[u8] = if summary.unquoted == 0 { "Total" } else { "Quoted subtotal" }
+        let k = fmt.write(&mut buf, "{}  {} {}     ·     {} lines need review", term, &e.managed.db.currency, &m.amount(summary.total_micros), summary.issues).unwrap()
+        ed.note(e, &buf[0..k])
+    } else { ed.note(e, "Check references and quantity, then choose a new output filename") }
+}
+
+fn post_gui(e: &mut Editor, resolve: bool) {
+    if e.managed.body.len() == 0 || e.managed.author.len() == 0 {
+        ed.note(e, "Enter an author and a message")
+        return
+    }
+    var path: [u8; 2048] = undefined
+    let n = win.save_file_dialog("Save a new review version", "Review.json", &mut path)
+    if n != 0 { let _ = ed.managed_post(e, &path[0..n], resolve) }
+}
+
+fn managed_press(e: &mut Editor, code: u8) {
+    let review = e.menu == ed.REVIEW
+    match code {
+        ui.MANAGE_CLOSE => ed.cancel(e),
+        ui.MANAGE_LOAD => managed_command(e, if review { ed.LOAD_REVIEW } else { ed.LOAD_CATALOG }),
+        ui.MANAGE_PRIMARY => if review { post_gui(e, false) } else { let _ = ed.managed_assign(e) },
+        ui.MANAGE_SECONDARY => if review { post_gui(e, true) } else { source_gui(e) },
+        ui.MANAGE_OPEN => ed.managed_select(e, 0),
+        ui.MANAGE_JUMP => ed.managed_jump(e),
+        ui.MANAGE_PREV => ed.managed_history(e, false),
+        ui.MANAGE_NEXT => ed.managed_history(e, true),
+        ui.MANAGE_COPY => {
+            if review && e.row > 0 { win.clipboard_set(&e.managed.review.events[e.managed.event].text) }
+            else if !review && e.row < e.managed.rows { win.clipboard_set(&m.item(&e.managed.db, e.row).mpn) }
+        }
+        _ => {}
+    }
+}
+
+fn managed_key(e: &mut Editor, key: Key, ctrl: bool, shift: bool, repeat: bool) {
+    e.modifier = ctrl
+    e.skip_text = ctrl
+    if ctrl {
+        match key {
+            Key.A => { e.managed.replace = true }
+            Key.V => {
+                var bytes: [u8; 2049] = undefined
+                let n = win.clipboard_get(&mut bytes)
+                if n != 0 { ed.managed_text(e, &bytes[0..n], false) }
+            }
+            Key.C | Key.X => {
+                win.clipboard_set(ed.managed_value(e))
+                if key == Key.X {
+                    e.managed.replace = true
+                    ed.managed_text(e, "", true)
+                }
+            }
+            Key.Return | Key.PadEnter => if !repeat { managed_press(e, ui.MANAGE_SECONDARY) },
+            _ => {}
+        }
+        return
+    }
+    match key {
+        Key.Escape => ed.cancel(e),
+        Key.Up => ed.managed_scroll(e, false),
+        Key.Down => ed.managed_scroll(e, true),
+        Key.Right | Key.Left => if e.menu == ed.REVIEW { ed.managed_history(e, key == Key.Right) },
+        Key.Backspace | Key.Delete => ed.managed_text(e, "", true),
+        Key.Tab => {
+            let count: u8 = if e.menu == ed.CATALOG { 2 } else { 3 }
+            let step: u8 = if shift { count - 1 } else { 1 }
+            var k = (e.managed.field + step) % count
+            if count == 3 && e.row > 0 && k == 1 { k = (k + step) % count }
+            ed.managed_input(e, k)
+        }
+        Key.Return | Key.PadEnter => if !repeat {
+            if e.menu == ed.CATALOG && e.managed.field == 1 { source_gui(e) }
+            else if e.menu == ed.REVIEW && e.managed.field != 2 { ed.managed_input(e, 2) }
+            else if e.menu == ed.REVIEW && e.row > 0 && e.managed.review.topics[e.row - 1].resolved { post_gui(e, true) }
+            else { managed_press(e, ui.MANAGE_PRIMARY) }
+        }
+        _ => {}
+    }
+}
+
+fn managed_event(e: &mut Editor, w: &win.Window, event: Event) -> bool {
+    if !ed.managed_open(e) { return false }
+    match event {
+        Event.MouseMove { x, y } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+        }
+        Event.MouseDown { button, x, y, clicks, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if let Button.Left = button {
+                let code = ui.managed_click(e, clicks)
+                managed_press(e, code)
+            }
+            if let Button.Right = button { ed.cancel(e) }
+        }
+        Event.MouseUp { .. } => {}
+        Event.Scroll { dy, .. } => if dy != 0.0 { ed.managed_scroll(e, dy < 0.0) },
+        Event.KeyDown { key, mods, repeat } => managed_key(e, key, mods.ctrl || mods.cmd, mods.shift, repeat),
+        Event.KeyUp { mods, .. } => {
+            e.modifier = mods.cmd || mods.ctrl
+            e.skip_text = false
+        }
+        Event.Text(bytes) => {
+            if !e.skip_text { ed.managed_text(e, &bytes, false) }
+            e.skip_text = false
+        }
+        Event.DropFile(handle) => {
+            var path: [u8; win.DROP_PATH_MAX] = undefined
+            let n = win.drop_path(w, handle, &mut path)
+            if n > 0 {
+                if e.menu == ed.CATALOG { let _ = ed.managed_catalog(e, &path[0..n], false) }
+                else { let _ = ed.managed_review(e, &path[0..n]) }
+            }
+        }
+        _ => return false,
+    }
+    true
+}

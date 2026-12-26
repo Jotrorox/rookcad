@@ -163,3 +163,32 @@ to the current UTC time. Imported histories require timestamps.
 Anchors follow object IDs and pin numbers through movement and reannotation.
 Removing a target leaves its discussion visible as an orphan. Opening a
 review checks the sheet project ID and its KiCad UUID if supplied.
+
+## Use the editor
+
+Open **Commands** and search for **catalog**. Choose the example catalog
+JSON or your own file. Search by typing, then use the arrow keys to browse
+revisions. To assign a component, select its schematic symbol before
+opening the catalog. Review the current MPN, lifecycle and stock, then
+choose **Assign to part**. The quantity field calculates the offer for
+that many units. **Source CSV** uses the same number as a board count
+for the whole fitted assembly. Use the CLI for a named variant.
+
+**Run batch edit script** applies an entire JSON script as one undo step.
+Load the catalog first if the script uses managed assignments. Neither
+assignment nor batch editing saves your sheet automatically.
+
+Select a symbol, text object, label or wire and choose **Review sheet and
+add comments**. Use **Open review** to continue an existing JSON discussion.
+Choose **New comment on selection** to start a thread, optionally on a
+specific pin number. Type an author and a message. **Save comment**,
+**Save reply**, **Resolve** and **Reopen** each ask for a new filename.
+Canceling the file dialog leaves the discussion unchanged. Use **Show
+target** to select a comment's anchor on the sheet. Up and Down move
+between threads. Left and Right step through the messages of a thread.
+**Copy message** includes the entire text when a preview is clipped.
+
+Tab moves between text fields. Use Command or Control with A, C, X or V
+for whole-field selection, copy, cut and paste. Escape closes the panel
+and discards an unsaved message. Dropping a catalog or discussion JSON
+onto its panel loads the dropped file.

@@ -1,0 +1,253 @@
+use managed as m
+use circuit as c
+use str
+use str.utf8
+use fmt
+use gfx.grapheme
+
+pub const CATALOG: u8 = 230
+pub const LOAD_CATALOG: u8 = 231
+pub const SOURCE: u8 = 232
+pub const LOAD_REVIEW: u8 = 233
+pub const REVIEW: u8 = 234
+pub const SCRIPT: u8 = 235
+pub const DIFF: u8 = 236
+pub const SNAPSHOT: u8 = 237
+
+pub const MANAGED_COMMANDS: [u8; 6] = [CATALOG, LOAD_CATALOG, SOURCE, LOAD_REVIEW, REVIEW, SCRIPT]
+
+pub fn managed_title(k: u8) -> &[u8] {
+    match k {
+        CATALOG => "Browse manufacturer catalog and assign a part",
+        LOAD_CATALOG => "Load supplier catalog (JSON)",
+        SOURCE => "Export sourcing, cost and stock report (CSV)",
+        LOAD_REVIEW => "Open review comments (JSON)",
+        REVIEW => "Review sheet and add comments",
+        SCRIPT => "Run batch edit script (JSON)",
+        DIFF => "Compare sheet revisions (HTML)",
+        SNAPSHOT => "Save version snapshot",
+        _ => "",
+    }
+}
+
+pub struct ManagedTools {
+    pub db: m.Catalog, pub review: m.Review, pub session: u64,
+    pub query: [u8; ..128], pub quantity: [u8; ..10], pub rows: usize,
+    pub author: [u8; ..96], pub body: [u8; ..2048], pub pin: [u8; ..64],
+    pub field: u8, pub replace: bool, pub event: usize, pub offset: usize,
+}
+
+fn managed_tools() -> ManagedTools {
+    ManagedTools { db: m.catalog(), review: m.notes(), session: 0,
+        query: [], quantity: [], rows: 0, author: [], body: [], pin: [],
+        field: 0, replace: false, event: 0, offset: 0 }
+}
+
+pub fn managed_open(e: &Editor) -> bool { e.menu == CATALOG || e.menu == REVIEW }
+
+pub fn managed_catalog(e: &mut Editor, path: &[u8], report: bool) -> bool {
+    if path.len() > 0 {
+        if !m.load(&mut e.managed.db, path) {
+            var buf: [u8; 192] = undefined
+            let n = fmt.write(&mut buf, "Catalog row {}   {}", e.managed.db.row, &e.managed.db.error).unwrap()
+            note(e, &buf[0..n])
+            return false
+        }
+        e.managed.query.clear()
+    }
+    cancel(e)
+    let t = &mut e.managed
+    if t.quantity.len() == 0 { t.quantity.extend("1") }
+    t.rows = m.search(&mut t.db, &t.query)
+    t.field = if report { 1 } else { 0 }
+    t.replace = true
+    e.menu = CATALOG
+    e.row = 0
+    true
+}
+
+pub fn managed_assign(e: &mut Editor) -> bool {
+    if e.menu != CATALOG || e.blocked || e.verifying || e.selected >= e.sheet.parts.len() ||
+        !m.assign(&mut e.sheet, e.selected, &e.managed.db, e.row) {
+        note(e, "Select an unlocked part and a compatible approved revision. Assignment needs three fields.")
+        return false
+    }
+    cancel(e)
+    commit(e, true)
+    note(e, "Assigned managed component to package")
+    true
+}
+
+pub fn managed_run(e: &mut Editor, path: &[u8]) -> bool {
+    if e.blocked || e.verifying { return false }
+    cancel(e)
+    let outcome = m.run(&mut e.sheet, &e.managed.db, path)
+    if !outcome.ok {
+        var buf: [u8; 192] = undefined
+        let n = fmt.write(&mut buf, "Script step {}   {}", outcome.step, &outcome.reason).unwrap()
+        note(e, &buf[0..n])
+        return false
+    }
+    var changed = e.base.wires.len() != e.sheet.wires.len()
+    for i in 0..e.sheet.parts.len() {
+        if !same_part(&e.base.parts[i], &e.sheet.parts[i]) { changed = true
+            break }
+    }
+    if changed {
+        clear_group(e)
+        e.selected = c.NONE
+        commit(e, true)
+        note(e, "Batch edits applied. Undo reverts all steps.")
+    } else { note(e, "Script passed without changes") }
+    true
+}
+
+pub fn managed_select(e: &mut Editor, row: usize) {
+    let t = &mut e.managed
+    e.note.clear()
+    if e.menu == REVIEW {
+        if row > t.review.topics.len() { return }
+        if row > 0 { t.event = t.review.topics[row - 1].last }
+        t.offset = 0
+        if row != e.row { t.pin.clear() }
+        if row > 0 && t.field == 1 { t.field = 2 }
+    } else if row >= t.rows { return }
+    e.row = row
+}
+
+pub fn managed_scroll(e: &mut Editor, down: bool) {
+    if down { managed_select(e, e.row + 1) } else if e.row > 0 { managed_select(e, e.row - 1) }
+}
+
+pub fn managed_review(e: &mut Editor, path: &[u8]) -> bool {
+    let r = &mut e.managed.review
+    if path.len() > 0 {
+        if !m.read_notes(r, &e.sheet, path) {
+            note(e, "Cannot load review. Check project, anchors and event history.")
+            return false
+        }
+    } else if e.managed.session != e.session || !m.refresh_notes(r, &e.sheet) {
+        m.clear_notes(r, &e.sheet)
+    }
+    cancel(e)
+    let t = &mut e.managed
+    t.session = e.session
+    t.rows = t.review.topics.len()
+    t.field = if t.author.len() == 0 { 0 } else { 2 }
+    t.replace = false
+    t.body.clear()
+    t.pin.clear()
+    e.menu = REVIEW
+    var row: usize = if t.rows > 0 && (path.len() != 0 || e.selected == c.NONE) { 1 } else { 0 }
+    if e.selected != c.NONE {
+        for i in 0..t.rows {
+            if t.review.topics[i].slot == e.selected {
+                row = i + 1
+                break
+            }
+        }
+    }
+    managed_select(e, row)
+    true
+}
+
+pub fn managed_history(e: &mut Editor, forward: bool) {
+    let t = &mut e.managed
+    if e.row == 0 || e.row > t.review.topics.len() { return }
+    let topic = &t.review.topics[e.row - 1]
+    if forward {
+        if t.event != topic.last { t.event = t.review.next[t.event] }
+    } else if t.event != topic.first {
+        var i = topic.first
+        while t.review.next[i] != t.event { i = t.review.next[i] }
+        t.event = i
+    }
+    t.offset = 0
+}
+
+pub fn managed_jump(e: &mut Editor) {
+    if e.row == 0 || e.row > e.managed.review.topics.len() { return }
+    let t = e.managed.review.topics[e.row - 1]
+    if t.slot == c.NONE { note(e, "Target removed or pin number changed")
+        return }
+    cancel(e)
+    clear_group(e)
+    e.selected = t.slot
+    focus(e, t.at)
+    e.highlight = Some(t.at)
+    note(e, "Review target")
+}
+
+pub fn managed_post(e: &mut Editor, path: &[u8], resolve: bool) -> bool {
+    if e.menu != REVIEW || e.blocked || e.verifying || e.managed.session != e.session { return false }
+    let t = &mut e.managed
+    var uid: u64 = 0
+    if e.row == 0 {
+        if resolve { return false }
+        if e.selected < e.sheet.parts.len() { uid = e.sheet.parts[e.selected].uid }
+        if e.selected >= c.PARTS && e.selected - c.PARTS < e.sheet.wires.len() { uid = e.sheet.wires[e.selected - c.PARTS].uid }
+    } else if e.row > t.review.topics.len() { return false }
+    let action: &[u8] = if e.row == 0 { "open" } else if !resolve { "reply" } else if t.review.topics[e.row - 1].resolved { "reopen" } else { "resolve" }
+    if !m.write_event(&mut t.review, &e.sheet, uid, &t.pin, e.row as u32, action, &t.author, &t.body, path) {
+        note(e, "Review not saved. Check target, author and message, then choose a new filename.")
+        return false
+    }
+    t.rows = t.review.topics.len()
+    t.body.clear()
+    t.pin.clear()
+    t.field = 2
+    t.replace = false
+    managed_select(e, if e.row == 0 { t.rows } else { e.row })
+    note(e, "Saved a new review version")
+    true
+}
+
+pub fn managed_input(e: &mut Editor, field: u8) {
+    let t = &mut e.managed
+    t.field = field
+    t.replace = e.menu == CATALOG && field == 1
+    e.marked.clear()
+}
+
+pub fn managed_value(e: &Editor) -> &[u8] {
+    let t = &e.managed
+    if e.menu == CATALOG {
+        if t.field == 0 { &t.query } else { &t.quantity }
+    } else if t.field == 0 { &t.author } else if t.field == 1 { &t.pin } else { &t.body }
+}
+
+fn type_managed<N: usize>(value: &mut [u8; ..N], bytes: &[u8], replace: bool, delete: bool) -> bool {
+    let mut_len = if replace { 0 } else { value.len() }
+    let n = if delete && mut_len > 0 { grapheme.prev(value, mut_len) } else { mut_len }
+    if n + bytes.len() > N { return false }
+    while value.len() > n { let _ = value.pop() }
+    value.extend(bytes)
+    true
+}
+
+pub fn managed_text(e: &mut Editor, bytes: &[u8], delete: bool) {
+    let t = &mut e.managed
+    if !utf8.valid(bytes) { return }
+    for ch in bytes {
+        if ch < 32 || ch == 127 { return }
+        if e.menu == CATALOG && t.field == 1 && (ch < 48 || ch > 57) { return }
+    }
+    let ok = if e.menu == CATALOG {
+        if t.field == 0 {
+            let changed = type_managed(&mut t.query, bytes, t.replace, delete)
+            if changed {
+                t.rows = m.search(&mut t.db, &t.query)
+                e.row = 0
+            }
+            changed
+        } else { type_managed(&mut t.quantity, bytes, t.replace, delete) }
+    } else if t.field == 0 { type_managed(&mut t.author, bytes, t.replace, delete) }
+    else if t.field == 1 { type_managed(&mut t.pin, bytes, t.replace, delete) }
+    else { type_managed(&mut t.body, bytes, t.replace, delete) }
+    if ok {
+        t.replace = false
+        e.note.clear()
+    } else { note(e, "Text is too long for this field") }
+}
+
+pub fn managed_quantity(e: &Editor) -> u32 { str.parse_u32(&e.managed.quantity).unwrap_or(0) }
