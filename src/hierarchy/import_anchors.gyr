@@ -42,6 +42,11 @@ fn imported_contact(s: &mut c.Sheet, group: u64, n: usize, item: &Contact, ancho
     let turn: u8 = match anchor.angle { 0 => 2, 90 => 1, 180 => 0, _ => 3 }
     let id = fmt.text(n = 64, "{}{}", BORDER_PIN, n)
     if !graphic(s, group, dr.LINE, point, c.pt(1, 0), "", fmt.bytes(&id), turn) { return false }
+    if item.trunk.len() > 0 {
+        let v = &mut s.parts[s.parts.len() - 1]
+        v.kiid = item.trunk
+        v.uid = anchor.uid
+    }
     let desc = fmt.text(n = 240, "{}  {}", direction_name(item.role), &item.pin)
     let horizontal = turn % 2 == 0
     let length = if horizontal { size.x } else { size.y }
@@ -82,12 +87,14 @@ pub fn import_sheet_block(p: &Project, child: usize, s: &mut c.Sheet, at: c.Poin
     for i in 0..list.len() {
         let anchor = &anchors[i]
         if !on_border(at, size, anchor.at, anchor.angle) { return false }
-        let k = match map.get(&lookup, anchor.at) { Some(n) => n, None => return false }
-        let part = &mut staged.parts[k]
-        if part.group != 0 || (anchor.uid != 0 && part.uid != anchor.uid) || !str.eq(&part.value, &list[i].signal) {
-            return false
+        if list[i].trunk.len() == 0 {
+            let k = match map.get(&lookup, anchor.at) { Some(n) => n, None => return false }
+            let part = &mut staged.parts[k]
+            if part.group != 0 || (anchor.uid != 0 && part.uid != anchor.uid) || !str.eq(&part.value, &list[i].signal) {
+                return false
+            }
+            part.group = group
         }
-        part.group = group
         if !imported_contact(&mut staged, group, i, &list[i], anchor, size) { return false }
     }
     if !c.valid(&staged) { return false }
@@ -124,17 +131,23 @@ fn imported_geometry(s: &c.Sheet, marker: &c.Part, members: &[Contact], first: u
         count += 1
         i = next[i]
     }
-    if count != 2 + 3 * members.len() { return None }
+    var expected = 2 + 2 * members.len()
+    for item in members { if item.trunk.len() == 0 { expected += 1 } }
+    if count != expected { return None }
     for k in 0..members.len() {
         let index = pins[k]
         if index == NONE { return None }
         let pin = &s.parts[index]
+        let outward = c.world(pin, -1, 0)
+        if !on_border(start, size, pin.at, direction(pin.at, outward)) { return None }
+        if members[k].trunk.len() > 0 {
+            if !str.eq(&pin.kiid, &members[k].trunk) { return None }
+            arms.push(Arm { uid: pin.uid, name: members[k].pin, tap: pin.at, pin: pin.at, terminal: outward, direct: true })
+            continue
+        }
         let label = match map.get(&contacts, pin.at) { Some(j) => j, None => return None }
         let owner = &s.parts[label]
-        let outward = c.world(pin, -1, 0)
-        if !str.eq(&owner.value, &members[k].signal) || !on_border(start, size, pin.at, direction(pin.at, outward)) {
-            return None
-        }
+        if !str.eq(&owner.value, &members[k].signal) { return None }
         arms.push(Arm { uid: owner.uid, name: owner.value, tap: pin.at, pin: pin.at, terminal: outward, direct: true })
     }
     Some(end)

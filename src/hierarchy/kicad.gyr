@@ -16,7 +16,7 @@ use collections.map
 // instance paths and pin UUIDs derive from native names and immutable IDs.
 type Uuid = [u8; ..36]
 struct Page {
-    doc: Uuid, symbol: Uuid, first_child: usize, sibling: usize, first_link: usize,
+    aggregate: bool, doc: Uuid, symbol: Uuid, first_child: usize, sibling: usize, first_link: usize,
     count: usize, number: usize, file: [u8; ..64], right: i64, bottom: i64,
 }
 struct Book {
@@ -60,7 +60,7 @@ fn layout(p: &Project, b: &mut Book) -> bool {
     let count = p.sheets.len() + if tops == 1 { 0 } else { 1 }
     for i in 0..count {
         let id = if i < p.sheets.len() { identity(&p.sheets[i], 0) } else { 0 }
-        var page = Page { doc: identifier(b.project, id, 800), symbol: identifier(b.project, id, 801),
+        var page = Page { aggregate: false, doc: identifier(b.project, id, 800), symbol: identifier(b.project, id, 801),
             number: 1, file: [], first_child: NONE, sibling: NONE, first_link: NONE,
             count: 0, right: 0, bottom: 0 }
         if i < p.sheets.len() && p.sheets[i].kiid.len() != 0 {
@@ -135,9 +135,10 @@ fn original_port(label: &Label) -> bool {
 }
 
 fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, angle: u16, port: bool) {
-    add_str(w, if port { "\n (hierarchical_label " } else if label.global { "\n (global_label " } else { "\n (label " })
+    let global = label.global && label.source != c.BUS_MEMBER
+    add_str(w, if port { "\n (hierarchical_label " } else if global { "\n (global_label " } else { "\n (label " })
     quoted(w, &label.name)
-    if label.global || port { emit(w, " (shape {})", c.tag_name(label.shape)) }
+    if global || port { emit(w, " (shape {})", c.tag_name(label.shape)) }
     add_str(w, " (at ")
     at(w, x, y)
     emit(w, " {}) (effects (font (size 1.27 1.27)) (justify {})) (uuid \"{}\"))",
@@ -201,14 +202,23 @@ fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
     add_str(w, " 0) (effects (font (size 1.27 1.27)) (justify left top)))")
     var j = page.first_link
     var py = y + 5
+    var prev: Uuid = []
     while j != NONE {
         let link = &p.links[j]
         let label = &p.labels[link.local]
         let port = &p.ports[link.port]
-        let pin_id = if port.kiid.len() > 0 && port.bus_pin.len() == 0 { port.kiid }
+        let bundled = page.aggregate && port.bus_pin.len() != 0
+        if bundled && str.eq(&prev, &port.kiid) {
+            j = b.next_link[j]
+            continue
+        }
+        prev = port.kiid
+        let single = (j == 0 || p.links[j - 1].port != link.port) &&
+            (j + 1 == p.links.len() || p.links[j + 1].port != link.port)
+        let pin_id = if bundled || (single && port.kiid.len() > 0 && port.bus_pin.len() == 0) { port.kiid }
             else { identifier(b.project, interface_key(&p.sheets[i], label), 807) }
         add_str(w, "\n  (pin ")
-        quoted(w, &label.name)
+        if bundled { quoted(w, &port.bus_pin) } else { quoted(w, &label.name) }
         emit(w, " {} (at ", c.tag_name(p.ports[link.port].direction))
         var angle: u16 = 180
         if arm != NONE {
@@ -248,7 +258,8 @@ fn interfaces(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8],
     var y: i64 = 20
     j = page.first_link
     while j != NONE {
-        if original_port(&p.labels[p.links[j].local]) {
+        if original_port(&p.labels[p.links[j].local]) ||
+            (page.aggregate && p.ports[p.links[j].port].bus_pin.len() != 0) {
             j = b.next_link[j]
             continue
         }
@@ -318,7 +329,8 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
             str.eq(head, "no_connect") || str.eq(head, "text") || str.eq(head, "polyline") ||
             str.eq(head, "rule_area") || str.eq(head, "rectangle") || str.eq(head, "circle") || str.eq(head, "arc") ||
             str.eq(head, "text_box") || str.eq(head, "image") || str.eq(head, "bus") ||
-            str.eq(head, "bus_entry") || str.eq(head, "label") || str.eq(head, "directive_label") {
+            str.eq(head, "bus_entry") || str.eq(head, "hierarchical_label") || str.eq(head, "global_label") ||
+            str.eq(head, "label") || str.eq(head, "directive_label") {
             let (start, end) = sx.span(t, k)
             add_str(w, "\n ")
             add_str(w, &source[start..end])
@@ -361,12 +373,28 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
     true
 }
 
-fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8], flat: &c.Sheet, symbols: &handoff.PackageIndex, review: bool) -> bool {
+fn render_page(p: &mut Project, b: &mut Book, i: usize, destination: &[u8], flat: &c.Sheet, symbols: &handoff.PackageIndex, review: bool) -> bool {
     var page = c.empty()
     var placed = empty_placements()
     if i < p.sheets.len() {
         if !reload(p, i, &mut page) { return false }
         recover_interfaces(p, i, &mut page, &mut placed)
+        if placed.enabled {
+            for group in &placed.groups {
+                if group.child == NONE || group.first == group.end { continue }
+                if placed.arms[group.first].direct { b.pages[group.child].aggregate = true }
+            }
+        }
+        // Parents are laid out before their children. If the original
+        // block was edited beyond recovery, emit one wire per binding
+        // and avoid a second set of unconnected hierarchical labels.
+        if !b.pages[i].aggregate && p.sheets[i].parent != NONE {
+            for j in 0..page.parts.len() {
+                let v = &mut page.parts[j]
+                if v.label_source == c.BUS_PORT { v.label_source = 0
+                    v.label_shape = c.TAG_BOTH }
+            }
+        }
         remap_ids(&p.sheets[i], &mut page, p.sheets[i].kiid.len() != 0)
     }
     page.kiid = b.pages[i].doc
@@ -553,7 +581,7 @@ fn export_sheets(p: &mut Project, path_name: &[u8], review: bool) -> bool {
     var symbols = handoff.package_index()
     handoff.index_packages(&flat, &mut symbols)
     for i in 0..book.pages.len() {
-        if !render_page(p, &book, i, &file_at(path_name, &book.pages[i].file), &flat, &symbols, review) {
+        if !render_page(p, &mut book, i, &file_at(path_name, &book.pages[i].file), &flat, &symbols, review) {
             discard_bundle(path_name, &book, &files, i, false, review, false)
             if p.error.len() == 0 { return fail(p, "Cannot write KiCad page") }
             return false

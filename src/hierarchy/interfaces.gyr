@@ -8,7 +8,7 @@ use collections.map
 const BUS_COLOR: u32 = 0x78BAFF
 const BOX_COLOR: u32 = 0x6CE1BD
 const PORT_COLOR: u32 = 0xDCE9F9
-struct Contact { pin: Name, signal: Name, role: u8 }
+struct Contact { pin: Name, signal: Name, role: u8, trunk: [u8; ..36], mapping: u64 }
 struct Marker { sheet: bool, direct: bool, key: Name, signature: u64 }
 
 fn child_id(p: &Project, parent: usize, key: &[u8]) -> Option<usize> {
@@ -24,7 +24,7 @@ fn contacts(p: &Project, marker: &Marker, parent: usize, list: &mut [Contact; >.
     var names: [Name; >..<] = []
     if !marker.sheet {
         if !expand(p, &marker.key, &mut names) { return false }
-        for name in &names { list.push(Contact { pin: [], signal: name, role: PASSIVE }) }
+        for name in &names { list.push(Contact { pin: [], signal: name, role: PASSIVE, trunk: [], mapping: 0 }) }
         return true
     }
     let child = match child_id(p, parent, &marker.key) { Some(i) => i, None => return false }
@@ -33,8 +33,21 @@ fn contacts(p: &Project, marker: &Marker, parent: usize, list: &mut [Contact; >.
         if port.sheet != child { continue }
         if !expand(p, &port.local, &mut pins) || !expand(p, &port.parent, &mut names) ||
             pins.len() != names.len() || list.len() + pins.len() > MEMBERS { return false }
+        if marker.direct && port.bus_pin.len() != 0 {
+            // Several scalar links can pass through a single bus pin. Keep
+            // the complete binding in the signature, including member order.
+            if port.kiid.len() == 0 || pins.len() != 1 { return false }
+            if list.len() == 0 || !str.eq(&list[list.len() - 1].trunk, &port.kiid) {
+                list.push(Contact { pin: port.bus_pin, signal: [], role: port.direction,
+                    trunk: port.kiid, mapping: str.hash_seeded(&port.kiid, 937) })
+            }
+            let v = &mut list[list.len() - 1]
+            if !str.eq(&v.pin, &port.bus_pin) || v.role != port.direction { return false }
+            v.mapping = str.hash_seeded(&names[0], str.hash_seeded(&pins[0], v.mapping))
+            continue
+        }
         for i in 0..pins.len() {
-            list.push(Contact { pin: pins[i], signal: names[i], role: port.direction })
+            list.push(Contact { pin: pins[i], signal: names[i], role: port.direction, trunk: [], mapping: 0 })
         }
     }
     true
@@ -44,7 +57,7 @@ fn member_stamp(list: &[Contact]) -> u64 {
     var stamp: u64 = 317
     for v in list {
         stamp = str.hash_seeded(&v.pin, stamp ^ v.role as u64)
-        stamp = str.hash_seeded(&v.signal, stamp)
+        stamp = str.hash_seeded(&v.signal, stamp ^ v.mapping)
     }
     stamp
 }
