@@ -2,7 +2,6 @@ use circuit as c
 use sexpr as sx
 use str
 use collections.map
-use collections.vec
 
 // The bus graph is disjoint from the scalar wire graph. Resolve a branch
 // from its vertices and junctions. A crossing drawn through the interior
@@ -16,13 +15,12 @@ struct Attachment { point: usize, item: usize, kind: u8 }
 struct Topology {
     positions: [map.Slot<c.Point, usize>; >..],
     corners: [Corner; >..], strokes: [Stroke; >..], marks: [Attachment; >..],
-    order: [Anchor; >..<],
 }
 const SHEET_CONTACT: u8 = 250
 const BUS_DOT: u8 = 251
 const BUS_DIRECTIVE: u8 = 252
 
-fn topology() -> Topology { Topology { positions: [], corners: [], strokes: [], marks: [], order: [] } }
+fn topology() -> Topology { Topology { positions: [], corners: [], strokes: [], marks: [] } }
 
 fn corner(g: &mut Topology, at: c.Point) -> usize {
     if let Some(i) = map.get(&g.positions, at) { return i }
@@ -30,7 +28,6 @@ fn corner(g: &mut Topology, at: c.Point) -> usize {
     let _ = map.insert(&mut g.positions, at, i)
     g.corners.push(Corner { at: at, root: i, weight: 1, tag: sx.NONE, pin: sx.NONE,
         on_bus: false, junction: false, endpoint: false, split: false, first: sx.NONE })
-    g.order.push(Anchor { at: at, junction: false, split: false, feeder: false })
     i
 }
 
@@ -107,18 +104,18 @@ fn scan_trunks(g: &mut Topology, buses: &BusImport, t: &sx.Tree, r: &mut Report)
     true
 }
 
-fn connect_trunks(g: &mut Topology, v: bool, r: &mut Report) -> bool {
-    if v { vec.sort(&mut g.order, fn(a: Anchor, b: Anchor) -> bool { vertical(a.at, b.at) }) } else { vec.sort(&mut g.order, fn(a: Anchor, b: Anchor) -> bool { horizontal(a.at, b.at) }) }
+fn connect_trunks(g: &mut Topology, r: &mut Report) -> bool {
+    var tree = c.point_index()
+    for i in 0..g.corners.len() { tree.sites.push(c.Site { at: g.corners[i].at, index: i }) }
+    c.build_index(&mut tree)
+    var hits: [c.Site; >..<] = []
     var steps: usize = 0
     for span in &g.strokes {
         if span.tap { continue }
-        let x = g.corners[span.a].at
-        let y = g.corners[span.b].at
-        if (v && x.x != y.x) || (!v && x.y != y.y) { continue }
-        let line = bus_span(x, y, SPINE)
-        var at = first_cut(&g.order, line.start, v)
-        while at < g.order.len() && before(g.order[at].at, line.end, v) {
-            let i = map.get(&g.positions, g.order[at].at).unwrap()
+        let line = c.Wire { uid: 0, a: g.corners[span.a].at, b: g.corners[span.b].at }
+        c.sites_on(&tree, line, false, &mut hits)
+        for hit in &hits {
+            let i = hit.index
             let point = &mut g.corners[i]
             if point.split && !point.junction && !point.endpoint {
                 return fail(r, "Ambiguous bus crossing. Add a junction in KiCad first.", "")
@@ -128,7 +125,6 @@ fn connect_trunks(g: &mut Topology, v: bool, r: &mut Report) -> bool {
             join_run(g, span.a, i)
             steps += 1
             if steps > c.WIRES * 4 { return fail(r, "Overlapping bus segments exceed the drawing limit", "") }
-            at += 1
         }
     }
     true
@@ -141,7 +137,7 @@ fn stroke_bus(g: &mut Topology, span: &Stroke) -> usize {
 }
 
 fn group_trunks(g: &mut Topology, r: &mut Report) -> bool {
-    if !connect_trunks(g, false, r) || !connect_trunks(g, true, r) { return false }
+    if !connect_trunks(g, r) { return false }
     for i in 0..g.strokes.len() {
         let span = g.strokes[i]
         if span.tap && g.corners[span.a].on_bus && g.corners[span.b].on_bus {

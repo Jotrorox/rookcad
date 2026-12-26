@@ -1,0 +1,64 @@
+use circuit as c
+use project
+use handoff
+use interchange as ix
+use os.file
+use os.temp
+use os.dir
+use str
+
+fn angled_at(x: i64, y: i64) -> c.Point {
+    c.nm(x * 1000000 - c.GRID * 115, y * 1000000 - c.GRID * 80)
+}
+
+fn angled_partition(s: &c.Sheet, joined: bool) {
+    var g = c.graph()
+    c.update_graph(&mut g, s)
+    assert(c.valid(s))
+    let net = c.graph_net(&mut g, angled_at(0, 0))
+    assert(net != 0 && c.graph_net(&mut g, angled_at(12, 6)) == net)
+    assert(c.graph_net(&mut g, angled_at(2, 1)) == net && c.graph_net(&mut g, angled_at(8, 4)) == net)
+    assert((c.graph_net(&mut g, angled_at(0, 9)) == net) == joined)
+    assert(c.graph_net(&mut g, angled_at(3, 5)) != net)
+    assert(s.wires.len() == if joined { 6 } else { 4 })
+    for w in &s.wires { assert(c.diagonal(w)) }
+}
+
+#[test]
+fn angled_contacts_survive_native_save_and_kicad_exchange() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-angled-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_sch")
+    let target = exchange_file(&root, "target.kicad_sch")
+    let native = exchange_file(&root, "sheet.rooksch")
+    var r = ix.report()
+    var s = c.empty()
+    var body: [u8; >..] = []
+    body.extend("(wire(pts(xy 12 6)(xy 0 0))(uuid \"00000000-0000-0000-0000-000000000002\"))")
+    body.extend("(wire(pts(xy 0 9)(xy 9 0))(uuid \"00000000-0000-0000-0000-000000000003\"))")
+    body.extend("(label \"A\"(at 2 1 0)(uuid \"00000000-0000-0000-0000-000000000004\"))")
+    body.extend("(label \"A\"(at 8 4 0)(uuid \"00000000-0000-0000-0000-000000000005\"))")
+    body.extend("(label \"B\"(at 3 5 0)(uuid \"00000000-0000-0000-0000-000000000006\"))")
+    exchange_write(&path, &body)
+    assert(ix.read(&mut s, &path, &mut r))
+    angled_partition(&s, false)
+    assert(ix.update(&s, &path, &target, &mut r))
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    let _ = file.read_to(&path, &mut before).unwrap()
+    let _ = file.read_to(&target, &mut after).unwrap()
+    assert(str.eq(&before, &after))
+    body.extend("(label \"A\"(at 6 3 0)(uuid \"00000000-0000-0000-0000-000000000007\"))")
+    exchange_write(&path, &body)
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "junction"))
+    angled_partition(&s, false)
+    body.extend("(junction(at 6 3))")
+    exchange_write(&path, &body)
+    assert(ix.read(&mut s, &path, &mut r) && project.write(&s, &native))
+    assert(project.load(&mut s, &native))
+    angled_partition(&s, true)
+    let out = exchange_file(&root, "copy.kicad_sch")
+    assert(handoff.export_file(&s, &out, false) && ix.read(&mut s, &out, &mut r))
+    angled_partition(&s, true)
+    dir.remove_all(&root).unwrap()
+}

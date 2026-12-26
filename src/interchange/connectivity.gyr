@@ -44,6 +44,44 @@ fn first_cut(anchors: &[Anchor], start: c.Point, v: bool) -> usize {
     lo
 }
 
+fn cut_wire(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], i: usize,
+    k: usize, a: c.Point, extra: u64, r: &mut Report) -> bool {
+    if g.anchors[k].feeder { return retain_feeder(g) }
+    if g.anchors[k].split && !g.anchors[k].junction {
+        return fail(r, "Ambiguous wire crossing. Add a junction in KiCad first.", "")
+    }
+    if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) { return fail(r, "Too many wire segments", "") }
+    g.anchors[k].split = true
+    let uid = (s.wires[i].uid +% extra *% 0xD6E8FEB86659FD93).max(1)
+    s.wires.push(c.Wire { uid: uid, a: a, b: g.anchors[k].at })
+    sources.push(sources[i])
+    true
+}
+
+fn normalize_slopes(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], r: &mut Report) -> bool {
+    var tree = c.point_index()
+    var hits: [c.Site; >..<] = []
+    let n = s.wires.len()
+    for i in 0..n {
+        let w = s.wires[i]
+        if !c.diagonal(w) { continue }
+        if tree.sites.len() == 0 {
+            for j in 0..g.anchors.len() { tree.sites.push(c.Site { at: g.anchors[j].at, index: j }) }
+            c.build_index(&mut tree)
+        }
+        c.sites_on(&tree, w, false, &mut hits)
+        if hits.len() == 0 { continue }
+        var a = if w.a.x < w.b.x { w.a } else { w.b }
+        let end = if w.a.x < w.b.x { w.b } else { w.a }
+        for j in 0..hits.len() {
+            if !cut_wire(s, g, sources, i, hits[j].index, a, j as u64 + 1, r) { return false }
+            a = hits[j].at
+        }
+        s.wires[i] = c.Wire { uid: w.uid, a: a, b: end }
+    }
+    true
+}
+
 fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], buses: &BusImport, v: bool, r: &mut Report) -> bool {
     if v {
         vec.sort(&mut g.anchors, fn(a: Anchor, b: Anchor) -> bool { vertical(a.at, b.at) })
@@ -64,25 +102,16 @@ fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..],
     let n = s.wires.len()
     for i in 0..n {
         let w = s.wires[i]
-        if (w.a.x == w.b.x) != v { continue }
+        if c.diagonal(w) || (w.a.x == w.b.x) != v { continue }
         let reverse = before(w.b, w.a, v)
         var a = if reverse { w.b } else { w.a }
         let end = if reverse { w.a } else { w.b }
         var k = first_cut(&g.anchors, a, v)
         var extra: u64 = 0
         while k < g.anchors.len() && before(g.anchors[k].at, end, v) {
-            let at = g.anchors[k].at
-            if g.anchors[k].feeder { return retain_feeder(g) }
-            if g.anchors[k].split && !g.anchors[k].junction {
-                return fail(r, "Ambiguous wire crossing. Add a junction in KiCad first.", "")
-            }
-            if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) { return fail(r, "Too many wire segments", "") }
-            g.anchors[k].split = true
             extra += 1
-            let uid = (w.uid +% extra *% 0xD6E8FEB86659FD93).max(1)
-            s.wires.push(c.Wire { uid: uid, a: a, b: at })
-            sources.push(sources[i])
-            a = at
+            if !cut_wire(s, g, sources, i, k, a, extra, r) { return false }
+            a = g.anchors[k].at
             k += 1
         }
         if extra != 0 { s.wires[i] = c.Wire { uid: w.uid, a: a, b: end } }
@@ -101,7 +130,6 @@ fn import_wire(s: &mut c.Sheet, t: &sx.Tree, node: usize, g: &mut Geometry, r: &
     let a = match origin(t, first) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
     let b = match origin(t, second) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
     if c.same(a, b) { return fail(r, "Wire has identical endpoints", uuid) }
-    if a.x != b.x && a.y != b.y { return fail(r, "Diagonal wire cannot be represented without rerouting", uuid) }
     if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) || !anchor(g, a, false) || !anchor(g, b, false) {
         return fail(r, "Too many wires or anchors", "")
     }
@@ -151,5 +179,6 @@ fn normalize(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], buse
     for item in map.entries(&g.opens) {
         if item.val == 0 { return fail(r, "No-connect marker is not on a pin", "") }
     }
-    normalize_axis(s, g, sources, buses, false, r) && normalize_axis(s, g, sources, buses, true, r)
+    normalize_axis(s, g, sources, buses, false, r) && normalize_axis(s, g, sources, buses, true, r) &&
+        normalize_slopes(s, g, sources, r)
 }

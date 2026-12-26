@@ -3,7 +3,6 @@ use circuit as c
 use str
 use symbols as sy
 use collections.map
-use collections.vec
 
 // Derived from live geometry at every compile. A flag never contributes
 // a terminal, joins crossing wires or creates a net on its own.
@@ -13,26 +12,10 @@ pub struct Directive {
 
 struct Spot { at: c.Point, index: usize, node: usize, bus: u64, conflict: bool }
 
-fn preceding(a: c.Point, b: c.Point, vertical: bool) -> bool {
-    if vertical {
-        if a.x == b.x { a.y < b.y } else { a.x < b.x }
-    } else {
-        if a.y == b.y { a.x < b.x } else { a.y < b.y }
-    }
-}
-
-fn probe_span(sites: &mut [Spot], w: c.Wire, vertical: bool, node: usize, bus: u64) {
-    let flip = preceding(w.b, w.a, vertical)
-    let start = if flip { w.b } else { w.a }
-    let end = if flip { w.a } else { w.b }
-    var lo: usize = 0
-    var hi = sites.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if preceding(sites[mid].at, start, vertical) { lo = mid + 1 } else { hi = mid }
-    }
-    while lo < sites.len() && !preceding(end, sites[lo].at, vertical) {
-        let site = &mut sites[lo]
+fn probe_span(sites: &mut [Spot], tree: &c.PointIndex, hits: &mut [c.Site; >..<], w: c.Wire, node: usize, bus: u64) {
+    c.sites_on(tree, w, true, hits)
+    for hit in hits {
+        let site = &mut sites[hit.index]
         if node != NONE {
             if site.node != NONE && site.node != node { site.conflict = true }
             site.node = node
@@ -41,7 +24,6 @@ fn probe_span(sites: &mut [Spot], w: c.Wire, vertical: bool, node: usize, bus: u
             if site.bus != 0 && site.bus != bus { site.conflict = true }
             site.bus = bus
         }
-        lo += 1
     }
 }
 
@@ -49,24 +31,21 @@ fn bus_end(p: &c.Part, q: c.Point) -> c.Point {
     c.local_to_world(p, sy.Point { x: q.x, y: q.y })
 }
 
-fn probe_sheet(p: &Project, first: usize, s: &c.Sheet, sites: &mut [Spot], v: bool) {
-    if v { vec.sort(sites, fn(a: Spot, b: Spot) -> bool { preceding(a.at, b.at, true) }) } else { vec.sort(sites, fn(a: Spot, b: Spot) -> bool { preceding(a.at, b.at, false) }) }
+fn probe_sheet(p: &Project, first: usize, s: &c.Sheet, sites: &mut [Spot]) {
+    var tree = c.point_index()
+    var hits: [c.Site; >..<] = []
+    for i in 0..sites.len() { tree.sites.push(c.Site { at: sites[i].at, index: i }) }
+    c.build_index(&mut tree)
     for i in first..p.wires.len() {
         let w = &p.wires[i]
-        if (w.wire.a.x == w.wire.b.x) == v { probe_span(sites, w.wire, v, w.net, 0) }
+        probe_span(sites, &tree, &mut hits, w.wire, w.net, 0)
     }
     for i in 0..s.parts.len() {
         let part = &s.parts[i]
         if part.group == 0 || dr.bus_item(part) != dr.BUS_RUN { continue }
         let line = match dr.read(s, part) { Some(spec) => spec, None => continue }
         let w = c.Wire { uid: part.uid, a: part.at, b: bus_end(part, line.delta) }
-        if v && w.a.x == w.b.x || !v && w.a.y == w.b.y {
-            probe_span(sites, w, v, NONE, part.group)
-        } else if !v && w.a.x != w.b.x && w.a.y != w.b.y {
-            for at in [w.a, w.b] {
-                probe_span(sites, c.Wire { a: at, b: at, ..w }, false, NONE, part.group)
-            }
-        }
+        probe_span(sites, &tree, &mut hits, w, NONE, part.group)
     }
 }
 
@@ -98,8 +77,7 @@ fn collect_directives(p: &mut Project, g: &Network, sheet: usize, s: &c.Sheet, g
         }
     }
     if sites.len() == 0 { return true }
-    probe_sheet(p, first_wire, s, &mut sites, false)
-    probe_sheet(p, first_wire, s, &mut sites, true)
+    probe_sheet(p, first_wire, s, &mut sites)
     for site in &sites {
         let part = &s.parts[site.index]
         let spec = match dr.read(s, part) { Some(v) => v, None => return false }
