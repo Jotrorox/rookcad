@@ -7,6 +7,11 @@ use str
 
 fn exchange_help() {
     fmt.println("rookcad --import-kicad INPUT.kicad_sch NEW.rooksch")
+    fmt.println("rookcad --eco INPUT BOARD.kicad_pcb")
+    fmt.println("rookcad --apply-eco INPUT BOARD.kicad_pcb NEW.kicad_pcb [--only ROWS]")
+    fmt.println("rookcad --back-annotate INPUT BOARD.kicad_pcb NEW.rooksch [--only ROWS]")
+    fmt.println("rookcad --cross-probe INPUT BOARD.kicad_pcb REF[.PAD] | UUID")
+    fmt.println("PCB commands also accept a single .kicad_sch as INPUT. ROWS are comma-separated review numbers.")
 }
 
 fn exchange_arg(i: usize) -> [u8; ..2048] {
@@ -24,14 +29,139 @@ fn exchange_stats(r: &ix.Report) {
     }
 }
 
+fn exchange_input(s: &mut c.Sheet, path: &[u8]) -> bool {
+    if str.eq(path, "--demo") { c.demo(s)
+        return true }
+    if str.ends_with(path, ".kicad_sch") {
+        var r = ix.report()
+        if !ix.read(s, path, &mut r) {
+            fmt.println("Cannot import schematic. {}", &r.message)
+            return false
+        }
+        if r.warnings != 0 { exchange_stats(&r) }
+        return true
+    }
+    if project.load(s, path) { return true }
+    fmt.println("Cannot open schematic {}", path)
+    false
+}
+
+fn describe_change(v: &ix.Change) -> &[u8] {
+    if v.back && v.forward { "Both" } else if v.forward { "To PCB" } else if v.back { "To sheet" } else { "Review" }
+}
+
+fn print_eco(p: &ix.Plan) {
+    fmt.println("{} matched footprints, {} changes, {} conflicts", p.matched, p.changes.len(), p.conflicts)
+    for i in 0..p.changes.len() {
+        let v = &p.changes[i]
+        let label: &[u8] = if v.kind == ix.PROPERTY { &v.field } else { ix.title(v.kind) }
+        let sep: &[u8] = if v.pad.len() > 0 { "." } else { "" }
+        fmt.println("{}  [{}]  {}{}{}  {}  Sheet [{}]  PCB [{}]", i + 1, describe_change(v), &v.reference, sep, &v.pad, label, &v.schematic, &v.board)
+    }
+}
+
+fn choose_rows(p: &mut ix.Plan, list: &[u8], reverse: bool) -> bool {
+    for i in 0..p.changes.len() { p.changes[i].selected = false }
+    var rows = str.split(list, b',')
+    while let Some(text) = rows.next() {
+        let id = str.parse_u32(str.trim(text)).unwrap_or(0) as usize
+        if id == 0 || id > p.changes.len() { return false }
+        let v = &mut p.changes[id - 1]
+        if v.selected || (reverse && !v.back) || (!reverse && !v.forward) { return false }
+        v.selected = true
+    }
+    ix.selected(p, reverse) > 0
+}
+
+fn print_probe(q: &ix.Probe) {
+    let sep: &[u8] = if q.pad.len() > 0 { "." } else { "" }
+    fmt.println("{}{}{}    PCB UUID {}", &q.reference, sep, &q.pad, &q.uuid)
+    fmt.println("Sheet  {:.6}, {:.6} mm", q.schematic.x as f64 / 1000000.0, q.schematic.y as f64 / 1000000.0)
+    fmt.println("Board  {:.6}, {:.6} mm  {}  {}", q.board.x as f64 / 1000000.0, q.board.y as f64 / 1000000.0, &q.layer, &q.net)
+}
+
+fn exchange_board(op: &[u8]) -> u8 {
+    let preview = str.eq(op, "--eco")
+    let probe = str.eq(op, "--cross-probe")
+    let reverse = str.eq(op, "--back-annotate")
+    let subset = env.count() == 7 && str.eq(&exchange_arg(5), "--only")
+    if (preview && env.count() != 4) || (probe && env.count() != 5) ||
+        (!preview && !probe && env.count() != 5 && !subset) {
+        exchange_help()
+        return 2
+    }
+    var s = c.empty()
+    var p = ix.plan()
+    if !exchange_input(&mut s, &exchange_arg(2)) { return 1 }
+    if !ix.compare(&mut p, &s, &exchange_arg(3)) {
+        fmt.println("Cannot compare PCB. {}", &p.report.message)
+        return 1
+    }
+    if preview {
+        print_eco(&p)
+        return 0
+    }
+    let dest = exchange_arg(4)
+    if probe {
+        if let Some(q) = ix.probe(&p, &s, &dest) {
+            print_probe(&q)
+            return 0
+        }
+        fmt.println("No matching symbol, pad or footprint for {}", &dest)
+        return 1
+    }
+    if subset {
+        if !choose_rows(&mut p, &exchange_arg(6), reverse) {
+            fmt.println("Choose distinct applicable row numbers from --eco, for example --only 1,4")
+            return 2
+        }
+    } else if p.conflicts != 0 {
+        print_eco(&p)
+        fmt.println("Resolve conflicts or select reviewed changes with --only ROWS. No copy written.")
+        return 1
+    }
+    let count = ix.selected(&p, reverse)
+    if count == 0 {
+        fmt.println("No applicable changes in this direction. No copy written.")
+        return 0
+    }
+    if reverse {
+        if !ix.back(&p, &mut s) {
+            fmt.println("Cannot apply selection. Check for stale files, duplicate references or changed connectivity.")
+            return 1
+        }
+        if !project.write_new(&s, &dest) {
+            fmt.println("Could not create {}. Choose a new writable path.", &dest)
+            return 1
+        }
+    } else {
+        var r = ix.report()
+        if !ix.forward_report(&p, &s, &dest, &mut r) {
+            fmt.println("Cannot write board copy. {}", &r.message)
+            return 1
+        }
+    }
+    fmt.println("Applied {} changes to {}", count, &dest)
+    0
+}
+
 fn exchange_command(op: &[u8]) -> Option<u8> {
-    if !str.eq(op, "--import-kicad") { return None }
-    let input = exchange_arg(2)
-    let output = exchange_arg(3)
-    if input.len() == 0 || output.len() == 0 || exchange_arg(4).len() > 0 {
+    let board = str.eq(op, "--eco") || str.eq(op, "--apply-eco") || str.eq(op, "--back-annotate") || str.eq(op, "--cross-probe")
+    if !board && !str.eq(op, "--import-kicad") { return None }
+    for i in 2..env.count() {
+        let n = env.arg_len(i).unwrap_or(0)
+        if n == 0 || n > 2048 {
+            fmt.println("Expected non-empty arguments up to 2048 bytes")
+            return Some(2)
+        }
+    }
+    if board { return Some(exchange_board(op)) }
+    if env.count() != 4 {
         exchange_help()
         return Some(2)
     }
+    let input = exchange_arg(2)
+    let output = exchange_arg(3)
     var s = c.empty()
     var r = ix.report()
     if !ix.read(&mut s, &input, &mut r) {

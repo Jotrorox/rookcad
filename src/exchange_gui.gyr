@@ -26,20 +26,121 @@ fn import_gui(e: &mut Editor, path: &[u8]) {
     ed.note(e, "Imported as an untitled sheet. Save a native copy to keep your changes.")
 }
 
+fn review_position(q: c.Point) -> [u8; ..256] {
+    var buf: [u8; 100] = undefined
+    let n = fmt.write(&mut buf, "{:.4}, {:.4}", q.x as f64 / 1000000.0, q.y as f64 / 1000000.0).unwrap()
+    var result: [u8; ..256] = []
+    result.extend(&buf[0..n])
+    result
+}
+
+fn review_gui(e: &mut Editor, path: &[u8]) {
+    var p = ix.plan()
+    if !ix.compare(&mut p, &e.sheet, path) {
+        ed.note(e, &p.report.message)
+        return
+    }
+    ed.begin_review(e, path, p.fingerprint, p.conflicts, p.changes.len())
+    for v in &p.changes {
+        var row = ed.ReviewRow { key: v.reference, field: [], pad: v.pad, schematic: v.schematic, board: v.board,
+            forward: v.forward, back: v.back, selected: v.forward, part: v.part }
+        if v.kind == ix.PROPERTY { row.field.extend(&v.field) }
+        else { row.field.extend(ix.title(v.kind)) }
+        if !ed.review_push(e, row) { return }
+    }
+    for i in 0..p.board.placements.len() {
+        if let Some(q) = ix.locate(&p, &e.sheet, i) {
+            var row = ed.ReviewRow { key: q.reference, field: [], pad: [], schematic: review_position(q.schematic),
+                board: review_position(q.board), forward: false, back: false, selected: false, part: q.part }
+            row.field.extend(&q.layer)
+            let other = &p.board.placements[i].reference
+            if !str.eq(other, &row.key) {
+                row.field.extend("  ")
+                row.field.extend(other)
+            }
+            if !ed.review_push(e, row) { return }
+        }
+    }
+    if p.changes.len() > 0 && ix.selected(&p, false) == 0 && ix.selected(&p, true) > 0 {
+        ed.exchange_direction(e, true)
+    }
+}
+
+fn focus_from_review(e: &mut Editor) {
+    if e.row >= ed.exchange_rows(e) { return }
+    let v = ed.exchange_row(e, e.row)
+    if v.part >= e.sheet.parts.len() || e.revision != e.exchange.revision {
+        e.menu = 0
+        ed.note(e, "No matching symbol on this sheet")
+        return
+    }
+    let at = e.sheet.parts[v.part].at
+    e.menu = 0
+    ed.clear_group(e)
+    e.selected = v.part
+    ed.focus(e, at)
+    if e.exchange.placements {
+        var buf: [u8; 416] = undefined
+        let n = fmt.write(&mut buf, "{}    PCB  {}    {} mm", &v.key, &v.field, &v.board).unwrap()
+        ed.note(e, &buf[0..n])
+    } else { ed.note(e, &v.field) }
+}
+
+fn apply_review(e: &mut Editor, reverse: bool) {
+    var p = ix.plan()
+    if e.revision != e.exchange.revision || !ix.compare(&mut p, &e.sheet, &e.exchange.path) ||
+        p.fingerprint != e.exchange.fingerprint || p.changes.len() != e.exchange.changes {
+        e.menu = 0
+        ed.note(e, "Schematic, PCB or library changed. Review again before applying.")
+        return
+    }
+    for i in 0..p.changes.len() { p.changes[i].selected = e.exchange.rows[i].selected }
+    let count = ix.selected(&p, reverse)
+    if count == 0 { return }
+    if reverse {
+        var buf: [u8; 224] = undefined
+        let n = fmt.write(&mut buf, "Apply {} selected changes across all rows? This creates one undo step. The PCB stays untouched.", count).unwrap()
+        if !win.confirm("Apply PCB changes to schematic?", &buf[0..n], "Apply", "Cancel") { return }
+        if ix.back(&p, &mut e.sheet) { ed.review_applied(e) }
+        else {
+            e.menu = 0
+            ed.note(e, "Cannot apply selection. Check for duplicate references, changed connectivity or stale data.")
+        }
+    } else {
+        var path: [u8; 2048] = undefined
+        let n = win.save_file_dialog("Save updated PCB to a new file", "Updated.kicad_pcb", &mut path)
+        if n == 0 { return }
+        var result = ix.report()
+        e.menu = 0
+        if ix.forward_report(&p, &e.sheet, &path[0..n], &mut result) {
+            ed.note(e, "Saved PCB copy. Check new placements and run DRC in KiCad.")
+        } else { ed.note(e, &result.message) }
+    }
+}
+
 fn exchange_drop(e: &mut Editor, r: &mut project.Recovery, path: &[u8]) -> bool {
-    if !str.ends_with(path, ".kicad_sch") { return false }
+    if !str.ends_with(path, ".kicad_sch") && !str.ends_with(path, ".kicad_pcb") { return false }
     project.flush(r, e)
-    import_gui(e, path)
+    if str.ends_with(path, ".kicad_pcb") { review_gui(e, path) }
+    else { import_gui(e, path) }
     true
 }
 
 fn exchange_gui(e: &mut Editor, r: &mut project.Recovery, code: u8) {
     if e.blocked || e.verifying { return }
     project.flush(r, e)
+    if code == ed.FOCUS_PCB {
+        focus_from_review(e)
+        return
+    }
+    if code == ed.TO_PCB || code == ed.FROM_PCB {
+        apply_review(e, code == ed.FROM_PCB)
+        return
+    }
     ed.cancel(e)
     var path: [u8; 2048] = undefined
-    if code == ed.IMPORT_KICAD {
+    if code == ed.IMPORT_KICAD || code == ed.REVIEW_PCB {
         let n = win.open_file_dialog(ed.exchange_title(code), &mut path)
-        if n > 0 { import_gui(e, &path[0..n]) }
+        if n > 0 { let _ = exchange_drop(e, r, &path[0..n]) }
     }
 }
