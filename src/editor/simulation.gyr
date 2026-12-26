@@ -1,0 +1,155 @@
+use simulation as sim
+use fmt
+use str
+use win
+use win.Key
+
+pub const SIMULATE: u8 = 220
+pub const SIM_LOAD: u8 = 221
+pub const SIM_AUTO: u8 = 222
+pub const SIM_SAVE: u8 = 223
+pub const SIM_TEMPLATE: u8 = 224
+pub const SIM_EXPORT: u8 = 225
+pub const SIM_RUN: u8 = 226
+pub const SIM_STOP: u8 = 227
+pub const SIM_COPY: u8 = 228
+pub const SIM_CLOSE: u8 = 229
+
+pub struct SimWindow {
+    pub session: u64, pub revision: u64, pub running: bool, pub pending: bool, pub cancel: bool,
+    pub source: [u8; ..2048], pub folder: [u8; ..2048], pub message: [u8; ..256], pub ok: bool,
+}
+const SIM_EMPTY: SimWindow = SimWindow { session: 0, revision: 0, running: false, pending: false, cancel: false,
+    source: [], folder: [], message: [], ok: true }
+static var simulation: SimWindow = SIM_EMPTY
+static var setup_bytes: [u8; ..2 * 1024 * 1024] = []
+
+pub fn sim_state() -> &SimWindow { &simulation }
+pub fn sim_data() -> &[u8] { &setup_bytes }
+
+fn sim_notice(ok: bool, msg: &[u8]) {
+    simulation.ok = ok
+    simulation.message.clear()
+    for ch in msg { if simulation.message.push(ch).is_none() { break } }
+}
+pub fn sim_load(path: &[u8]) {
+    var data: [u8; >..] = []
+    let status = sim.load_settings(path, &mut data)
+    if !status.ok { sim_notice(false, &status.message)
+        return }
+    setup_bytes.clear()
+    setup_bytes.extend(&data)
+    simulation.source.clear()
+    if str.eq(path, "--auto") {
+        simulation.source.extend("Schematic fields")
+        sim_notice(true, "Operating point using component values and Spice fields.")
+    } else {
+        simulation.source.extend(path)
+        sim_notice(true, "Settings loaded. Run to regenerate results.")
+    }
+}
+
+pub fn sim_open(e: &mut Editor) {
+    finish_field(e)
+    cancel(e)
+    if simulation.session != e.session || setup_bytes.len() == 0 {
+        simulation = SIM_EMPTY
+        simulation.session = e.session
+        sim.clear_results()
+        sim_load("--auto")
+    }
+    e.menu = SIMULATE
+}
+
+pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
+    if code == SIM_CLOSE { e.menu = 0
+        return }
+    if code == SIM_STOP {
+        simulation.cancel = true
+        sim_notice(true, "Stopping simulation…")
+        return
+    }
+    if code == SIM_COPY && simulation.folder.len() > 0 {
+        win.clipboard_set(&simulation.folder)
+        sim_notice(true, "Results folder copied to clipboard.")
+        return
+    }
+    if simulation.running { return }
+    if code == SIM_AUTO { sim_load("--auto")
+        return }
+    if path.len() == 0 || path.len() > 2048 { return }
+    if code == SIM_LOAD { sim_load(path)
+        return }
+    if code == SIM_RUN {
+        simulation.folder.clear()
+        simulation.folder.extend(path)
+        simulation.pending = true
+        simulation.running = true
+        simulation.cancel = false
+        simulation.revision = e.revision
+        sim_notice(true, "Preparing simulation…")
+        return
+    }
+    let status = match code {
+        SIM_SAVE => sim.save_settings(&setup_bytes, path),
+        SIM_TEMPLATE => sim.setup(&e.sheet, path),
+        SIM_EXPORT => sim.save_deck(&e.sheet, &setup_bytes, path),
+        _ => return,
+    }
+    sim_notice(status.ok, &status.message)
+}
+
+fn sim_done(e: &mut Editor, status: sim.Status) {
+    simulation.running = false
+    simulation.pending = false
+    simulation.cancel = false
+    sim_notice(status.ok, &status.message)
+    if e.menu != SIMULATE { note(e, &status.message) }
+}
+
+pub fn sim_step(e: &mut Editor, worker: &mut sim.Worker) -> bool {
+    if simulation.session != e.session {
+        if sim.busy(worker) {
+            sim.stop(worker)
+            let _ = sim.poll(worker)
+        }
+        return false
+    }
+    if simulation.pending {
+        simulation.pending = false
+        if simulation.cancel || e.revision != simulation.revision || sim.busy(worker) {
+            simulation.running = false
+            sim_notice(false, "Simulation canceled. Reopen this sheet and try again.")
+            return true
+        }
+        let status = sim.launch(worker, &e.sheet, &setup_bytes, &simulation.folder)
+        if !status.ok { sim_done(e, status)
+            return true }
+    }
+    if !sim.busy(worker) { return false }
+    if simulation.cancel { sim.stop(worker) }
+    if let Some(result) = sim.poll(worker) {
+        sim_done(e, result)
+        return true
+    }
+    if simulation.cancel { return false }
+    var buf: [u8; 100] = undefined
+    let size = fmt.write(&mut buf, "Running ngspice    {} / {}", worker.running, worker.trials).unwrap()
+    if str.eq(&simulation.message, &buf[0..size]) { return false }
+    sim_notice(true, &buf[0..size])
+    true
+}
+
+pub fn sim_key(k: Key, mods: win.Mods) -> u8 {
+    if mods.cmd || mods.ctrl {
+        return match k {
+            Key.O => SIM_LOAD, Key.S => SIM_SAVE, Key.R => SIM_RUN,
+            _ => 0,
+        }
+    }
+    match k {
+        Key.Escape => SIM_CLOSE,
+        Key.Return | Key.PadEnter => SIM_RUN,
+        _ => 0,
+    }
+}
