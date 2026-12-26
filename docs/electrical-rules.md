@@ -38,7 +38,7 @@ review. Reasons are single-line UTF-8 text up to 256 bytes.
 | Level | Rules |
 | --- | --- |
 | Error | Duplicate reference or pad, conflicting labels, connected no-connect pin, multiple strong drivers, unresolved symbol, missing footprint, inconsistent package units |
-| Warning | Dangling wire, open pin, unpowered supply, empty value, missing unit, undriven input, incompatible switched outputs, unattached power flag |
+| Warning | Dangling wire, open pin, unpowered supply, empty value, missing unit, undriven input, incompatible switched outputs, unattached power flag or no-connect marker |
 | Ignored | Off-grid symbol origin, unattached label or port, unspecified electrical type |
 
 A lone input can have both an open-pin and an undriven-input result. Adding
@@ -55,6 +55,22 @@ with an open emitter. Independent checks still apply to
 no-connect markers and power inputs. [Project checks](hierarchy.md) resolve
 drivers across sheet boundaries. Run them before releasing a design with
 sheet ports. A local sheet can legitimately depend on a source on another page.
+
+## Intentional open ends
+
+Press **Q** and click a pin, wire end or label to toggle its no-connect
+mark. A mark on a pin follows that pin. The cross at the far end of a stub
+is independently selectable. Dragging it with the wire attached keeps the
+stub connected. Erasing it leaves the wire in place. Undo restores its
+original position and identity.
+
+A detached cross triggers `detached_no_connect`. A wire ending in a
+cross must not connect multiple component pins. The
+`no_connect_used` check follows labels and project connections into
+other sheets. For example, a marked parent sheet port can terminate a
+single unused pin on the child. Connecting a second pin makes this an
+error. The JSON netlist identifies the intentionally open pin and the
+KiCad handoff preserves the cross at its drawing position.
 
 ## Reports and reusable settings
 

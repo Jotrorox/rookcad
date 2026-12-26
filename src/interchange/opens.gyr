@@ -1,0 +1,49 @@
+use circuit as c
+use sexpr as sx
+use str
+use collections.map
+use handoff
+
+// Physical pins store their no-connect state on the symbol. A mark at
+// the far end of a stub or on a label has its own identity and position.
+// Walk the source in order so native selection and round trips are stable.
+fn read_open_ends(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, g: &mut Geometry, r: &mut Report) -> bool {
+    if g.opens.len() == 0 { return true }
+    for a in &g.anchors {
+        if let Some(i) = map.find(&g.opens, a.at) {
+            if g.opens[i].val != 0 { continue }
+            if a.feeder { return retain_feeder(g) }
+            g.opens[i].val = sx.NONE
+        }
+    }
+    var cursor = sx.child(t, sx.ROOT, "no_connect")
+    while cursor != sx.NONE {
+        let k = cursor
+        cursor = sx.next(t, k)
+        if !str.eq(sx.head(t, k), "no_connect") { continue }
+        let uuid = item_id(t, k)
+        let at = match origin(t, sx.child(t, k, "at")) {
+            Some(q) => q, None => return fail(r, "Invalid marker position", uuid),
+        }
+        let status = map.get(&g.opens, at).unwrap_or(0)
+        if status != 0 && status != sx.NONE { continue }
+        if uuid.len() > 0 && !uuid_ok(uuid) { return fail(r, "Invalid no-connect UUID", uuid) }
+        if status == 0 && uuid.len() == 0 { return fail(r, "No-connect marker has no anchor or UUID", "") }
+        let uid = if uuid.len() == 0 { position(0x9E3779B97F4A7C15, at).max(1) } else { local_id(uuid) }
+        var p = c.make_part(uid, c.OPEN_END, 1, at)
+        p.kiid.extend(uuid)
+        if !add_part(s, p, r) { return false }
+        info.part_source.push(k)
+    }
+    true
+}
+
+fn new_open(edits: &mut Patches, t: &sx.Tree, s: &c.Sheet, part: &c.Part) {
+    var data: [u8; >..] = []
+    data.extend("(no_connect (at ")
+    emit_xy(&mut data, part.at)
+    data.extend(") (uuid ")
+    quote(&mut data, &handoff.symbol_uuid(s.project, part))
+    data.extend("))")
+    add_item(edits, t, &data)
+}

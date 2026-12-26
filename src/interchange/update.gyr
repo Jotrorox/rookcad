@@ -109,12 +109,14 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
         if map.insert(&mut lookup, source_key(v), i).is_some() { return fail(r, "Duplicate imported identity", &v.kiid) }
     }
     for i in 0..old.parts.len() { let _ = map.insert(&mut existing, old.parts[i].uid, true) }
+    var independent: [map.Slot<usize, bool>; >..] = []
     var moved = false
     var i: usize = 0
     while i < old.parts.len() {
         let first = i
         let a = old.parts[first]
         let node = info.part_source[first]
+        if a.kind == c.OPEN_END { let _ = map.insert(&mut independent, node, true) }
         i += 1
         while i < old.parts.len() && info.part_source[i] == node { i += 1 }
         if node == sx.NONE {
@@ -147,6 +149,16 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
         if a.kind != b.kind && !(c.scoped_label(a.kind) && c.scoped_label(b.kind) && label_kind(sx.head(&d.tree, node)) != 0) {
             return fail(r, "Object type changed. Export a fresh schematic for this edit.", &a.kiid)
         }
+        if a.kind == c.OPEN_END {
+            if !c.same(a.at, b.at) {
+                moved = true
+                if b.kiid.len() == 0 {
+                    change(edits, &d.tree, node, "")
+                    new_open(edits, &d.tree, s, b)
+                } else { move_xy(edits, &d.tree, sx.child(&d.tree, node, "at"), b.at) }
+            }
+            continue
+        }
         if a.kind == c.ART {
             let before = match art_geometry(old, &a) { Some(v) => v, None => return fail(r, "Unknown drawing", &a.kiid) }
             let after = match art_geometry(s, b) { Some(v) => v, None => return fail(r, "Export a fresh schematic for compound artwork", &b.kiid) }
@@ -176,7 +188,7 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
             return fail(r, "Export a fresh schematic for compound artwork", &v.kiid)
         }
         if c.count(v) > 0 { moved = true }
-        if v.kind == c.NOTE || v.kind == c.LABEL || v.kind == c.GLOBAL_LABEL || v.kind == c.PORT {
+        if v.kind == c.OPEN_END { new_open(edits, &d.tree, s, v) } else if v.kind == c.NOTE || v.kind == c.LABEL || v.kind == c.GLOBAL_LABEL || v.kind == c.PORT {
             text_node(edits, d, s, v, sx.NONE)
         } else {
             if !extra.parts.try_reserve(1) { return fail(r, "Too many new symbols", "") }
@@ -185,8 +197,8 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
         }
     }
     if !new_definitions(edits, &d.tree, &extra, &drawings, r) { return false }
-    if patch_wires(edits, d, old, s, info, moved) { markers(edits, &d.tree, s, true) }
-    markers(edits, &d.tree, s, false)
+    if patch_wires(edits, d, old, s, info, moved) { markers(edits, &d.tree, s, true, &independent) }
+    markers(edits, &d.tree, s, false, &independent)
     true
 }
 
@@ -241,7 +253,7 @@ fn verify_update(s: &c.Sheet, out: &Document, r: &mut Report) -> bool {
         let v = &s.parts[i]
         let uuid = handoff.symbol_uuid(s.project, v)
         var j = map.get(&ids, local_id(&uuid)).unwrap_or(sx.NONE)
-        if j == sx.NONE && v.kiid.len() == 0 && (v.kind == c.NOTE || v.group != 0 || dr.class_flag(v)) {
+        if j == sx.NONE && v.kiid.len() == 0 && (v.kind == c.NOTE || v.kind == c.OPEN_END || v.group != 0 || dr.class_flag(v)) {
             j = map.get(&ids, v.uid).unwrap_or(sx.NONE)
         }
         if j == sx.NONE || !verified_part(s, &check, v, &check.parts[j]) {

@@ -1,0 +1,49 @@
+use hierarchy as h
+use circuit as c
+use project
+use os.temp
+use os.dir
+use os.file
+use str
+
+#[test]
+fn parent_intentional_stub_terminates_one_child_pin_and_rejects_a_second() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-open-port-", &mut root).unwrap()
+    let top = command_file(&root, "parent.rooksch")
+    let child = command_file(&root, "device.rooksch")
+    let json = command_file(&root, "nets.json")
+    let at = c.pt(0, 0)
+    var s = c.empty()
+    assert(c.place(&mut s, c.part(c.LABEL, 1, at)))
+    assert(c.route(&mut s, at, c.pt(6, 0), false))
+    assert(c.toggle_end(&mut s, c.pt(6, 0)))
+    assert(project.write(&s, &top))
+    c.clear(&mut s)
+    var part = c.part(c.RES, 1, c.pt(0, 3))
+    part.nc = 2
+    assert(c.place(&mut s, part) && c.place(&mut s, c.part(c.PORT, 1, at)))
+    assert(project.write(&s, &child))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "root", &top, 0) && h.add_sheet(&mut p, "root/device", &child, 0))
+    assert(h.connect(&mut p, 1, "NET1", "NET1", "in"))
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0)
+    assert(p.pins.len() == 2 && p.pins[0].nc && p.pins[1].nc)
+    assert(h.write_netlist(&mut p, &json))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&json, &mut data).unwrap()
+    assert(!str.contains(&data, "\"no_connect\": false"))
+    let folder = command_file(&root, "bundle")
+    assert(h.bundle(&mut p, &folder))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&command_file(&folder, "RookCAD.kicad_sch"), &mut bytes).unwrap()
+    assert(str.contains(&bytes, "(no_connect (at "))
+    var flat = c.empty()
+    assert(h.flatten(&mut p, &mut flat) && c.check(&flat).errors == 0)
+    var other = c.part(c.RES, 2, c.pt(0, -3))
+    other.nc = 1
+    assert(c.place(&mut s, other) && project.write(&s, &child))
+    assert(h.compile(&mut p) && p.errors == 1 && !p.pins[0].nc)
+    assert(str.contains(&p.issues[0].message, "No-connect marker") && p.issues[0].sheet == 0)
+    dir.remove_all(&root).unwrap()
+}

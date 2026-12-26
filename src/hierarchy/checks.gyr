@@ -10,11 +10,11 @@ fn in_subtree(p: &Project, child: usize, sheet: usize) -> bool {
 }
 
 // Waivers are keyed to the source component and physical pad number. Cache
-// only the four rules whose decisions are postponed until after net merging.
+// the rules whose decisions depend on the complete project net.
 fn exclusions(s: &c.Sheet, i: usize, j: usize, at: c.Point) -> u32 {
     if s.policy.count == 0 { return 0 }
     var mask: u32 = 0
-    for code in [c.DRIVERS, c.PIN_CONFLICT, c.UNPOWERED, c.INPUT_FLOATING] {
+    for code in [c.DRIVERS, c.PIN_CONFLICT, c.UNPOWERED, c.INPUT_FLOATING, c.NC_USED] {
         let v = c.Issue { uid: s.parts[i].uid, generation: 0, code: code, id: i, at: at, pin_index: j }
         if c.excluded(s, &v) { mask |= 1 << code }
     }
@@ -22,7 +22,7 @@ fn exclusions(s: &c.Sheet, i: usize, j: usize, at: c.Point) -> u32 {
 }
 
 struct Drive {
-    first: usize, roles: u16, input_source: bool,
+    first: usize, roles: u16, input_source: bool, opens: usize, power_flag: bool,
 }
 
 fn supports_input(role: u8) -> bool {
@@ -34,6 +34,7 @@ fn report_net(p: &mut Project, sheet: usize, uid: u64, at: c.Point, net: usize,
     if level <= c.IGNORE || (exempt & (1 << code)) != 0 { return }
     let text = match code {
         c.DRIVERS => "Multiple output drivers on ",
+        c.NC_USED => "No-connect marker on connected net ",
         c.PIN_CONFLICT => "Incompatible pin types on ",
         c.INPUT_FLOATING => "No signal driver on ",
         _ => "No power source for ",
@@ -71,13 +72,16 @@ fn validate_nets(p: &mut Project) {
     var drive: [Drive; >..] = []
     var next: [usize; >..] = []
     for _i in 0..p.nets.len() {
-        drive.push(Drive { first: NONE, roles: 0, input_source: false })
+        drive.push(Drive { first: NONE, roles: 0, input_source: false, opens: 0, power_flag: false })
     }
     var flag: usize = 0
     for i in 0..p.pins.len() + 1 {
         while flag < p.flags.len() && p.flags[flag].before == i {
             let f = &p.flags[flag]
-            pair_check(p, &mut drive[f.net], f.sheet, f.uid, f.at, f.net, f.exempt, c.SOURCE)
+            if f.open { drive[f.net].opens += 1 } else {
+                drive[f.net].power_flag = true
+                pair_check(p, &mut drive[f.net], f.sheet, f.uid, f.at, f.net, f.exempt, c.SOURCE)
+            }
             flag += 1
         }
         if i == p.pins.len() { break }
@@ -87,6 +91,17 @@ fn validate_nets(p: &mut Project) {
         next.push(d.first)
         d.first = i
         pair_check(p, d, owner.sheet, owner.uid, v.at, v.net, v.exempt, v.role)
+    }
+    // A label or wire stub in the parent can terminate a child pin.
+    // Wait until all sheet instances have been joined to validate it.
+    for f in &p.flags {
+        if !f.open { continue }
+        let d = &drive[f.net]
+        let n = &p.nets[f.net]
+        if d.opens > 1 || n.pins > 1 || d.power_flag {
+            if !f.reported { report_net(p, f.sheet, f.uid, f.at, f.net, f.exempt, c.NC_USED,
+                c.severity(&p.sheets[f.sheet].policy, c.NC_USED)) }
+        } else if n.pins == 1 && !f.reported { p.pins[n.first_pin].nc = true }
     }
     for v in &p.pins {
         if v.nc { continue }
@@ -102,6 +117,7 @@ fn validate_nets(p: &mut Project) {
         let port = &p.ports[link.port]
         let net = &p.nets[a.net]
         let d = &drive[a.net]
+        if d.opens == 1 && net.pins <= 1 { continue }
         if net.pins == 0 {
             note(p, a.sheet, a.uid, a.at, false, "No physical pins on port ", &a.name)
             continue

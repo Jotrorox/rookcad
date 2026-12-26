@@ -293,6 +293,11 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   written in descending order. Group members match by name after removing
   each side's prefix. Unused members keep separate port anchors. KiCad
   bundles write these individual ports and retain the original bus artwork.
+- [No-connection flags](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#no-connection-flag)
+  on wire ends, sheet entries and labels remain editable. Source updates
+  retain the marker UUID across moves. An unattached marker with a UUID
+  appears in electrical checks. A mark with neither an anchor nor a UUID
+  stops the import.
 - Two exact copies of a wire are one editable conductor. The importer
   reports this simplification. Source updates move or delete both records,
   preserving each UUID and stroke when moved. Coincident graphical bus

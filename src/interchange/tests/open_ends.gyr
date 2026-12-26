@@ -1,0 +1,71 @@
+use circuit as c
+use interchange as ix
+use handoff
+use project
+use os.temp
+use os.dir
+use str
+
+fn nc_marker_index(s: &c.Sheet) -> usize {
+    for i in 0..s.parts.len() { if s.parts[i].kind == c.OPEN_END { return i } }
+    c.NONE
+}
+
+#[test]
+fn no_connect_at_wire_end_retains_its_uuid_after_a_move_and_source_update() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-end-", &mut root).unwrap()
+    let source = exchange_file(&root, "input.kicad_sch")
+    let fresh = exchange_file(&root, "source-copy.kicad_sch")
+    let edited = exchange_file(&root, "moved.kicad_sch")
+    let cleared = exchange_file(&root, "cleared.kicad_sch")
+    let restored = exchange_file(&root, "restored.kicad_sch")
+    let native = exchange_file(&root, "test.rooksch")
+    let exported = exchange_file(&root, "export.kicad_sch")
+    var rows: [u8; >..] = []
+    rows.extend("(label \"TEST\"(at 10 5)(uuid \"00000000-0000-0000-0000-000000000002\"))")
+    rows.extend("(wire(pts(xy 10 5)(xy 20 5))(uuid \"00000000-0000-0000-0000-000000000003\"))")
+    rows.extend("(no_connect(at 20 5)(uuid \"00000000-0000-0000-0000-000000000004\"))")
+    exchange_write(&source, &rows)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    assert(s.parts.len() == 2 && s.wires.len() == 1 && c.check(&s).warnings == 0)
+    assert(project.write(&s, &native) && project.load(&mut s, &native))
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var bytes: [u8; 8192] = undefined
+    let size = exchange_data(&fresh, &mut bytes)
+    assert(str.contains(&bytes[0..size], &rows))
+    let i = nc_marker_index(&s)
+    var mark = s.parts[i]
+    mark.at.x += 5000000
+    assert(c.move_part(&mut s, i, mark, false))
+    assert(c.same(s.wires[0].b, mark.at))
+    assert(ix.update(&s, &source, &edited, &mut r))
+    assert(ix.read(&mut s, &edited, &mut r))
+    let actual = &s.parts[nc_marker_index(&s)]
+    assert(c.same(actual.at, mark.at) && str.eq(&actual.kiid, &mark.kiid))
+    assert(handoff.export_file(&s, &exported, false))
+    assert(ix.read(&mut s, &exported, &mut r) && str.eq(&s.parts[nc_marker_index(&s)].kiid, &mark.kiid))
+    assert(ix.read(&mut s, &edited, &mut r))
+    assert(c.toggle_end(&mut s, mark.at))
+    assert(ix.update(&s, &edited, &cleared, &mut r) && ix.read(&mut s, &cleared, &mut r))
+    assert(s.parts.len() == 1 && nc_marker_index(&s) == c.NONE && c.check(&s).warnings == 1)
+    assert(c.toggle_end(&mut s, mark.at) && ix.update(&s, &cleared, &restored, &mut r))
+    assert(ix.read(&mut s, &restored, &mut r) && nc_marker_index(&s) != c.NONE && c.check(&s).warnings == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn unattached_identified_marker_is_reviewable_and_not_silently_discarded() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-orphan-", &mut root).unwrap()
+    let source = exchange_file(&root, "input.kicad_sch")
+    exchange_write(&source, "(no_connect(at 5 5)(uuid \"00000000-0000-0000-0000-000000000004\"))")
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r) && s.parts.len() == 1)
+    var g = c.graph()
+    assert(c.analyze(&mut g, &s).warnings == 1 && c.graph_issue(&g, 0).code == c.DETACHED_NC)
+    dir.remove_all(&root).unwrap()
+}
