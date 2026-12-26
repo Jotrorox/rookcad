@@ -1,0 +1,91 @@
+use fmt
+use fmt.{Writer, add_str}
+use circuit as c
+use str
+use symbols as sy
+
+// Keep the same line weights for cached glyphs, fills and bitmap scanlines.
+// Group adjacent equal widths so a bitmap needs few SVG elements.
+fn shape_paths(w: &mut Writer, s: &c.Sheet, p: &c.Part, lines: &mut [c.Segment; >..<]) {
+    c.draw_shape(s, p, lines)
+    if lines.len() == 0 { return }
+    let start = if p.symbol == 0 { 0 } else { c.entry(s, p).stroke }
+    var weight: i64 = 0
+    for i in 0..lines.len() {
+        let width: i64 = if p.symbol == 0 { 0 } else { s.library.strokes[start + i].width }
+        if i == 0 || width != weight {
+            if i != 0 { add_str(w, "'/>") }
+            add_str(w, "<path")
+            if width > 0 { emit(w, " style='stroke-width:{:.6}'", c.units(width)) }
+            add_str(w, " d='")
+            weight = width
+        }
+        let l = lines[i]
+        emit(w, "M{:.4} {:.4}L{:.4} {:.4}", l.x, l.y, l.u, l.v)
+    }
+    add_str(w, "'/>")
+}
+
+fn legend(w: &mut Writer, x: f64, y: f64, vertical: bool, anchor: &[u8], size: f64, text: &[u8]) {
+    if text.len() == 0 { return }
+    emit(w, "<text text-anchor='{}' dominant-baseline='central' style='font-size:{:.6}px' transform='translate({:.4} {:.4})", anchor, size, x, y)
+    if vertical { add_str(w, " rotate(-90)") }
+    add_str(w, "'>")
+    html(w, text)
+    add_str(w, "</text>")
+}
+
+fn pin_legend(w: &mut Writer, s: &c.Sheet, p: &c.Part, j: usize) {
+    if p.symbol == 0 { return }
+    let e = c.entry(s, p)
+    let t = &s.library.pins[e.pin + j]
+    if t.hidden { return }
+    let q = c.local_to_world(p, t.at)
+    let tip = c.local_to_world(p, sy.tip(t))
+    let vertical = (t.angle / 90 + p.turn as u16) % 2 == 1
+    let x = c.units(q.x)
+    let y = c.units(q.y)
+    let u = c.units(tip.x)
+    let v = c.units(tip.y)
+    let (a, b) = if vertical { (-y, -v) } else { (x, u) }
+    let forward = a < b || (a == b && b <= 0.0)
+    let decoration = c.units(sy.decoration(t))
+    if e.meta.show_numbers && t.length > 0 {
+        let shift: f64 = if !sy.inverted(t) { 0.0 } else if forward { -0.5 * decoration } else { 0.5 * decoration }
+        let cx = if vertical { x - 0.46 } else { (x + u) * 0.5 + shift }
+        let cy = if vertical { (y + v) * 0.5 - shift } else { y - 0.46 }
+        legend(w, cx, cy, vertical, "middle", 0.64, &t.number)
+    }
+    if e.meta.show_names {
+        let name = c.terminal_name(s, p, j)
+        if str.eq(name, "~") { return }
+        let gap: f64 = 0.38 + if sy.clocked(t) { decoration } else { 0.0 }
+        let shift = if forward { gap } else { -gap }
+        legend(w, if vertical { u } else { u + shift }, if vertical { v - shift } else { v },
+            vertical, if forward { "start" } else { "end" }, 0.76, name)
+    }
+}
+
+fn library_text(w: &mut Writer, s: &c.Sheet, p: &c.Part) {
+    let a = c.entry(s, p)
+    for k in a.text..a.text + a.texts {
+        let item = &s.library.texts[k]
+        if item.value.len() == 0 { continue }
+        let q = c.local_to_world(p, item.at)
+        let vertical = (item.angle / 90 + p.turn as u16) % 2 == 1
+        legend(w, c.units(q.x), c.units(q.y), vertical, "middle", c.units(item.size), &item.value)
+    }
+    if !c.physical(p.kind) { return }
+    let (lo, hi) = c.symbol_bounds(s, p)
+    let x = c.units(lo.x + (hi.x - lo.x) / 2)
+    let y = c.units(lo.y)
+    var tag = ref_text(p)
+    if p.units > 1 { tag.extend(&c.unit_name(p.unit)) }
+    if p.dnp {
+        tag.extend(" DNP")
+        emit(w, "<path d='M{:.4} {:.4}L{:.4} {:.4}M{:.4} {:.4}L{:.4} {:.4}'/>",
+            c.units(lo.x), y, c.units(hi.x), c.units(hi.y), c.units(hi.x), y, c.units(lo.x), c.units(hi.y))
+    }
+    caption(w, x, y - 1.92, &tag, true)
+    caption(w, x, y - 0.70, &p.value, true)
+}
