@@ -208,10 +208,22 @@ same parent is rejected.
 
 Child paths resolve relative to their parent file or to `${KIPRJMOD}`.
 Recursive links, missing files, paths outside the source project folder and
-unresolved port bindings stop conversion. KiCad project settings and PCB
-rules remain in the original project. Use the project tools to work across
-the hierarchy. Updating a copy of the original KiCad schematic still
-operates on one sheet at a time.
+unresolved port bindings stop conversion. Updating a copy of the original
+KiCad schematic operates on one sheet at a time.
+
+When a sibling `.kicad_pro` is available, import reads the net classes and
+their metric dimensions. Explicit assignments use the full net path.
+Name patterns stay editable and keep their priority order. If a labelled
+net has several ordinary explicit classes, the importer chooses the
+highest-priority one and reports the simplification. Unresolved assignments
+and malformed dimensions also produce warnings. Check these before layout.
+
+A RookCAD project bundle includes a `.net.json` with the root document UUID.
+When that UUID matches, import can recover aliases, pair polarity, skew,
+impedance and maximum lengths. A pair with a KiCad gap class must still
+have exactly the two expected members. Changes to the gap in KiCad take
+precedence. Board-specific rules and other project settings remain in
+the original KiCad project.
 
 When the source has local footprint libraries, import copies the referenced
 modules and writes a matching `fp-lib-table`. Check the import warnings if

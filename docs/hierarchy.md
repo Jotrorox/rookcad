@@ -255,6 +255,9 @@ Pair members must resolve to different nets. A net can belong to one pair.
 The KiCad project carries width, clearance, via geometry and differential
 gap assignments. The JSON netlist also records impedance, maximum length
 and skew targets. Board geometry is needed to verify those targets.
+Keep the `.net.json` beside the KiCad project when reimporting a bundle.
+The importer checks the root ID and resolves pair members against the
+current schematic. See [KiCad project import](interchange.md#import-an-entire-schematic-hierarchy).
 
 Project ERC checks reference collisions, missing or repeated port bindings,
 shorted top-level signals, conflicting globals, drive conflicts,

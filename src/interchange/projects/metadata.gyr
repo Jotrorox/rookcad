@@ -1,0 +1,134 @@
+use hierarchy as h
+use collections.map
+use encoding.json
+use storage.documents
+use os.file
+use str
+
+// A KiCad class has no fields for skew, maximum length or impedance.
+// RookCAD bundles carry those targets and the original pair polarity in
+// the netlist. Only consult a netlist for the same root document.
+struct Detail {
+    name: h.Name, a: usize, b: usize, limit: u64,
+    gap: u32, invalid: bool,
+}
+
+fn detail_index(list: &[Detail], name: &[u8]) -> usize {
+    for k in 0..list.len() { if str.eq(&list[k].name, name) { return k } }
+    h.NONE
+}
+
+fn read_details(result: &mut Imported, list: &mut [Detail; >..], index: &Index, data: json.Value) {
+    var rows = json.iter(json.get(data, "pairs"))
+    while let Some(row) = json.next(&mut rows) {
+        let v = match json.decode<h.Pair>(row) {
+            Ok(x) => x, Err(_) => { omitted(result, "Invalid differential pair metadata")
+                continue }
+        }
+        if list.len() >= h.MAX_SHEETS || !h.valid_selector(&v.name) || detail_index(list, &v.name) != h.NONE {
+            omitted(result, "Invalid or duplicate pair in project metadata")
+            continue
+        }
+        list.push(Detail { name: v.name, a: h.NONE, b: h.NONE, limit: v.skew_nm, gap: v.gap_nm, invalid: false })
+    }
+    if list.len() == 0 { return }
+    var nets = json.iter(json.get(data, "nets"))
+    while let Some(net) = json.next(&mut nets) {
+        if !json.has(net, "pair") { continue }
+        let name = match json.decode<h.Name>(json.get(net, "pair")) { Ok(v) => v, Err(_) => continue }
+        let k = detail_index(list, &name)
+        if k == h.NONE { continue }
+        let signal = match json.decode<h.Qualified>(json.get(net, "kicad_name")) { Ok(v) => v, Err(_) => continue }
+        let n = map.get(index, &signal).unwrap_or(h.NONE)
+        let positive = match json.as_bool(json.get(net, "positive")) { Some(v) => v, None => continue }
+        if n == h.NONE || (positive && list[k].a != h.NONE) || (!positive && list[k].b != h.NONE) {
+            list[k].invalid = true
+        } else if positive { list[k].a = n } else { list[k].b = n }
+    }
+}
+
+fn gap_only(rule: &h.NetClass) -> bool {
+    rule.diff_pair_gap_nm > 0 && rule.width_nm == 0 && rule.clearance_nm == 0 &&
+        rule.via_diameter_nm == 0 && rule.microvia_diameter_nm == 0 &&
+        rule.diff_pair_width_nm == 0 && rule.diff_pair_via_gap_nm == 0
+}
+
+fn install_pair(p: &mut h.Project, s: &mut Settings, item: &Detail, used: &mut [bool]) -> bool {
+    if item.invalid || item.a == h.NONE || item.b == h.NONE || item.a == item.b ||
+        used[item.a] || used[item.b] { return false }
+    var gap: u32 = 0
+    if item.gap > 0 {
+        var name: h.Qualified = []
+        name.extend("RookPair_")
+        name.extend(&item.name)
+        let k = class_index(s, &name)
+        if k == h.NONE { return false }
+        let v = &s.classes[k]
+        // A designer may have repurposed the class in KiCad. Only claim
+        // it if it still describes exactly the original two endpoints.
+        if !gap_only(&v.rule) || v.count != 2 || !((v.first == item.a && v.second == item.b) ||
+            (v.first == item.b && v.second == item.a)) { return false }
+        for a in &s.patterns { if a.class == k { return false } }
+        gap = v.rule.diff_pair_gap_nm
+        s.classes[k].pair = true
+    }
+    let a = native_selector(p, item.a)
+    let b = native_selector(p, item.b)
+    p.pairs.push(h.Pair { name: item.name, positive: a, negative: b, gap_nm: gap, skew_nm: item.limit })
+    used[item.a] = true
+    used[item.b] = true
+    true
+}
+
+fn extra_classes(s: &mut Settings, data: json.Value) {
+    var rows = json.iter(json.get(data, "classes"))
+    while let Some(row) = json.next(&mut rows) {
+        let k = class_key(s, json.get(row, "name"))
+        if k == h.NONE || s.classes[k].pair { continue }
+        s.classes[k].rule.max_length_nm = json.as_u64(json.get(row, "max_length_nm")).unwrap_or(0)
+        s.classes[k].rule.impedance_ohms = json.as_u32(json.get(row, "impedance_ohms")).unwrap_or(0)
+    }
+}
+
+fn extra_aliases(p: &mut h.Project, data: json.Value) -> bool {
+    var aliases: [h.Alias; >..] = []
+    var rows = json.iter(json.get(data, "aliases"))
+    while let Some(row) = json.next(&mut rows) {
+        if aliases.len() >= h.MAX_SHEETS { return false }
+        let value = match json.decode<h.Alias>(row) { Ok(v) => v, Err(_) => return false }
+        aliases.push(value)
+    }
+    if !h.valid_aliases(&aliases) { return false }
+    for alias in &aliases { p.aliases.push(alias) }
+    true
+}
+
+fn supplementary(result: &mut Imported, p: &mut h.Project, s: &mut Settings, index: &Index, root: &[u8]) {
+    let source = sibling(root, ".net.json")
+    if !file.is_file(&source) || file.is_link(&source) { return }
+    var document = documents.document()
+    let data = match documents.read_json(&mut document, &source, 32 * 1024 * 1024, 2000000) {
+        Some(v) => v, None => {
+            omitted(result, "Skipped an unreadable or oversized project netlist")
+            return
+        }
+    }
+    if !json.has(data, "kicad_root") { return }
+    let identity = json.as_str(json.get(data, "kicad_root")).unwrap_or("")
+    if json.as_u8(json.get(data, "version")).unwrap_or(0) != 1 || identity.len() == 0 ||
+        !str.eq_ignore_case(identity, &p.sheets[0].kiid) {
+        omitted(result, "Skipped metadata for a different KiCad root document")
+        return
+    }
+    var details: [Detail; >..] = []
+    read_details(result, &mut details, index, data)
+    var used: [bool; >..] = []
+    for _i in 0..p.nets.len() { used.push(false) }
+    for item in &details {
+        if !install_pair(p, s, &item, &mut used) {
+            omitted(result, "Check differential pair membership. The KiCad project and netlist disagree")
+        }
+    }
+    extra_classes(s, data)
+    if !extra_aliases(p, data) { omitted(result, "Skipped invalid bus alias metadata") }
+}

@@ -1,0 +1,242 @@
+use circuit as c
+use hierarchy as h
+use collections.map
+use collections.vec
+use encoding.json
+use storage.documents
+use os.file
+use str
+
+// KiCad uses metric dimensions and can assign several prioritized classes
+// to one net. Keep a generated per-pair gap separate from the primary rule.
+struct Class {
+    rule: h.NetClass, priority: u32, order: usize, slot: usize,
+    first: usize, second: usize, count: usize, pair: bool, referenced: bool,
+}
+struct Member { net: usize, rule: usize }
+struct Settings {
+    classes: [Class; >..<], members: [Member; >..], patterns: [h.Assignment; >..],
+    labelled: [h.Qualified; >..],
+}
+
+fn settings() -> Settings { Settings { classes: [], members: [], patterns: [], labelled: [] } }
+
+fn omitted(result: &mut Imported, message: &[u8]) {
+    if result.report.message.len() == 0 { result.report.message.extend(message) }
+    result.report.warnings += 1
+    result.report.ignored += 1
+}
+
+fn sibling(root: &[u8], suffix: &[u8]) -> h.Path {
+    var path: h.Path = []
+    if root.len() < 10 || root.len() - 10 + suffix.len() > 2048 { return path }
+    path.extend(&root[0..root.len() - 10])
+    path.extend(suffix)
+    path
+}
+
+fn metric(row: json.Value, key: &[u8], out: &mut u32) -> bool {
+    if !json.has(row, key) { return true }
+    let item = json.get(row, key)
+    if json.is_null(item) { return true }
+    let value = match json.as_f64(item) { Some(v) => v, None => return false }
+    let nm = (value * 1000000.0).round()
+    if value < 0.0 || nm > 4294967295.0 || (value > 0.0 && nm < 1.0) { return false }
+    out = nm as u32
+    true
+}
+
+fn dimensions(row: json.Value, v: &mut h.NetClass) -> bool {
+    v.name = match json.decode<h.Name>(json.get(row, "name")) { Ok(s) => s, Err(_) => return false }
+    metric(row, "track_width", &mut v.width_nm) && metric(row, "clearance", &mut v.clearance_nm) &&
+        metric(row, "via_diameter", &mut v.via_diameter_nm) && metric(row, "via_drill", &mut v.via_drill_nm) &&
+        metric(row, "microvia_diameter", &mut v.microvia_diameter_nm) && metric(row, "microvia_drill", &mut v.microvia_drill_nm) &&
+        metric(row, "diff_pair_width", &mut v.diff_pair_width_nm) && metric(row, "diff_pair_gap", &mut v.diff_pair_gap_nm) &&
+        metric(row, "diff_pair_via_gap", &mut v.diff_pair_via_gap_nm) && h.valid_class(v)
+}
+
+fn class_index(s: &Settings, name: &[u8]) -> usize {
+    for i in 0..s.classes.len() { if str.eq(&s.classes[i].rule.name, name) { return i } }
+    h.NONE
+}
+
+fn class_key(s: &Settings, key: json.Value) -> usize {
+    let name = match json.decode<h.Name>(key) { Ok(v) => v, Err(_) => return h.NONE }
+    class_index(s, &name)
+}
+
+fn priority(a: Class, b: Class) -> bool {
+    if a.priority == b.priority { a.order < b.order } else { a.priority < b.priority }
+}
+
+fn declarations(result: &mut Imported, s: &mut Settings, value: json.Value) {
+    var items = json.iter(value)
+    while let Some(row) = json.next(&mut items) {
+        var rule = h.EMPTY_CLASS
+        if !dimensions(row, &mut rule) || class_index(s, &rule.name) != h.NONE {
+            omitted(result, "Skipped an invalid or duplicate KiCad net class")
+            continue
+        }
+        let order = s.classes.len()
+        if order >= h.MAX_SHEETS * 2 { omitted(result, "Too many KiCad net classes")
+            break }
+        let rank = if str.eq(&rule.name, "Default") { 4294967295 } else { json.as_u32(json.get(row, "priority")).unwrap_or(order as u32) }
+        s.classes.push(Class { rule: rule, priority: rank, order: order, slot: h.NONE,
+            first: h.NONE, second: h.NONE, count: 0, pair: false, referenced: false })
+    }
+    vec.sort(&mut s.classes, priority)
+}
+
+type Index = [map.Slot<&[u8], usize>; >..]
+
+fn attach(result: &mut Imported, s: &mut Settings, index: &Index, name: &[u8], rule: usize) {
+    let net = map.get(index, name).unwrap_or(h.NONE)
+    if net == h.NONE || rule == h.NONE || s.members.len() >= c.PARTS * 2 {
+        omitted(result, "A KiCad net class could not be matched to a labelled schematic net")
+        return
+    }
+    let value = &mut s.classes[rule]
+    if value.first == net || value.second == net { return }
+    if value.count == 0 { value.first = net }
+    if value.count == 1 { value.second = net }
+    value.count += 1
+    value.referenced = true
+    s.members.push(Member { net: net, rule: rule })
+}
+
+fn memberships(result: &mut Imported, s: &mut Settings, index: &Index, settings_obj: json.Value) {
+    var entries = json.iter(json.get(settings_obj, "netclass_assignments"))
+    while let Some(v) = json.next(&mut entries) {
+        let signal = match json.decode<h.Qualified>(json.key(v)) {
+            Ok(x) => x, Err(_) => { omitted(result, "Invalid KiCad net name")
+                continue }
+        }
+        if !json.is_array(v) {
+            let rule = class_key(s, v)
+            attach(result, s, index, &signal, rule)
+            continue
+        }
+        var list = json.iter(v)
+        while let Some(name) = json.next(&mut list) {
+            let rule = class_key(s, name)
+            attach(result, s, index, &signal, rule)
+        }
+    }
+    // Older project files put net names in each class definition.
+    var classes = json.iter(json.get(settings_obj, "classes"))
+    while let Some(row) = json.next(&mut classes) {
+        if !json.has(row, "nets") { continue }
+        let rule = class_key(s, json.get(row, "name"))
+        var nets = json.iter(json.get(row, "nets"))
+        while let Some(name) = json.next(&mut nets) {
+            let signal = match json.decode<h.Qualified>(name) { Ok(x) => x, Err(_) => { omitted(result, "Invalid KiCad net name")
+                continue } }
+            attach(result, s, index, &signal, rule)
+        }
+    }
+}
+
+fn patterns(result: &mut Imported, s: &mut Settings, obj: json.Value) {
+    var items = json.iter(json.get(obj, "netclass_patterns"))
+    while let Some(item) = json.next(&mut items) {
+        let rule = class_key(s, json.get(item, "netclass"))
+        let pattern = match json.decode<h.Qualified>(json.get(item, "pattern")) {
+            Ok(v) => v, Err(_) => { omitted(result, "Invalid KiCad net class pattern")
+                continue }
+        }
+        if rule == h.NONE || !h.valid_selector(&pattern) || s.patterns.len() >= c.PARTS {
+            omitted(result, "Invalid KiCad net class pattern")
+            continue
+        }
+        s.classes[rule].referenced = true
+        s.patterns.push(h.Assignment { class: rule, signal: pattern, pattern: true })
+    }
+}
+
+fn blank_default(rule: &h.NetClass) -> bool {
+    str.eq(&rule.name, "Default") && rule.width_nm == 0 && rule.clearance_nm == 0 &&
+        rule.via_diameter_nm == 0 && rule.microvia_diameter_nm == 0 && rule.diff_pair_width_nm == 0 &&
+        rule.diff_pair_gap_nm == 0 && rule.diff_pair_via_gap_nm == 0 && rule.impedance_ohms == 0 && rule.max_length_nm == 0
+}
+
+fn native_selector(p: &h.Project, n: usize) -> h.Qualified {
+    // Scope global labels as well. A different sheet may have an unrelated
+    // local label with exactly the same spelling.
+    let l = &p.labels[p.nets[n].label]
+    var out: h.Qualified = []
+    out.extend(&p.sheets[l.sheet].id)
+    out.extend(":")
+    out.extend(&l.name)
+    out
+}
+
+fn install(result: &mut Imported, s: &mut Settings, p: &mut h.Project) {
+    for k in 0..s.classes.len() {
+        let v = &mut s.classes[k]
+        if v.pair || (!v.referenced && blank_default(&v.rule)) { continue }
+        if p.classes.len() == h.MAX_SHEETS {
+            omitted(result, "Additional KiCad classes exceed project capacity")
+            break
+        }
+        v.slot = p.classes.len()
+        p.classes.push(v.rule)
+    }
+    var selected: [usize; >..] = []
+    for _i in 0..p.nets.len() { selected.push(h.NONE) }
+    for v in &s.members {
+        let slot = s.classes[v.rule].slot
+        if slot == h.NONE || selected[v.net] == slot { continue }
+        if selected[v.net] != h.NONE {
+            omitted(result, "Multiple KiCad classes on one net. Kept the highest priority class")
+            if selected[v.net] < slot { continue }
+        }
+        selected[v.net] = slot
+    }
+    for i in 0..selected.len() {
+        if selected[i] == h.NONE { continue }
+        if p.assignments.len() == c.PARTS { omitted(result, "Too many net class assignments")
+            break }
+        p.assignments.push(h.Assignment { class: selected[i], signal: native_selector(p, i), pattern: false })
+    }
+    for a in &s.patterns {
+        let slot = s.classes[a.class].slot
+        if slot == h.NONE { continue }
+        if p.assignments.len() == c.PARTS { omitted(result, "Too many net class assignments")
+            break }
+        p.assignments.push(h.Assignment { class: slot, ..a })
+    }
+}
+
+fn read_settings(result: &mut Imported, p: &mut h.Project, root: &[u8]) -> bool {
+    let source = sibling(root, ".kicad_pro")
+    if !file.is_file(&source) || file.is_link(&source) { return true }
+    var d = documents.document()
+    let project = match documents.read_json(&mut d, &source, 16 * 1024 * 1024, 2000000) {
+        Some(v) => v,
+        None => {
+            omitted(result, "Invalid KiCad project settings. Imported the drawings without rules")
+            return true
+        }
+    }
+    if !json.has(project, "net_settings") { return true }
+    let rules = json.get(project, "net_settings")
+    if !json.is_object(rules) || !json.is_array(json.get(rules, "classes")) {
+        omitted(result, "Invalid KiCad net settings. Check the source project")
+        return true
+    }
+    var s = settings()
+    if !h.kicad_signals(p, &mut s.labelled) { return fail(result, "Cannot map KiCad net names") }
+    var index: Index = []
+    for i in 0..p.nets.len() {
+        if p.nets[i].label == h.NONE { continue }
+        let name = &s.labelled[i]
+        if map.insert(&mut index, name, i).is_some() { let _ = map.insert(&mut index, name, h.NONE) }
+    }
+    declarations(result, &mut s, json.get(rules, "classes"))
+    memberships(result, &mut s, &index, rules)
+    patterns(result, &mut s, rules)
+    supplementary(result, p, &mut s, &index, root)
+    install(result, &mut s, p)
+    if p.classes.len() == 0 && p.pairs.len() == 0 { return true }
+    h.compile(p) || fail(result, &p.error)
+}

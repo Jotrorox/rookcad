@@ -1,0 +1,113 @@
+use hierarchy as h
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+
+fn class_for(p: &h.Project, name: &[u8]) -> h.NetClass {
+    let v = p.nets[h.find_net(p, name).unwrap()]
+    assert(v.class < p.classes.len())
+    p.classes[v.class]
+}
+
+fn verify_ordinary_classes(p: &mut h.Project, manifest: &[u8]) {
+    assert(h.load(p, manifest) && h.compile(p) && p.errors == 0)
+    assert(p.classes.len() == 3 && p.assignments.len() == 3)
+    let signal = class_for(p, "R1.1")
+    assert(str.eq(&signal.name, "Sense A") && signal.width_nm == 210000 && signal.clearance_nm == 220000)
+    assert(signal.via_diameter_nm == 800000 && signal.via_drill_nm == 350000)
+    assert(signal.microvia_diameter_nm == 300000 && signal.microvia_drill_nm == 125000)
+    assert(signal.diff_pair_width_nm == 140000 && signal.diff_pair_gap_nm == 135000 && signal.diff_pair_via_gap_nm == 160000)
+    assert(str.eq(&class_for(p, "R2.1").name, "Sensor") && str.eq(&class_for(p, "GND").name, "Default"))
+}
+
+#[test]
+fn kicad_class_priorities_metric_geometry_and_patterns_survive_a_round_trip() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-settings-", &mut root).unwrap()
+    local_channels(&root)
+    let source = import_path(&root, "main.kicad_pro")
+    var data: [u8; >..] = []
+    data.extend("{\"net_settings\":{\"classes\":[{\"name\":\"Default\",\"priority\":2147483647,\"track_width\":0.25},")
+    data.extend("{\"name\":\"Sensor\",\"priority\":1,\"clearance\":0.19},")
+    data.extend("{\"name\":\"Sense A\",\"priority\":0,\"track_width\":0.21,\"clearance\":0.22,")
+    data.extend("\"via_diameter\":0.8,\"via_drill\":0.35,\"microvia_diameter\":0.3,\"microvia_drill\":0.125,")
+    data.extend("\"diff_pair_width\":0.14,\"diff_pair_gap\":0.135,\"diff_pair_via_gap\":0.16}],")
+    data.extend("\"netclass_assignments\":{\"/SENSOR_A\":[\"Sense A\"]},\"netclass_patterns\":[")
+    data.extend("{\"netclass\":\"Default\",\"pattern\":\"*\"},{\"netclass\":\"Sensor\",\"pattern\":\"/SENSOR_?\"}]}}")
+    file.write_all(&source, &data).unwrap()
+    var result = kp.empty()
+    let native = import_path(&root, "first")
+    let bundle = import_path(&root, "export")
+    let second = import_path(&root, "second")
+    assert(kp.convert(&mut result, &source, &native) && result.report.warnings == 0)
+    var p = h.empty()
+    verify_ordinary_classes(&mut p, &result.manifest)
+    assert(h.bundle(&mut p, &bundle))
+    assert(kp.convert(&mut result, &import_path(&bundle, "RookCAD.kicad_sch"), &second))
+    assert(result.report.warnings == 0)
+    verify_ordinary_classes(&mut p, &result.manifest)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_unresolved_and_overlapping_rules_are_diagnosed() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-bad-class-", &mut root).unwrap()
+    local_channels(&root)
+    let source = import_path(&root, "main.kicad_pro")
+    var data: [u8; >..] = []
+    data.extend("{\"net_settings\":{\"classes\":[{\"name\":\"Bad\",\"via_diameter\":0.25,\"via_drill\":5},")
+    data.extend("{\"name\":\"First\",\"priority\":2,\"nets\":[\"GND\"]},{\"name\":\"Second\",\"priority\":1}],")
+    data.extend("\"netclass_assignments\":{\"/SENSOR_A\":[\"First\",\"Second\"],\"missing\":\"Second\"}}}")
+    file.write_all(&source, &data).unwrap()
+    var result = kp.empty()
+    let native = import_path(&root, "first")
+    assert(kp.convert(&mut result, &source, &native))
+    assert(result.report.warnings == 3 && result.report.ignored == 3)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p) && p.errors == 0)
+    assert(p.classes.len() == 2 && p.assignments.len() == 2)
+    assert(str.eq(&class_for(&p, "GND").name, "First"))
+    assert(str.eq(&class_for(&p, "R1.1").name, "Second"))
+    file.write_all(&source, "{").unwrap()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "second")) && result.report.warnings == 1)
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p) && p.classes.len() == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_sidecar_keeps_polarity_aliases_and_targets_only_for_the_correct_root() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-limits-", &mut root).unwrap()
+    let bundle = import_path(&root, "board")
+    let source = import_path(&bundle, "RookCAD.kicad_pro")
+    let netlist = import_path(&bundle, "RookCAD.net.json")
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    assert(h.set_pair(&mut p, "Receiver", "headers:OUT2", "headers:OUT1", 175000))
+    assert(h.set_pair(&mut p, "Source", "headers:IN1", "headers:IN2", 0))
+    p.pairs[0].skew_nm = 250000
+    p.classes[0].impedance_ohms = 90
+    p.classes[0].max_length_nm = 35000000
+    assert(h.bundle(&mut p, &bundle))
+    var result = kp.empty()
+    var q = h.empty()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "native")))
+    assert(result.report.warnings == 0 && h.load(&mut q, &result.manifest) && h.compile(&mut q) && q.errors == 0)
+    assert(q.classes.len() == 2 && q.aliases.len() == 1 && q.pairs.len() == 2)
+    assert(str.eq(&q.aliases[0].name, "IO") && str.eq(&q.aliases[0].members, &p.aliases[0].members))
+    assert(q.classes[0].impedance_ohms == 90 && q.classes[0].max_length_nm == 35000000)
+    assert(q.pairs[0].gap_nm == 175000 && q.pairs[0].skew_nm == 250000 && q.pairs[1].gap_nm == 0)
+    let up = q.nets[h.find_net(&q, "OUT2").unwrap()]
+    let down = q.nets[h.find_net(&q, "OUT1").unwrap()]
+    assert(up.positive && !down.positive && up.pair == 0 && down.pair == 0 && up.class == 0 && down.class == 0)
+    assert(q.nets[h.find_net(&q, "IN1").unwrap()].pair == 1)
+    file.write_all(&netlist, "{\"version\":1,\"kicad_root\":\"10000000-0000-4000-8000-000000000001\"}").unwrap()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "another")))
+    assert(result.report.warnings > 0 && h.load(&mut q, &result.manifest) && h.compile(&mut q))
+    assert(q.aliases.len() == 0 && q.pairs.len() == 0)
+    assert(class_for(&q, "IN1").impedance_ohms == 0)
+    dir.remove_all(&root).unwrap()
+}
