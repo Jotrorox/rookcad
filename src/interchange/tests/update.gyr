@@ -1,0 +1,132 @@
+use circuit as c
+use interchange as ix
+use os.temp
+use os.file
+use os.dir
+use str
+
+#[test]
+fn interchange_patch_source_identity_properties_alternate_and_artwork() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-", &mut root).unwrap()
+    let source = exchange_file(&root, "sensor.kicad_sch")
+    let fresh = exchange_file(&root, "unchanged.kicad_sch")
+    let edited = exchange_file(&root, "changed.kicad_sch")
+    let other = exchange_file(&root, "other.kicad_sch")
+    let wrong = exchange_file(&root, "wrong.kicad_sch")
+    var doc: [u8; >..<] = []
+    exchange_symbol(&mut doc)
+    let _ = doc.pop()
+    doc.extend("(title_block(title \"Do not replace\"))")
+    doc.extend("(polyline(pts(xy 0 0)(xy 100 0))(stroke(width 0.3)(type default)))")
+    doc.extend("(text \"Line one\\nLine two\" (at 55 55 0)(effects(font(size 2 2)))(uuid \"77777777-3333-2222-1111-000000000001\")))")
+    file.write_all(&source, &doc).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    assert(s.parts.len() == 5 && s.wires.len() == 2 && r.simplified == 1 && r.ignored == 1)
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var bytes: [u8; 16384] = undefined
+    let size = exchange_data(&fresh, &mut bytes)
+    assert(str.eq(&doc, &bytes[0..size]))
+    assert(!ix.update(&s, &source, &fresh, &mut r))
+    exchange_write(&other, "")
+    assert(!ix.update(&s, &other, &wrong, &mut r) && str.contains(&r.message, "UUID"))
+    assert(!file.exists(&wrong))
+
+    for i in 0..2 {
+        s.parts[i].number = 9
+        s.parts[i].value.clear()
+        s.parts[i].value.extend("Rev \"2\"")
+        s.parts[i].dnp = false
+        s.parts[i].exclude_bom = true
+    }
+    assert(c.set_marked(&mut s, 0, 1, false))
+    assert(c.set_alternate(&mut s, 0, 0, 0))
+    let _ = s.parts[0].fields.pop()
+    var field = c.Field { name: [], value: [] }
+    field.name.extend("Tolerance")
+    field.value.extend("10%")
+    s.parts[0].fields.push(field).unwrap()
+    s.parts[1].at = c.pt(14, 11)
+    s.parts[1].mirror = true
+    s.parts[1].turn = 3
+    assert(c.set_marked(&mut s, 1, 0, true))
+    s.parts[4].value.clear()
+    s.parts[4].value.extend("Edited second line")
+    assert(ix.update(&s, &source, &edited, &mut r))
+    let n = exchange_data(&edited, &mut bytes)
+    assert(str.contains(&bytes[0..n], "(title_block(title \"Do not replace\"))"))
+    assert(str.contains(&bytes[0..n], "(polyline(pts(xy 0 0)(xy 100 0))(stroke(width 0.3)(type default)))"))
+    assert(!str.contains(&bytes[0..n], "\"Grade\""))
+    assert(str.contains(&bytes[0..n], "(alternate \"GPIO\" bidirectional line)"))
+    assert(!str.contains(&bytes[0..n], "(alternate \"GPIO\")"))
+    var copy = c.empty()
+    assert(ix.read(&mut copy, &edited, &mut r))
+    assert(copy.parts[0].uid == s.parts[0].uid && copy.parts[0].number == 9)
+    assert(copy.parts[1].turn == s.parts[1].turn && copy.parts[1].mirror)
+    assert(copy.parts[1].exclude_bom && !copy.parts[1].dnp)
+    assert(str.eq(c.terminal_name(&copy, &copy.parts[0], 0), "ADC"))
+    assert(c.terminal_marked(&copy, &copy.parts[1], 0) && !c.terminal_marked(&copy, &copy.parts[0], 1))
+    assert(str.eq(&copy.parts[0].fields[0].name, "Tolerance"))
+    assert(str.eq(&copy.parts[4].value, "Edited second line"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn interchange_patch_wires_and_new_objects() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-", &mut root).unwrap()
+    let src = exchange_file(&root, "initial.kicad_sch")
+    let out = exchange_file(&root, "output.kicad_sch")
+    let removed = exchange_file(&root, "removed.kicad_sch")
+    exchange_write(&src, "(wire(pts(xy 0 0)(xy 10 0))(stroke(width 0.15)(type default))(uuid \"10000000-0000-0000-0000-000000000001\"))(label \"A\"(at 5 0 0)(uuid \"10000000-0000-0000-0000-000000000002\"))")
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r))
+    assert(s.wires.len() == 2 && s.parts.len() == 1)
+    let q = s.parts[0].at
+    s.parts[0].value.clear()
+    s.parts[0].value.extend("DATA")
+    s.wires.push(c.Wire { uid: 1001, a: q, b: c.nm(q.x, q.y + 10000000) })
+    let label = c.make_part(1002, c.GLOBAL_LABEL, 1, c.pt(11, 12))
+    s.parts.push(label)
+    var ref = c.make_part(1003, c.RES, 1, c.pt(30, 30))
+    ref.turn = 1
+    s.parts.push(ref)
+    assert(ix.update(&s, &src, &out, &mut r))
+    var data: [u8; 16384] = undefined
+    let n = exchange_data(&out, &mut data)
+    assert(str.contains(&data[0..n], "(junction (at 5 0)"))
+    assert(str.contains(&data[0..n], "(stroke(width 0.15)(type default))"))
+    assert(str.contains(&data[0..n], "10000000-0000-0000-0000-000000000001"))
+    var out_sheet = c.empty()
+    assert(ix.read(&mut out_sheet, &out, &mut r))
+    assert(out_sheet.wires.len() == 3 && out_sheet.parts.len() == 3)
+    assert(str.eq(&out_sheet.parts[0].value, "DATA"))
+    out_sheet.wires.clear()
+    out_sheet.parts.clear()
+    assert(ix.update(&out_sheet, &out, &removed, &mut r))
+    assert(ix.read(&mut s, &removed, &mut r) && s.parts.len() == 0 && s.wires.len() == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn interchange_restore_hidden_catalog_identity() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-", &mut root).unwrap()
+    let source = exchange_file(&root, "generated.kicad_sch")
+    var data: [u8; >..] = []
+    data.extend("(kicad_sch (version 20260101)(uuid \"00000000-1111-2222-3333-444444444444\")")
+    data.extend("(lib_symbols(symbol \"RookCAD:S123\"(property \"Reference\" \"U\")(property \"Value\" \"Chip\")")
+    data.extend("(symbol \"S123_1_1\"(pin input line(at 0 0 0)(length 2.54)(name \"IN\")(number \"A\")))))")
+    data.extend("(symbol(lib_id \"RookCAD:S123\")(at 20 20 0)(unit 1)(uuid \"aaaaaaaa-1111-2222-3333-444444444444\")")
+    data.extend("(property \"Reference\" \"U1\")(property \"Value\" \"Chip\")(property \"RookCAD_Library\" \"Chipmaker:ADC01\")))")
+    file.write_all(&source, &data).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    assert(s.parts.len() == 1 && s.parts[0].fields.len() == 0)
+    assert(str.eq(&c.entry(&s, &s.parts[0]).meta.id, "Chipmaker:ADC01"))
+    dir.remove_all(&root).unwrap()
+}

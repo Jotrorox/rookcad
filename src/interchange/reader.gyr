@@ -15,8 +15,11 @@ pub struct Link {
 pub struct Mapping { pub old: [u8; ..32], pub new_ref: [u8; ..32] }
 pub struct Structure {
     pub children: [Child; >..<], pub links: [Link; >..<], pub refs: [Mapping; >..<], pub fingerprint: u64,
+    // More than one native row or segment can originate at one KiCad
+    // object. Track its source node for differential updates.
+    part_source: [usize; >..<], wire_source: [usize; >..<],
 }
-pub fn structure() -> Structure { Structure { children: [], links: [], refs: [], fingerprint: 0 } }
+pub fn structure() -> Structure { Structure { children: [], links: [], refs: [], fingerprint: 0, part_source: [], wire_source: [] } }
 
 // Each instance can annotate the same symbol differently. Keep that mapping
 // in the project manifest so reused sheets still have one editable source.
@@ -209,6 +212,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
             if !instances(info, t, k, item, context, r) { return false }
         } else if str.eq(tag, "wire") {
             if !import_wire(s, t, k, &mut g, r) { return false }
+            info.wire_source.push(k)
         } else if label_kind(tag) != 0 {
             if !import_label(s, t, k, label_kind(tag), r) { return false }
         } else if str.eq(tag, "text") {
@@ -225,6 +229,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
             warn(r, "Retained only in original KiCad source", tag)
             r.ignored += 1
         }
+        while info.part_source.len() < s.parts.len() { info.part_source.push(k) }
     }
     for x in &info.links {
         if let Some(i) = map.find(&g.opens, x.at) {
@@ -232,7 +237,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
             warn(r, "Sheet entry has a no-connect marker retained only in the source", &x.local)
         }
     }
-    if !normalize(s, &mut g, r) || !link_children(s, info, r) { return false }
+    if !normalize(s, &mut g, &mut info.wire_source, r) || !link_children(s, info, r) { return false }
     if !c.valid(s) { return fail(r, "Invalid native topology, overlapping wires or unsupported symbol data", "") }
     r.wires += s.wires.len()
     r.sheets += 1
@@ -243,6 +248,8 @@ fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[
     info.children.clear()
     info.links.clear()
     info.refs.clear()
+    info.part_source.clear()
+    info.wire_source.clear()
     var source = document()
     if !read_doc(&mut source, path, "kicad_sch", r) { return false }
     if children { info.fingerprint = bytes(1, &source.data) }

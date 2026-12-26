@@ -1,0 +1,118 @@
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+fn raw(d: &Document, k: usize) -> &[u8] {
+    let (a, b) = sx.span(&d.tree, k)
+    &d.data[a..b]
+}
+fn add_item(edits: &mut Patches, t: &sx.Tree, data: &[u8]) {
+    insert(edits, t, sx.ROOT, "\n ")
+    insert(edits, t, sx.ROOT, data)
+}
+fn same_wire(a: c.Wire, b: c.Wire) -> bool {
+    (c.same(a.a, b.a) && c.same(a.b, b.b)) || (c.same(a.a, b.b) && c.same(a.b, b.a))
+}
+
+fn new_wire(edits: &mut Patches, source: &Document, s: &c.Sheet, wire: c.Wire, style: usize) {
+    var data: [u8; >..] = []
+    data.extend("(wire (pts (xy ")
+    emit_xy(&mut data, wire.a)
+    data.extend(") (xy ")
+    emit_xy(&mut data, wire.b)
+    data.extend(")) ")
+    if style == sx.NONE { data.extend("(stroke (width 0) (type default))") }
+    else { data.extend(raw(source, style)) }
+    data.extend(" (uuid ")
+    quote(&mut data, &generated_id(s, wire.uid, 2))
+    data.extend("))")
+    add_item(edits, &source.tree, &data)
+}
+
+fn patch_wires(edits: &mut Patches, source: &Document, old: &c.Sheet, s: &c.Sheet, info: &Structure,
+    moved: bool) -> bool {
+    let t = &source.tree
+    var previous: [map.Slot<u64, usize>; >..] = []
+    var current: [map.Slot<u64, usize>; >..] = []
+    var changed: [map.Slot<usize, bool>; >..] = []
+    for i in 0..s.wires.len() { let _ = map.insert(&mut current, s.wires[i].uid, i) }
+    var electrical = moved || s.wires.len() != old.wires.len()
+    for i in 0..old.wires.len() {
+        let w = old.wires[i]
+        let _ = map.insert(&mut previous, w.uid, i)
+        let node = info.wire_source[i]
+        let j = map.get(&current, w.uid).unwrap_or(sx.NONE)
+        if j == sx.NONE || !same_wire(w, s.wires[j]) {
+            electrical = true
+            let _ = map.insert(&mut changed, node, true)
+        }
+    }
+    if !electrical { return false }
+    // When an original long conductor was split at an imported label or
+    // junction, materialize its pieces if that anchor may have moved.
+    for i in 0..old.wires.len() {
+        let node = info.wire_source[i]
+        if old.wires[i].uid != local_id(item_id(t, node)) { let _ = map.insert(&mut changed, node, true) }
+    }
+    for i in 0..old.wires.len() {
+        let node = info.wire_source[i]
+        if !map.contains(&changed, node) { continue }
+        let id = old.wires[i].uid
+        let actual = id == local_id(item_id(t, node))
+        if let Some(j) = map.get(&current, id) {
+            let w = s.wires[j]
+            if actual {
+                let first = sx.child(t, sx.child(t, node, "pts"), "xy")
+                move_xy(edits, t, first, w.a)
+                move_xy(edits, t, sx.next(t, first), w.b)
+            } else { new_wire(edits, source, s, w, sx.child(t, node, "stroke")) }
+        } else if actual { change(edits, t, node, "") }
+    }
+    for w in &s.wires { if !map.contains(&previous, w.uid) { new_wire(edits, source, s, w, sx.NONE) } }
+    true
+}
+
+fn new_marker(edits: &mut Patches, t: &sx.Tree, s: &c.Sheet, q: c.Point, junction: bool) {
+    let id = position(0x9E3779B97F4A7C15, q)
+    var data: [u8; >..] = []
+    data.extend(if junction { "(junction (at " } else { "(no_connect (at " })
+    emit_xy(&mut data, q)
+    data.push(41)
+    if junction { data.extend(" (diameter 0) (color 0 0 0 0)") }
+    data.extend(" (uuid ")
+    quote(&mut data, &generated_id(s, id, if junction { 3 } else { 4 }))
+    data.extend("))")
+    add_item(edits, t, &data)
+}
+
+fn markers(edits: &mut Patches, t: &sx.Tree, s: &c.Sheet, junction: bool) {
+    var wanted: [map.Slot<c.Point, bool>; >..] = []
+    if junction {
+        var g = c.graph()
+        c.update_graph(&mut g, s)
+        for w in &s.wires {
+            if c.junction(&mut g, w.a) { let _ = map.insert(&mut wanted, w.a, true) }
+            if c.junction(&mut g, w.b) { let _ = map.insert(&mut wanted, w.b, true) }
+        }
+    } else {
+        for i in 0..s.parts.len() {
+            let p = &s.parts[i]
+            if !c.physical(p.kind) { continue }
+            for j in 0..c.count(p) {
+                if c.terminal_marked(s, p, j) { let _ = map.insert(&mut wanted, c.pin_at(s, p, j), true) }
+            }
+        }
+    }
+    let kind: &[u8] = if junction { "junction" } else { "no_connect" }
+    var n = sx.child(t, sx.ROOT, kind)
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), kind) {
+            if let Some(at) = origin(t, sx.child(t, n, "at")) {
+                if map.remove(&mut wanted, at).is_none() { change(edits, t, n, "") }
+            }
+        }
+        n = sx.next(t, n)
+    }
+    for v in map.entries(&wanted) { new_marker(edits, t, s, v.key, junction) }
+}

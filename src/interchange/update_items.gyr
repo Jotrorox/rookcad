@@ -1,0 +1,219 @@
+use circuit as c
+use str
+use symbols as sy
+use sexpr as sx
+use handoff
+
+fn source_key(p: &c.Part) -> u64 {
+    if p.kiid.len() == 0 { p.uid } else { local_id(&p.kiid) }
+}
+fn generated_id(s: &c.Sheet, uid: u64, domain: u64) -> [u8; ..36] {
+    let v = c.make_part(uid.max(1), c.NOTE, 1, c.pt(0, 0))
+    handoff.symbol_uuid(s.project ^ mix(0x524F4F4B43414400, domain), &v)
+}
+
+fn emit_xy(out: &mut [u8; >..], at: c.Point) {
+    mm(out, at.x + ORIGIN_X)
+    out.push(32)
+    mm(out, at.y + ORIGIN_Y)
+}
+
+fn move_xy(edits: &mut Patches, t: &sx.Tree, at: usize, q: c.Point) {
+    var x: [u8; >..] = []
+    var y: [u8; >..] = []
+    mm(&mut x, q.x + ORIGIN_X)
+    mm(&mut y, q.y + ORIGIN_Y)
+    change(edits, t, sx.nth(t, at, 1), &x)
+    change(edits, t, sx.nth(t, at, 2), &y)
+}
+
+fn angle_of(v: &c.Part, symbol: bool) -> i64 {
+    let rotation = if symbol && v.mirror { v.turn } else { (4 - v.turn) % 4 }
+    rotation as i64 * 90
+}
+fn write_pose(edits: &mut Patches, t: &sx.Tree, node: usize, a: &c.Part, b: &c.Part) {
+    let at = sx.child(t, node, "at")
+    if !c.same(a.at, b.at) { move_xy(edits, t, at, b.at) }
+    if a.turn == b.turn && a.mirror == b.mirror { return }
+    let symbol = str.eq(sx.head(t, node), "symbol")
+    let field = sx.nth(t, at, 3)
+    var data: [u8; >..] = []
+    if field == sx.NONE { data.push(32) }
+    str.push_i64(&mut data, angle_of(b, symbol))
+    if field == sx.NONE { insert(edits, t, at, &data) }
+    else { change(edits, t, field, &data) }
+    if !symbol { return }
+    let flip = sx.child(t, node, "mirror")
+    if flip == sx.NONE {
+        if b.mirror {
+            let (_first, at_end) = sx.span(t, at)
+            replace(edits, at_end, at_end, " (mirror y)")
+        }
+    } else if b.mirror { change(edits, t, flip, "(mirror y)") }
+    else { change(edits, t, flip, "") }
+}
+
+fn rotated(at: c.Point, n: u8) -> c.Point {
+    match n {
+        1 => c.nm(-at.y, at.x), 2 => c.nm(-at.x, -at.y), 3 => c.nm(at.y, -at.x), _ => at,
+    }
+}
+
+// Property positions use absolute sheet coordinates. Apply the same rigid
+// transformation as the symbol, preserving their font and alignment.
+fn move_field(edits: &mut Patches, t: &sx.Tree, field: usize, a: &c.Part, b: &c.Part) {
+    if c.same(a.at, b.at) && a.turn == b.turn && a.mirror == b.mirror { return }
+    let at = sx.child(t, field, "at")
+    if let Some(q) = origin(t, at) {
+        var local = rotated(c.nm(q.x - a.at.x, q.y - a.at.y), (4 - a.turn) % 4)
+        if a.mirror != b.mirror { local.x = -local.x }
+        let offset = rotated(local, b.turn)
+        move_xy(edits, t, at, c.nm(b.at.x + offset.x, b.at.y + offset.y))
+    }
+}
+fn find_field(v: &c.Part, key: &[u8]) -> usize {
+    for i in 0..v.fields.len() { if str.eq_ignore_case(&v.fields[i].name, key) { return i } }
+    sx.NONE
+}
+fn update_property(edits: &mut Patches, t: &sx.Tree, k: usize, b: &c.Part, key: &[u8], val: &[u8]) {
+    let node = property(t, k, key)
+    if node != sx.NONE {
+        set_string(edits, t, sx.nth(t, node, 2), val)
+        return
+    }
+    var data: [u8; >..] = []
+    data.extend("\n  (property ")
+    quote(&mut data, key)
+    data.push(32)
+    quote(&mut data, val)
+    data.extend(" (at ")
+    emit_xy(&mut data, b.at)
+    data.extend(" 0) (effects (font (size 1.27 1.27)) (hide yes)))")
+    insert(edits, t, k, &data)
+}
+
+fn set_yes(edits: &mut Patches, t: &sx.Tree, k: usize, key: &[u8], value: bool) {
+    let node = sx.child(t, k, key)
+    if node != sx.NONE { change(edits, t, sx.nth(t, node, 1), yes(value))
+        return }
+    var data: [u8; >..] = []
+    data.extend(" (")
+    data.extend(key)
+    data.push(32)
+    data.extend(yes(value))
+    data.push(41)
+    insert(edits, t, k, &data)
+}
+
+fn update_reference(edits: &mut Patches, t: &sx.Tree, k: usize, b: &c.Part, root: &[u8]) {
+    let ref = ref_name(b)
+    update_property(edits, t, k, b, "Reference", &ref)
+    var project = sx.first(t, sx.child(t, k, "instances"))
+    while project != sx.NONE {
+        var entry = sx.child(t, project, "path")
+        while entry != sx.NONE {
+            if str.eq(sx.head(t, entry), "path") {
+                let key = sx.arg(t, entry, 1)
+                if str.eq(key, "/") || (key.len() > 0 && key[0] == 47 && str.eq_ignore_case(&key[1..key.len()], root)) {
+                    let token = sx.nth(t, sx.child(t, entry, "reference"), 1)
+                    if token != sx.NONE { set_string(edits, t, token, &ref) }
+                }
+            }
+            entry = sx.next(t, entry)
+        }
+        project = sx.next(t, project)
+    }
+}
+
+fn patch_alternates(edits: &mut Patches, t: &sx.Tree, k: usize, old: &c.Sheet, s: &c.Sheet,
+    a: &c.Part, b: &c.Part, r: &mut Report) -> bool {
+    if a.choice_count == 0 && b.choice_count == 0 { return true }
+    for j in 0..c.count(b) {
+        let prior = c.pin_choice(old, a, j).alternate
+        let now = c.pin_choice(s, b, j).alternate
+        if prior == now { continue }
+        let number = c.terminal_number(s, b, j)
+        let function = c.terminal_name(s, b, j)
+        var pin = sx.NONE
+        var item = sx.child(t, k, "pin")
+        while item != sx.NONE {
+            if str.eq(sx.head(t, item), "pin") && str.eq(sx.arg(t, item, 1), number) {
+                if pin != sx.NONE { return fail(r, "Ambiguous pin override on", &ref_name(b)) }
+                pin = item
+            }
+            item = sx.next(t, item)
+        }
+        let alt = sx.child(t, pin, "alternate")
+        if alt != sx.NONE {
+            if now == 0 { change(edits, t, alt, "") }
+            else { set_string(edits, t, sx.nth(t, alt, 1), function) }
+        } else if now > 0 {
+            var bytes: [u8; >..] = []
+            if pin == sx.NONE {
+                bytes.extend(" (pin ")
+                quote(&mut bytes, number)
+                bytes.extend(" (uuid ")
+                quote(&mut bytes, &generated_id(s, b.uid, 1000 + j as u64))
+                bytes.push(41)
+            }
+            bytes.extend(" (alternate ")
+            quote(&mut bytes, function)
+            bytes.push(41)
+            if pin == sx.NONE {
+                bytes.push(41)
+                insert(edits, t, k, &bytes)
+            } else { insert(edits, t, pin, &bytes) }
+        }
+    }
+    true
+}
+
+fn existing_definition(old: &mut c.Library, s: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
+    if a.symbol == 0 || b.symbol == 0 { return a.symbol == b.symbol }
+    var incoming = sy.empty()
+    let id = &c.entry(s, b).meta.id
+    c.extract(&mut incoming, &s.library, b.symbol) && c.intern(old, &incoming, id) == a.symbol
+}
+
+fn patch_symbol(edits: &mut Patches, t: &sx.Tree, node: usize, old: &c.Sheet, s: &c.Sheet,
+    a: &c.Part, b: &c.Part, r: &mut Report) -> bool {
+    if !str.eq(&a.value, &b.value) { update_property(edits, t, node, b, "Value", &b.value) }
+    if !c.physical(b.kind) { return true }
+    if !str.eq(&ref_name(a), &ref_name(b)) { update_reference(edits, t, node, b, &s.kiid) }
+    if !str.eq(&a.footprint, &b.footprint) { update_property(edits, t, node, b, "Footprint", &b.footprint) }
+    if !str.eq(&a.mpn, &b.mpn) { update_property(edits, t, node, b, "MPN", &b.mpn) }
+    for v in &b.fields {
+        let i = find_field(a, &v.name)
+        if i == sx.NONE || !str.eq(&a.fields[i].value, &v.value) {
+            update_property(edits, t, node, b, &v.name, &v.value)
+        }
+        if i != sx.NONE && !str.eq(&a.fields[i].name, &v.name) {
+            set_string(edits, t, sx.nth(t, property(t, node, &v.name), 1), &v.name)
+        }
+    }
+    if a.exclude_board != b.exclude_board { set_yes(edits, t, node, "on_board", !b.exclude_board) }
+    if a.exclude_bom != b.exclude_bom { set_yes(edits, t, node, "in_bom", !b.exclude_bom) }
+    if a.dnp != b.dnp { set_yes(edits, t, node, "dnp", b.dnp) }
+    patch_alternates(edits, t, node, old, s, a, b, r)
+}
+
+fn patch_existing(edits: &mut Patches, t: &sx.Tree, node: usize, old: &c.Sheet, s: &c.Sheet,
+    a: &c.Part, b: &c.Part, r: &mut Report) -> bool {
+    let tag = sx.head(t, node)
+    write_pose(edits, t, node, a, b)
+    var f = sx.child(t, node, "property")
+    while f != sx.NONE {
+        if str.eq(sx.head(t, f), "property") {
+            let key = sx.arg(t, f, 1)
+            if find_field(a, key) != sx.NONE && find_field(b, key) == sx.NONE { change(edits, t, f, "") }
+            else { move_field(edits, t, f, a, b) }
+        }
+        f = sx.next(t, f)
+    }
+    if a.locked != b.locked || a.group != b.group {
+        warn(r, "Locks and selection groups remain native-only", &b.kiid)
+    }
+    if str.eq(tag, "symbol") { return patch_symbol(edits, t, node, old, s, a, b, r) }
+    if !str.eq(&a.value, &b.value) { set_string(edits, t, sx.nth(t, node, 1), &b.value) }
+    true
+}

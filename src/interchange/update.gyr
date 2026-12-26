@@ -1,0 +1,229 @@
+use circuit as c
+use str
+use sexpr as sx
+use handoff
+use collections.map
+
+fn text_node(edits: &mut Patches, src: &Document, s: &c.Sheet, p: &c.Part, style: usize) {
+    var data: [u8; >..] = []
+    data.extend(match p.kind {
+        c.NOTE => "(text ",
+        c.GLOBAL_LABEL => "(global_label ",
+        c.PORT => "(hierarchical_label ",
+        _ => "(label ",
+    })
+    quote(&mut data, &p.value)
+    if p.kind == c.GLOBAL_LABEL || p.kind == c.PORT { data.extend(" (shape bidirectional)") }
+    data.extend(" (at ")
+    emit_xy(&mut data, p.at)
+    data.push(32)
+    str.push_i64(&mut data, angle_of(p, false))
+    data.extend(") ")
+    if style == sx.NONE { data.extend("(effects (font (size 1.27 1.27)) (justify left))") }
+    else { data.extend(raw(src, style)) }
+    data.extend(" (uuid ")
+    quote(&mut data, &handoff.symbol_uuid(s.project, p))
+    data.extend("))")
+    add_item(edits, &src.tree, &data)
+}
+
+fn note_rows(edits: &mut Patches, d: &Document, old: &c.Sheet, s: &c.Sheet,
+    lookup: &[map.Slot<u64, usize>; >..], node: usize, first: usize, end: usize) {
+    var changed = false
+    for i in first..end {
+        let v = &old.parts[i]
+        let index = map.get(lookup, v.uid).unwrap_or(sx.NONE)
+        if index == sx.NONE || !str.eq(&s.parts[index].value, &v.value) || !c.same(s.parts[index].at, v.at) ||
+            s.parts[index].turn != v.turn { changed = true
+            break }
+    }
+    if !changed { return }
+    // A formerly multi-line text object can now have separately edited
+    // positions. Reuse its original effects for each remaining line.
+    change(edits, &d.tree, node, "")
+    let style = sx.child(&d.tree, node, "effects")
+    for i in first..end {
+        if let Some(j) = map.get(lookup, old.parts[i].uid) { text_node(edits, d, s, &s.parts[j], style) }
+    }
+}
+
+fn new_definitions(edits: &mut Patches, t: &sx.Tree, extra: &c.Sheet, r: &mut Report) -> bool {
+    if extra.parts.len() == 0 { return true }
+    var out = document()
+    if !handoff.schematic_bytes(extra, &mut out.data) || !sx.parse(&mut out.tree, &out.data) {
+        return fail(r, "Unable to serialize newly placed symbols", "")
+    }
+    let lib = sx.child(t, sx.ROOT, "lib_symbols")
+    let generated = sx.child(&out.tree, sx.ROOT, "lib_symbols")
+    if lib == sx.NONE { add_item(edits, t, raw(&out, generated)) }
+    else {
+        var existing: [map.Slot<&[u8], bool>; >..] = []
+        var old = sx.child(t, lib, "symbol")
+        while old != sx.NONE {
+            if str.eq(sx.head(t, old), "symbol") { let _ = map.insert(&mut existing, sx.arg(t, old, 1), true) }
+            old = sx.next(t, old)
+        }
+        var k = sx.child(&out.tree, generated, "symbol")
+        while k != sx.NONE {
+            if str.eq(sx.head(&out.tree, k), "symbol") {
+                if map.contains(&existing, sx.arg(&out.tree, k, 1)) {
+                    return fail(r, "A new symbol conflicts with an existing library definition", sx.arg(&out.tree, k, 1))
+                }
+                insert(edits, t, lib, "\n  ")
+                insert(edits, t, lib, raw(&out, k))
+            }
+            k = sx.next(&out.tree, k)
+        }
+    }
+    var item = sx.first(&out.tree, sx.ROOT)
+    while item != sx.NONE {
+        let kind = sx.head(&out.tree, item)
+        if str.eq(kind, "symbol") || label_kind(kind) != 0 { add_item(edits, t, raw(&out, item)) }
+        item = sx.next(&out.tree, item)
+    }
+    true
+}
+
+fn pose_changed(a: &c.Part, b: &c.Part) -> bool {
+    !c.same(a.at, b.at) || a.turn != b.turn || a.mirror != b.mirror
+}
+
+fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, info: &Structure, r: &mut Report) -> bool {
+    var existing: [map.Slot<u64, bool>; >..] = []
+    var lookup: [map.Slot<u64, usize>; >..] = []
+    var compared: [map.Slot<(u32, u32), bool>; >..] = []
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if map.insert(&mut lookup, source_key(v), i).is_some() { return fail(r, "Duplicate imported identity", &v.kiid) }
+    }
+    for i in 0..old.parts.len() { let _ = map.insert(&mut existing, old.parts[i].uid, true) }
+    var moved = false
+    var i: usize = 0
+    while i < old.parts.len() {
+        let first = i
+        let a = old.parts[first]
+        let node = info.part_source[first]
+        i += 1
+        while i < old.parts.len() && info.part_source[i] == node { i += 1 }
+        if i > first + 1 {
+            note_rows(edits, d, old, s, &lookup, node, first, i)
+            continue
+        }
+        let index = map.get(&lookup, a.uid).unwrap_or(sx.NONE)
+        if index == sx.NONE {
+            change(edits, &d.tree, node, "")
+            if a.kind != c.NOTE { moved = true }
+            continue
+        }
+        let b = &s.parts[index]
+        if !str.eq_ignore_case(&a.kiid, &b.kiid) { return fail(r, "Changed KiCad item identity", &a.kiid) }
+        if a.kind != b.kind { return fail(r, "Object type changed. Export a fresh schematic for this edit.", &a.kiid) }
+        let key = (a.symbol, b.symbol)
+        if !map.contains(&compared, key) {
+            if !existing_definition(&mut old.library, s, &a, b) {
+                return fail(r, "Library definition changed. Export a fresh schematic for", &ref_name(b))
+            }
+            let _ = map.insert(&mut compared, key, true)
+        }
+        if a.kind != c.NOTE && pose_changed(&a, b) { moved = true }
+        if !patch_existing(edits, &d.tree, node, old, s, &a, b, r) { return false }
+    }
+    var extra = c.empty()
+    extra.project = s.project
+    extra.kiid = s.kiid
+    for j in 0..s.parts.len() {
+        let v = &s.parts[j]
+        if map.contains(&existing, source_key(v)) { continue }
+        if v.kind != c.NOTE { moved = true }
+        if v.kind == c.NOTE || v.kind == c.LABEL || v.kind == c.GLOBAL_LABEL || v.kind == c.PORT {
+            text_node(edits, d, s, v, sx.NONE)
+        } else {
+            if !extra.parts.try_reserve(1) { return fail(r, "Too many new symbols", "") }
+            let added = c.copy_part(&mut extra, s, v)
+            extra.parts.push(added)
+        }
+    }
+    if !new_definitions(edits, &d.tree, &extra, r) { return false }
+    if patch_wires(edits, d, old, s, info, moved) { markers(edits, &d.tree, s, true) }
+    markers(edits, &d.tree, s, false)
+    true
+}
+
+fn wire_key(w: c.Wire) -> (c.Point, c.Point) {
+    if horizontal(w.a, w.b) { (w.a, w.b) } else { (w.b, w.a) }
+}
+fn verified_part(s: &c.Sheet, check: &c.Sheet, wanted: &c.Part, actual: &c.Part) -> bool {
+    if !c.same(wanted.at, actual.at) || !str.eq(&wanted.value, &actual.value) ||
+        c.physical(wanted.kind) != c.physical(actual.kind) || c.count(wanted) != c.count(actual) { return false }
+    if !c.physical(wanted.kind) {
+        return wanted.kind == actual.kind || ((wanted.kind == c.POWER || wanted.kind == c.GND) && actual.kind == c.GLOBAL_LABEL)
+    }
+    if !str.eq(&ref_name(wanted), &ref_name(actual)) || !str.eq(&wanted.footprint, &actual.footprint) ||
+        !str.eq(&wanted.mpn, &actual.mpn) || wanted.exclude_board != actual.exclude_board ||
+        wanted.exclude_bom != actual.exclude_bom || wanted.dnp != actual.dnp || wanted.unit != actual.unit { return false }
+    for f in &wanted.fields {
+        let k = find_field(actual, &f.name)
+        if k == sx.NONE || !str.eq(&f.value, &actual.fields[k].value) { return false }
+    }
+    for j in 0..c.count(wanted) {
+        if !c.same(c.pin_at(s, wanted, j), c.pin_at(check, actual, j)) ||
+            !str.eq(c.terminal_number(s, wanted, j), c.terminal_number(check, actual, j)) ||
+            c.terminal_role(s, wanted, j) != c.terminal_role(check, actual, j) ||
+            c.terminal_marked(s, wanted, j) != c.terminal_marked(check, actual, j) { return false }
+    }
+    true
+}
+
+// Re-import the prospective result. Verify the complete segment set and
+// every pin's number, position, electrical role and no-connect mark before
+// exposing a copy to the user. Reordering objects is harmless.
+fn verify_update(s: &c.Sheet, out: &Document, r: &mut Report) -> bool {
+    var check = c.empty()
+    var info = structure()
+    var result = report()
+    if !parse_sheet(&mut check, &out.tree, &mut info, "", false, &mut result) {
+        return fail(r, "Cannot re-import the updated schematic", &result.message)
+    }
+    if s.parts.len() != check.parts.len() || s.wires.len() != check.wires.len() {
+        return fail(r, "Updated schematic changed the object or wire count", "")
+    }
+    var segments: [map.Slot<(c.Point, c.Point), bool>; >..] = []
+    for w in &check.wires { let _ = map.insert(&mut segments, wire_key(w), true) }
+    for w in &s.wires {
+        if !map.contains(&segments, wire_key(w)) { return fail(r, "Updated wire geometry differs from the native drawing", "") }
+    }
+    var ids: [map.Slot<u64, usize>; >..] = []
+    for i in 0..check.parts.len() { let _ = map.insert(&mut ids, check.parts[i].uid, i) }
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        let uuid = handoff.symbol_uuid(s.project, v)
+        var j = map.get(&ids, local_id(&uuid)).unwrap_or(sx.NONE)
+        if j == sx.NONE && v.kind == c.NOTE && v.kiid.len() == 0 { j = map.get(&ids, v.uid).unwrap_or(sx.NONE) }
+        if j == sx.NONE || !verified_part(s, &check, v, &check.parts[j]) {
+            return fail(r, "Updated item failed connectivity or field verification", &uuid)
+        }
+    }
+    true
+}
+
+pub fn update(s: &c.Sheet, original: &[u8], output: &[u8], r: &mut Report) -> bool {
+    r = report()
+    if !c.valid(s) || s.kiid.len() == 0 { return fail(r, "Expected a native sheet imported from KiCad", "") }
+    var d = document()
+    if !read_doc(&mut d, original, "kicad_sch", r) { return false }
+    if !str.eq_ignore_case(&s.kiid, item_id(&d.tree, sx.ROOT)) {
+        return fail(r, "Selected KiCad source has a different sheet UUID", "")
+    }
+    var old = c.empty()
+    var info = structure()
+    if !parse_sheet(&mut old, &d.tree, &mut info, "", false, r) { return false }
+    var edits = patches()
+    if !revise(&mut edits, &d, &mut old, s, &info, r) { return false }
+    var out = document()
+    if !patch_bytes(&mut edits, &d.data, &mut out.data) || !sx.parse(&mut out.tree, &out.data) {
+        return fail(r, "Cannot safely combine these schematic edits", "")
+    }
+    if !verify_update(s, &out, r) { return false }
+    if !write_new(output, &out.data) { return fail(r, "Choose a new writable output path", output) }
+    true
+}
