@@ -79,3 +79,45 @@ fn kicad_corrupt_image_data_is_reported_without_dropping_other_shapes() {
     assert(dr.read(&s, &s.parts[0]).unwrap().kind == dr.RECT)
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn deleting_an_earlier_legacy_picture_preserves_remaining_image_identities() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-legacy-picture-", &mut root).unwrap()
+    let src = exchange_file(&root, "before.kicad_sch")
+    let dst = exchange_file(&root, "after.kicad_sch")
+    let copy = exchange_file(&root, "unchanged.kicad_sch")
+    var data: [u8; >..] = []
+    assert(dr.encode_pixels(1, 1, &[10, 20, 30, 255], &mut data))
+    var encoded: [u8; 1024] = undefined
+    let n = base64.encode(&data, &mut encoded).unwrap()
+    var body: [u8; >..] = []
+    body.extend("(image (at 0 0) (data ")
+    body.extend(&encoded[0..n])
+    body.extend("))\n(image (at 1.00 2.30) (extra keep) (data ")
+    body.extend(&encoded[0..n])
+    body.extend("))\n(image (at 10 5) (data ")
+    body.extend(&encoded[0..n])
+    body.extend("))")
+    exchange_write(&src, &body)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.warnings == 0 && s.parts.len() == 3)
+    let second = s.parts[1]
+    var third = s.parts[2]
+    third.at.x += 424242
+    s.parts.clear()
+    s.parts.push(second)
+    s.parts.push(third)
+    assert(ix.update(&s, &src, &dst, &mut r))
+    var edited: [u8; >..] = []
+    let _ = file.read_to(&dst, &mut edited).unwrap()
+    assert(str.contains(&edited, "(at 1.00 2.30) (extra keep) (data "))
+    assert(ix.read(&mut s, &dst, &mut r) && s.parts.len() == 2)
+    assert(s.parts[0].uid == second.uid && s.parts[1].uid == third.uid && c.same(s.parts[1].at, third.at))
+    assert(ix.update(&s, &dst, &copy, &mut r))
+    var more: [u8; >..] = []
+    let _ = file.read_to(&copy, &mut more).unwrap()
+    assert(str.eq(&more, &edited))
+    dir.remove_all(&root).unwrap()
+}
