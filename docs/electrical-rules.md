@@ -49,8 +49,9 @@ name other than `~` join the same named rail. The off-grid rule checks
 the current snap grid and ignores drawing annotations.
 
 The pin matrix covers 12 types. The default checks strong outputs against
-one another, flags a strong output paired with a switched output and warns
-on open collector against open emitter. Independent checks still apply to
+one another. It warns about a strong output paired with a switched output,
+a power output driving a bidirectional pin and an open collector paired
+with an open emitter. Independent checks still apply to
 no-connect markers and power inputs. [Project checks](hierarchy.md) resolve
 drivers across sheet boundaries. Run them before releasing a design with
 sheet ports. A local sheet can legitimately depend on a source on another page.
