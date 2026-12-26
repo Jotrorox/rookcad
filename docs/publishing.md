@@ -11,8 +11,10 @@ The original sheet and its undo history stay unchanged.
 
 - **Drawing** sets the title block, paper, orientation, page numbers, frame,
   color and pin legends. The preview uses the same fitted geometry as the
-  drawing. It omits very small text and stops on large sheets to keep the
-  dialog responsive. The output still includes the full drawing.
+  drawing, including embedded images. It omits very small text. To keep the
+  dialog responsive, a preview pauses above 2,048 placed objects, 4,096
+  wires, 4,096 pins, 512 images or 32,768 strokes. Repeated symbols count
+  each time they appear. These preview limits do not apply to exports.
 - **Parts list** controls the CSV columns, grouping, sort, separator and
   inclusion of DNP (do not populate) parts. Separate column names with a
   vertical bar, for example `References | Quantity | Manufacturer | MPN`.

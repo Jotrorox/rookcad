@@ -20,7 +20,7 @@ in Commands. The pointer shows a preview and measurements in millimetres.
 | Arc | Start, a point on the curve, then the end. Use three distinct points away from a straight line. |
 | Text | Alignment point, initially the center. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
 | Text box | Two corners. The text scales down as needed to fit the box. |
-| Bitmap | Upper-left corner of the traced image. |
+| Image | Center of a full-color image or upper-left corner of a monochrome trace. |
 | Rule area | Draw opposite corners or toggle **Shape** to draw a polygon. Press Enter to close a polygon of at least three corners. |
 | Net class flag | Attach the stem to a signal. A project can use that signal's [net class](hierarchy.md#place-a-net-class-flag) for the PCB handoff. |
 
@@ -93,20 +93,40 @@ Return to **Content** to edit the wording and dimensions. Applying the
 dialog records all changes as one undo step. Esc exits a focused field
 first, then cancels the dialog.
 
-## Trace a logo or diagram
+## Place an image
 
-Choose **Import bitmap as drawing**, or drop a PNG, JPEG, BMP or PPM file
-onto the window. Adjust **Threshold** to choose how much of the image
+Choose **Drawing tools → Image** or drop a PNG, JPEG, BMP or PPM onto the
+window. **Full color** and **Trace ink** show two ways to place the same
+source. Switch between them before placement. RookCAD reads the file once,
+so moving or changing it later has no effect on the drawing.
+
+**Full color** embeds the PNG with its transparency. Other formats are
+converted to PNG. Enter either width or height in millimetres. The other
+dimension follows the source proportions. The initial size uses the PNG
+resolution when present and otherwise assumes 300 pixels per inch. Choose
+**Place on sheet**, press **R** to rotate or **X** to mirror, then click
+the center. Wires and symbols stay visible and selectable over the image.
+
+Double-click to resize it or choose **Replace image…**. Replacement keeps
+the center, width, rotation, mirror and group. Other copies keep the original
+image. Undo restores the previous version. The canvas can scale a preview
+down to 2048 pixels per side. The document and exports keep the full pixel
+dimensions.
+
+The input file and embedded PNG can each use up to 16 MiB. The image can
+have up to 4096 pixels per side and 8,388,608 pixels in total. PPM accepts
+P3 or P6 with a maximum sample value from 1 to 255.
+
+### Trace a logo or diagram
+
+Choose **Trace ink**. Adjust **Threshold** to choose how much of the image
 becomes ink. Toggle **Dark pixels** to **Light pixels** to trace a light
 mark on a dark background. Transparent areas contribute no ink. The
-preview uses cached image samples, so changing the source file has no
-effect on a pending placement.
+preview updates as you adjust the threshold.
 
 Pixel pitch controls physical scale. The default 0.254 mm gives 25.4 mm
 for a 100-pixel-wide source. Images are reduced proportionally to fit
-160 × 160 samples before tracing. Input files are limited to 16 MiB,
-4096 pixels per side and 8,388,608 pixels total. PPM accepts P3 or P6
-with a maximum sample value from 1 to 255.
+160 × 160 samples before tracing.
 
 RookCAD embeds the result as monochrome linework. Recolor and resize
 the embedded object at any time. To change the trace threshold after
@@ -148,7 +168,7 @@ null properties are rejected.
 
 | Property | Meaning |
 | --- | --- |
-| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `bitmap`, `polyline`, `rule_area` or `net_class` |
+| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `image`, `bitmap`, `polyline`, `rule_area` or `net_class` |
 | `end` | Second absolute point for two-point shapes, arcs and rectangular rule areas. |
 | `vertices` | Absolute points after `at` for a polyline or polygonal rule area. Omit `end`. |
 | `shape`, `stem`, `hidden` | A `net_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
@@ -158,14 +178,24 @@ null properties are rejected.
 | `bold`, `italic`, `exclude_sim` | Boolean settings for text and text boxes. Each defaults to false. |
 | `font_width`, `thickness`, `face` | Font width and KiCad stroke thickness in mm from 0 to 20. A zero value selects the default. The optional KiCad font name accepts up to 128 UTF-8 bytes. |
 | `text_color`, `margins` | For text boxes, a separate `#RRGGBB` text color and an array of four nonnegative mm values in left, top, right, bottom order. |
-| `width` | Stroke width or bitmap pixel pitch in mm. Omit for plain text. |
+| `width` | Full image width, bitmap pixel pitch or stroke width in mm. Omit for plain text. |
 | `style` | `solid`, `dashed`, `dotted` or `dash_dot` on stroked paths and boxes. |
-| `color`, `fill` | Any object accepts a `#RRGGBB` pen color. Rectangles, circles, polylines and text boxes accept a Boolean fill. |
+| `color`, `fill` | Use a `#RRGGBB` pen color except on full-color images. Rectangles, circles, polylines and text boxes accept a Boolean fill. |
 | `fill_color`, `outline` | An optional `#RRGGBB` interior color enables fill. Use `"outline": false` for a borderless shape. Choose a different text color for a filled text box. |
-| `image`, `threshold`, `invert` | A bitmap requires a path relative to the plan file or an absolute path. Threshold defaults to 128 and accepts 1 through 255. Inversion defaults to false. |
+| `image`, `threshold`, `invert` | Both `image` and `bitmap` require a path relative to the plan or an absolute path. Only `bitmap` accepts a threshold from 1 to 255 (default 128) and inversion (default false). |
 | `group`, `locked` | Equal positive group numbers create one group within the plan. Locking is optional and defaults to false. |
 
-For example, the following plan adds a polygonal rule area and a
+Save this plan next to the [sample pixmap](../examples/drawing/rook.ppm)
+to compare full color with a recolored trace at the same physical size.
+
+```json
+[
+  { "kind": "image", "at": [-7, 0], "image": "rook.ppm", "width": 9 },
+  { "kind": "bitmap", "at": [2.5, -5], "image": "rook.ppm", "width": 1, "color": "#208C74" }
+]
+```
+
+The following plan adds a polygonal rule area and a
 leader. Grouping keeps the class flag and border together. Define
 `Signal` in the project before running project checks.
 
@@ -182,11 +212,13 @@ leader. Grouping keeps the class flag and border together. Define
 ## Interchange
 
 [Publishing](publishing.md) preserves the same geometry in PDF, SVG and
-the page preview. PDF and SVG draw solid fills and image runs as vector
+the page preview. PDF and SVG embed full-color images, preserve alpha and
+use grayscale in monochrome mode. They draw solid fills and traces as vector
 shapes, keeping the result sharp at print resolution. Filled contours
 use the even-odd rule. PDF and SVG place fills behind the circuit and
 omit text box backgrounds in monochrome mode. KiCad export uses
 native graphic lines, polylines, rectangles, circles, arcs, text, text
-boxes, rule areas and directive labels.
-Arrowheads and bitmap runs become separate polylines. Keep the native
-sheet to retain the editable arrow and image as single objects.
+boxes, rule areas, directive labels and images. An exported image has
+its rotation and reflection applied to the pixels. Arrowheads and bitmap
+runs become separate polylines. Keep the native sheet to retain editable
+arrow and trace objects.

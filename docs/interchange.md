@@ -370,6 +370,11 @@ electrical rule checks.
   the simpler note tool. Oversized text may split into single-line notes.
   Source updates preserve unknown font fields and links during edits.
   Some fills are simplified. Unsupported artwork stays in the source.
+- [Embedded images](drawing.md#place-an-image) keep their center, scale and
+  pixels. Native image copies share storage until edited. Updating the source
+  keeps untouched PNG bytes, unknown attributes and original formatting.
+  When a legacy image has no UUID, deleting an earlier image adds a stable
+  identifier to any later image whose ordinal would change.
 - **Update original KiCad schematic in a copy** requires the original sheet
   UUID. Keep the exact source used for import. The native document supplies
   the desired edits, so a separate edit made to the original after import
