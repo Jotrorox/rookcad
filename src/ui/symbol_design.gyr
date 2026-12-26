@@ -1,0 +1,201 @@
+use editor as ed
+use editor.{Editor, Designer, SD_LEFT, SD_RIGHT, SD_TOP, SD_TABLE, SD_ENTRY, FOOT}
+use symbols as sy
+use circuit as c
+use str
+use gfx
+use gfx.font.Font
+use fmt
+use os.path as fs_path
+
+fn design_pin_list(d: &mut Draw, e: &Editor) {
+    let v = &e.designer
+    let visible = ed.design_rows(e.h)
+    let hover = design_row(e)
+    let total = v.symbol.pins.len()
+    var buf: [u8; 80] = undefined
+    let units = fmt.write(&mut buf, "Unit  {} / {}", v.symbol.unit as u32, v.symbol.units as u32).unwrap()
+    text(d, 15.0, 118.0, 13.0, &buf[0..units], FG)
+    ln(d, 0.0, 161.0, SD_LEFT, 161.0, 1.0, EDGE)
+    let n = fmt.write(&mut buf, "Pins   {}", total).unwrap()
+    text(d, 15.0, 180.0, 13.0, &buf[0..n], FG)
+    text(d, 15.0, 201.0, 11.0, "No.", MUTED)
+    text(d, 55.0, 201.0, 11.0, "Name", MUTED)
+    text(d, 131.0, 201.0, 11.0, "Type", MUTED)
+    if total == 0 {
+        text(d, 15.0, 239.0, 13.0, "No pins yet", FG)
+        text(d, 15.0, 260.0, 12.0, "Choose Pin or import a CSV.", MUTED)
+    }
+    for i in v.offset..(v.offset + visible).min(total) {
+        let p = &v.symbol.pins[i]
+        let active = design_selected(v, ed.SD_PIN, i)
+        let y = SD_TABLE + (i - v.offset) as f32 * SD_ENTRY
+        if active || i == hover {
+            rect(d, 7.0, y, SD_LEFT - 14.0, SD_ENTRY - 1.0, 4.0, if active { ACTIVE } else { HOVER })
+        }
+        let color = if active { MINT } else if p.hidden { MUTED } else { FG }
+        design_clip(d, 12.0, y, 39.0, SD_ENTRY)
+        mono(d, 15.0, y + 18.0, 12.0, &p.number, if active { MINT } else { BLUE }, false)
+        gfx.pop_clip(d.r)
+        design_clip(d, 54.0, y, 70.0, SD_ENTRY)
+        mono(d, 55.0, y + 18.0, 12.0, &p.name, color, false)
+        gfx.pop_clip(d.r)
+        let role: &[u8] = match p.role {
+            sy.OPEN_COLLECTOR => "Open C", sy.OPEN_EMITTER => "Open E", sy.BIDIR => "Bi-dir",
+            sy.SUPPLY => "Power in", sy.SOURCE => "Power out", sy.UNCONNECTED => "NC",
+            sy.UNSPECIFIED => "Unspec.", _ => design_option_name(ed.SD_ROLE, p.role),
+        }
+        text(d, 131.0, y + 18.0, 11.5, role, if active { MINT } else { MUTED })
+        if p.hidden { ln(d, 13.0, y + 14.0, SD_LEFT - 14.0, y + 14.0, 1.0, 0x7B8DA2) }
+    }
+    if total > visible {
+        let h = visible as f32 * SD_ENTRY
+        let thumb = (h * visible as f32 / total as f32).max(16.0)
+        let y = SD_TABLE + (h - thumb) * v.offset as f32 / (total - visible) as f32
+        rect(d, SD_LEFT - 5.0, y, 3.0, thumb, 1.5, MUTED)
+    }
+}
+
+fn design_sidebar(d: &mut Draw, e: &Editor) {
+    let v = &e.designer
+    let x = e.w - SD_RIGHT
+    rect(d, x, SD_TOP, SD_RIGHT, e.h - SD_TOP - FOOT, 0.0, PANEL)
+    rect(d, x, SD_TOP, 1.0, e.h - SD_TOP - FOOT, 0.0, EDGE)
+    if !v.details || v.selection.kind == 0 {
+        ln(d, x + 12.0, 413.0, e.w - 12.0, 413.0, 1.0, EDGE)
+        ln(d, x + 12.0, 511.0, e.w - 12.0, 511.0, 1.0, EDGE)
+        return
+    }
+    let sel = v.selection
+    let n = sel.last + 1 - sel.first
+    var buf: [u8; 128] = undefined
+    let count = if sel.kind == ed.SD_PIN {
+        if n == 1 { fmt.write(&mut buf, "Pin  {}", &v.symbol.pins[sel.first].number).unwrap() }
+        else { fmt.write(&mut buf, "{} pins selected", n).unwrap() }
+    } else if sel.kind == ed.SD_LINE {
+        fmt.write(&mut buf, "Drawing   {} segments", n).unwrap()
+    } else { fmt.write(&mut buf, "Text").unwrap() }
+    design_clip(d, x + 12.0, 138.0, SD_RIGHT - 24.0, 30.0)
+    text(d, x + 13.0, 160.0, 14.0, &buf[0..count], WARM)
+    gfx.pop_clip(d.r)
+    if sel.kind == ed.SD_PIN && n == 1 && v.alternate >= v.symbol.alternates.len() && v.field != ed.SD_FUNCTION {
+        text(d, x + 49.0, 476.0, 12.0, "Add alternate function", MUTED)
+    }
+}
+
+fn design_help(v: &Designer, hover: u8) -> &[u8] {
+    match hover {
+        ed.SD_UNIT => "Add a unit using the current drawing and an empty pin table",
+        ed.SD_NEW_STYLE => "Duplicate this drawing style for every unit",
+        ed.SD_STYLE => "Cycle through the symbol's drawing styles",
+        ed.SD_IMPORT => "Replace pins in this unit from a CSV or TSV file",
+        ed.SYMBOL_EXPORT_PINS => "Export this unit as CSV",
+        ed.SD_COPY => "Copy this unit's pin table as CSV",
+        ed.SD_PASTE => "Replace pins from CSV or spreadsheet rows",
+        ed.SD_ALIGN => "Line up the selected pins on their first edge",
+        ed.SD_SPACE => "Align pins at 2.54 mm spacing",
+        ed.SD_RENUMBER => "Number selected pins from the first pin's number",
+        ed.SD_GRID => "Cycle snap spacing  ·  G",
+        ed.SD_FIT => "Fit drawing  ·  F",
+        ed.SD_UNDO => "Undo the last symbol edit",
+        ed.SD_REDO => "Redo the next symbol edit",
+        ed.SD_ROW => "Double-click a pin to edit it. Shift-click to select a range.",
+        ed.SD_ADD_FIELD => "Add a custom property",
+        ed.SD_ADD_ALT => "Add an alternate function to this pin",
+        ed.SD_DEL_ALT => "Remove this alternate function",
+        ed.SD_ALT => "Cycle through alternate functions on this pin",
+        ed.SD_FIELD => "Cycle through custom properties",
+        _ => if v.field != 0 { "Enter commits  ·  Tab moves to the next field  ·  Esc cancels" }
+            else if v.tool == ed.SD_PIN { "Click to place pins  ·  R rotates  ·  Esc finishes" }
+            else if v.tool == ed.SD_ARC { "Choose the start, an intermediate point, then the end" }
+            else if v.tool == ed.SD_CIRCLE { "Choose a centre and a point on the circumference" }
+            else if v.tool == ed.SD_RECT { "Choose two opposite corners" }
+            else if v.tool == ed.SD_LINE { "Choose two endpoints  ·  Shift-click to keep drawing" }
+            else if v.tool == ed.SD_TEXT { "Click to add text" }
+            else if v.selection.kind != 0 { "Arrows move  ·  R rotates  ·  D duplicates  ·  E edits" }
+            else { "P places pins  ·  Alt-click selects a segment  ·  F fits the view" },
+    }
+}
+
+fn design_status(d: &mut Draw, e: &Editor, complete: bool) {
+    let v = &e.designer
+    let y = e.h - FOOT
+    rect(d, 0.0, y, e.w, FOOT, 0.0, BAR)
+    ln(d, 0.0, y, e.w, y, 1.0, EDGE)
+    let message = v.prompt.len() != 0
+    let hover = design_hit(e)
+    let notice = !complete || message
+    design_clip(d, 12.0, y, if notice { e.w - 24.0 } else { e.w - 270.0 }, FOOT)
+    if !complete { text(d, 15.0, y + 20.0, 12.0, "Zoom in to display every object.", WARM) }
+    else if message { text(d, 15.0, y + 20.0, 12.0, &v.prompt, if v.error { WARM } else { MINT }) }
+    else { text(d, 15.0, y + 20.0, 12.0, design_help(v, hover), MUTED) }
+    gfx.pop_clip(d.r)
+    if !notice && ed.design_canvas(e.w, e.h, e.mx, e.my) {
+        let q = ed.design_point(v, e.w, e.h, e.mx, e.my, true)
+        var xy: [u8; 96] = undefined
+        let n = fmt.write(&mut xy, "X {:.3}   Y {:.3} mm", q.x as f64 / 1000000.0, q.y as f64 / 1000000.0).unwrap()
+        mono(d, e.w - 137.0, y + 20.0, 11.5, &xy[0..n], MUTED, true)
+    }
+}
+
+fn design_browser(d: &mut Draw, e: &Editor) {
+    let v = &e.designer
+    text(d, 30.0, 33.0, 18.0, "Open symbol", FG)
+    design_clip(d, 30.0, 40.0, e.w - 60.0, 24.0)
+    if v.source.libraries.len() != 0 { mono(d, 30.0, 57.0, 12.0, &v.source.libraries[0].path, MUTED, false) }
+    gfx.pop_clip(d.r)
+    let count = v.source.results.len()
+    let hovered = design_row(e)
+    let visible = design_browser_rows(e.h)
+    if count == 0 { text(d, 32.0, 175.0, 14.0, "No matching symbols", MUTED) }
+    for i in v.first..(v.first + visible).min(count) {
+        let item = &v.source.entries[v.source.results[i]]
+        let y = 142.0 + (i - v.first) as f32 * 42.0
+        rect(d, 30.0, y, e.w - 60.0, 41.0, 5.0, if i == v.row { ACTIVE } else if i == hovered { HOVER } else { PANEL })
+        design_clip(d, 42.0, y, e.w * 0.32 - 24.0, 42.0)
+        mono(d, 43.0, y + 25.0, 13.0, &item.name, if i == v.row { MINT } else { FG }, false)
+        gfx.pop_clip(d.r)
+        design_clip(d, e.w * 0.32 + 28.0, y, e.w * 0.68 - 182.0, 42.0)
+        text(d, e.w * 0.32 + 28.0, y + 25.0, 12.5, &item.description, MUTED)
+        gfx.pop_clip(d.r)
+        var meta: [u8; 64] = undefined
+        let n = fmt.write(&mut meta, "{}u   {} styles", item.units as u32, item.styles as u32).unwrap()
+        mono(d, e.w - 143.0, y + 25.0, 11.5, &meta[0..n], BLUE, false)
+    }
+    var buf: [u8; 96] = undefined
+    let n = fmt.write(&mut buf, "{} symbols   /   Enter opens the selection   /   Esc returns", count).unwrap()
+    if v.prompt.len() != 0 { text(d, 31.0, e.h - 18.0, 13.0, &v.prompt, WARM) }
+    else { text(d, 31.0, e.h - 18.0, 12.5, &buf[0..n], MUTED) }
+}
+
+pub fn draw_designer(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &Editor) -> bool {
+    var d = Draw { r: r, face: face, mono: fixed, scale: e.scale, entry: None, target: ed.target(e) }
+    let v = &e.designer
+    let widgets = design_buttons(e)
+    rect(&mut d, 0.0, 0.0, e.w, e.h, 0.0, DESIGN_BG)
+    if v.browsing {
+        design_browser(&mut d, e)
+        for b in &widgets { design_button(&mut d, e, b) }
+        return true
+    }
+    let ok = design_canvas(&mut d, e)
+    rect(&mut d, 0.0, 0.0, e.w, SD_TOP, 0.0, BAR)
+    rect(&mut d, 0.0, 52.0, e.w, 1.0, 0.0, EDGE)
+    rect(&mut d, 0.0, SD_TOP, SD_LEFT, e.h - SD_TOP - FOOT, 0.0, PANEL)
+    rect(&mut d, SD_LEFT - 1.0, SD_TOP, 1.0, e.h - SD_TOP - FOOT, 0.0, EDGE)
+    rect(&mut d, 0.0, SD_TOP - 1.0, e.w, 1.0, 0.0, EDGE)
+    mark(&mut d, 17.0, 14.0, MINT)
+    text(&mut d, 48.0, 32.0, 16.0, "Symbol editor", FG)
+    if ed.design_dirty(v) { gfx.circle(d.r, 166.0 * d.scale, 26.0 * d.scale, 3.0 * d.scale, gfx.rgb(WARM)) }
+    if e.w > 1030.0 && v.path.len() != 0 {
+        design_clip(&mut d, 585.0, 8.0, e.w - 860.0, 36.0)
+        mono(&mut d, 586.0, 31.0, 12.0, fs_path.basename(&v.path), MUTED, false)
+        gfx.pop_clip(d.r)
+    }
+    design_pin_list(&mut d, e)
+    design_sidebar(&mut d, e)
+    for b in &widgets { design_button(&mut d, e, b) }
+    design_status(&mut d, e, ok)
+    if v.popup != 0 { design_draw_options(&mut d, e) }
+    ok
+}

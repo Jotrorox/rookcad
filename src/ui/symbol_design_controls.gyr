@@ -1,0 +1,244 @@
+use editor as ed
+use editor.{Editor, Designer, SD_LEFT, SD_RIGHT, SD_TOP, SD_TABLE, SD_ENTRY, FOOT}
+use symbols as sy
+use circuit as c
+use str
+use gfx
+use gfx.shape
+use gfx.grapheme
+use win
+use sexpr as sx
+
+type DesignButtons = [Button; ..72]
+
+fn design_add(out: &mut DesignButtons, code: u8, x: f32, y: f32, width: f32, height: f32) {
+    out.push(Button { code: code, x: x, y: y, w: width, h: height }).unwrap()
+}
+
+fn inspector_row(out: &mut DesignButtons, left: f32, y: f32, code: u8) {
+    design_add(out, code, left + 79.0, y, SD_RIGHT - 103.0, 27.0)
+}
+
+fn design_inspector(out: &mut DesignButtons, e: &Editor) {
+    let v = &e.designer
+    let x = e.w - SD_RIGHT + 12.0
+    let right = x + 115.0
+    design_add(out, ed.SD_SYMBOL, x, 103.0, 111.0, 28.0)
+    design_add(out, ed.SD_SELECTION, right, 103.0, 111.0, 28.0)
+    if !v.details || v.selection.kind == 0 {
+        let fields = [ed.SD_NAME, ed.SD_PREFIX, ed.SD_VALUE, ed.SD_FOOTPRINT,
+            ed.SD_DESCRIPTION, ed.SD_DATASHEET, ed.SD_KEYWORDS, ed.SD_FILTERS]
+        for i in 0..fields.len() { inspector_row(out, x, 146.0 + i as f32 * 33.0, fields[i]) }
+        let flags = [ed.SD_NAMES, ed.SD_NUMBERS, ed.SD_BOARD, ed.SD_BOM, ed.SD_POWER, ed.SD_GLOBAL]
+        for i in 0..flags.len() {
+            if flags[i] == ed.SD_GLOBAL && !v.symbol.power { continue }
+            design_add(out, flags[i], x + (i % 2) as f32 * 115.0, 420.0 + (i / 2) as f32 * 30.0, 111.0, 26.0)
+        }
+        design_add(out, ed.SD_FIELD, x, 521.0, 191.0, 26.0)
+        design_add(out, ed.SD_ADD_FIELD, x + 197.0, 521.0, 29.0, 26.0)
+        if v.symbol.fields.len() != 0 || v.field == ed.SD_PROPERTY { design_add(out, ed.SD_PROPERTY, x, 552.0, 226.0, 29.0) }
+        return
+    }
+    let kind = v.selection.kind
+    let multi = kind == ed.SD_PIN && v.selection.first != v.selection.last
+    var y: f32 = 173.0
+    if kind == ed.SD_PIN {
+        let fields = [ed.SD_NUMBER, ed.SD_LABEL, ed.SD_ROLE, ed.SD_SHAPE, ed.SD_LENGTH]
+        for k in fields {
+            if multi && (k == ed.SD_NUMBER || k == ed.SD_LABEL) { continue }
+            inspector_row(out, x, y, k)
+            y += 31.0
+        }
+    } else if kind == ed.SD_LINE {
+        inspector_row(out, x, y, ed.SD_WIDTH)
+        y += 31.0
+    } else {
+        inspector_row(out, x, y, ed.SD_CAPTION)
+        inspector_row(out, x, y + 31.0, ed.SD_SIZE)
+        y += 62.0
+    }
+    inspector_row(out, x, y, ed.SD_X)
+    inspector_row(out, x, y + 31.0, ed.SD_Y)
+    y += 67.0
+    design_add(out, ed.SD_ROTATE, x, y, 111.0, 26.0)
+    design_add(out, ed.SD_MIRROR, right, y, 111.0, 26.0)
+    if kind == ed.SD_PIN {
+        y += 30.0
+        design_add(out, ed.SD_HIDE, x, y, 111.0, 26.0)
+        if multi {
+            design_add(out, ed.SD_RENUMBER, right, y, 111.0, 26.0)
+            design_add(out, ed.SD_ALIGN, x, y + 32.0, 111.0, 26.0)
+            design_add(out, ed.SD_SPACE, right, y + 32.0, 111.0, 26.0)
+        } else {
+            design_add(out, ed.SD_ALT, right, y, 111.0, 26.0)
+            y += 34.0
+            design_add(out, ed.SD_ADD_ALT, x, y, 28.0, 26.0)
+            if v.alternate < v.symbol.alternates.len() || v.field == ed.SD_FUNCTION {
+                design_add(out, ed.SD_DEL_ALT, x + 32.0, y, 28.0, 26.0)
+                inspector_row(out, x, y, ed.SD_FUNCTION)
+            }
+            if v.alternate < v.symbol.alternates.len() {
+                inspector_row(out, x, y + 31.0, ed.SD_ALT_ROLE)
+                inspector_row(out, x, y + 62.0, ed.SD_ALT_SHAPE)
+            }
+        }
+    }
+    design_add(out, ed.SD_DUPLICATE, x, e.h - FOOT - 42.0, 111.0, 30.0)
+    design_add(out, ed.SD_DELETE, right, e.h - FOOT - 42.0, 111.0, 30.0)
+}
+
+fn design_buttons(e: &Editor) -> DesignButtons {
+    var out: DesignButtons = []
+    let s = &e.designer
+    if s.browsing {
+        design_add(&mut out, ed.SD_SEARCH, 30.0, 78.0, e.w - 60.0, 36.0)
+        design_add(&mut out, ed.SYMBOL_CLOSE, e.w - 114.0, 16.0, 84.0, 32.0)
+        return out
+    }
+    let files = [ed.SYMBOL_NEW, ed.SYMBOL_OPEN, ed.SYMBOL_SAVE, ed.SYMBOL_SAVE_AS]
+    let widths: [f32; 4] = [54.0, 62.0, 58.0, 74.0]
+    var x: f32 = SD_LEFT
+    for i in 0..files.len() {
+        design_add(&mut out, files[i], x, 10.0, widths[i], 32.0)
+        x += widths[i] + 4.0
+    }
+    design_add(&mut out, ed.SD_UNDO, x + 12.0, 10.0, 32.0, 32.0)
+    design_add(&mut out, ed.SD_REDO, x + 46.0, 10.0, 32.0, 32.0)
+    design_add(&mut out, ed.SYMBOL_CLOSE, e.w - 80.0, 10.0, 66.0, 32.0)
+    design_add(&mut out, ed.SYMBOL_PLACE, e.w - 180.0, 10.0, 94.0, 32.0)
+    if s.index != c.NONE { design_add(&mut out, ed.SYMBOL_APPLY, e.w - 258.0, 10.0, 72.0, 32.0) }
+    x = 12.0
+    let tools: [f32; 7] = [82.0, 65.0, 68.0, 69.0, 78.0, 66.0, 67.0]
+    for i in 0..tools.len() {
+        design_add(&mut out, ed.SD_PICK + i as u8, x, 58.0, tools[i], 28.0)
+        x += tools[i] + 4.0
+    }
+    design_add(&mut out, ed.SD_GRID, e.w - 220.0, 58.0, 158.0, 28.0)
+    design_add(&mut out, ed.SD_FIT, e.w - 52.0, 58.0, 38.0, 28.0)
+    design_add(&mut out, ed.SD_PREV, 112.0, 101.0, 26.0, 24.0)
+    design_add(&mut out, ed.SD_NEXT, 142.0, 101.0, 26.0, 24.0)
+    design_add(&mut out, ed.SD_UNIT, 174.0, 101.0, 26.0, 24.0)
+    design_add(&mut out, ed.SD_STYLE, 12.0, 131.0, 156.0, 25.0)
+    design_add(&mut out, ed.SD_NEW_STYLE, 174.0, 131.0, 26.0, 25.0)
+    design_add(&mut out, ed.SD_COPY, 112.0, 164.0, 43.0, 23.0)
+    design_add(&mut out, ed.SD_PASTE, 156.0, 164.0, 46.0, 23.0)
+    design_add(&mut out, ed.SD_IMPORT, 12.0, e.h - FOOT - 38.0, 92.0, 28.0)
+    design_add(&mut out, ed.SYMBOL_EXPORT_PINS, 109.0, e.h - FOOT - 38.0, 92.0, 28.0)
+    design_inspector(&mut out, e)
+    out
+}
+
+pub fn design_browser_rows(h: f32) -> usize { ((h - 184.0) / 42.0).max(1.0) as usize }
+
+pub fn design_row(e: &Editor) -> usize {
+    let v = &e.designer
+    if v.browsing {
+        if e.mx < 30.0 || e.mx >= e.w - 30.0 || e.my < 142.0 { return sx.NONE }
+        let i = ((e.my - 142.0) / 42.0) as usize
+        if i >= design_browser_rows(e.h) || v.first + i >= v.source.results.len() { return sx.NONE }
+        return v.first + i
+    }
+    if e.mx < 0.0 || e.mx >= SD_LEFT || e.my < SD_TABLE { return sx.NONE }
+    let i = ((e.my - SD_TABLE) / SD_ENTRY) as usize
+    if i >= ed.design_rows(e.h) || v.offset + i >= v.symbol.pins.len() { return sx.NONE }
+    v.offset + i
+}
+
+pub fn design_choices(code: u8) -> u8 {
+    if code == ed.SD_ROLE || code == ed.SD_ALT_ROLE { 12 } else { 9 }
+}
+
+fn design_popup(e: &Editor) -> Button {
+    let h = design_choices(e.designer.popup) as f32 * 25.0 + 8.0
+    let controls = design_buttons(e)
+    var y: f32 = 0.0
+    for item in &controls {
+        if item.code == e.designer.popup { y = item.y }
+    }
+    Button { code: 0, x: e.w - 221.0, y: (y + 28.0).min(e.h - FOOT - h - 8.0), w: 209.0, h: h }
+}
+
+pub fn design_popup_row(e: &Editor) -> u8 {
+    let b = design_popup(e)
+    if !contains(b, e) || e.my < b.y + 4.0 || e.my >= b.y + b.h - 4.0 { return 255 }
+    ((e.my - b.y - 4.0) / 25.0) as u8
+}
+
+pub fn design_hit(e: &Editor) -> u8 {
+    let buttons = design_buttons(e)
+    for b in &buttons { if contains(b, e) { return b.code } }
+    if design_row(e) == sx.NONE { 0 } else { ed.SD_ROW }
+}
+
+pub fn symbol_design_cursor(e: &Editor) -> win.Cursor {
+    if e.designer.popup != 0 { return win.Cursor.Pointer }
+    let code = design_hit(e)
+    if code > ed.SD_EDIT && code <= ed.SD_SEARCH { return win.Cursor.IBeam }
+    if code != 0 { return win.Cursor.Pointer }
+    win.Cursor.Arrow
+}
+
+// Grapheme stops are captured from the shaped font run. Keep indices in
+// UTF-8 bytes for insertion, deletion and IME ranges.
+static var design_stops: [Stop; ..1025] = []
+static var design_caret: f32 = 0.0
+static var design_caret_y: f32 = 0.0
+
+pub fn symbol_design_ime(e: &Editor, w: &win.Window) {
+    if e.designer.field == 0 { return }
+    win.set_ime_rect(w, design_caret * e.scale, design_caret_y * e.scale, e.scale, 20.0 * e.scale)
+}
+
+pub fn design_caret_at(v: &mut Designer, x: f32, shift: bool) {
+    if v.marked.len() > 0 { return }
+    var near: f32 = 1000000000.0
+    for stop in &design_stops {
+        let diff = (x - stop.x).abs()
+        if diff < near && stop.at <= v.text.len() && (stop.at == v.text.len() || v.text[stop.at] & 192 != 128) {
+            v.caret = stop.at
+            near = diff
+        }
+    }
+    if !shift { v.anchor = v.caret }
+    v.selecting = true
+}
+
+fn design_input(d: &mut Draw, v: &Designer, b: Button) {
+    let a = d.scale
+    let start = v.anchor.min(v.caret)
+    let end = v.anchor.max(v.caret)
+    let composing = v.marked.len() != 0
+    var display: [u8; ..1056] = []
+    if composing {
+        display.extend(&v.text[0..start])
+        display.extend(&v.marked)
+        display.extend(&v.text[end..v.text.len()])
+    } else { display.extend(&v.text) }
+    let cursor = if composing { start + v.marked_caret.min(v.marked.len()) } else { v.caret }
+    let size = (12.0 * a).round()
+    var run: [shape.Glyph; >..] = []
+    let _ = shape.line(d.mono, d.mono, size, &display, shape.Dir.Auto, &mut run)
+    let offset = shape.caret_x(&run, &display, cursor) / a
+    let x = b.x + 7.0 - (offset - b.w + 16.0).max(0.0)
+    let y = b.y + b.h * 0.5
+    design_caret = x + offset
+    design_caret_y = y - 10.0
+    design_stops.clear()
+    if !composing {
+        var i: usize = 0
+        loop {
+            let px = x + shape.caret_x(&run, &display, i) / a
+            design_stops.push(Stop { at: i, x: px }).unwrap()
+            if i >= display.len() { break }
+            i = grapheme.next(&display, i)
+        }
+    }
+    var spans: [(f32, f32); >..] = []
+    let _ = shape.spans(&run, &display, start, if composing { start + v.marked.len() } else { end }, &mut spans)
+    for (pos, w) in &spans {
+        if composing { rect(d, x + pos / a, y + 7.0, w / a, 1.0, 0.0, MINT) }
+        else { rect(d, x + pos / a, b.y + 3.0, w / a, b.h - 6.0, 2.0, ACTIVE) }
+    }
+    let _ = gfx.text(d.r, d.mono, size, x * a, (y + 4.0) * a, &display, gfx.rgb(FG))
+    rect(d, design_caret, y - 8.0, 1.0, 16.0, 0.0, MINT)
+}

@@ -1,0 +1,494 @@
+use editor as ed
+use editor.{Editor, Designer}
+use ui
+use symbols as sy
+use circuit as c
+use win
+use win.{Event, Button, Key}
+use str
+use fmt
+use os.file
+use os.path as fs_path
+use storage
+
+// File actions run only on a committed field. A placement preserves the
+// draft for the next invocation of Symbol editor, including unplaced units.
+fn symbol_discard(d: &Designer) -> bool {
+    !ed.design_dirty(d) || win.confirm("Discard symbol changes?", "The library has unsaved edits. Placed components keep their own copies.", "Discard", "Cancel")
+}
+
+fn design_file_dialog(d: &Designer, csv: bool, out: &mut [u8]) -> usize {
+    var name: [u8; 256] = undefined
+    let size = fmt.write(&mut name, "{}{}", &d.symbol.name, if csv { ".csv" } else { ".kicad_sym" }).unwrap()
+    win.save_file_dialog(if csv { "Export unit pins" } else { "Save symbol library" }, &name[0..size], out)
+}
+
+fn symbol_save(d: &mut Designer, choose: bool) {
+    let issue = sy.validate(&d.symbol)
+    if issue.len() > 0 { ed.design_note(d, issue, true)
+        return }
+    var book = sy.book()
+    if !ed.design_book(&mut book, d) {
+        ed.design_note(d, "Review each unit and style before saving.", true)
+        return
+    }
+    var location: [u8; ..4096] = []
+    if choose || d.path.len() == 0 {
+        var path: [u8; 4096] = undefined
+        let n = design_file_dialog(d, false, &mut path)
+        if n == 0 { return }
+        location.extend(&path[0..n])
+        if !str.ends_with(&location, ".kicad_sym") && location.len() + 10 <= 4096 { location.extend(".kicad_sym") }
+    } else { location = d.path }
+    let same_file = str.eq(&location, &d.path)
+    let expected = if same_file { d.expected } else { sy.destination(&location) }
+    if !sy.current(&location, expected) {
+        ed.design_note(d, "The library changed or is read-only. Reopen it or choose Save as.", true)
+        return
+    }
+    var replace = same_file && str.eq(&d.original, &d.symbol.name)
+    if !replace && expected.exists {
+        var original = sy.empty()
+        if sy.load_file(&mut original, &location, &d.symbol.name, 1, 1) {
+            if !win.confirm("Update existing symbol?", "That name already exists in this library. Only its definition will be updated.", "Update", "Cancel") { return }
+            replace = true
+        }
+    }
+    if !sy.write_checked(&location, &book, replace, expected) {
+        ed.design_note(d, "Save failed. For inherited drawings or missing units, open the full source or save a complete symbol under a new name.", true)
+        return
+    }
+    d.path = location
+    d.expected = sy.destination(&d.path)
+    d.original = d.symbol.name
+    d.id = ed.design_id(d)
+    ed.design_saved(d)
+    ed.design_note(d, "Saved and verified the KiCad symbol library.", false)
+}
+
+fn symbol_export_pins(d: &mut Designer) {
+    var path: [u8; 4096] = undefined
+    var n = design_file_dialog(d, true, &mut path)
+    if n == 0 { return }
+    if !str.ends_with(&path[0..n], ".csv") && n <= 4092 {
+        let suffix = ".csv"
+        for i in 0..4 { path[n + i] = suffix[i] }
+        n += 4
+    }
+    if sy.write_csv(&path[0..n], &d.symbol, true) { ed.design_note(d, "Exported this unit's pin table.", false) }
+    else { ed.design_note(d, "Could not write the CSV file.", true) }
+}
+
+fn symbol_copy_pins(d: &mut Designer) {
+    var size: [u8; 1] = undefined
+    let n = sy.pin_csv(&d.symbol, &mut size)
+    var bytes: [u8; >..] = []
+    if !storage.grow(&mut bytes, n) || sy.pin_csv(&d.symbol, &mut bytes) != n {
+        ed.design_note(d, "The pin table is too large for the clipboard.", true)
+        return
+    }
+    win.clipboard_set(&bytes)
+    ed.design_note(d, "Copied this unit's pin table as CSV.", false)
+}
+
+fn symbol_clipboard(d: &mut Designer, build: bool) -> bool {
+    var data: [u8; >..] = []
+    var cap: usize = 32768
+    while cap <= 16777216 {
+        if !storage.grow(&mut data, cap) { break }
+        let n = win.clipboard_get(&mut data)
+        if n + 4 < cap { return ed.design_csv(d, &data[0..n], "ClipboardSymbol", build) }
+        cap *= 2
+    }
+    ed.design_note(d, "Use a CSV file for pin tables larger than 16 MB.", true)
+    false
+}
+
+fn symbol_read_csv(d: &mut Designer, path: &[u8], build: bool) -> bool {
+    var data: [u8; >..] = []
+    let meta = match file.stat(path) { Ok(m) => m, Err(_) => return false }
+    if meta.kind != file.Kind.File || meta.size > 128 * 1024 * 1024 || file.read_to(path, &mut data).is_err() {
+        ed.design_note(d, "Choose a readable CSV or TSV file below 128 MB.", true)
+        return false
+    }
+    let name = fs_path.stem(path)
+    ed.design_csv(d, &data, if name.len() <= 192 && sy.name_ok(name) { name } else { "ImportedSymbol" }, build)
+}
+
+fn design_transfer(e: &mut Editor, apply: bool) {
+    let message = sy.validate(&e.designer.symbol)
+    if message.len() > 0 { ed.design_note(&mut e.designer, message, true)
+        return }
+    let i = e.designer.index
+    if apply && (e.session != e.designer.session || i >= e.sheet.parts.len() || e.sheet.parts[i].uid != e.designer.uid) {
+        ed.design_note(&mut e.designer, "The original selection is unavailable. Use Place to create a new component.", true)
+        return
+    }
+    var symbol = sy.empty()
+    let id = ed.design_id(&e.designer)
+    if !sy.copy(&mut symbol, &e.designer.symbol) { return }
+    let ok = if apply { ed.replace_symbol(e, i, &symbol, &id) } else { ed.place_symbol(e, &symbol, &id) }
+    if ok {
+        e.designer.active = false
+        e.designer.pan = false
+        e.designer.popup = 0
+        if !apply { ed.note(e, "Place a copy. Symbol editor keeps your draft.") }
+    } else { ed.design_note(&mut e.designer, &e.note, true) }
+}
+
+fn symbol_design_drop(e: &mut Editor, path: &[u8]) -> bool {
+    let library = str.ends_with(path, ".kicad_sym")
+    if !library && !str.ends_with(path, ".csv") && !str.ends_with(path, ".tsv") { return false }
+    if !e.designer.active { ed.cancel(e) }
+    if !ed.design_commit(&mut e.designer) || !symbol_discard(&e.designer) { return true }
+    let ready = if library { ed.design_browse(&mut e.designer, path) } else { symbol_read_csv(&mut e.designer, path, true) }
+    if ready {
+        if library && e.designer.source.entries.len() == 1 { let _ = ed.design_choose(&mut e.designer) }
+        ed.design_fit(&mut e.designer, e.w, e.h)
+    } else if !e.designer.active { ed.note(e, &e.designer.prompt) }
+    true
+}
+
+fn symbol_design_command(e: &mut Editor, code: u8) {
+    if !e.designer.active {
+        if e.blocked || e.verifying { return }
+        ed.finish_field(e)
+        ed.cancel(e)
+        if code == ed.SYMBOL_NEW && e.designer.symbol.name.len() != 0 && ed.design_dirty(&e.designer) {
+            e.designer.active = true
+            return
+        }
+        if code == ed.SYMBOL_EXPORT_PINS {
+            var scratch = ed.designer()
+            if !ed.design_component(&mut scratch, &e.sheet, e.selected, e.session) {
+                ed.note(e, "Select a physical component to export its pins.")
+                return
+            }
+            symbol_export_pins(&mut scratch)
+            ed.note(e, &scratch.prompt)
+            return
+        }
+    }
+    if !ed.design_commit(&mut e.designer) { return }
+    if code == ed.SYMBOL_PLACE || code == ed.SYMBOL_APPLY {
+        design_transfer(e, code == ed.SYMBOL_APPLY)
+        return
+    }
+    let d = &mut e.designer
+    if d.browsing {
+        if code == ed.SYMBOL_CLOSE { ed.design_end_browse(d) }
+        return
+    }
+    if code == ed.SYMBOL_SAVE || code == ed.SYMBOL_SAVE_AS { symbol_save(d, code == ed.SYMBOL_SAVE_AS)
+        return }
+    if code == ed.SYMBOL_EXPORT_PINS { symbol_export_pins(d)
+        return }
+    if code == ed.SD_COPY { symbol_copy_pins(d)
+        return }
+    if code == ed.SYMBOL_CLOSE {
+        if symbol_discard(d) { ed.design_close(d) }
+        return
+    }
+    if code != ed.SD_IMPORT && code != ed.SD_PASTE && !symbol_discard(d) { return }
+    var ok = false
+    if code == ed.SYMBOL_NEW { ok = ed.design_new(d) }
+    else if code == ed.SYMBOL_EDIT { ok = ed.design_component(d, &e.sheet, e.selected, e.session) }
+    else if code == ed.SYMBOL_PASTE_CSV || code == ed.SD_PASTE { ok = symbol_clipboard(d, code == ed.SYMBOL_PASTE_CSV) }
+    else {
+        var path: [u8; 4096] = undefined
+        let n = if code == ed.SYMBOL_OPEN { win.open_file_dialog_in("Open symbol library", "", "kicad_sym", &mut path) }
+            else { win.open_file_dialog("Import CSV or TSV pin table", &mut path) }
+        if n == 0 { return }
+        if code == ed.SYMBOL_OPEN {
+            ok = ed.design_browse(d, &path[0..n])
+            if ok && d.source.entries.len() == 1 { ok = ed.design_choose(d) }
+        } else { ok = symbol_read_csv(d, &path[0..n], code == ed.SYMBOL_FROM_CSV) }
+    }
+    if ok { ed.design_fit(d, e.w, e.h) }
+    else if !d.active {
+        if code == ed.SYMBOL_EDIT { ed.note(e, "Select a physical component before editing a symbol.") }
+        else { ed.note(e, &e.designer.prompt) }
+    }
+}
+
+fn design_mouse(e: &mut Editor, x: f32, y: f32) {
+    let dx = x / e.scale - e.mx
+    let dy = y / e.scale - e.my
+    e.mx = x / e.scale
+    e.my = y / e.scale
+    let d = &mut e.designer
+    if d.pan {
+        d.ox += dx as f64
+        d.oy += dy as f64
+    } else if d.selecting { ui.design_caret_at(d, e.mx, true) }
+    else if d.drag { ed.design_motion(d, ed.design_point(d, e.w, e.h, e.mx, e.my, true)) }
+}
+
+fn design_action(e: &mut Editor, code: u8) {
+    if code >= ed.SYMBOL_NEW || code == ed.SD_IMPORT || code == ed.SD_COPY || code == ed.SD_PASTE {
+        symbol_design_command(e, code)
+        return
+    }
+    let d = &mut e.designer
+    if (code > ed.SD_EDIT && code < ed.SD_SEARCH) || code == ed.SD_ADD_FIELD || code == ed.SD_ADD_ALT {
+        ed.design_field(d, code)
+        return
+    }
+    if code == ed.SD_ROLE || code == ed.SD_SHAPE || code == ed.SD_ALT_ROLE || code == ed.SD_ALT_SHAPE {
+        d.popup = code
+        d.option = match code {
+            ed.SD_ROLE => d.symbol.pins[d.selection.first].role,
+            ed.SD_SHAPE => d.symbol.pins[d.selection.first].shape,
+            ed.SD_ALT_ROLE => d.symbol.alternates[d.alternate].role,
+            _ => d.symbol.alternates[d.alternate].shape,
+        }
+        return
+    }
+    if code != ed.SD_FIT { let _ = ed.design_action(d, code) }
+    if code == ed.SD_FIT || (code >= ed.SD_PREV && code <= ed.SD_NEW_STYLE) { ed.design_fit(d, e.w, e.h) }
+    if d.selection.kind == ed.SD_PIN { ed.design_reveal(d, e.h, d.selection.first) }
+}
+
+fn design_click(e: &mut Editor, clicks: u8, mods: win.Mods) {
+    let code = ui.design_hit(e)
+    let row = ui.design_row(e)
+    let d = &mut e.designer
+    if d.popup != 0 {
+        let option = ui.design_popup_row(e)
+        if option != 255 { let _ = ed.design_option(d, d.popup, option) }
+        d.popup = 0
+        return
+    }
+    if code != 0 && d.field == code {
+        if clicks > 1 { d.anchor = 0
+            d.caret = d.text.len() }
+        else { ui.design_caret_at(d, e.mx, mods.shift) }
+        return
+    }
+    if !ed.design_commit(d) { return }
+    if d.browsing {
+        if code == ed.SYMBOL_CLOSE { ed.design_end_browse(d) }
+        else if code == ed.SD_ROW {
+            d.row = row
+            if ed.design_choose(d) { ed.design_fit(d, e.w, e.h) }
+        }
+        return
+    }
+    if code == ed.SD_ROW {
+        ed.design_tool(d, ed.SD_PICK)
+        let first = if mods.shift && d.selection.kind == ed.SD_PIN { d.selection.first } else { row }
+        ed.design_select(d, ed.SD_PIN, first, row)
+        if clicks > 1 { ed.design_field(d, if e.mx < 55.0 { ed.SD_NUMBER } else { ed.SD_LABEL }) }
+    } else if code != 0 { design_action(e, code) }
+    else if ed.design_canvas(e.w, e.h, e.mx, e.my) {
+        let at = ed.design_point(d, e.w, e.h, e.mx, e.my, true)
+        let raw = ed.design_point(d, e.w, e.h, e.mx, e.my, false)
+        let typing = d.tool == ed.SD_TEXT
+        if !ed.design_press(d, at, raw, mods.shift, mods.alt) { return }
+        if d.selection.kind == ed.SD_PIN { ed.design_reveal(d, e.h, d.selection.first) }
+        if typing || clicks > 1 {
+            ed.design_release(d, false)
+            if d.selection.kind == ed.SD_TEXT { ed.design_field(d, ed.SD_CAPTION) }
+            else if d.selection.kind == ed.SD_PIN { ed.design_field(d, ed.SD_LABEL) }
+        }
+    }
+}
+
+fn design_key(e: &mut Editor, key: Key, mods: win.Mods) {
+    let ctrl = mods.cmd || mods.ctrl
+    let d = &mut e.designer
+    if d.popup != 0 {
+        let n = ui.design_choices(d.popup)
+        match key {
+            Key.Up => { d.option = (d.option + n - 1) % n }
+            Key.Down => { d.option = (d.option + 1) % n }
+            Key.Return | Key.PadEnter => { let _ = ed.design_option(d, d.popup, d.option)
+                d.popup = 0 }
+            Key.Escape => { d.popup = 0 }
+            _ => {}
+        }
+        return
+    }
+    if d.browsing {
+        let count = d.source.results.len()
+        let visible = ui.design_browser_rows(e.h)
+        match key {
+            Key.Down | Key.PageDown => {
+                let step: usize = if let Key.PageDown = key { visible } else { 1 }
+                d.row = (d.row + step).min(count.max(1) - 1)
+            }
+            Key.Up | Key.PageUp => {
+                let step: usize = if let Key.PageUp = key { visible } else { 1 }
+                d.row = d.row.max(step) - step
+            }
+            Key.Return | Key.PadEnter => if ed.design_choose(d) { ed.design_fit(d, e.w, e.h) },
+            Key.Escape => ed.design_end_browse(d),
+            _ => ed.design_typing(d, key, mods),
+        }
+        if d.row < d.first { d.first = d.row }
+        if d.row >= d.first + visible { d.first = d.row + 1 - visible }
+        return
+    }
+    if d.drag {
+        if let Key.Escape = key { ed.design_release(d, true) }
+        return
+    }
+    if ctrl {
+        match key {
+            Key.S => { symbol_design_command(e, if mods.shift { ed.SYMBOL_SAVE_AS } else { ed.SYMBOL_SAVE })
+                return }
+            Key.O => { symbol_design_command(e, ed.SYMBOL_OPEN)
+                return }
+            Key.N => { symbol_design_command(e, ed.SYMBOL_NEW)
+                return }
+            Key.W => { symbol_design_command(e, ed.SYMBOL_CLOSE)
+                return }
+            _ => {}
+        }
+    }
+    if d.field != 0 { ed.design_typing(d, key, mods)
+        return }
+    if ctrl {
+        let code: u8 = match key {
+            Key.Z => if mods.shift { ed.SD_REDO } else { ed.SD_UNDO },
+            Key.Y => ed.SD_REDO, Key.D => ed.SD_DUPLICATE,
+            Key.I => if mods.shift { ed.SYMBOL_FROM_CSV } else { ed.SD_IMPORT },
+            Key.C => ed.SD_COPY, Key.V => if mods.shift { ed.SYMBOL_PASTE_CSV } else { ed.SD_PASTE },
+            Key.P => ed.SYMBOL_PLACE, Key.E => ed.SYMBOL_EXPORT_PINS, _ => 0,
+        }
+        if let Key.A = key {
+            if d.symbol.pins.len() != 0 { ed.design_select(d, ed.SD_PIN, 0, d.symbol.pins.len() - 1) }
+        } else if code != 0 { design_action(e, code) }
+        return
+    }
+    let grid = d.grid * if mods.shift { 10 } else { 1 }
+    match key {
+        Key.Escape => {
+            if d.start.is_some() || d.tool != ed.SD_PICK { ed.design_tool(d, ed.SD_PICK) }
+            else if d.selection.kind != 0 { ed.design_select(d, 0, 0, 0) }
+            else { symbol_design_command(e, ed.SYMBOL_CLOSE) }
+        }
+        Key.Left => { let _ = ed.design_move(d, -grid, 0) }
+        Key.Right => { let _ = ed.design_move(d, grid, 0) }
+        Key.Up => { let _ = ed.design_move(d, 0, -grid) }
+        Key.Down => { let _ = ed.design_move(d, 0, grid) }
+        Key.E | Key.F2 => {
+            d.details = d.selection.kind != 0
+            let field = match d.selection.kind {
+                ed.SD_PIN => ed.SD_LABEL, ed.SD_LINE => ed.SD_WIDTH, ed.SD_TEXT => ed.SD_CAPTION, _ => ed.SD_NAME,
+            }
+            ed.design_field(d, field)
+        }
+        Key.Minus | Key.Equal => {
+            let f: f64 = if let Key.Minus = key { 0.8 } else { 1.25 }
+            ed.design_zoom(d, e.w, e.h, e.w * 0.5, e.h * 0.5, f)
+        }
+        Key.R => {
+            if d.tool == ed.SD_PIN {
+                let at = ed.design_point(d, e.w, e.h, e.mx, e.my, true)
+                d.angle = (ed.design_direction(d, at) + 90) % 360
+                d.auto_angle = false
+            } else { design_action(e, ed.SD_ROTATE) }
+        }
+        _ => {
+            let code: u8 = match key {
+                Key.V | Key.Num1 => ed.SD_PICK, Key.P | Key.Num2 => ed.SD_PIN, Key.L | Key.Num3 => ed.SD_LINE,
+                Key.B | Key.Num4 => ed.SD_RECT, Key.C | Key.Num5 => ed.SD_CIRCLE, Key.A | Key.Num6 => ed.SD_ARC,
+                Key.T | Key.Num7 => ed.SD_TEXT, Key.X => ed.SD_MIRROR, Key.D => ed.SD_DUPLICATE,
+                Key.F | Key.Home => ed.SD_FIT, Key.G => ed.SD_GRID, Key.Backspace | Key.Delete => ed.SD_DELETE,
+                Key.LeftBracket => ed.SD_PREV, Key.RightBracket => ed.SD_NEXT, _ => 0,
+            }
+            if code != 0 { design_action(e, code) }
+        }
+    }
+}
+
+fn design_scroll(e: &mut Editor, dx: f32, dy: f32, precise: bool) {
+    let d = &mut e.designer
+    if d.popup != 0 || dy == 0.0 && !precise { return }
+    if d.browsing {
+        let visible = ui.design_browser_rows(e.h)
+        let limit = d.source.results.len().max(visible) - visible
+        if dy < 0.0 { d.first = (d.first + 1).min(limit) }
+        else if d.first > 0 { d.first -= 1 }
+    } else if e.mx < ed.SD_LEFT {
+        let visible = ed.design_rows(e.h)
+        let limit = d.symbol.pins.len().max(visible) - visible
+        if dy < 0.0 { d.offset = (d.offset + 1).min(limit) }
+        else if d.offset > 0 { d.offset -= 1 }
+    } else if ed.design_canvas(e.w, e.h, e.mx, e.my) {
+        if precise && !e.modifier {
+            d.ox += (dx / e.scale) as f64
+            d.oy += (dy / e.scale) as f64
+        } else {
+            let k = if precise { dy * 0.008 / e.scale } else { dy * 0.16 }
+            let f = if k > 0.0 { 1.0 + k } else { 1.0 / (1.0 - k) }
+            ed.design_zoom(d, e.w, e.h, e.mx, e.my, f as f64)
+        }
+    }
+}
+
+fn symbol_design_event(e: &mut Editor, w: &win.Window, event: Event) -> bool {
+    match event {
+        Event.Close | Event.Quit => {
+            if !ed.design_commit(&mut e.designer) || !symbol_discard(&e.designer) { return true }
+            ed.design_close(&mut e.designer)
+            return false
+        }
+        Event.Resize { .. } | Event.ScaleChanged(_) => return false,
+        Event.Focus(false) => {
+            ed.design_release(&mut e.designer, true)
+            e.designer.pan = false
+            e.designer.selecting = false
+            e.designer.marked.clear()
+            e.modifier = false
+        }
+        Event.DropFile(handle) => {
+            var path: [u8; win.DROP_PATH_MAX] = undefined
+            let n = win.drop_path(w, handle, &mut path)
+            if !symbol_design_drop(e, &path[0..n]) { ed.design_note(&mut e.designer, "Drop a .kicad_sym, CSV or TSV file here.", true) }
+        }
+        Event.Scroll { dx, dy, precise } => design_scroll(e, dx, dy, precise),
+        Event.MouseMove { x, y } => design_mouse(e, x, y),
+        Event.MouseDown { button, x, y, clicks, mods } => {
+            design_mouse(e, x, y)
+            match button {
+                Button.Left => design_click(e, clicks, mods),
+                Button.Middle => { e.designer.pan = true }
+                Button.Right => {
+                    if e.designer.popup != 0 { e.designer.popup = 0 }
+                    else if e.designer.tool != ed.SD_PICK || e.designer.drag { ed.design_tool(&mut e.designer, ed.SD_PICK) }
+                    else { e.designer.pan = true }
+                }
+                _ => {}
+            }
+        }
+        Event.MouseUp { button, x, y, .. } => {
+            design_mouse(e, x, y)
+            if let Button.Left = button {
+                e.designer.selecting = false
+                ed.design_release(&mut e.designer, false)
+            } else { e.designer.pan = false }
+        }
+        Event.KeyDown { key, mods, .. } => {
+            e.modifier = mods.cmd || mods.ctrl
+            let before = e.designer.field
+            design_key(e, key, mods)
+            e.skip_text = before == 0 && e.designer.field != 0
+        }
+        Event.KeyUp { mods, .. } => {
+            e.modifier = mods.cmd || mods.ctrl
+            e.skip_text = false
+        }
+        Event.Preedit { text, cursor } => if e.designer.field != 0 {
+            e.designer.marked = text
+            e.designer.marked_caret = cursor as usize
+        },
+        Event.Text(data) => {
+            if e.designer.field != 0 && !e.skip_text { ed.design_text(&mut e.designer, &data) }
+            e.skip_text = false
+        }
+        _ => {}
+    }
+    true
+}

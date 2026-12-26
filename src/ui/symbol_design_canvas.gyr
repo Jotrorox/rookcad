@@ -1,0 +1,176 @@
+use editor as ed
+use editor.{Editor, Designer, SD_LEFT, SD_RIGHT, SD_TOP, FOOT}
+use symbols as sy
+use circuit as c
+use str
+use gfx
+use gfx.xform.Transform
+use math.scalar64 as math
+
+const DESIGN_BG: u32 = 0x111721
+
+fn design_grid(d: &mut Draw, e: &Editor) {
+    let v = &e.designer
+    let x = ed.design_x(v, e.w, 0)
+    let y = ed.design_y(v, e.h, 0)
+    let right = e.w - SD_RIGHT
+    let bottom = e.h - FOOT
+    let a = d.scale
+    var spacing = (v.zoom * c.units(v.grid)) as f32
+    while spacing < 10.0 { spacing *= 2.0 }
+    while ((right - SD_LEFT) * (bottom - SD_TOP)) / (spacing * spacing) > 28000.0 { spacing *= 2.0 }
+    let ox = x + ((SD_LEFT - x) / spacing).ceil() * spacing
+    let oy = y + ((SD_TOP - y) / spacing).ceil() * spacing
+    if y > SD_TOP && y < bottom { ln(d, SD_LEFT, y, right, y, 1.0, 0x213242) }
+    if x > SD_LEFT && x < right { ln(d, x, SD_TOP, x, bottom, 1.0, 0x213242) }
+    let ink = gfx.rgb(0x364350)
+    let cols = ((right - SD_LEFT) / spacing).max(0.0) as usize + 1
+    let rows = ((bottom - SD_TOP) / spacing).max(0.0) as usize + 1
+    for j in 0..rows {
+        for i in 0..cols {
+            gfx.circle(d.r, (ox + i as f32 * spacing) * a, (oy + j as f32 * spacing) * a, 0.9 * a, ink)
+        }
+    }
+    ln(d, x - 5.0, y, x + 5.0, y, 1.0, 0x628095)
+    ln(d, x, y - 5.0, x, y + 5.0, 1.0, 0x628095)
+}
+
+fn design_selected(v: &Designer, kind: u8, i: usize) -> bool {
+    v.selection.kind == kind && i >= v.selection.first && i <= v.selection.last
+}
+
+fn design_line(d: &mut Draw, e: &Editor, l: sy.Stroke, ink: u32) {
+    let v = &e.designer
+    let x = ed.design_x(v, e.w, l.a.x)
+    let y = ed.design_y(v, e.h, l.a.y)
+    let u = ed.design_x(v, e.w, l.b.x)
+    let w = ed.design_y(v, e.h, l.b.y)
+    let thickness = (c.units(l.width) * v.zoom) as f32
+    if x.max(u) + thickness < SD_LEFT || y.max(w) + thickness < SD_TOP ||
+        x.min(u) - thickness > e.w - SD_RIGHT || y.min(w) - thickness > e.h - FOOT { return }
+    ln(d, x, y, u, w, thickness.max(1.0).min(256.0), ink)
+}
+
+fn design_leads(d: &mut Draw, e: &Editor) -> bool {
+    let v = &e.designer
+    let a = d.scale
+    for i in 0..v.symbol.strokes.len() {
+        if gfx.quads(d.r) + 6000 >= gfx.capacity(d.r) { return false }
+        let ink = if i >= v.symbol.body_strokes { BLUE } else if design_selected(v, ed.SD_LINE, i) { WARM } else { MINT }
+        design_line(d, e, v.symbol.strokes[i], ink)
+    }
+    for i in 0..v.symbol.pins.len() {
+        let p = &v.symbol.pins[i]
+        let q = sy.tip(p)
+        let x = ed.design_x(v, e.w, p.at.x)
+        let y = ed.design_y(v, e.h, p.at.y)
+        let u = ed.design_x(v, e.w, q.x)
+        let w = ed.design_y(v, e.h, q.y)
+        if x.max(u) < SD_LEFT - 12.0 || y.max(w) < SD_TOP - 12.0 || x.min(u) > e.w - SD_RIGHT + 12.0 || y.min(w) > e.h - FOOT + 12.0 { continue }
+        if gfx.quads(d.r) + 6000 >= gfx.capacity(d.r) { return false }
+        let selected = design_selected(v, ed.SD_PIN, i)
+        let color = if selected { WARM } else if p.hidden { 0x65788E } else { BLUE }
+        if selected || p.hidden { ln(d, x, y, u, w, if selected { 2.3 } else { 1.0 }, color) }
+        let r: f32 = if selected { 4.5 } else { (v.zoom as f32 * 0.24).min(3.4).max(1.5) }
+        gfx.circle(d.r, x * a, y * a, r * a, gfx.rgb(DESIGN_BG))
+        gfx.ring(d.r, x * a, y * a, r * a, 1.4 * a, gfx.rgb(color))
+        if selected { gfx.ring(d.r, x * a, y * a, 8.0 * a, a, gfx.rgb(WARM)) }
+    }
+    true
+}
+
+fn design_terminal_text(d: &mut Draw, e: &Editor, vertical: bool) -> bool {
+    let v = &e.designer
+    let z = v.zoom as f32
+    let camera = Transform { a: 0.0, b: -1.0, c: 1.0, d: 0.0, tx: 0.0, ty: 0.0 }
+    if vertical { gfx.camera(d.r, &camera) }
+    var done = true
+    for i in 0..v.symbol.pins.len() {
+        let p = &v.symbol.pins[i]
+        if (p.angle % 180 != 0) != vertical { continue }
+        let selected = design_selected(v, ed.SD_PIN, i)
+        if (z < 6.0 || p.hidden) && !selected { continue }
+        let tip = sy.tip(p)
+        let x = ed.design_x(v, e.w, p.at.x)
+        let y = ed.design_y(v, e.h, p.at.y)
+        let u = ed.design_x(v, e.w, tip.x)
+        let w = ed.design_y(v, e.h, tip.y)
+        let size = (z * 0.76).min(25.0).max(7.5)
+        let pad = (p.name.len() as f32 + 3.0) * size
+        if x.max(u) + pad < SD_LEFT || y.max(w) + pad < SD_TOP || x.min(u) - pad > e.w - SD_RIGHT || y.min(w) - pad > e.h - FOOT { continue }
+        if gfx.quads(d.r) + 6000 >= gfx.capacity(d.r) {
+            done = false
+            break
+        }
+        let (start, end, axis) = if vertical { (-y, -w, u) } else { (x, u, w) }
+        let ink = if selected { WARM } else { BLUE }
+        if (v.symbol.show_numbers || selected) && p.length != 0 {
+            mono(d, (start + end) * 0.5, axis - size * 0.32, size * 0.86, &p.number, ink, true)
+        }
+        if (v.symbol.show_names || selected) && p.name.len() != 0 && !str.eq(&p.name, "~") {
+            let width = run_width(d.mono, (size * d.scale).round(), &p.name) / d.scale
+            let pos = if p.angle == 0 || p.angle == 90 { end + size * 0.68 } else { end - width - size * 0.68 }
+            mono(d, pos, axis + size * 0.32, size, &p.name, if selected { WARM } else { FG }, false)
+        }
+    }
+    if vertical { gfx.reset_camera(d.r) }
+    done
+}
+
+fn design_graphic_text(d: &mut Draw, e: &Editor) -> bool {
+    let v = &e.designer
+    for i in 0..v.symbol.texts.len() {
+        let t = &v.symbol.texts[i]
+        let x = ed.design_x(v, e.w, t.at.x)
+        let y = ed.design_y(v, e.h, t.at.y)
+        let size = (c.units(t.size) * v.zoom) as f32
+        if size < 4.0 || x < -e.w || x > e.w * 2.0 || y < -e.h || y > e.h * 2.0 { continue }
+        if gfx.quads(d.r) + 6000 >= gfx.capacity(d.r) { return false }
+        let fs = size.min(80.0)
+        let (sn, cs) = math.sincos_f64(-(t.angle as f64) * math.TAU_F64 / 360.0)
+        let xf = Transform { a: cs as f32, b: sn as f32, c: -sn as f32, d: cs as f32, tx: x * d.scale, ty: y * d.scale }
+        gfx.camera(d.r, &xf)
+        mono(d, 0.0, fs * 0.32, fs, &t.value, if design_selected(v, ed.SD_TEXT, i) { WARM } else { FG }, true)
+        gfx.reset_camera(d.r)
+    }
+    true
+}
+
+fn design_preview(d: &mut Draw, e: &Editor) {
+    let v = &e.designer
+    if v.pan || v.tool == ed.SD_PICK || v.popup != 0 || !ed.design_canvas(e.w, e.h, e.mx, e.my) { return }
+    let at = ed.design_point(v, e.w, e.h, e.mx, e.my, true)
+    let x = ed.design_x(v, e.w, at.x)
+    let y = ed.design_y(v, e.h, at.y)
+    if v.tool == ed.SD_PIN {
+        let p = sy.Pin { at: at, number: [], name: [], role: sy.PASSIVE, shape: sy.LINE, angle: ed.design_direction(v, at), length: 2 * c.GRID, hidden: false }
+        design_line(d, e, sy.Stroke { a: at, b: sy.tip(&p), width: 152400 }, WARM)
+        gfx.ring(d.r, x * d.scale, y * d.scale, 4.0 * d.scale, 1.4 * d.scale, gfx.rgb(WARM))
+    } else if let Some(start) = v.start {
+        var shape = sy.empty()
+        let k = if v.tool == ed.SD_ARC && v.mid.is_none() { sy.DRAW_LINE } else { v.tool - ed.SD_LINE }
+        if sy.draw_shape(&mut shape, k, start, at, v.mid.unwrap_or(start), 152400) {
+            for l in &shape.strokes { design_line(d, e, l, WARM) }
+        }
+        if let Some(q) = v.mid {
+            gfx.ring(d.r, ed.design_x(v, e.w, q.x) * d.scale, ed.design_y(v, e.h, q.y) * d.scale, 3.5 * d.scale, d.scale, gfx.rgb(WARM))
+        }
+    }
+    ln(d, x - 10.0, y, x + 10.0, y, 1.0, WARM)
+    ln(d, x, y - 10.0, x, y + 10.0, 1.0, WARM)
+}
+
+fn design_canvas(d: &mut Draw, e: &Editor) -> bool {
+    let v = &e.designer
+    let width = e.w - SD_LEFT - SD_RIGHT
+    design_clip(d, SD_LEFT, SD_TOP, width, e.h - SD_TOP - FOOT)
+    design_grid(d, e)
+    let ok = design_leads(d, e) && design_terminal_text(d, e, false) && design_terminal_text(d, e, true) && design_graphic_text(d, e)
+    if ok { design_preview(d, e) }
+    let id = ed.design_id(v)
+    let label = (run_width(d.mono, 12.0 * d.scale, &id) / d.scale + 24.0).min(width - 28.0)
+    rect(d, SD_LEFT + 12.0, SD_TOP + 12.0, label, 23.0, 4.0, DESIGN_BG)
+    mono(d, SD_LEFT + 19.0, SD_TOP + 28.0, 12.0, &id, MUTED, false)
+    gfx.pop_clip(d.r)
+    ok
+}
