@@ -6,12 +6,69 @@ use os.file
 use storage
 use str
 
+// Keep an exact list of newly created files and directories until the
+// caller has finished writing the whole project. No recursive deletion.
+struct Module { id: [u8; ..256], part: usize }
+pub struct Copies {
+    items: [Module; >..<], folders: [usize; >..<], saved: usize, table: bool,
+}
+pub fn copies() -> Copies { Copies { items: [], folders: [], saved: 0, table: false } }
+
+pub fn reference(files: &mut Copies, id: &[u8]) {
+    if id.len() == 0 || id.len() > 256 || !fp.valid_id(id) { return }
+    var item = Module { id: [], part: c.NONE }
+    item.id.extend(id)
+    files.items.push(item)
+}
+
+fn lib(id: &[u8]) -> &[u8] { &id[0..str.find(id, 58).unwrap()] }
+
+fn pretty(path: &[u8], id: &[u8]) -> fp.Path {
+    var name: fp.Path = []
+    name.extend(path)
+    name.extend("/")
+    name.extend(lib(id))
+    name.extend(".pretty")
+    name
+}
+
+fn target_file(path: &[u8], id: &[u8]) -> fp.Path {
+    var name = pretty(path, id)
+    name.extend("/")
+    name.extend(&id[lib(id).len() + 1..id.len()])
+    name.extend(".kicad_mod")
+    name
+}
+
+fn table_file(path: &[u8]) -> fp.Path {
+    var name: fp.Path = []
+    name.extend(path)
+    name.extend("/fp-lib-table")
+    name
+}
+
+fn escape_alias(table: &mut [u8; >..], alias: &[u8]) {
+    for b in alias {
+        if b == 34 || b == 92 { table.push(92) }
+        table.push(b)
+    }
+}
+
+fn table_entry(table: &mut [u8; >..], id: &[u8]) {
+    let alias = lib(id)
+    table.extend("  (lib (name \"")
+    escape_alias(table, alias)
+    table.extend("\") (type \"KiCad\") (uri \"${KIPRJMOD}/")
+    escape_alias(table, alias)
+    table.extend(".pretty\") (options \"\") (descr \"Project footprints\"))\n")
+}
+
 // Validate the exact bytes being copied. Library files might change after
 // the initial whole-sheet check and before a bundle reaches the disk.
-fn copy_mapped(s: &c.Sheet, i: usize, roots: &fp.Roots, folder: &[u8]) -> bool {
-    let id = &s.parts[i].footprint
+fn copy_module(s: &c.Sheet, item: &Module, roots: &fp.Roots, path: &[u8]) -> bool {
     var source: fp.Path = []
-    if fp.locate(&mut source, roots, id) != fp.OK { return false }
+    if fp.locate(&mut source, roots, &item.id) != fp.OK { return false }
+    if !fp.is_mapped(&item.id) && !fp.project_local(roots, &item.id) { return false }
     let f = match file.open(&source) { Ok(f) => f, Err(_) => return false }
     let length = file.size(&f).unwrap_or(0)
     var bytes: [u8; >..] = []
@@ -19,44 +76,64 @@ fn copy_mapped(s: &c.Sheet, i: usize, roots: &fp.Roots, folder: &[u8]) -> bool {
         file.read_exact_at(&f, &mut bytes, 0).is_ok() && file.size(&f).unwrap_or(0) == length
     if file.close(f).is_err() || !ok { return false }
     var m = fp.model()
-    if !fp.parse(&mut m, &bytes) || fp.compare(&m, s, i).code != fp.OK { return false }
-    let destination = fp.mapped_file(folder, id)
-    destination.len() != 0 && create(&destination, &bytes)
+    if !fp.parse(&mut m, &bytes) || (item.part != c.NONE && fp.compare(&m, s, item.part).code != fp.OK) { return false }
+    create(&target_file(path, &item.id), &bytes)
 }
 
-// Run after the schematic and BOM in a newly created project directory.
-// Copy only assigned, distinct local mappings. A normal project with no
-// mappings keeps the original five-file bundle.
-fn bundle_mapped(s: &c.Sheet, path: &[u8], roots: &fp.Roots) -> bool {
-    var ids: [usize; >..<] = []
+pub fn discard_copies(files: &Copies, path: &[u8]) {
+    if files.table { let _ = file.remove(&table_file(path)) }
+    for i in 0..files.saved {
+        let _ = file.remove(&target_file(path, &files.items[i].id))
+    }
+    for i in &files.folders {
+        let _ = dir.remove(&pretty(path, &files.items[i].id))
+    }
+}
+
+fn write_copies(files: &mut Copies, s: &c.Sheet, path: &[u8], roots: &fp.Roots) -> bool {
+    if files.items.len() == 0 { return true }
+    if path.len() == 0 || path.len() > 2048 || files.table || files.saved != 0 || files.folders.len() != 0 { return false }
+    vec.sort(&mut files.items, fn(a: Module, b: Module) -> bool { str.less(&a.id, &b.id) })
+    vec.dedup_by(&mut files.items, fn(a: Module, b: Module) -> bool { str.eq(&a.id, &b.id) })
+    vec.retain(&mut files.items, fn(v: Module) -> bool {
+        (v.part != c.NONE && fp.is_mapped(&v.id)) || fp.project_local(roots, &v.id)
+    })
+    if files.items.len() == 0 { return true }
+    var table: [u8; >..] = []
+    table.extend("(fp_lib_table (version 7)\n")
+    for i in 0..files.items.len() {
+        let item = &files.items[i]
+        if i == 0 || !str.eq(lib(&item.id), lib(&files.items[i - 1].id)) {
+            if !files.folders.try_reserve(1) || dir.create(&pretty(path, &item.id)).is_err() { break }
+            files.folders.push(i)
+            table_entry(&mut table, &item.id)
+        }
+        if !copy_module(s, item, roots, path) { break }
+        files.saved += 1
+    }
+    table.extend(")\n")
+    if files.saved == files.items.len() && create(&table_file(path), &table) {
+        files.table = true
+        return true
+    }
+    discard_copies(files, path)
+    false
+}
+
+// During import, retain local modules even when a design needs repairs.
+// Package assignment and export still check the exact symbol contact set.
+pub fn copy_local(files: &mut Copies, source: &[u8], path: &[u8]) -> bool {
+    let roots = fp.libraries(source, "")
+    let sheet = c.empty()
+    write_copies(files, &sheet, path, &roots)
+}
+
+fn bundle_mapped(s: &c.Sheet, path: &[u8], roots: &fp.Roots, files: &mut Copies) -> bool {
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
-        if c.physical(p.kind) && !p.exclude_board && fp.is_mapped(&p.footprint) { ids.push(i) }
+        if c.physical(p.kind) && !p.exclude_board && fp.valid_id(&p.footprint) {
+            files.items.push(Module { id: p.footprint, part: i })
+        }
     }
-    if ids.len() == 0 { return true }
-    if path.len() == 0 || path.len() > 2048 { return false }
-    vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { str.less(&s.parts[a].footprint, &s.parts[b].footprint) })
-    vec.dedup_by(&mut ids, fn(a: usize, b: usize) -> bool { str.eq(&s.parts[a].footprint, &s.parts[b].footprint) })
-    if !fp.ready(roots) { return false }
-    var folder: fp.Path = []
-    folder.extend(path)
-    folder.extend("/RookCAD_Mapped.pretty")
-    if dir.create(&folder).is_err() { return false }
-    var saved: usize = 0
-    for i in &ids {
-        if !copy_mapped(s, i, roots, &folder) { break }
-        saved += 1
-    }
-    if saved == ids.len() {
-        var table: fp.Path = []
-        table.extend(path)
-        table.extend("/fp-lib-table")
-        if create(&table, "(fp_lib_table (version 7) (lib (name \"RookCAD_Mapped\") (type \"KiCad\") (uri \"${KIPRJMOD}/RookCAD_Mapped.pretty\") (options \"\") (descr \"Mapped footprint copies\")))\n") { return true }
-    }
-    for k in 0..saved {
-        let target = fp.mapped_file(&folder, &s.parts[ids[k]].footprint)
-        let _ = file.remove(&target)
-    }
-    let _ = dir.remove(&folder)
-    false
+    write_copies(files, s, path, roots)
 }

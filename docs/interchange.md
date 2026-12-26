@@ -138,8 +138,9 @@ footprint libraries installed.
 
 The [footprint search paths](footprints.md#library-search-paths) also apply
 here. Board updates consult the PCB directory and its `fp-lib-table`.
-Creation consults the schematic directory. When moving a native copy,
-keep project libraries beside it or set `ROOKCAD_FOOTPRINT_PATH`.
+Creation consults the schematic or project directory. A project bundle
+includes assigned local footprints. Keep external libraries beside a moved
+sheet or set `ROOKCAD_FOOTPRINT_PATH`.
 
 ## Review a complete project against its PCB
 
@@ -205,8 +206,11 @@ rules remain in the original project. Use the project tools to work across
 the hierarchy. Updating a copy of the original KiCad schematic still
 operates on one sheet at a time.
 
-To export the example hierarchy back to KiCad, supply its footprint table
-and keep the external library alongside the new project.
+When the source has local footprint libraries, import copies the referenced
+modules and writes a matching `fp-lib-table`. Check the import warnings if
+an assigned local module is malformed. The example hierarchy uses an
+external library one directory above its project. Supply its table when
+exporting, then copy that library alongside the new project.
 
 ```sh
 ROOKCAD_FOOTPRINT_PATH="$PWD/examples/exchange/fp-lib-table" \

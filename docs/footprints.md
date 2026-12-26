@@ -99,7 +99,13 @@ RookCAD creates a new `RookCAD_Mapped:Name` footprint in
 choose a different output directory. Undo restores all previous assignments
 together and keeps the reusable library copy. The `--bundle` command
 includes the referenced copies and a project-local `fp-lib-table` for KiCad.
-External 3D models still need to be available at their referenced paths.
+
+Both `--bundle` and `--project-bundle` collect used footprints from the
+project directory. Each distinct module is copied once, under its library
+nickname. KiCad project import also carries these modules into the new
+directory. Other modules, system libraries and external 3D models stay in
+their original locations. A mapped copy is included even when it lives in
+the configured mapping directory.
 
 ## Library search paths
 

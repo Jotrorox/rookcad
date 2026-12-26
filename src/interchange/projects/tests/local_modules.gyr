@@ -1,0 +1,66 @@
+use hierarchy as h
+use handoff
+use circuit as c
+use footprints as fp
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+
+fn verify_library_copy(root: &[u8]) {
+    let source = import_path(root, "fp-lib-table")
+    var r = fp.roots()
+    assert(fp.add_table(&mut r, &source) && fp.root_count(&r) == 1)
+    var path: fp.Path = []
+    for id in ["Example:InputTerminal", "Example:Resistor_0805"] {
+        assert(fp.locate(&mut path, &r, id) == fp.OK && str.starts_with(&path, root))
+    }
+    assert(fp.locate(&mut path, &r, "Example:Unused") == fp.NOT_FOUND)
+}
+
+#[test]
+fn kicad_projects_keep_only_assigned_local_footprints_after_moving() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-libraries-", &mut root).unwrap()
+    let source = import_path(&root, "base.rookpro")
+    let folder = import_path(&root, "export")
+    let native = import_path(&root, "native")
+    var design = h.empty()
+    board_fixture(&root, &source, &mut design)
+    file.write_all(&import_path(&root, "Example.pretty/Unused.kicad_mod"), "unrelated").unwrap()
+    assert(h.load(&mut design, &source) && h.bundle(&mut design, &folder))
+    file.remove(&import_path(&root, "fp-lib-table")).unwrap()
+    dir.remove_all(&import_path(&root, "Example.pretty")).unwrap()
+    verify_library_copy(&folder)
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &import_path(&folder, "RookCAD.kicad_pro"), &native))
+    assert(result.report.warnings == 0)
+    dir.remove_all(&folder).unwrap()
+    verify_library_copy(&native)
+    var s = c.empty()
+    var plan = ix.plan()
+    assert(ix.project_plan(&mut plan, &mut s, &result.manifest, ""))
+    assert(plan.conflicts == 0 && plan.changes.len() == 8)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn failed_copy_removes_only_new_library_files() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-library-rollback-", &mut root).unwrap()
+    let target = import_path(&root, "project")
+    dir.create(&target).unwrap()
+    let table = import_path(&target, "fp-lib-table")
+    file.write_all(&table, "keep").unwrap()
+    var copies = handoff.copies()
+    handoff.reference(&mut copies, "Example:Resistor_0805")
+    handoff.reference(&mut copies, "Example:InputTerminal")
+    assert(!handoff.copy_local(&mut copies, "examples/exchange/divider.kicad_sch", &target))
+    assert(!file.exists(&import_path(&target, "Example.pretty")))
+    var saved: [u8; >..] = []
+    let _ = file.read_to(&table, &mut saved).unwrap()
+    assert(str.eq(&saved, "keep"))
+    dir.remove_all(&root).unwrap()
+}
