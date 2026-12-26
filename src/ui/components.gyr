@@ -1,0 +1,64 @@
+use gfx
+use gfx.xform.Transform
+use circuit as c
+use editor as ed
+use symbols as sy
+use str
+
+// A quarter turn is a single camera change for all vertical legends.
+// Text stays readable when a symbol is mirrored or rotated upside down.
+fn terminal_labels(d: &mut Draw, e: &ed.Editor, p: &c.Part, selected: bool, vertical: bool) {
+    let v = c.entry(&e.sheet, p)
+    let z = e.zoom as f32
+    let size = (z * 0.76).max(7.5).min(30.0)
+    let num = size * 0.87
+    let camera = Transform { a: 0.0, b: -1.0, c: 1.0, d: 0.0, tx: 0.0, ty: 0.0 }
+    var rotated = false
+    for i in 0..v.pins {
+        let t = &e.sheet.library.pins[v.pin + i]
+        if t.hidden || (((t.angle / 90 + p.turn as u16) % 2 == 1) != vertical) { continue }
+        let q = c.local_to_world(p, t.at)
+        let tip = c.local_to_world(p, sy.tip(t))
+        let px = screen_x(e, q.x)
+        let py = screen_y(e, q.y)
+        let tx = screen_x(e, tip.x)
+        let ty = screen_y(e, tip.y)
+        let pad = (t.name.len() as f32 + 3.0) * size
+        if px.max(tx) < ed.left(e) - pad || px.min(tx) > ed.width(e) + pad ||
+            py.max(ty) < ed.TOP - pad || py.min(ty) > e.h - ed.FOOT + pad { continue }
+        if gfx.quads(d.r) + 4352 >= gfx.capacity(d.r) { break }
+        if vertical && !rotated {
+            gfx.camera(d.r, &camera)
+            rotated = true
+        }
+        let (a, b, y) = if vertical { (-py, -ty, tx) } else { (px, tx, ty) }
+        if v.meta.show_numbers && t.length > 0 {
+            mono(d, (a + b) * 0.5, y - num * 0.28, num, &t.number, if selected { WARM } else { BLUE }, true)
+        }
+        if v.meta.show_names {
+            let name = c.terminal_name(&e.sheet, p, i)
+            if name.len() == 0 || str.eq(name, "~") { continue }
+            let width = run_width(d.mono, (size * d.scale).round(), name) / d.scale
+            let x = if b > a || (a == b && b <= 0.0) { b + size * 0.48 } else { b - size * 0.48 - width }
+            let tint = if c.pin_choice(&e.sheet, p, i).alternate == 0 { FG } else { MINT }
+            mono(d, x, y + size * 0.33, size, name, tint, false)
+        }
+    }
+    for i in v.text..v.text + v.texts {
+        let t = &e.sheet.library.texts[i]
+        if (((t.angle / 90 + p.turn as u16) % 2 == 1) != vertical) { continue }
+        let q = c.local_to_world(p, t.at)
+        let x = screen_x(e, q.x)
+        let y = screen_y(e, q.y)
+        let fs = (c.units(t.size) as f32 * z).min(48.0)
+        if fs < 5.0 || x < -e.w || x > 2.0 * e.w || y < -e.h || y > 2.0 * e.h { continue }
+        if gfx.quads(d.r) + 4352 >= gfx.capacity(d.r) { break }
+        if vertical && !rotated {
+            gfx.camera(d.r, &camera)
+            rotated = true
+        }
+        let (u, w) = if vertical { (-y, x) } else { (x, y) }
+        mono(d, u, w + fs * 0.33, fs, &t.value, FG, true)
+    }
+    if rotated { gfx.reset_camera(d.r) }
+}

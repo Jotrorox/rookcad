@@ -41,12 +41,20 @@ fn symbol_match(kind: u8, query: &[u8]) -> bool {
     if matches(c.name(kind), query) || matches(alias(kind), query) { return true }
     // The label tool generates the next free name. A query for an exact
     // existing name must instead select that instance's electrical value.
-    kind != c.LABEL && matches(&builtin(kind).value, query)
+    kind != c.LABEL && kind != c.GLOBAL_LABEL && kind != c.PORT && matches(&builtin(kind).value, query)
 }
 
 // Entries below PARTS are templates from the committed sheet. References,
 // pose, no-connects and supply flags belong to an instance, not a template.
 pub fn library_item(e: &Editor, id: usize) -> c.Part {
+    if id >= LIBRARY_ID {
+        let v = &e.browser.catalog.entries[id - LIBRARY_ID]
+        var item = builtin(c.COMPONENT)
+        item.value = v.name
+        item.footprint = v.footprint
+        item.units = v.units
+        return item
+    }
     if id < c.PARTS { committed(e).parts[id] } else { builtin((id - c.PARTS) as u8) }
 }
 
@@ -87,14 +95,21 @@ fn template_hash(p: &c.Part) -> usize {
 
 // As with the spatial index there is one active sheet. Avoid a full scan
 // per frame or pointer motion while the user leaves a search open.
-static var results: [usize; ..c.PARTS + 13] = []
+static var results: [usize; ..c.PARTS + 13 + QUICK_MATCHES] = []
 static var distinct: [usize; c.PARTS * 2] = [0; c.PARTS * 2]
+static var found_entries: usize = 0
+static var found_source: bool = false
 static var found_query: [u8; ..48] = []
 static var found_project: u64 = 0
 static var found_state: u64 = 0
 static var found_revision: u64 = 0
 
+fn sidebar_catalog(e: &Editor) -> bool {
+    e.library.query.len() != 0 && !symbol_menu(e.menu) && str.eq(&e.library.query, &e.browser.filter)
+}
+
 fn reuse_results(e: &Editor) -> bool {
+    if found_source != sidebar_catalog(e) || found_entries != e.browser.sampled { return false }
     if found_project != committed(e).project || !str.eq(&found_query, &e.library.query) { return false }
     if found_state == state(e) || found_query.len() == 0 { return true }
     if let Some(changes) = changed_slots(e, found_revision) {
@@ -111,6 +126,8 @@ pub fn library_results(e: &Editor) -> &[usize] {
     found_state = state(e)
     found_revision = e.revision
     if reuse { return &results }
+    found_source = sidebar_catalog(e)
+    found_entries = e.browser.sampled
     found_project = s.project
     found_query = e.library.query
     results.clear()
@@ -133,6 +150,11 @@ pub fn library_results(e: &Editor) -> &[usize] {
         if distinct[k] != c.NONE { continue }
         distinct[k] = i
         results.push(i).unwrap()
+    }
+    if found_source {
+        for i in 0..e.browser.catalog.results.len().min(QUICK_MATCHES) {
+            results.push(LIBRARY_ID + e.browser.catalog.results[i]).unwrap()
+        }
     }
     &results
 }
@@ -172,6 +194,20 @@ fn choose_library(e: &mut Editor, row: usize) -> u8 {
     let id = list[row]
     e.library.row = row
     e.menu = 0
+    if id >= LIBRARY_ID {
+        let wanted = id - LIBRARY_ID
+        open_browser(e, SYMBOLS)
+        for i in 0..e.browser.catalog.results.len() {
+            if e.browser.catalog.results[i] == wanted {
+                browser_pick(e, i)
+                if e.browser.loaded && e.browser.sample.units == 1 && e.browser.sample.styles == 1 {
+                    browser_accept(e, false)
+                }
+                break
+            }
+        }
+        return 0
+    }
     if id >= c.PARTS { return (id - c.PARTS) as u8 }
     let v = template(committed(e).parts[id])
     placing(e, v.kind)
@@ -186,7 +222,9 @@ fn choose_library(e: &mut Editor, row: usize) -> u8 {
 
 pub fn library_press(e: &mut Editor) {
     if !over_library(e) { return }
-    if e.my < TOP + 39.0 && e.mx >= SIDE - 40.0 {
+    if e.my < TOP + 39.0 && e.mx >= SIDE - 103.0 && e.mx < SIDE - 40.0 {
+        open_browser(e, SYMBOLS)
+    } else if e.my < TOP + 39.0 && e.mx >= SIDE - 40.0 {
         e.library.open = false
         e.ox -= SIDE as f64 * 0.5
         e.menu = 0

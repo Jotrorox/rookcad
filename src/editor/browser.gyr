@@ -1,0 +1,407 @@
+use symbols as sy
+use circuit as c
+use str
+use fmt
+use win
+use win.Key
+
+pub const SYMBOLS: u8 = 95
+pub const SYMBOL_REPLACE: u8 = 96
+pub const SYMBOL_FILE: u8 = 97
+pub const SYMBOL_SCAN: u8 = 98
+pub const SYMBOL_FUNCTIONS: u8 = 99
+pub const SYMBOL_ACCEPT: u8 = 100
+pub const SYMBOL_DESIGN: u8 = 101
+pub const SYMBOL_BUILTINS: u8 = 102
+pub const LIBRARY_ID: usize = c.PARTS + 256
+pub const SYMBOL_COMMANDS: [u8; 5] = [SYMBOLS, SYMBOL_FILE, SYMBOL_REPLACE, SYMBOL_FUNCTIONS, SYMBOL_SCAN]
+pub const QUICK_MATCHES: usize = 96
+
+pub fn symbol_title(k: u8) -> &[u8] {
+    match k {
+        SYMBOLS => "Browse KiCad symbol libraries",
+        SYMBOL_FILE => "Load custom symbol library or table",
+        SYMBOL_REPLACE => "Compare and update selected symbol",
+        SYMBOL_FUNCTIONS => "Select alternate pin functions",
+        SYMBOL_SCAN => "Refresh symbol libraries",
+        SYMBOL_ACCEPT => "Place symbol",
+        SYMBOL_DESIGN => "Edit library symbol",
+        _ => "",
+    }
+}
+
+pub struct SymbolBrowser {
+    pub catalog: sy.Catalog, worker: sy.Indexer, pub sample: sy.Symbol,
+    pub source: [u8; ..4096], pub query: [u8; ..192],
+    pub message: [u8; ..160], pub id: [u8; ..256],
+    pub active: bool, pub scanning: bool, pub loaded: bool,
+    pub target: usize, pub row: usize, pub unit: u16, pub style: u16,
+    pub added: usize, pub removed: usize, pub moved: usize, pub changed: usize,
+    pub matches: [usize; >..<], pub zoom: f32, pub px: f32, pub py: f32,
+    pub preview_pan: bool, pub last_x: f32, pub last_y: f32,
+    current: usize, pending: bool, sampled: usize, filter: [u8; ..192], last_scan: u64,
+}
+
+fn browser() -> SymbolBrowser {
+    SymbolBrowser { catalog: sy.catalog(), worker: sy.indexer(), sample: sy.empty(),
+        source: [], query: [], message: [], id: [], active: false, scanning: false, loaded: false,
+        target: c.NONE, row: 0, unit: 1, style: 1, added: 0, removed: 0, moved: 0, changed: 0,
+        matches: [], zoom: 1.0, px: 0.0, py: 0.0, preview_pan: false, last_x: 0.0, last_y: 0.0,
+        current: c.NONE, pending: false, sampled: 0, filter: [], last_scan: 0 }
+}
+
+pub fn symbol_menu(k: u8) -> bool { k == SYMBOLS || k == SYMBOL_REPLACE || k == SYMBOL_FUNCTIONS }
+
+fn browser_note(b: &mut SymbolBrowser, message: &[u8]) {
+    b.message.clear()
+    for ch in message { let _ = b.message.push(ch) }
+}
+
+pub fn stop_libraries(e: &mut Editor) {
+    sy.stop_index(&mut e.browser.worker)
+    e.browser.scanning = false
+}
+
+fn start_libraries(b: &mut SymbolBrowser) {
+    b.active = true
+    b.current = c.NONE
+    b.sampled = 0
+    b.filter.clear()
+    b.loaded = false
+    b.pending = true
+    if b.source.len() > 0 { let _ = sy.discover(&mut b.catalog, &b.source) }
+    if b.catalog.libraries.len() == 0 { let _ = sy.discover(&mut b.catalog, "") }
+    b.scanning = sy.start_index(&mut b.worker, &b.catalog)
+    if !b.scanning && b.catalog.libraries.len() == 0 {
+        browser_note(b, "No libraries found. Open a .kicad_sym file or sym-lib-table.")
+    } else if !b.scanning && b.catalog.indexed < b.catalog.libraries.len() {
+        browser_note(b, "Cannot start the library index. Refresh to retry.")
+    }
+}
+
+pub fn symbol_location(e: &mut Editor, path: &[u8]) -> bool {
+    if path.len() > 4096 { return false }
+    if path.len() > 0 {
+        var test = sy.catalog()
+        if !sy.discover(&mut test, path) { return false }
+    }
+    stop_libraries(e)
+    let b = &mut e.browser
+    sy.clear(&mut b.catalog)
+    b.source.clear()
+    b.source.extend(path)
+    b.message.clear()
+    b.row = 0
+    start_libraries(b)
+    true
+}
+
+pub struct BrowserFrame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub split: f32, pub rows: usize }
+pub fn browser_frame(e: &Editor) -> BrowserFrame {
+    let w = (e.w - 56.0).max(744.0).min(1060.0)
+    let h = (e.h - 56.0).max(470.0).min(752.0)
+    BrowserFrame { x: (e.w - w) * 0.5, y: (e.h - h) * 0.5, w: w, h: h, split: w * 0.432, rows: ((h - 176.0) / 42.0) as usize }
+}
+
+pub fn browser_total(e: &Editor) -> usize {
+    if e.menu == SYMBOL_FUNCTIONS { e.browser.matches.len() } else { e.browser.catalog.results.len() }
+}
+
+pub fn browser_first(e: &Editor) -> usize {
+    let n = browser_total(e)
+    let rows = browser_frame(e).rows
+    if n <= rows { return 0 }
+    let half = rows / 2
+    (e.browser.row.max(half) - half).min(n - rows)
+}
+
+fn comparison(b: &mut SymbolBrowser, s: &c.Sheet) {
+    b.added = 0
+    b.removed = 0
+    b.moved = 0
+    b.changed = 0
+    if b.target >= s.parts.len() || !b.loaded { return }
+    let old = &s.parts[b.target]
+    var used: [bool; >..] = []
+    for _p in &b.sample.pins { used.push(false) }
+    for i in 0..c.count(old) {
+        let q = c.pin_at(s, old, i)
+        let number = c.terminal_number(s, old, i)
+        var match_id = c.NONE
+        for j in 0..used.len() {
+            if used[j] || !str.eq(&b.sample.pins[j].number, number) { continue }
+            match_id = j
+            if c.same(q, c.local_to_world(old, b.sample.pins[j].at)) { break }
+        }
+        if match_id == c.NONE { b.removed += 1
+            continue }
+        used[match_id] = true
+        let t = &b.sample.pins[match_id]
+        if !c.same(q, c.local_to_world(old, t.at)) { b.moved += 1 }
+        if !str.eq(&t.name, c.terminal_name(s, old, i)) || t.role != c.terminal_role(s, old, i) { b.changed += 1 }
+    }
+    for v in &used { if !v { b.added += 1 } }
+}
+
+fn reset_preview(b: &mut SymbolBrowser) {
+    b.zoom = 1.0
+    b.px = 0.0
+    b.py = 0.0
+    b.preview_pan = false
+}
+
+fn preview_entry(e: &mut Editor) {
+    let b = &mut e.browser
+    let db = &b.catalog
+    b.loaded = false
+    b.id.clear()
+    reset_preview(b)
+    if b.row >= db.results.len() { b.current = c.NONE
+        return }
+    let index = db.results[b.row]
+    let row = &db.entries[index]
+    let lib = &db.libraries[row.library]
+    if lib.name.len() + row.name.len() + 1 > 256 {
+        browser_note(b, "The library and symbol name exceed the project identifier limit.")
+        return
+    }
+    b.id.extend(&lib.name)
+    b.id.extend(":")
+    b.id.extend(&row.name)
+    b.unit = b.unit.min(row.units).max(1)
+    b.style = b.style.min(row.styles).max(1)
+    b.loaded = sy.load_entry(&mut b.sample, db, index, b.unit, b.style)
+    b.current = index
+    b.message.clear()
+    if !b.loaded { browser_note(b, "The library changed or this symbol is unreadable. Refresh to retry.") }
+    if e.menu == SYMBOL_REPLACE { comparison(b, &e.sheet) }
+}
+
+fn find_functions(e: &mut Editor) {
+    let b = &mut e.browser
+    b.matches.clear()
+    if b.target >= e.sheet.parts.len() { return }
+    let p = &e.sheet.parts[b.target]
+    if p.symbol == 0 { return }
+    let v = c.entry(&e.sheet, p)
+    for i in 0..v.pins {
+        let t = &e.sheet.library.pins[v.pin + i]
+        if matches(&t.number, &b.query) || matches(&t.name, &b.query) { b.matches.push(i)
+            continue }
+        for j in v.alt..v.alt + v.alts {
+            let a = &e.sheet.library.alternates[j]
+            if a.pin == i && matches(&a.name, &b.query) { b.matches.push(i)
+                break }
+        }
+    }
+    b.row = 0
+}
+
+fn browser_search(e: &mut Editor, start: bool) {
+    if e.menu == SYMBOL_FUNCTIONS { find_functions(e)
+        return }
+    let b = &mut e.browser
+    let compact = e.menu != SYMBOLS && e.menu != SYMBOL_REPLACE
+    b.filter.clear()
+    if compact { b.filter.extend(&e.library.query) } else { b.filter = b.query }
+    b.sampled = b.catalog.entries.len()
+    b.pending = false
+    if compact && b.filter.len() == 0 { b.catalog.results.clear()
+        return }
+    let count = sy.search(&mut b.catalog, &b.filter)
+    if compact { return }
+    if start { b.row = 0 } else { b.row = b.row.min(count.max(1) - 1) }
+    if count == 0 || start || b.catalog.results[b.row] != b.current { preview_entry(e) }
+}
+
+// The index is populated on a dedicated worker. Refresh the ranked view in
+// batches, while always reflecting typed text in the next frame.
+pub fn poll_libraries(e: &mut Editor, now: u64, deadline: &mut u64) -> bool {
+    let show = e.menu == SYMBOLS || e.menu == SYMBOL_REPLACE
+    let quick = e.library.open && !symbol_menu(e.menu)
+    let b = &mut e.browser
+    if !b.active && (show || quick) { start_libraries(b) }
+    if !b.active { return false }
+    let before = b.catalog.indexed
+    if b.scanning { b.scanning = sy.poll_index(&mut b.worker, &mut b.catalog) }
+    if b.scanning && (deadline == 0 || deadline > now + 8000) { deadline = now + 8000 }
+    let typed = if show { !str.eq(&b.query, &b.filter) } else { quick && !str.eq(&e.library.query, &b.filter) }
+    let more = b.sampled != b.catalog.entries.len() && (!b.scanning || now >= b.last_scan + 120000)
+    if (show || quick) && (typed || more || b.pending) {
+        b.last_scan = now
+        browser_search(e, typed)
+        return true
+    }
+    show && before != b.catalog.indexed
+}
+
+pub fn open_browser(e: &mut Editor, code: u8) {
+    if e.verifying || e.blocked { return }
+    let target = e.selected
+    if code == SYMBOL_FUNCTIONS || code == SYMBOL_REPLACE {
+        if target >= e.sheet.parts.len() || !c.physical(e.sheet.parts[target].kind) ||
+            (code == SYMBOL_FUNCTIONS && e.sheet.parts[target].symbol == 0) {
+            note(e, "Select a library component first")
+            return
+        }
+    }
+    finish_field(e)
+    cancel(e)
+    e.menu = code
+    let b = &mut e.browser
+    b.target = if code == SYMBOLS { c.NONE } else { target }
+    b.query.clear()
+    b.message.clear()
+    b.row = 0
+    b.unit = 1
+    b.style = 1
+    reset_preview(b)
+    if code == SYMBOL_FUNCTIONS {
+        find_functions(e)
+        return
+    }
+    if code == SYMBOL_REPLACE {
+        let p = &e.sheet.parts[target]
+        if p.symbol != 0 {
+            let v = c.entry(&e.sheet, p)
+            b.query = v.meta.name
+            b.unit = p.unit
+            b.style = v.meta.style
+        } else { b.query = p.value }
+    } else if e.library.open { b.query.extend(&e.library.query) }
+    if !b.active { start_libraries(b) }
+    browser_search(e, true)
+}
+
+pub fn browser_pick(e: &mut Editor, row: usize) {
+    if row >= browser_total(e) { return }
+    e.browser.row = row
+    e.browser.message.clear()
+    if e.menu != SYMBOL_FUNCTIONS {
+        e.browser.unit = 1
+        e.browser.style = 1
+        preview_entry(e)
+    }
+}
+
+pub fn browser_scroll(e: &mut Editor, down: bool) {
+    let old = e.browser.row
+    browser_pick(e, if down { old + 1 } else { old.max(1) - 1 })
+}
+
+pub fn browser_preview(e: &mut Editor, style: bool, reverse: bool) {
+    let b = &mut e.browser
+    if b.row >= b.catalog.results.len() { return }
+    let row = &b.catalog.entries[b.catalog.results[b.row]]
+    let last = if style { row.styles } else { row.units }
+    let old = if style { b.style } else { b.unit }
+    let next = if reverse { if old <= 1 { last } else { old - 1 } } else if old >= last { 1 } else { old + 1 }
+    if style { b.style = next } else { b.unit = next }
+    preview_entry(e)
+}
+
+pub fn choose_function(e: &mut Editor, reverse: bool) {
+    let b = &e.browser
+    if b.row >= b.matches.len() || b.target >= e.sheet.parts.len() { return }
+    let id = b.target
+    let p = &e.sheet.parts[id]
+    let cpin = b.matches[b.row]
+    let v = c.entry(&e.sheet, p)
+    let current = c.pin_choice(&e.sheet, p, cpin).alternate
+    var prev: u32 = 0
+    var next: u32 = 0
+    for i in 0..v.alts {
+        if e.sheet.library.alternates[v.alt + i].pin != cpin { continue }
+        let k = i as u32 + 1
+        if current == prev && !reverse { next = k
+            break }
+        if current == k && reverse { next = prev
+            break }
+        prev = k
+    }
+    if reverse && current == 0 { next = prev }
+    if next == current { browser_note(&mut e.browser, "No alternate functions on this pin")
+        return }
+    if alternate(e, id, cpin, next) { browser_note(&mut e.browser, "Function applied. Undo restores the previous assignment.") }
+}
+
+pub fn browser_accept(e: &mut Editor, design: bool) {
+    if e.menu == SYMBOL_FUNCTIONS { choose_function(e, false)
+        return }
+    let b = &e.browser
+    if !b.loaded { return }
+    if design {
+        let idx = b.catalog.results[b.row]
+        let path = &b.catalog.libraries[b.catalog.entries[idx].library].path
+        if design_open(&mut e.designer, &b.sample, &b.id, path) {
+            e.menu = 0
+            design_fit(&mut e.designer, e.w, e.h)
+        } else { browser_note(&mut e.browser, "Cannot open the symbol in the editor.") }
+        return
+    }
+    let ok = if e.menu == SYMBOL_REPLACE { replace_symbol(e, b.target, &b.sample, &b.id) }
+        else { place_symbol(e, &b.sample, &b.id) }
+    if ok { e.menu = 0 } else {
+        e.menu = if e.browser.target == c.NONE { SYMBOLS } else { SYMBOL_REPLACE }
+        browser_note(&mut e.browser, &e.note)
+    }
+}
+
+fn browser_text(e: &mut Editor, text: &[u8]) {
+    if text.len() + e.browser.query.len() > 192 { return }
+    e.browser.query.extend(text)
+    browser_search(e, true)
+}
+
+fn browser_key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
+    let command = mods.ctrl || mods.cmd
+    match k {
+        Key.Escape => { e.menu = 0 }
+        Key.Return | Key.PadEnter => browser_accept(e, false),
+        Key.Left | Key.Right | Key.Tab => {
+            if e.menu == SYMBOL_FUNCTIONS { choose_function(e, k == Key.Left || mods.shift) }
+            else { browser_preview(e, command, k == Key.Left || mods.shift) }
+        }
+        Key.Up | Key.Down => browser_scroll(e, k == Key.Down),
+        Key.Home => browser_pick(e, 0),
+        Key.End => browser_pick(e, browser_total(e).max(1) - 1),
+        Key.PageDown => browser_pick(e, (e.browser.row + browser_frame(e).rows).min(browser_total(e).max(1) - 1)),
+        Key.PageUp => browser_pick(e, e.browser.row.max(browser_frame(e).rows) - browser_frame(e).rows),
+        Key.Backspace | Key.Delete => {
+            if command { e.browser.query.clear() } else {
+                while let Some(ch) = e.browser.query.pop() { if ch & 0xC0 != 0x80 { break } }
+            }
+            browser_search(e, true)
+        }
+        Key.V => if command {
+            var data: [u8; 1024] = undefined
+            let n = win.clipboard_get(&mut data)
+            type_text(e, str.trim(&data[0..n]))
+        },
+        Key.E => if command { browser_accept(e, true) },
+        Key.R => if command { return SYMBOL_SCAN },
+        Key.O => if command { return SYMBOL_FILE },
+        _ => {}
+    }
+    0
+}
+
+// Capture and test fixtures use the same search order without depending on
+// event-loop scheduling or a particular worker completion time.
+pub fn browser_fixture(e: &mut Editor, path: &[u8], query: &[u8]) -> bool {
+    if query.len() > 192 { return false }
+    stop_libraries(e)
+    let b = &mut e.browser
+    sy.clear(&mut b.catalog)
+    if !sy.discover(&mut b.catalog, path) { return false }
+    let _ = sy.index_all(&mut b.catalog)
+    b.active = true
+    b.target = c.NONE
+    b.query.clear()
+    b.query.extend(query)
+    b.unit = 1
+    b.style = 1
+    e.menu = SYMBOLS
+    browser_search(e, true)
+    b.loaded
+}

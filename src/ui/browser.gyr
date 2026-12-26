@@ -1,0 +1,234 @@
+use editor as ed
+use editor.Editor
+use circuit as c
+use symbols as sy
+use gfx
+use fmt
+use str
+
+fn symbol_button(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, title: &[u8], main: bool) {
+    let hot = e.mx >= x && e.mx < x + w && e.my >= y && e.my < y + 32.0
+    rect(d, x, y, w, 32.0, 6.0, if main { if hot { 0x7BE8CA } else { MINT } } else if hot { 0x3B4859 } else { EDGE })
+    draw_run(d.r, d.face, 13.0 * d.scale, (x + w * 0.5) * d.scale, (y + 21.0) * d.scale,
+        title, if main { 0x132A25 } else { FG }, true)
+}
+
+fn symbol_clip(d: &mut Draw, x: f32, y: f32, w: f32, size: f32, body: &[u8], color: u32) {
+    gfx.push_clip(d.r, x * d.scale, (y - size) * d.scale, w * d.scale, (size + 5.0) * d.scale)
+    text(d, x, y, size, body, color)
+    gfx.pop_clip(d.r)
+}
+
+fn symbol_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, h: f32) {
+    let b = &e.browser
+    let s = &b.sample
+    rect(d, x, y, w, h, 5.0, 0x10161E)
+    let scale = d.scale
+    gfx.push_clip(d.r, x * scale, y * scale, w * scale, h * scale)
+    var lo = sy.Point { x: 0, y: 0 }
+    var hi = lo
+    for g in &s.strokes {
+        lo.x = lo.x.min(g.a.x).min(g.b.x)
+        lo.y = lo.y.min(g.a.y).min(g.b.y)
+        hi.x = hi.x.max(g.a.x).max(g.b.x)
+        hi.y = hi.y.max(g.a.y).max(g.b.y)
+    }
+    let z = ((w - 64.0) / (hi.x - lo.x).max(c.GRID) as f32).min((h - 44.0) / (hi.y - lo.y).max(c.GRID) as f32) * b.zoom
+    let ox = x + w * 0.5 - (hi.x + lo.x) as f32 * z * 0.5 + b.px
+    let oy = y + h * 0.5 - (hi.y + lo.y) as f32 * z * 0.5 + b.py
+    for i in 0..s.strokes.len() {
+        let g = s.strokes[i]
+        let ax = ox + g.a.x as f32 * z
+        let ay = oy + g.a.y as f32 * z
+        let bx = ox + g.b.x as f32 * z
+        let by = oy + g.b.y as f32 * z
+        if ax.max(bx) < x || ax.min(bx) > x + w || ay.max(by) < y || ay.min(by) > y + h { continue }
+        if gfx.quads(d.r) + 2048 >= gfx.capacity(d.r) { break }
+        ln(d, ax, ay, bx, by, (g.width as f32 * z).max(1.0).min(3.0), if i < s.body_strokes { FG } else { BLUE })
+    }
+    let fs = (c.GRID as f32 * z * 0.72).min(17.0)
+    if fs >= 7.0 {
+        for t in &s.pins {
+            if t.hidden || gfx.quads(d.r) + 2048 >= gfx.capacity(d.r) { continue }
+            let q = sy.tip(&t)
+            let px = ox + t.at.x as f32 * z
+            let py = oy + t.at.y as f32 * z
+            let tx = ox + q.x as f32 * z
+            let ty = oy + q.y as f32 * z
+            if tx < x - 100.0 || tx > x + w + 100.0 || ty < y - 100.0 || ty > y + h + 100.0 { continue }
+            if s.show_numbers && t.length != 0 { mono(d, (px + tx) * 0.5, (py + ty) * 0.5 - 2.0, fs * 0.85, &t.number, BLUE, true) }
+            if !s.show_names || str.eq(&t.name, "~") || q.y != t.at.y { continue }
+            let dx = if tx >= px { fs * 0.5 } else { -fs * 0.5 - run_width(d.mono, fs * scale, &t.name) / scale }
+            mono(d, tx + dx, ty + fs * 0.34, fs, &t.name, FG, false)
+        }
+    }
+    for t in &s.texts {
+        let px = ox + t.at.x as f32 * z
+        let py = oy + t.at.y as f32 * z
+        if gfx.quads(d.r) + 2048 > gfx.capacity(d.r) { break }
+        if px >= x && py >= y && px <= x + w && py <= y + h {
+            mono(d, px, py, (t.size as f32 * z).max(7.0).min(24.0), &t.value, FG, true)
+        }
+    }
+    gfx.pop_clip(d.r)
+}
+
+fn function_details(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, h: f32) {
+    let b = &e.browser
+    if b.target >= e.sheet.parts.len() || b.row >= b.matches.len() { return }
+    let part = &e.sheet.parts[b.target]
+    let v = c.entry(&e.sheet, part)
+    let j = b.matches[b.row]
+    let pin = &e.sheet.library.pins[v.pin + j]
+    let current = c.pin_choice(&e.sheet, part, j).alternate
+    symbol_clip(d, x, y + 14.0, w, 16.0, &v.meta.id, FG)
+    text(d, x, y + 45.0, 12.5, "Select a function, or use the arrow keys to cycle.", MUTED)
+    var row: usize = 0
+    for i in 0..v.alts + 1 {
+        if i > 0 && e.sheet.library.alternates[v.alt + i - 1].pin != j { continue }
+        let top = y + 62.0 + row as f32 * 33.0
+        if top + 31.0 > y + h { break }
+        let selected = i == current as usize
+        let hot = e.mx >= x && e.mx < x + w && e.my >= top && e.my < top + 31.0
+        if selected || hot { rect(d, x, top, w, 31.0, 4.0, if selected { ACTIVE } else { HOVER }) }
+        let name: &[u8] = if i == 0 { &pin.name } else { &e.sheet.library.alternates[v.alt + i - 1].name }
+        let role = if i == 0 { pin.role } else { e.sheet.library.alternates[v.alt + i - 1].role }
+        symbol_clip(d, x + 10.0, top + 21.0, w - 136.0, 13.0, name, if selected { MINT } else { FG })
+        text(d, x + w - 116.0, top + 21.0, 12.0, c.role_name(role), if selected { MINT } else { MUTED })
+        row += 1
+    }
+}
+
+fn browser_panel(d: &mut Draw, e: &Editor) {
+    let f = ed.browser_frame(e)
+    let b = &e.browser
+    let db = &b.catalog
+    let functions = e.menu == ed.SYMBOL_FUNCTIONS
+    let update = e.menu == ed.SYMBOL_REPLACE
+    let n = ed.browser_total(e)
+    let first = ed.browser_first(e)
+    let foot = f.y + f.h - 50.0
+    let x = f.x + f.split + 20.0
+    let w = f.w - f.split - 40.0
+    rect(d, f.x - 1.0, f.y - 1.0, f.w + 2.0, f.h + 2.0, 11.0, 0x435266)
+    rect(d, f.x, f.y, f.w, f.h, 10.0, PANEL)
+    text(d, f.x + 20.0, f.y + 31.0, 18.0, if functions { "Pin functions" } else if update { "Update symbol" } else { "Symbol libraries" }, FG)
+    var buf: [u8; 256] = undefined
+    let nb = if !functions && b.scanning { fmt.write(&mut buf, "Indexing {} / {}", db.indexed, db.libraries.len()).unwrap() }
+        else { fmt.write(&mut buf, "{} {}", n, if n == 1 { "match" } else { "matches" }).unwrap() }
+    symbol_clip(d, f.x + f.split - 144.0, f.y + 30.0, 140.0, 12.0, &buf[0..nb], MUTED)
+    close_mark(d, f.x + f.w - 24.0, f.y + 24.0, 5.0, MUTED)
+    rect(d, f.x + f.split, f.y + 16.0, 1.0, f.h - 82.0, 0.0, EDGE)
+    rect(d, f.x + 16.0, f.y + 48.0, f.split - 32.0, 36.0, 6.0, MINT)
+    rect(d, f.x + 17.0, f.y + 49.0, f.split - 34.0, 34.0, 5.0, 0x111721)
+    let caret = run_width(d.mono, 13.0 * d.scale, &b.query) / d.scale
+    gfx.push_clip(d.r, (f.x + 25.0) * d.scale, (f.y + 49.0) * d.scale, (f.split - 50.0) * d.scale, 32.0 * d.scale)
+    let start = (f.x + 28.0).min(f.x + f.split - 30.0 - caret)
+    if b.query.len() == 0 { text(d, start + 5.0, f.y + 71.0, 13.0, if functions { "Find pin, name or function" } else { "Name, library, description or keyword" }, MUTED) }
+    else { mono(d, start, f.y + 71.0, 13.0, &b.query, FG, false) }
+    rect(d, start + caret + 1.0, f.y + 58.0, 1.0, 16.0, 0.0, MINT)
+    gfx.pop_clip(d.r)
+    for i in first..(first + f.rows).min(n) {
+        let y = f.y + 96.0 + (i - first) as f32 * 42.0
+        let active = i == b.row
+        let hot = e.my >= y && e.my < y + 42.0 && e.mx >= f.x && e.mx < f.x + f.split
+        if hot || active { rect(d, f.x + 12.0, y, f.split - 24.0, 40.0, 5.0, if active { ACTIVE } else { HOVER }) }
+        if functions {
+            let p = &e.sheet.parts[b.target]
+            let j = b.matches[i]
+            let n1 = fmt.write(&mut buf, "{}    {}", c.terminal_number(&e.sheet, p, j), c.terminal_name(&e.sheet, p, j)).unwrap_or(0)
+            symbol_clip(d, f.x + 24.0, y + 17.0, f.split - 52.0, 13.5, &buf[0..n1], if active { MINT } else { FG })
+            text(d, f.x + 24.0, y + 33.0, 11.5, c.role_name(c.terminal_role(&e.sheet, p, j)), MUTED)
+        } else {
+            let v = &db.entries[db.results[i]]
+            symbol_clip(d, f.x + 24.0, y + 17.0, f.split - 52.0, 13.5, &v.name, if active { MINT } else { FG })
+            symbol_clip(d, f.x + 24.0, y + 33.0, f.split - 52.0, 11.5, &db.libraries[v.library].name, MUTED)
+        }
+    }
+    if n > f.rows {
+        let total = f.rows as f32 * 42.0
+        let thumb = (total * f.rows as f32 / n as f32).max(12.0)
+        let y = f.y + 96.0 + (total - thumb) * first as f32 / (n - f.rows) as f32
+        rect(d, f.x + f.split - 7.0, y, 3.0, thumb, 1.5, MUTED)
+    }
+    if functions {
+        function_details(d, e, x, f.y + 22.0, w, f.h - 114.0)
+        symbol_button(d, e, f.x + f.w - 132.0, foot, 112.0, "Done", true)
+    } else {
+        if b.loaded {
+            symbol_clip(d, x, f.y + 31.0, w - 26.0, 16.0, &b.id, FG)
+            symbol_clip(d, x, f.y + 55.0, w, 12.5, &b.sample.description, MUTED)
+            let size = fmt.write(&mut buf, "{} pins     {} fields     {} alternatives", b.sample.pins.len(), b.sample.fields.len(), b.sample.alternates.len()).unwrap()
+            symbol_clip(d, x, f.y + 76.0, w, 12.0, &buf[0..size], BLUE)
+            symbol_preview(d, e, x, f.y + 94.0, w, f.h - 274.0)
+            let line = f.y + f.h - 149.0
+            let nu = fmt.write(&mut buf, "Unit {} / {}", b.unit, b.sample.units).unwrap()
+            symbol_button(d, e, x, line - 18.0, 112.0, &buf[0..nu], false)
+            let ns = fmt.write(&mut buf, "Style {} / {}", b.style, b.sample.styles).unwrap()
+            symbol_button(d, e, x + 122.0, line - 18.0, 112.0, &buf[0..ns], false)
+            symbol_button(d, e, x + w - 66.0, line - 18.0, 66.0, "Fit", false)
+            let fp: &[u8] = if b.sample.footprint.len() > 0 { &b.sample.footprint } else { "No default footprint" }
+            symbol_clip(d, x, line + 40.0, w, 12.0, fp, MUTED)
+            if update {
+                let cnt = fmt.write(&mut buf, "{} added   {} removed   {} moved   {} changed", b.added, b.removed, b.moved, b.changed).unwrap()
+                symbol_clip(d, x, line + 64.0, w, 12.0, &buf[0..cnt], if b.moved + b.removed > 0 { WARM } else { MINT })
+            } else { symbol_clip(d, x, line + 64.0, w, 12.0, &b.sample.datasheet, BLUE) }
+            symbol_button(d, e, f.x + f.w - 270.0, foot, 118.0, "Open editor", false)
+            symbol_button(d, e, f.x + f.w - 142.0, foot, 122.0, if update { "Apply update" } else { "Place symbol" }, true)
+        } else {
+            text(d, x, f.y + 68.0, 15.0, if b.scanning { "Reading symbol libraries…" } else { "No matching symbol" }, MUTED)
+        }
+        symbol_button(d, e, f.x + 18.0, foot, 126.0, "Open library…", false)
+        symbol_button(d, e, f.x + 154.0, foot, 88.0, "Refresh", false)
+        if b.source.len() > 0 { symbol_button(d, e, f.x + 252.0, foot, 104.0, "All libraries", false) }
+    }
+    if b.message.len() != 0 {
+        rect(d, f.x + 14.0, foot - 35.0, f.w - 28.0, 27.0, 4.0, BAR)
+        symbol_clip(d, f.x + 23.0, foot - 17.0, f.w - 51.0, 12.0, &b.message, WARM)
+    }
+}
+
+fn browser_click(e: &mut Editor) -> u8 {
+    let f = ed.browser_frame(e)
+    let x = e.mx - f.x
+    let y = e.my - f.y
+    if x < 0.0 || x >= f.w || y < 0.0 || y >= f.h || (x >= f.w - 42.0 && y <= 44.0) { e.menu = 0
+        return 0 }
+    let functions = e.menu == ed.SYMBOL_FUNCTIONS
+    if y >= f.h - 50.0 && y <= f.h - 18.0 {
+        if functions {
+            if x >= f.w - 132.0 { e.menu = 0 }
+        } else if x >= f.w - 142.0 { ed.browser_accept(e, false) }
+        else if x >= f.w - 270.0 { ed.browser_accept(e, true) }
+        else if x >= 18.0 && x < 144.0 { return ed.SYMBOL_FILE }
+        else if x >= 154.0 && x < 242.0 { return ed.SYMBOL_SCAN }
+        else if x >= 252.0 && x < 356.0 && e.browser.source.len() > 0 { return ed.SYMBOL_BUILTINS }
+    } else if x < f.split {
+        if y >= 96.0 && y < 96.0 + f.rows as f32 * 42.0 {
+            ed.browser_pick(e, ed.browser_first(e) + ((y - 96.0) / 42.0) as usize)
+        }
+    } else if functions {
+        if y >= 84.0 && e.browser.row < e.browser.matches.len() {
+            let id = e.browser.target
+            let p = &e.sheet.parts[id]
+            let j = e.browser.matches[e.browser.row]
+            let v = c.entry(&e.sheet, p)
+            var k = ((y - 84.0) / 33.0) as usize
+            if k == 0 { let _ = ed.alternate(e, id, j, 0) } else {
+                for i in 0..v.alts {
+                    if e.sheet.library.alternates[v.alt + i].pin != j { continue }
+                    k -= 1
+                    if k == 0 { let _ = ed.alternate(e, id, j, i as u32 + 1)
+                        break }
+                }
+            }
+        }
+    } else if y >= f.h - 167.0 && y <= f.h - 135.0 {
+        if x < f.split + 132.0 { ed.browser_preview(e, false, false) }
+        else if x >= f.split + 142.0 && x < f.split + 254.0 { ed.browser_preview(e, true, false) }
+        else if x >= f.w - 86.0 { e.browser.zoom = 1.0
+            e.browser.px = 0.0
+            e.browser.py = 0.0 }
+    }
+    0
+}
