@@ -1,0 +1,123 @@
+use os.file
+use scheduling
+use thread
+use sexpr as sx
+
+// Work on one library at a time. Results are published only once the
+// complete library has passed validation. A stopped stream is drained
+// before joining the worker so it cannot leave messages in a later run.
+const INDEX_PAGE: usize = 16
+struct IndexRequest { library: Library }
+struct IndexPage { entries: [Entry; ..INDEX_PAGE] }
+struct IndexReply { count: usize, stamp: file.Stamp, ok: bool }
+
+pub struct Indexer {
+    worker: Option<thread.Thread>, waiting: bool,
+    reply: IndexReply, received: usize, pending: [Entry; >..<],
+}
+
+const FAILED_INDEX: IndexReply = IndexReply { count: 0, stamp: file.Stamp { mtime: 0, size: 0 }, ok: false }
+
+pub fn indexer() -> Indexer {
+    Indexer { worker: None, waiting: false, reply: FAILED_INDEX, received: 0, pending: [] }
+}
+
+#[thread]
+fn index_worker() {
+    scheduling.worker_priority()
+    var c = catalog()
+    loop {
+        let job = thread.qget<IndexRequest>()
+        if job.library.path.len() == 0 { return }
+        clear(&mut c)
+        if !c.libraries.try_reserve(1) {
+            thread.qput(FAILED_INDEX)
+            continue
+        }
+        c.libraries.push(job.library)
+        if !index_next(&mut c) {
+            thread.qput(FAILED_INDEX)
+            continue
+        }
+        thread.qput(IndexReply { count: c.entries.len(), stamp: c.libraries[0].stamp, ok: true })
+        var page = IndexPage { entries: [] }
+        for entry in &c.entries {
+            page.entries.push(entry).unwrap()
+            if page.entries.len() == INDEX_PAGE {
+                thread.qput(page)
+                page.entries.clear()
+            }
+        }
+        if page.entries.len() != 0 { thread.qput(page) }
+    }
+}
+
+fn request_index(b: &mut Indexer, c: &Catalog) {
+    b.waiting = true
+    b.received = 0
+    b.pending.clear()
+    thread.qput(IndexRequest { library: c.libraries[c.indexed] })
+}
+
+pub fn start_index(b: &mut Indexer, c: &Catalog) -> bool {
+    if b.worker.is_some() { return true }
+    if c.indexed == c.libraries.len() { return false }
+    let worker = match thread.spawn(index_worker) { Ok(t) => t, Err(_) => return false }
+    b.worker = Some(worker)
+    request_index(b, c)
+    true
+}
+
+pub fn stop_index(b: &mut Indexer) {
+    if let Some(worker) = b.worker {
+        if b.waiting { b.reply = thread.qget<IndexReply>() }
+        while b.received < b.reply.count { b.received += thread.qget<IndexPage>().entries.len() }
+        thread.qput(IndexRequest { library: Library { name: [], path: [], indexed: false, stamp: FAILED_INDEX.stamp } })
+        thread.join(worker)
+        b.worker = None
+        b.waiting = false
+    }
+}
+
+// Call on the same catalog until false, without mutating its libraries.
+// The caller may search and load all completed libraries while it runs.
+pub fn poll_index(b: &mut Indexer, c: &mut Catalog) -> bool {
+    if b.worker.is_none() { return false }
+    if b.waiting {
+        if !thread.qpoll(&mut b.reply) { return true }
+        if !b.pending.try_reserve(b.reply.count) { b.reply.ok = false }
+        b.waiting = false
+    }
+    while b.received < b.reply.count {
+        var page: IndexPage = undefined
+        if !thread.qpoll(&mut page) { return true }
+        if b.reply.ok { for e in &page.entries { b.pending.push(e) } }
+        b.received += page.entries.len()
+    }
+    let base = c.entries.len()
+    let start = c.search_keys.len()
+    for e in &b.pending {
+        let parent = if e.parent == sx.NONE { sx.NONE } else { e.parent + base }
+        if !push_entry(c, Entry { library: c.indexed, parent: parent, ..e }) {
+            b.reply.ok = false
+            break
+        }
+    }
+    b.pending.clear()
+    if b.reply.ok {
+        c.libraries[c.indexed].indexed = true
+        c.libraries[c.indexed].stamp = b.reply.stamp
+    } else {
+        while c.entries.len() > base { let _ = c.entries.pop() }
+        while c.keys.len() > base { let _ = c.keys.pop() }
+        while c.search_keys.len() > start { let _ = c.search_keys.pop() }
+        c.failures += 1
+    }
+    c.indexed += 1
+    if c.indexed == c.libraries.len() {
+        stop_index(b)
+        return false
+    }
+    request_index(b, c)
+    true
+}

@@ -224,3 +224,40 @@ fn symbol_csv_scales_to_large_ic_and_rebuilds_leads_once() {
     assert(sy.redraw_pins(&mut s) && s.strokes.len() == 147)
     assert(sy.redraw_pins(&mut s) && s.strokes.len() == 147)
 }
+
+#[test]
+fn symbol_index_worker_handles_forward_references_and_cancellation() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-index-", &mut root).unwrap()
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    var c: [u8; >..] = []
+    path.join(&mut a, &root, "First.kicad_sym")
+    path.join(&mut b, &root, "Second.kicad_sym")
+    path.join(&mut c, &root, "Third.kicad_sym")
+    file.write_all(&a, "(kicad_symbol_lib (symbol \"First\"))").unwrap()
+    var many: [u8; >..] = "(kicad_symbol_lib"
+    var temp_buf: [u8; 100] = undefined
+    for i in 0..800 {
+        let n = fmt.write(&mut temp_buf, "(symbol \"Alt{}\" (extends \"Master\"))", i).unwrap()
+        many.extend(&temp_buf[0..n])
+    }
+    many.extend("(symbol \"Master\" (property \"Description\" \"test desc\")))")
+    file.write_all(&b, &many).unwrap()
+    file.write_all(&c, "(kicad_symbol_lib (symbol \"Dangling\" (extends \"Absent\")))").unwrap()
+    var cat = sy.catalog()
+    var worker = sy.indexer()
+    assert(sy.discover(&mut cat, &root))
+    assert(sy.start_index(&mut worker, &cat))
+    while cat.indexed < 1 { assert(sy.poll_index(&mut worker, &mut cat)) }
+    sy.stop_index(&mut worker)
+    assert(sy.start_index(&mut worker, &cat))
+    while sy.poll_index(&mut worker, &mut cat) {}
+    assert(cat.entries.len() == 802 && cat.indexed == 3 && cat.failures == 1)
+    assert(sy.search(&mut cat, "Alt799 test") == 1)
+    var s = sy.empty()
+    assert(sy.load_entry(&mut s, &cat, cat.results[0], 1, 1))
+    assert(str.eq(&s.name, "Alt799") && str.eq(&s.description, "test desc"))
+    sy.stop_index(&mut worker)
+    dir.remove_all(&root).unwrap()
+}
