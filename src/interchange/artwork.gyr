@@ -64,7 +64,7 @@ fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Op
     if !uuid_ok(id) { return None }
     let tag = sx.head(t, k)
     if area || (str.eq(tag, "polyline") && sx.nth(t, sx.child(t, k, "pts"), 3) != sx.NONE) {
-        return import_contour(s, t, k, area, r)
+        return import_contour(s, t, k, if area { item } else { sx.NONE }, r)
     }
     let kind = if str.eq(tag, "polyline") { dr.LINE } else if str.eq(tag, "rectangle") { dr.RECT } else if str.eq(tag, "circle") { dr.CIRCLE } else if str.eq(tag, "arc") { dr.ARC } else if str.eq(tag, "text_box") { dr.BOX } else { dr.TEXT }
     var spec = dr.spec(kind)
@@ -179,7 +179,7 @@ fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
 }
 
 struct DrawingChange {
-    node: usize, geometry: bool, text: bool, width: bool, pattern: bool, color: bool, size: bool, fill: bool, typography: bool,
+    node: usize, rules: u8, geometry: bool, text: bool, width: bool, pattern: bool, color: bool, size: bool, fill: bool, typography: bool,
 }
 fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
     let f = &a.data.style
@@ -187,7 +187,7 @@ fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
     let flag = dr.flag_kind(a.data.kind)
     let pen = a.data.kind != dr.TEXT && !flag
     let text = a.data.kind == dr.TEXT || a.data.kind == dr.BOX || flag
-    DrawingChange { node: node, geometry: a.data.kind != b.data.kind || !c.same(a.at, b.at) || a.rotation != b.rotation ||
+    DrawingChange { node: node, rules: a.data.rules ^ b.data.rules, geometry: a.data.kind != b.data.kind || !c.same(a.at, b.at) || a.rotation != b.rotation ||
             !c.same(a.data.delta, b.data.delta) || !c.same(a.data.mid, b.data.mid),
         text: text && (a.data.component != b.data.component || !str.eq(&a.data.text, &b.data.text)), width: pen && (f.width != g.width || dr.outlined(f) != dr.outlined(g)),
         pattern: pen && f.pattern != g.pattern, color: f.color != g.color,
@@ -195,7 +195,7 @@ fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
         size: text && f.size != g.size, fill: a.data.hidden != b.data.hidden || f.fill != g.fill || (f.fill && dr.brush(f) != dr.brush(g)) }
 }
 fn changed_art(v: DrawingChange) -> bool {
-    v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill || v.typography
+    v.rules != 0 || v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill || v.typography
 }
 fn same_art(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
     if b.kind != c.ART { return false }
@@ -223,6 +223,13 @@ fn art_copy(edits: &mut Patches, t: &sx.Tree, parent: usize, generated: &Documen
 fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Document, encoded: usize) {
     let tree = &generated.tree
     let area = str.eq(sx.head(t, d.node), "rule_area")
+    if area && d.rules != 0 {
+        let mask = area_bits(tree, encoded)
+        if (d.rules & c.AREA_SIM) != 0 { set_yes(edits, t, d.node, "exclude_from_sim", (mask & c.AREA_SIM) != 0) }
+        if (d.rules & c.AREA_BOM) != 0 { set_yes(edits, t, d.node, "in_bom", (mask & c.AREA_BOM) == 0) }
+        if (d.rules & c.AREA_BOARD) != 0 { set_yes(edits, t, d.node, "on_board", (mask & c.AREA_BOARD) == 0) }
+        if (d.rules & c.AREA_DNP) != 0 { set_yes(edits, t, d.node, "dnp", (mask & c.AREA_DNP) != 0) }
+    }
     let k = if area { sx.child(t, d.node, "polyline") } else { d.node }
     let item = if area { sx.child(tree, encoded, "polyline") } else { encoded }
     if str.eq(sx.head(t, k), "image") {

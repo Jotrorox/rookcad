@@ -58,3 +58,60 @@ fn area_crossings_include_sub_nanometre_intersections_and_extreme_edges() {
     assert(dr.location(&shape, c.nm(c.LIMIT - 2, c.LIMIT - 1)) == dr.OUTSIDE)
     assert(dr.location(&shape, c.nm(1, 1)) == dr.BORDER)
 }
+
+#[test]
+fn overlapping_rule_areas_keep_explicit_flags_and_follow_every_gate() {
+    var s = c.empty()
+    var a = c.make_part(501, c.IC, 1, c.pt(0, 0))
+    a.package = 300
+    a.units = 2
+    a.exclude_bom = true
+    var b = a
+    b.unit = 2
+    b.uid = 502
+    b.at = c.pt(30, 0)
+    assert(c.place(&mut s, a) && c.place(&mut s, b))
+    assert(c.place(&mut s, c.make_part(503, c.RES, 1, c.pt(60, 0))))
+    var none: [u8; >..] = []
+    c.area_effects(&s, &mut none)
+    assert(none.len() == 0 && c.area_mask(&none, 0) == 0)
+    var region = dr.rectangle_area(c.pt(16, 16))
+    region.rules = c.AREA_DNP | c.AREA_SIM
+    let mask1 = dr.make(&mut s, &region, 504, c.pt(-8, -8)).unwrap()
+    assert(c.place(&mut s, mask1))
+    region.rules = c.AREA_BOARD
+    let mask2 = dr.make(&mut s, &region, 505, c.pt(-7, -7)).unwrap()
+    assert(c.place(&mut s, mask2) && c.valid(&s))
+    var masks: [u8; >..] = []
+    c.area_effects(&s, &mut masks)
+    assert(masks.len() == 5 && masks[0] == (c.AREA_DNP | c.AREA_SIM | c.AREA_BOARD))
+    assert(masks[0] == masks[1] && masks[2] == 0 && masks[3] == 0 && masks[4] == 0)
+    var resolved = s.parts[1]
+    c.apply_area(&mut resolved, masks[1])
+    assert(resolved.dnp && resolved.exclude_bom && resolved.exclude_board && resolved.exclude_sim)
+    assert(!s.parts[0].dnp && !s.parts[1].exclude_sim && !s.parts[0].exclude_board)
+    s.parts[3].at = c.pt(52, -8)
+    s.parts[4].turn = 2
+    var moved: [u8; >..] = []
+    c.area_effects(&s, &mut moved)
+    assert(moved[0] == 0 && moved[1] == 0 && moved[2] == (c.AREA_DNP | c.AREA_SIM))
+    var root: [u8; >..] = []
+    temp.create_dir("rook-areas-", &mut root).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&root)
+    path.extend("/areas.rooksch")
+    assert(project.write_new(&s, &path))
+    var restored = c.empty()
+    assert(project.load(&mut restored, &path))
+    assert(restored.parts[0].exclude_bom && !restored.parts[0].dnp && !restored.parts[1].exclude_board)
+    assert(dr.read(&restored, &restored.parts[3]).unwrap().rules == (c.AREA_DNP | c.AREA_SIM))
+    var again: [u8; >..] = []
+    c.area_effects(&restored, &mut again)
+    assert(again[0] == 0 && again[1] == 0 && again[2] == moved[2])
+    s.parts[2].area_rules = c.AREA_BOARD
+    assert(!c.valid(&s))
+    s.parts[2].area_rules = 0
+    s.parts[3].area_rules = 16
+    assert(!c.valid(&s))
+    dir.remove_all(&root).unwrap()
+}

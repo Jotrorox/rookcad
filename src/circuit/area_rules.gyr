@@ -1,0 +1,92 @@
+use collections.map
+use collections.vec
+use str
+
+// These bits belong to the boundary. Components always keep their own
+// explicit flags. They may enter or leave several areas in a single move.
+pub const AREA_DNP: u8 = 1
+pub const AREA_BOM: u8 = 2
+pub const AREA_BOARD: u8 = 4
+pub const AREA_SIM: u8 = 8
+pub const AREA_ALL: u8 = AREA_DNP | AREA_BOM | AREA_BOARD | AREA_SIM
+
+pub fn valid_area(s: &Sheet, p: &Part) -> bool {
+    if p.area_rules == 0 { return true }
+    if p.area_rules > AREA_ALL || !rule_area(p) || p.symbol == 0 || p.symbol as usize > s.library.entries.len() { return false }
+    let body = entry(s, p)
+    str.eq(&body.meta.id, "RookCAD:Drawing/Rule area") && body.texts >= 3 && body.texts <= AREA_VERTICES
+}
+
+pub fn area_mask(masks: &[u8], i: usize) -> u8 {
+    if masks.len() == 0 { 0 } else { masks[i] }
+}
+
+pub fn apply_area(p: &mut Part, mask: u8) {
+    p.dnp = p.dnp || (mask & AREA_DNP) != 0
+    p.exclude_bom = p.exclude_bom || (mask & AREA_BOM) != 0
+    p.exclude_board = p.exclude_board || (mask & AREA_BOARD) != 0
+    p.exclude_sim = p.exclude_sim || (mask & AREA_SIM) != 0
+}
+
+struct AreaBody { index: usize, bounds: Envelope, reach: i64 }
+fn leftmost_body(a: AreaBody, b: AreaBody) -> bool { a.bounds.low.x < b.bounds.low.x }
+
+// Sort once per sheet. Prefix maxima of right edges allow a binary
+// search even when an earlier body contains several smaller components.
+fn first_candidate(bodies: &[AreaBody], left: i64) -> usize {
+    var low: usize = 0
+    var high = bodies.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if bodies[middle].reach < left { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+// The common case with no attribute-bearing boundaries allocates nothing.
+// Return a mask for every slot if there are active areas. Resolve all gates
+// of one physical package together, including gates outside the boundary.
+pub fn area_effects(s: &Sheet, masks: &mut [u8; >..]) {
+    assert(masks.len() == 0)
+    var active = false
+    for p in &s.parts {
+        if p.area_rules != 0 { active = true
+            break }
+    }
+    if !active { return }
+    var bodies: [AreaBody; >..] = []
+    for i in 0..s.parts.len() {
+        masks.push(0)
+        let part = &s.parts[i]
+        if physical(part.kind) { bodies.push(AreaBody { index: i, bounds: envelope(s, part), reach: 0 }) }
+    }
+    vec.sort(&mut bodies, leftmost_body)
+    var right: i64 = -2 * LIMIT
+    for i in 0..bodies.len() {
+        right = right.max(bodies[i].bounds.high.x)
+        bodies[i].reach = right
+    }
+    var area = perimeter()
+    for part in &s.parts {
+        if part.area_rules == 0 || !outline(&mut area, s, part) { continue }
+        for j in first_candidate(&bodies, area.low.x)..bodies.len() {
+            let item = &bodies[j]
+            if item.bounds.low.x > area.high.x { break }
+            let mask = masks[item.index] | part.area_rules
+            if mask != masks[item.index] && intersects(&area, item.bounds) { masks[item.index] = mask }
+        }
+    }
+    var packages: [map.Slot<u64, u8>; >..] = []
+    for item in &bodies {
+        let mask = masks[item.index]
+        let key = s.parts[item.index].package
+        if key == 0 || mask == 0 { continue }
+        let combined = map.get(&packages, key).unwrap_or(0) | mask
+        let _ = map.insert(&mut packages, key, combined)
+    }
+    if packages.len() == 0 { return }
+    for item in &bodies {
+        let key = s.parts[item.index].package
+        if key != 0 { masks[item.index] = map.get(&packages, key).unwrap_or(0) }
+    }
+}

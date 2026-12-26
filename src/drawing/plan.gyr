@@ -16,6 +16,7 @@ struct Item {
     threshold: Option<u8>, invert: Option<bool>, locked: Option<bool>, group: Option<u32>,
     shape: Option<[u8; ..16]>, stem: Option<f64>, hidden: Option<bool>,
     fill_color: Option<[u8; ..7]>, outline: Option<bool>,
+    dnp: Option<bool>, exclude_bom: Option<bool>, exclude_board: Option<bool>,
 }
 struct Lettering {
     align: Option<[u8; ..8]>, valign: Option<[u8; ..8]>, bold: Option<bool>, italic: Option<bool>,
@@ -29,7 +30,7 @@ fn fail(issue: &mut Issue, msg: &[u8]) -> bool {
     false
 }
 
-const DRAWING_KEYS: &[u8] = "kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden align valign bold italic exclude_sim text_color face margins font_width thickness fill_color outline"
+const DRAWING_KEYS: &[u8] = "kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden align valign bold italic exclude_sim text_color face margins font_width thickness fill_color outline dnp exclude_bom exclude_board"
 
 fn recognized(v: json.Value, keys: &[u8]) -> bool {
     if !json.is_object(v) { return false }
@@ -76,9 +77,10 @@ fn alignment_key(value: &[u8], vertical: bool) -> u8 {
 fn plan_type(v: &mut Spec, value: json.Value) -> bool {
     let o = match json.decode<Lettering>(value) { Ok(item) => item, Err(_) => return false }
     if v.kind != BOX && (o.margins.is_some() || o.text_color.is_some()) { return false }
+    if v.kind == RULE_AREA && o.exclude_sim.unwrap_or(false) { v.rules |= c.AREA_SIM }
     if v.kind != TEXT && v.kind != BOX {
         return o.align.is_none() && o.valign.is_none() && o.bold.is_none() && o.italic.is_none() &&
-            o.face.is_none() && o.thickness.is_none() && o.font_width.is_none() && o.exclude_sim.is_none()
+            o.face.is_none() && o.thickness.is_none() && o.font_width.is_none() && (o.exclude_sim.is_none() || v.kind == RULE_AREA)
     }
     apply_lettering(&mut v.typeface, &o)
 }
@@ -121,7 +123,7 @@ fn plan_contour(s: &mut c.Sheet, v: &Spec, id: u64, at: c.Point, path_points: js
         let q = match coordinate(pair, c.nm(0, 0)) { Some(q) => q, None => return None }
         points.push(q)
     }
-    make_contour(s, v.kind, v.style, id, &points)
+    make_path(s, v.kind, v.style, v.rules, id, &points)
 }
 
 fn append_item(s: &mut c.Sheet, o: &Item, value: json.Value, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
@@ -149,7 +151,14 @@ fn append_item(s: &mut c.Sheet, o: &Item, value: json.Value, dir: &[u8], group: 
         Some(q) => q, None => return fail(issue, "Start point exceeds the schematic area."),
     }
     var v = spec(kind)
-    if kind == RULE_AREA { v = rectangle_area(c.nm(0, 0)) }
+    if kind == RULE_AREA {
+        v = rectangle_area(c.nm(0, 0))
+        if o.dnp.unwrap_or(false) { v.rules |= c.AREA_DNP }
+        if o.exclude_bom.unwrap_or(false) { v.rules |= c.AREA_BOM }
+        if o.exclude_board.unwrap_or(false) { v.rules |= c.AREA_BOARD }
+    } else if o.dnp.is_some() || o.exclude_bom.is_some() || o.exclude_board.is_some() {
+        return fail(issue, "Only rule areas can set population, BOM or board flags.")
+    }
     if flag {
         v = directive(FLAG_DOT, "")
         v.component = str.eq(&o.kind, "component_class")
