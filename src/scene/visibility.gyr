@@ -8,6 +8,7 @@ const BLOCKS: usize = (CAPACITY + BLOCK - 1) / BLOCK
 struct Bounds { left: f64, top: f64, right: f64, bottom: f64 }
 const EMPTY: Bounds = Bounds { left: 100000.0, top: 100000.0, right: -100000.0, bottom: -100000.0 }
 static var bounds: [Bounds; BLOCKS] = [Bounds { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }; BLOCKS]
+static var filled_blocks: [bool; BLOCKS] = [false; BLOCKS]
 static var forced: [bool; BLOCKS] = [false; BLOCKS]
 static var sent: [bool; BLOCKS] = [false; BLOCKS]
 
@@ -26,7 +27,11 @@ fn include(b: &mut Bounds, s: Stroke) {
 fn update_bounds() {
     for k in &changed {
         var b = EMPTY
-        for i in k * BLOCK..(k + 1) * BLOCK { include(&mut b, scratch[i]) }
+        filled_blocks[k] = false
+        for i in k * BLOCK..(k + 1) * BLOCK {
+            if (scratch[i].style & 255) >= 9 { filled_blocks[k] = true }
+            include(&mut b, scratch[i])
+        }
         bounds[k] = b
     }
 }
@@ -45,8 +50,10 @@ type Directory = [u32; ..BLOCKS]
 static var first: Directory = []
 static var second: Directory = []
 
-fn cull(out: &mut mapped [u32], prior: &mut Directory, restore: &Restore, e: &ed.Editor, packed: usize, n: usize) -> (usize, usize) {
+fn cull(out: &mut mapped [u32], prior: &mut Directory, restore: &Restore, e: &ed.Editor, packed: usize, n: usize) -> (usize, usize, usize) {
     let view = viewport(e)
+    let paper = (out.len() - WORDS) / 2
+    var patterns: usize = 0
     var visible: usize = 0
     var writes: usize = 0
     var count: usize = 0
@@ -64,12 +71,26 @@ fn cull(out: &mut mapped [u32], prior: &mut Directory, restore: &Restore, e: &ed
                 out[count] = start as u32
                 writes += 1
             }
+            // The first pass only needs blocks containing background
+            // strokes. A pending placement may occupy a partial block.
+            var filled = filled_blocks[k]
+            if ghost {
+                filled = false
+                for pos in start..(start + BLOCK).min(n) {
+                    if (scratch[pos].style & 255) >= 9 { filled = true }
+                }
+            }
+            if filled {
+                out[paper + patterns / BLOCK] = start as u32
+                patterns += (n - start).min(BLOCK)
+                writes += 1
+            }
             count += 1
             visible += (n - start).min(BLOCK)
         }
     }
     for i in restore { forced[i / BLOCK] = false }
-    (visible, writes * 4)
+    (visible, writes * 4, patterns)
 }
 
 fn verify_coverage(e: &ed.Editor, scene: &Scene) {

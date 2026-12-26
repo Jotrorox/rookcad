@@ -158,6 +158,7 @@ fn verify_rendering() {
     distant_cell_alignment()
     retained_page_growth()
     image_orientation_and_wire_order()
+    table_underlay()
 }
 
 // Paint a distinctive red quadrant above and below each mirror axis.
@@ -217,6 +218,71 @@ fn image_orientation_and_wire_order() {
     scene.close(&mut dev, drawing)
     gfx.close(r)
     gpu.release_texture(atlas)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
+}
+
+// A table may be placed over existing ink. Keep a solid background even
+// between adjacent cells, and let the earlier line and conductor win.
+fn table_underlay() {
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 256, 256, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var drawing = scene.open(&mut dev).unwrap()
+    var e = ed.init()
+    ed.resize(&mut e, 256.0, 256.0, 1.0)
+    var line = dr.spec(dr.LINE)
+    line.delta = c.pt(12, 0)
+    line.style.width = 400000
+    line.style.color = 0x00FF00
+    let stroke = dr.make(&mut e.sheet, &line, c.fresh(), c.pt(-6, 0)).unwrap()
+    assert(c.place(&mut e.sheet, stroke))
+    var t = dr.grid()
+    assert(dr.new_grid(&mut t, 2, 2))
+    t.format.widths[0] = 4 * c.GRID
+    t.format.widths[1] = 4 * c.GRID
+    t.format.outer = false
+    t.format.header = false
+    t.format.columns = false
+    t.format.rows = false
+    for i in 0..4 { t.cells[i].fill = Some(0xFF0000) }
+    let table = dr.table(&mut e.sheet, c.fresh(), c.pt(-4, -4), &t).unwrap()
+    assert(c.entry(&e.sheet, &table).strokes == 4 && c.place(&mut e.sheet, table))
+    assert(c.append(&mut e.sheet, c.pt(-6, 2), c.pt(6, 2)))
+    var pixels: [u8; 256 * 256 * 4] = undefined
+    for i in 0..8 {
+        let p = &mut e.sheet.parts[1]
+        p.turn = (i % 4) as u8
+        p.mirror = i >= 4
+        p.at = c.pt(0, 0)
+        let q = c.local_to_world(p, sy.Point { x: 4 * c.GRID, y: 4 * c.GRID })
+        p.at = c.nm(-q.x, -q.y)
+        ed.reset(&mut e)
+        e.hidden = true
+        e.zoom = 16.0
+        e.ox = 128.0
+        e.oy = 128.0
+        e.mx = 100.0
+        e.my = 160.0
+        assert(ed.pick(&e) == c.PARTS)
+        e.my = 100.0
+        assert(ed.pick(&e) == 1)
+        drawing = scene.update(drawing, &mut dev, &e)
+        scene.draw(&mut drawing, &e)
+        gpu.finish(&mut dev)
+        scene.verify(&drawing, &e)
+        gpu.read_texture(&target, &mut dev, &mut pixels)
+        for y in 68..118 {
+            for x in 68..188 {
+                let j = (256 * y + x) * 4
+                assert(pixels[j] > 245 && pixels[j + 1] < 10)
+            }
+        }
+        assert(pixels[(128 * 256 + 100) * 4 + 1] > 240)
+        assert(pixels[(160 * 256 + 100) * 4 + 1] > 120)
+    }
+    scene.close(&mut dev, drawing)
     gpu.target_window(&mut dev)
     gpu.release_texture(target)
     gpu.close(dev)

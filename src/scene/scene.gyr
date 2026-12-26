@@ -22,12 +22,11 @@ struct View gpu {
     cell_x: f32, cell_y: f32, grid_x: f32, grid_y: f32,
     selected: u32, hover: u32, net: u32, group_offset: u32,
     theme: u32, grid_style: u32, period: f32, weight: f32,
+    backgrounds: u32, paper_offset: u32,
 }
 
-shader copper {
+shader sheet_grid {
     push cam: View
-    storage strokes: &[Stroke]
-    storage visible_blocks: &[u32]
 
     vertex paper(id: u32, v: u32) -> Position {
         var x = -1.0
@@ -69,8 +68,24 @@ shader copper {
         paper
     }
 
+}
+
+shader copper {
+    push cam: View
+    storage strokes: &[Stroke]
+    storage visible_blocks: &[u32]
+
     vertex corner(id: u32, v: u32) -> Position {
-        let s = strokes[visible_blocks[id / 64] + id % 64]
+        // Draw all filled shapes behind the circuit regardless of
+        // insertion order. Mixed blocks contribute to both passes.
+        let backdrop = id < cam.backgrounds
+        var item = id
+        var start = cam.paper_offset
+        if !backdrop {
+            item -= cam.backgrounds
+            start = 0
+        }
+        let s = strokes[visible_blocks[start + item / 64] + item % 64]
         let style = s.style & 255
         let end = s.style >> 8
         let origin = simd(cam.ox, cam.oy)
@@ -134,26 +149,28 @@ shader copper {
             selected_color = simd(0.82, 0.14, 0.002)
         }
         // Non-electrical strokes carry width in 0.01 mm and RGB in the net word.
-        if style == 8 || style == 9 {
+        if style >= 8 {
             let srgb = simd(((s.net >> 16) & 255) as f32, ((s.net >> 8) & 255) as f32, (s.net & 255) as f32) / 255.0
             color = srgb * srgb
             radius = max((s.net >> 24) as f32 * 0.003937007874 * cam.zoom, 0.46 * cam.scale)
         }
+        // Adjacent subpixel hatching overlaps by one device pixel.
+        if style == 9 { radius += 0.5 }
         if style < 8 && s.net != 0 && s.net == cam.net {
             color = simd(0.96, 0.80, 0.24)
             if cam.theme == 3 { color = simd(0.56, 0.007, 0.29) }
             radius += 0.5 * cam.scale
         }
-        if style != 9 && s.owner == cam.hover {
+        if style < 9 && s.owner == cam.hover {
             color = simd(0.85, 0.93, 1.0)
             if cam.theme == 3 { color = simd(0.005, 0.34, 0.85) }
             radius += 0.45 * cam.scale
         }
-        if style != 9 && cam.group_offset != 0 {
+        if style < 9 && cam.group_offset != 0 {
             let word = visible_blocks[cam.group_offset + s.owner / 32]
             if (word >> (s.owner % 32)) % 2 == 1 { color = selected_color }
         }
-        if style != 9 && s.owner == cam.selected { color = selected_color }
+        if style < 9 && s.owner == cam.selected { color = selected_color }
         if style == 4 { color = simd(0.2, 0.96, 0.69) }
         var extent = len * 0.5
         var x = extent + radius + 1.0
@@ -168,8 +185,20 @@ shader copper {
         }
         if v % 2 == 0 { x = -x }
         if v < 2 { y = -y }
-        let p = center + dir * x + simd(-dir.y, dir.x) * y
+        var p = center + dir * x + simd(-dir.y, dir.x) * y
+        if style == 10 {
+            var edge = min(a, b)
+            let opposite = max(a, b)
+            if v % 2 == 1 { edge = simd(opposite.x, edge.y) }
+            if v >= 2 { edge = simd(edge.x, opposite.y) }
+            p = edge
+            x = 0.0
+            y = 0.0
+            extent = 0.0
+            radius = 1.0
+        }
         var cx = p.x / cam.width * 2.0 - 1.0
+        if backdrop != (style >= 9) { cx = -4.0 }
         if style == 5 || (style == 6 && cam.zoom < 4.0 * cam.scale) { cx = -4.0 }
         if cam.pending != 0 && (style == 2 || style == 3) { cx = -4.0 }
         let cy = 1.0 - p.y / cam.height * 2.0
@@ -198,6 +227,7 @@ affine struct Slot {
 pub affine struct Scene {
     a: Slot, b: Slot, second: bool,
     sh: Shader<copper, Loaded>,
+    paper_sh: Shader<sheet_grid, Loaded>,
     view: View,
     serial: u64, revision: u64, epoch: u32, pending: bool,
     pub uploaded: usize,
@@ -207,7 +237,7 @@ pub affine struct Scene {
 
 fn allocate(dev: &gpu.Gpu, capacity: usize) -> Result<Slot, gpu.Error> {
     let buf = gpu.buffer<Stroke>(dev, capacity, gpu.Usage.Storage)?
-    let directory = match gpu.buffer<u32>(dev, (capacity + BLOCK - 1) / BLOCK + WORDS, gpu.Usage.Storage) {
+    let directory = match gpu.buffer<u32>(dev, 2 * ((capacity + BLOCK - 1) / BLOCK) + WORDS, gpu.Usage.Storage) {
         Ok(b) => b, Err(err) => { gpu.release(buf)
             return Err(err) }
     }
@@ -223,8 +253,9 @@ pub fn open(dev: &mut gpu.Gpu) -> Result<Scene, gpu.Error> {
             return Err(err)
         }
     }
+    let paper_sh = sheet_grid.load(dev)
     let sh = copper.load(dev)
-    Ok(Scene { a: a, b: b, second: false, sh: sh, view: undefined, serial: 0, revision: 0, epoch: 0, pending: false, uploaded: 0, packed: 0, visible: 0, range_bytes: 0, allocated: 2 * (4096 * 32 + (64 + WORDS) * 4), growths: 0, failed: false })
+    Ok(Scene { a: a, b: b, second: false, sh: sh, paper_sh: paper_sh, view: undefined, serial: 0, revision: 0, epoch: 0, pending: false, uploaded: 0, packed: 0, visible: 0, range_bytes: 0, allocated: 2 * (4096 * 32 + (128 + WORDS) * 4), growths: 0, failed: false })
 }
 
 fn drop_slot(dev: &mut gpu.Gpu, slot: Slot) {
@@ -305,11 +336,13 @@ fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], restore: &m
         scene.uploaded += n - slot.count
     }
     let out = gpu.values_mut(&mut slot.directory)
-    let (visible, bytes) = if scene.second {
+    let (visible, bytes, patterns) = if scene.second {
         cull(out, &mut second, restore, e, scene.packed, n)
     } else {
         cull(out, &mut first, restore, e, scene.packed, n)
     }
+    scene.view.backgrounds = patterns as u32
+    scene.view.paper_offset = ((out.len() - WORDS) / 2) as u32
     scene.range_bytes = bytes
     // Store group membership after the block directory. A large marquee
     // never consumes the text renderer's per-frame quad budget.
@@ -329,8 +362,8 @@ fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], restore: &m
         }
     }
     scene.visible = visible
-    scene.sh.bind(cam = &scene.view, strokes = &slot.buf, visible_blocks = &slot.directory)
-    scene.sh.draw(paper, grid, vertices = 3)
+    scene.paper_sh.bind(cam = &scene.view)
+    scene.paper_sh.draw(paper, grid, vertices = 3)
 }
 
 pub fn stage(scene: &mut Scene, e: &Editor) {
@@ -354,14 +387,14 @@ fn ensure(slot: Slot, dev: &mut gpu.Gpu, n: usize) -> Slot {
 }
 
 fn resize(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
-    let Scene { a, b, second, sh, view, serial, revision, epoch, pending, packed, growths, allocated, .. } = input
+    let Scene { a, b, second, sh, paper_sh, view, serial, revision, epoch, pending, packed, growths, allocated, .. } = input
     let ghost = if e.tool == ed.PLACE && e.ghost.symbol != 0 { c.entry(&e.sheet, &e.ghost).strokes } else { 32 }
     let n = packed + ghost.max(e.leads.len() * 2)
     let left = if second { a } else { ensure(a, dev, n) }
     let right = if second { ensure(b, dev, n) } else { b }
     let bytes = (gpu.len(&left.buf) + gpu.len(&right.buf)) * 32 + (gpu.len(&left.directory) + gpu.len(&right.directory)) * 4
     let failed = (if second { gpu.len(&right.buf) } else { gpu.len(&left.buf) }) < n
-    Scene { a: left, b: right, second: second, sh: sh, view: view, serial: serial, revision: revision, epoch: epoch, pending: pending,
+    Scene { a: left, b: right, second: second, sh: sh, paper_sh: paper_sh, view: view, serial: serial, revision: revision, epoch: epoch, pending: pending,
         packed: packed, visible: 0, range_bytes: 0, uploaded: 0, allocated: bytes, growths: growths + if bytes > allocated { 1 } else { 0 }, failed: failed }
 }
 
@@ -387,7 +420,7 @@ pub fn draw_ink(scene: &mut Scene) {
     if scene.failed || scene.visible == 0 { return }
     let slot = if scene.second { &scene.a } else { &scene.b }
     scene.sh.bind(cam = &scene.view, strokes = &slot.buf, visible_blocks = &slot.directory)
-    scene.sh.draw(corner, paint, instances = scene.visible as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
+    scene.sh.draw(corner, paint, instances = scene.visible as u32 + scene.view.backgrounds, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
 }
 
 pub fn draw_paper(scene: &mut Scene, e: &Editor) {
@@ -414,7 +447,7 @@ pub fn draw_paper(scene: &mut Scene, e: &Editor) {
         selected: e.selected as u32,
         hover: e.hover as u32, net: net, group_offset: 0,
         theme: e.work.display.theme as u32, grid_style: e.work.display.grid_style as u32,
-        period: period as f32, weight: ed.line_weight(e.work.display),
+        period: period as f32, weight: ed.line_weight(e.work.display), backgrounds: 0, paper_offset: 0,
     }
     scene.uploaded = 0
     if scene.second { prepare(scene, &mut scene.b, &mut prior_b, &mut saved_b, e) } else { prepare(scene, &mut scene.a, &mut prior_a, &mut saved_a, e) }
