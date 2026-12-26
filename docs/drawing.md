@@ -1,0 +1,124 @@
+# Drawing tools
+
+Open **Drawing tools** beside the sheet name or choose **Commands → Drawing
+tools**. A drawing is an editable object on the schematic. It has no pins
+and contributes no nets, ERC contacts, packages or board footprints.
+Crossing an arrow with a wire leaves the wire intact.
+
+## Place and edit
+
+Choose a tool, set the color and dimensions, then choose **Draw on sheet**.
+For a quick start, search for **Draw arrow** or another individual shape
+in Commands. The pointer shows a preview and measurements in millimetres.
+
+| Tool | Points to choose |
+| --- | --- |
+| Line, arrow | Start and end. Shift constrains the direction to 45° increments. |
+| Rectangle | Opposite corners. Hold Shift to draw a square. |
+| Circle | Center and any point on the circumference. |
+| Arc | Start, a point on the curve, then the end. Use three distinct points away from a straight line. |
+| Text | Center of the text. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
+| Text box | Two corners. The text scales down as needed to fit the box. |
+| Bitmap | Upper-left corner of the traced image. |
+
+Press **Tab** while drawing to adjust the pen. **Backspace** retracts a
+point. **Esc** or right-click cancels a placement. Turn on **Repeat
+placement** to draw several objects with the same settings. Click the
+stroke of a hollow shape to select it. You can still select circuit
+components inside its border.
+
+To enter an exact size, edit the offsets or toggle **Set size on the
+canvas** to **Use exact dimensions**. The second point and arc point are
+offsets from the first point. Either direction can be negative. A circle
+uses the distance from the center to the end offset as its radius. For a
+5 mm radius use 5 and 0.
+
+Double-click an existing drawing or select it and choose **Edit drawing
+properties**. Change the local dimensions, text, pen color, width, dash
+pattern, fill or image pitch, then choose **Apply changes**. The original
+orientation, group and identity stay intact. Changes participate in Undo
+and Redo. Unlock locked objects first. Edit generated project graphics
+through the project navigator.
+
+- Colors use six hexadecimal RGB digits. The palette provides common inks.
+- Use a width from 0.01 to 2.55 mm. The canvas rounds to 0.01 mm for
+  display. PDF and SVG preserve the specified width.
+- Line styles include solid, dashed, dotted and dash-dot. Rectangles and
+  circles can have a solid fill in the pen color.
+- Text size ranges from 0.01 to 20 mm. Each drawing supports 32 lines,
+  256 UTF-8 bytes per line and 2048 bytes overall. Text stays readable
+  when a shape rotates through a half turn.
+
+## Trace a logo or diagram
+
+Choose **Import bitmap as drawing**, or drop a PNG, JPEG, BMP or PPM file
+onto the window. Adjust **Threshold** to choose how much of the image
+becomes ink. Toggle **Dark pixels** to **Light pixels** to trace a light
+mark on a dark background. Transparent areas contribute no ink. The
+preview uses cached image samples, so changing the source file has no
+effect on a pending placement.
+
+Pixel pitch controls physical scale. The default 0.254 mm gives 25.4 mm
+for a 100-pixel-wide source. Images are reduced proportionally to fit
+160 × 160 samples before tracing. Input files are limited to 16 MiB,
+4096 pixels per side and 8,388,608 pixels total. PPM accepts P3 or P6
+with a maximum sample value from 1 to 255.
+
+RookCAD embeds the result as monochrome linework. Recolor and resize
+the embedded object at any time. To change the trace threshold after
+placement, import the source again. Use a simple high-contrast image for
+the clearest result. The sample [tower mark](../examples/drawing/rook.ppm)
+is an editable P3 pixmap.
+
+## Add a set of graphics from JSON
+
+Run these commands from the repository root with the built executable.
+
+```sh
+build/rookcad --draw --demo annotated.rooksch examples/drawing/annotations.json
+build/rookcad --pdf annotated.rooksch annotated.pdf
+build/rookcad --svg annotated.rooksch annotated.svg
+build/rookcad --kicad annotated.rooksch annotated.kicad_sch
+```
+
+The [sample plan](../examples/drawing/annotations.json) adds an embedded
+logo, grouped callouts, a leader and a dashed boundary around the indicator.
+Replace `--demo` with a saved sheet or `--blank` for an empty page.
+Each operation requires a new output path. A malformed object or missing
+image aborts the plan without writing a partial schematic.
+
+```json
+[
+  { "kind": "arc", "at": [0, 0], "through": [5, -4], "end": [10, 0],
+    "width": 0.2, "color": "#287E7A", "style": "dash_dot" },
+  { "kind": "text_box", "at": [0, 2], "end": [20, 10],
+    "text": "Sensor input\nChannel A", "size": 1.65 }
+]
+```
+
+Use a JSON array with 1 to 4096 elements and a file size up to 4 MiB.
+Every object needs a `kind` and an `at` point. Plan coordinates are
+**absolute** pairs in millimetres relative to the native sheet origin.
+Positive X goes right and positive Y goes down. Unknown, repeated and
+null properties are rejected.
+
+| Property | Meaning |
+| --- | --- |
+| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box` or `bitmap` |
+| `end` | Second absolute point. Required except for text and bitmaps. |
+| `through` | Absolute point on the arc, required for arcs only. |
+| `text`, `size` | Text and text boxes require text. The optional size is in mm. |
+| `width` | Stroke width or bitmap pixel pitch in mm. Omit for plain text. |
+| `style` | `solid`, `dashed`, `dotted` or `dash_dot` on stroked paths and boxes. |
+| `color`, `fill` | Any object accepts `#RRGGBB`. Only rectangles and circles accept a Boolean fill. |
+| `image`, `threshold`, `invert` | A bitmap requires a path relative to the plan file or an absolute path. Threshold defaults to 128 and accepts 1 through 255. Inversion defaults to false. |
+| `group`, `locked` | Equal positive group numbers create one group within the plan. Locking is optional and defaults to false. |
+
+## Interchange
+
+[Publishing](publishing.md) preserves the same geometry in PDF, SVG and
+the page preview. PDF and SVG draw solid fills and image runs as vector
+shapes, keeping the result sharp at print resolution. KiCad export uses
+native graphic lines, rectangles, circles, arcs, text and text boxes.
+Arrowheads and bitmap runs become separate polylines. Keep the native
+sheet to retain the editable arrow and image as single objects.
