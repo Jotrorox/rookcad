@@ -1,0 +1,66 @@
+use fmt
+use str
+use collections.map
+
+// KiCad 10 permits a bracketed list of pad numbers on a single pin.
+// Expand this into the equivalent colocated pins before pad checks or ERC.
+// Only the visible pin drives the shared node. Hidden supply inputs must not
+// introduce implicit global connections to the other members of the stack.
+fn push_pin(s: &mut Symbol, base: &Pin, number: &[u8], extra: bool) -> bool {
+    if number.len() > 32 || s.pins.len() >= 32768 || !s.pins.try_reserve(1) { return false }
+    var p: Pin = base
+    p.number.clear()
+    p.number.extend(number)
+    if extra {
+        p.hidden = true
+        if p.role != UNCONNECTED { p.role = PASSIVE }
+    }
+    s.pins.push(p)
+    true
+}
+
+fn stack_range(s: &mut Symbol, pin: &Pin, start: usize, left: &[u8], right: &[u8]) -> bool {
+    let a = str.trim(left)
+    let b = str.trim(right)
+    var prefix = a.len()
+    while prefix > 0 && str.is_digit(a[prefix - 1]) { prefix -= 1 }
+    if prefix == a.len() || !str.starts_with(b, &a[0..prefix]) { return false }
+    let lo = match str.parse_u32(&a[prefix..a.len()]) { Some(v) => v, None => return false }
+    let hi = match str.parse_u32(&b[prefix..b.len()]) { Some(v) => v, None => return false }
+    if lo > hi || hi - lo >= 32768 || a.len() > 32 || b.len() > 32 { return false }
+    let padded = a[prefix] == 48 && a.len() - prefix > 1
+    if padded && a.len() != b.len() { return false }
+    var digits: [u8; 12] = undefined
+    for i in (lo as usize)..hi as usize + 1 {
+        let n = fmt.write(&mut digits, "{}", i).unwrap()
+        var id: [u8; ..32] = []
+        id.extend(&a[0..prefix])
+        if padded {
+            while id.len() + n < a.len() { id.push(48).unwrap() }
+        }
+        id.extend(&digits[0..n])
+        if !push_pin(s, pin, &id, s.pins.len() != start) { return false }
+    }
+    true
+}
+
+fn numbered_pin(s: &mut Symbol, pin: &Pin, value: &[u8]) -> bool {
+    // Preserve explicitly blank legacy pin numbers for correction in the
+    // symbol editor. They are rejected by placement and library generation.
+    if value.len() == 0 || value[0] != 91 { return push_pin(s, pin, value, false) }
+    if value.len() < 3 || value[value.len() - 1] != 93 { return false }
+    let start = s.pins.len()
+    var it = str.split(&value[1..value.len() - 1], b',')
+    while let Some(item) = it.next() {
+        let v = str.trim(item)
+        if v.len() == 0 || str.find(v, 91).is_some() || str.find(v, 93).is_some() { return false }
+        if let Some((a, b)) = str.split_once(v, 45) {
+            if !stack_range(s, pin, start, a, b) { return false }
+        } else if !push_pin(s, pin, v, s.pins.len() != start) { return false }
+    }
+    var seen: [map.Slot<&[u8], bool>; >..] = []
+    for i in start..s.pins.len() {
+        if map.insert(&mut seen, &s.pins[i].number, true).is_some() { return false }
+    }
+    s.pins.len() > start
+}

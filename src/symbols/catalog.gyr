@@ -1,0 +1,277 @@
+use sexpr as sx
+use str
+use os.file
+use collections.map
+use storage
+
+// The in-memory index retains metadata and byte ranges only. A preview or
+// placement reads just its inheritance chain, even for a large FPGA library.
+pub struct Library {
+    pub name: [u8; ..192], pub path: [u8; ..4096],
+    pub indexed: bool, stamp: file.Stamp,
+}
+
+pub struct Entry {
+    pub library: usize, pub name: [u8; ..192], pub value: [u8; ..192],
+    pub description: [u8; ..1024], pub keywords: [u8; ..512], pub footprint: [u8; ..256],
+    pub units: u16, pub styles: u16, pub power: bool,
+    start: usize, end: usize, parent: usize,
+}
+
+struct Key { first: usize, start: usize, end: usize, last: usize }
+
+pub struct Catalog {
+    pub libraries: [Library; >..<], pub entries: [Entry; >..<],
+    pub indexed: usize, pub failures: usize, pub results: [usize; >..<],
+    search_keys: [u8; >..<], keys: [Key; >..<],
+}
+
+pub fn catalog() -> Catalog {
+    Catalog { libraries: [], entries: [], results: [], search_keys: [], keys: [], indexed: 0, failures: 0 }
+}
+
+pub fn clear(c: &mut Catalog) {
+    c.libraries.clear()
+    c.entries.clear()
+    c.results.clear()
+    c.search_keys.clear()
+    c.keys.clear()
+    c.indexed = 0
+    c.failures = 0
+}
+
+const MAX_LIBRARY: usize = 128 * 1024 * 1024
+
+fn matches_stamp(f: &file.File, stamp: file.Stamp) -> bool {
+    file.size(f).unwrap_or(0) == stamp.size && file.mtime(f).unwrap_or(0) == stamp.mtime
+}
+
+fn read_file(data: &mut [u8; >..], location: &[u8], stamp: file.Stamp) -> bool {
+    if stamp.size == 0 || stamp.size > MAX_LIBRARY as u64 || !storage.grow(data, stamp.size as usize) { return false }
+    let f = match file.open(location) { Ok(f) => f, Err(_) => return false }
+    let ok = file.read_exact_at(&f, &mut data[0..stamp.size as usize], 0).is_ok() && matches_stamp(&f, stamp)
+    file.close(f).is_ok() && ok
+}
+
+fn searchable(c: &mut Catalog, label: &[u8]) -> bool {
+    if !c.search_keys.try_reserve(label.len() + 1) { return false }
+    for ch in label { c.search_keys.push(str.lower(ch)) }
+    c.search_keys.push(0)
+    true
+}
+
+fn index_row(c: &mut Catalog, library: usize, t: &sx.Tree, chain: &Chain, parent: usize) -> bool {
+    let k = chain[0]
+    let name = sx.arg(t, k, 1)
+    var s = empty()
+    s.name.extend(name)
+    for i in 0..chain.len() {
+        if !read_definition(&mut s, t, chain[chain.len() - 1 - i], false) { return false }
+    }
+    if s.value.len() == 0 { s.value.extend(&s.name) }
+    let (a, b) = sx.span(t, k)
+    let begin = c.search_keys.len()
+    let alias = &c.libraries[library].name
+    if !c.search_keys.try_reserve(alias.len() + 1) { return false }
+    for ch in alias { c.search_keys.push(str.lower(ch)) }
+    c.search_keys.push(b':')
+    let start = c.search_keys.len()
+    if !searchable(c, name) || !searchable(c, &s.value) || !searchable(c, &s.keywords) ||
+        !searchable(c, &s.description) || !searchable(c, &s.footprint) || !c.entries.try_reserve(1) || !c.keys.try_reserve(1) { return false }
+    c.entries.push(Entry {
+        library: library, name: s.name, value: s.value, description: s.description, keywords: s.keywords,
+        footprint: s.footprint, units: s.units, styles: s.styles, power: s.power, start: a, end: b,
+        parent: parent,
+    })
+    c.keys.push(Key { first: begin, start: start, end: start + name.len(), last: c.search_keys.len() })
+    true
+}
+
+fn index_tree(c: &mut Catalog, library: usize, t: &sx.Tree) -> bool {
+    if !str.eq(sx.head(t, sx.ROOT), "kicad_symbol_lib") { return false }
+    var symbols: [usize; >..] = []
+    var lookup: [map.Slot<&[u8], usize>; >..] = []
+    var k = sx.child(t, sx.ROOT, "symbol")
+    while k != sx.NONE {
+        if str.eq(sx.head(t, k), "symbol") {
+            let name = sx.arg(t, k, 1)
+            if name.len() == 0 || name.len() > 192 || !symbols.try_reserve(1) ||
+                !map.try_reserve(&mut lookup, 1) || map.insert(&mut lookup, name, symbols.len()).is_some() { return false }
+            symbols.push(k)
+        }
+        k = sx.next(t, k)
+    }
+    let base = c.entries.len()
+    for symbol in &symbols {
+        var chain: Chain = []
+        var item = symbol
+        var parent = sx.NONE
+        loop {
+            if chain.len() == INHERITANCE { return false }
+            for previous in &chain { if item == previous { return false } }
+            chain.push(item).unwrap()
+            let inheritance = sx.child(t, item, "extends")
+            if inheritance == sx.NONE { break }
+            let name = sx.arg(t, inheritance, 1)
+            let id = match map.get(&lookup, name) { Some(v) => v, None => return false }
+            if parent == sx.NONE { parent = base + id }
+            item = symbols[id]
+        }
+        if !index_row(c, library, t, &chain, parent) { return false }
+    }
+    true
+}
+
+fn index_file(c: &mut Catalog, library: usize) -> bool {
+    let path = &c.libraries[library].path
+    let stamp = match file.stamp(path) { Ok(v) => v, Err(_) => return false }
+    var data: [u8; >..] = []
+    var t = sx.tree()
+    if !read_file(&mut data, path, stamp) || !sx.parse(&mut t, &data) || !index_tree(c, library, &t) { return false }
+    c.libraries[library].stamp = stamp
+    c.libraries[library].indexed = true
+    true
+}
+
+// Process one file at a time. A broken library does not make the others
+// unavailable or leave partially indexed aliases in the catalog.
+pub fn index_next(c: &mut Catalog) -> bool {
+    let library = c.indexed
+    if library >= c.libraries.len() { return false }
+    c.indexed += 1
+    let count = c.entries.len()
+    let bytes = c.search_keys.len()
+    if index_file(c, library) { return true }
+    while c.entries.len() > count { let _ = c.entries.pop() }
+    while c.keys.len() > count { let _ = c.keys.pop() }
+    while c.search_keys.len() > bytes { let _ = c.search_keys.pop() }
+    c.failures += 1
+    false
+}
+
+pub fn index_all(c: &mut Catalog) -> bool {
+    while c.indexed < c.libraries.len() { let _ = index_next(c) }
+    c.indexed > 0 && c.failures == 0
+}
+
+// All searchable text is packed and lowercased at index time. Keep
+// keystrokes off the larger Entry records and skip unmatched bytes using
+// the vectorized byte search in std.str.
+fn contains(source: &[u8], word: &[u8]) -> bool {
+    if word.len() > source.len() { return false }
+    if word.len() == 0 { return true }
+    let last = word.len() - 1
+    var i = last
+    while let Some(k) = str.find_from(source, word[last], i) {
+        if str.eq(&source[k - last..k + 1], word) { return true }
+        i = k + 1
+    }
+    false
+}
+
+// Rank exact matches ahead of prefixes, then other names, then metadata.
+// Within each tier keep the user's library order and original file order.
+pub fn search(c: &mut Catalog, query: &[u8]) -> usize {
+    c.results.clear()
+    let text = str.trim(query)
+    if !c.results.try_reserve(c.entries.len()) { return 0 }
+    if text.len() == 0 {
+        for i in 0..c.entries.len() { c.results.push(i) }
+        return c.results.len()
+    }
+    var lower: [u8; >..] = []
+    if !lower.try_reserve(text.len()) { return 0 }
+    str.push_lower(&mut lower, text)
+    var ranks: [u8; >..] = []
+    if !ranks.try_reserve(c.entries.len()) { return 0 }
+    for e in &c.keys {
+        let id = &c.search_keys[e.first..e.end]
+        let name = &c.search_keys[e.start..e.end]
+        var rank: u8 = 3
+        if str.eq(id, &lower) || str.eq(name, &lower) { rank = 0 } else if str.starts_with(name, &lower) { rank = 1 }
+        else if contains(id, &lower) { rank = 2 }
+        else {
+            var words = str.fields(&lower)
+            while let Some(word) = words.next() {
+                if !contains(&c.search_keys[e.first..e.last], word) {
+                    rank = 4
+                    break
+                }
+            }
+        }
+        ranks.push(rank)
+    }
+    for rank in 0..4 {
+        for i in 0..ranks.len() {
+            if ranks[i] == rank as u8 { c.results.push(i) }
+        }
+    }
+    c.results.len()
+}
+
+fn materialize(s: &mut Symbol, f: &file.File, c: &Catalog, id: usize) -> bool {
+    var chain: Chain = []
+    var item = id
+    while item != sx.NONE {
+        if chain.len() == INHERITANCE || item >= c.entries.len() { return false }
+        chain.push(item).unwrap()
+        item = c.entries[item].parent
+    }
+    var data: [u8; >..] = []
+    var t = sx.tree()
+    while let Some(i) = chain.pop() {
+        let entry = &c.entries[i]
+        let n = entry.end - entry.start
+        if !storage.grow(&mut data, n) || file.read_exact_at(f, &mut data[0..n], entry.start as u64).is_err() ||
+            !sx.parse(&mut t, &data[0..n]) || !str.eq(sx.head(&t, sx.ROOT), "symbol") ||
+            !str.eq(sx.arg(&t, sx.ROOT, 1), &entry.name) || !read_definition(s, &t, sx.ROOT, true) { return false }
+    }
+    true
+}
+
+// 'id' is an entry index, typically c.results[row]. A changed file must
+// be reindexed before reading its new contents through the old catalog.
+pub fn load_entry(dst: &mut Symbol, c: &Catalog, id: usize, unit: u16, style: u16) -> bool {
+    if id >= c.entries.len() { return false }
+    let e = &c.entries[id]
+    let lib = &c.libraries[e.library]
+    var s = empty()
+    s.name = e.name
+    s.unit = unit
+    s.style = style
+    let f = match file.open(&lib.path) { Ok(f) => f, Err(_) => return false }
+    let ok = matches_stamp(&f, lib.stamp) && materialize(&mut s, &f, c, id) && matches_stamp(&f, lib.stamp)
+    file.close(f).is_ok() && ok && finish(&mut s) && copy(dst, &s)
+}
+
+// A direct file lookup is independent of the environment and can run
+// inside a worker. For nickname/discovery support use load below.
+pub fn load_file(dst: &mut Symbol, location: &[u8], name: &[u8], unit: u16, style: u16) -> bool {
+    let stamp = match file.stamp(location) { Ok(v) => v, Err(_) => return false }
+    var bytes: [u8; >..] = []
+    var t = sx.tree()
+    read_file(&mut bytes, location, stamp) && sx.parse(&mut t, &bytes) &&
+        str.eq(sx.head(&t, sx.ROOT), "kicad_symbol_lib") && embedded(dst, &t, sx.ROOT, name, unit, style)
+}
+
+pub fn load(dst: &mut Symbol, location: &[u8], name: &[u8], unit: u16, style: u16) -> bool {
+    var c = catalog()
+    if !discover(&mut c, location) { return false }
+    if let Some((alias, key)) = str.split_once(name, b':') {
+        for lib in &c.libraries {
+            if str.eq(alias, &lib.name) { return load_file(dst, &lib.path, key, unit, style) }
+        }
+        return false
+    }
+    if c.libraries.len() == 1 { return load_file(dst, &c.libraries[0].path, name, unit, style) }
+    // A bare identifier in a set of libraries is accepted only when unique.
+    let _ = index_all(&mut c)
+    var found = sx.NONE
+    for i in 0..c.entries.len() {
+        if str.eq(name, &c.entries[i].name) {
+            if found != sx.NONE { return false }
+            found = i
+        }
+    }
+    load_entry(dst, &c, found, unit, style)
+}

@@ -70,3 +70,111 @@ fn symbol_reads_shared_units_inheritance_and_styles() {
     assert(sx.parse(&mut t, "(lib_symbols (symbol \"A\" (extends \"B\"))(symbol \"B\" (extends \"A\")))"))
     assert(!sy.embedded(&mut s, &t, sx.ROOT, "A", 1, 1))
 }
+
+use os.file
+use os.dir
+use os.temp
+use os.path
+use os.env
+use fmt
+use os.clock
+
+#[test]
+fn symbol_catalog_resolves_forward_derivations_and_invalidates_changed_files() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-symbols-", &mut root).unwrap()
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    var table: [u8; >..] = []
+    path.join(&mut a, &root, "Device.kicad_sym")
+    path.join(&mut b, &root, "Fault.kicad_sym")
+    path.join(&mut table, &root, "sym-lib-table")
+    file.write_all(&a, "(kicad_symbol_lib (symbol \"R2\" (extends \"R\") (property \"Value\" \"2k\")) (symbol \"R\" (property \"ki_keywords\" \"Ω resistor\") (symbol \"R_1_1\" (pin passive line (at 0 2.54 270) (length 1.27) (number \"1\")))))").unwrap()
+    file.write_all(&b, "(kicad_symbol_lib (symbol \"Unusable\" (extends \"Other\")))").unwrap()
+    file.write_all(&table, "(sym_lib_table (lib (name \"Local\") (type \"KiCad\") (uri \"${KIPRJMOD}/Device.kicad_sym\")))").unwrap()
+    var c = sy.catalog()
+    assert(sy.discover(&mut c, &root))
+    assert(!sy.index_all(&mut c) && c.indexed == 2 && c.failures == 1 && c.entries.len() == 2)
+    assert(sy.search(&mut c, "R") == 2 && str.eq(&c.entries[c.results[0]].name, "R"))
+    assert(sy.search(&mut c, "DEVICE:R2 resistor") == 1)
+    var s = sy.empty()
+    assert(sy.load_entry(&mut s, &c, c.results[0], 1, 1))
+    assert(str.eq(&s.name, "R2") && str.eq(&s.value, "2k") && s.pins.len() == 1)
+    assert(sy.load(&mut s, &table, "Local:R", 1, 1))
+    assert(str.eq(&s.name, "R") && str.eq(&s.keywords, "Ω resistor"))
+    file.write_all(&a, "(kicad_symbol_lib)").unwrap()
+    assert(!sy.load_entry(&mut s, &c, c.results[0], 1, 1))
+    assert(str.eq(&s.name, "R"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn symbol_stock_library_reader() {
+    let folder = "/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"
+    if !file.is_dir(folder) { return }
+    var s = sy.empty()
+    assert(sy.load(&mut s, folder, "MCU_ST_STM32F4:STM32F405RGTx", 1, 1))
+    assert(s.pins.len() == 64 && s.units == 1 && s.strokes.len() >= 64)
+    assert(str.eq(&s.footprint, "Package_QFP:LQFP-64_10x10mm_P0.5mm"))
+    assert(sy.load(&mut s, folder, "Amplifier_Operational:LM358", 3, 1))
+    assert(s.pins.len() == 2 && s.units == 3 && str.eq(&s.prefix, "U"))
+    assert(sy.load(&mut s, folder, "74xx:74LS00", 1, 2))
+    assert(s.units == 5 && s.styles == 2 && s.pins.len() == 3)
+    assert(sy.load(&mut s, folder, "power:GND", 1, 1))
+    assert(s.power && s.global && !s.show_names && !s.show_numbers)
+}
+
+#[test]
+fn symbol_catalog_full_scan() {
+    var buf: [u8; 4096] = undefined
+    let n = env.get("ROOKCAD_TEST_SYMBOLS", &mut buf).unwrap_or(0)
+    if n == 0 { return }
+    var c = sy.catalog()
+    let start = clock.monotonic_us()
+    assert(sy.discover(&mut c, &buf[0..n]))
+    while c.indexed < c.libraries.len() {
+        if !sy.index_next(&mut c) { fmt.println("Index failed for {}", &c.libraries[c.indexed - 1].path) }
+    }
+    let ready = clock.monotonic_us()
+    let count = sy.search(&mut c, "STM32F4")
+    fmt.println("{} files, {} entries, {} failures in {} us. Search {} matches in {} us", c.indexed, c.entries.len(), c.failures, ready - start, count, clock.monotonic_us() - ready)
+    assert(c.entries.len() > 0 && c.failures == 0)
+    var s = sy.empty()
+    var total: usize = 0
+    var failures: usize = 0
+    for i in 0..c.entries.len() {
+        let e = &c.entries[i]
+        for unit in 1..e.units as usize + 1 {
+            for style in 1..e.styles as usize + 1 {
+                if !sy.load_entry(&mut s, &c, i, unit as u16, style as u16) {
+                    if failures < 50 { fmt.println("Failed {}:{} unit {} style {}", &c.libraries[e.library].name, &e.name, unit, style) }
+                    failures += 1
+                    continue
+                }
+                assert(str.eq(&s.name, &e.name) && s.units == e.units && s.styles == e.styles)
+                total += 1
+            }
+        }
+    }
+    fmt.println("{} units in {} us, {} failures", total, clock.monotonic_us() - ready, failures)
+    assert(failures == 0)
+}
+
+#[test]
+fn symbol_expands_numeric_ranges_and_ball_lists_for_pad_checks() {
+    var t = sx.tree()
+    var s = sy.empty()
+    assert(sx.parse(&mut t, "(lib_symbols (symbol \"U\" (symbol \"U_1_1\" (pin power_in line (at 0 2.54 270) (length 1.27) (name \"VCC\") (number \"[01-03, 5, AA1, B3-B5]\")))))"))
+    assert(sy.embedded(&mut s, &t, sx.ROOT, "U", 1, 1))
+    let ids: [&[u8]; 8] = ["01", "02", "03", "5", "AA1", "B3", "B4", "B5"]
+    assert(s.pins.len() == ids.len())
+    for i in 0..s.pins.len() {
+        let p = &s.pins[i]
+        assert(str.eq(&p.number, ids[i]))
+        assert(p.at.x == 0 && p.at.y == -2540000 && p.hidden == (i != 0))
+        assert(p.role == (if i == 0 { sy.SUPPLY } else { sy.PASSIVE }))
+    }
+    assert(sx.parse(&mut t, "(lib_symbols (symbol \"U\" (symbol \"U_1_1\" (pin power_in line (at 0 0 0) (length 1) (number \"[1-3,2]\")))))"))
+    assert(!sy.embedded(&mut s, &t, sx.ROOT, "U", 1, 1))
+    assert(s.pins.len() == 8)
+}

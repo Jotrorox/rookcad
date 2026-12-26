@@ -1,0 +1,140 @@
+use os.file
+use os.dir
+use os.env
+use os.path as fs_path
+use str
+use str.utf8
+use sexpr as sx
+use collections.vec
+
+// The first registration of a nickname wins, so a project-specific table
+// can be registered before installation directories.
+pub fn add_library(c: &mut Catalog, location: &[u8], alias: &[u8]) -> bool {
+    if alias.len() == 0 || alias.len() > 192 || location.len() == 0 || location.len() > 4096 ||
+        !utf8.valid(alias) || !str.ends_with(location, ".kicad_sym") || str.find(location, 0).is_some() { return false }
+    for ch in alias {
+        if ch < 32 || ch == b':' || ch == 47 || ch == 92 { return false }
+    }
+    for lib in &c.libraries {
+        if str.eq(&lib.name, alias) { return true }
+    }
+    if !c.libraries.try_reserve(1) { return false }
+    var lib = Library { name: [], path: [], indexed: false, stamp: file.Stamp { mtime: 0, size: 0 } }
+    lib.path.extend(location)
+    lib.name.extend(alias)
+    c.libraries.push(lib)
+    true
+}
+
+fn folder(c: &mut Catalog, location: &[u8]) -> bool {
+    var d = match dir.open(location) { Ok(d) => d, Err(_) => return false }
+    let n = c.libraries.len()
+    var buf: [u8; 1024] = undefined
+    var ok = true
+    loop {
+        let item = match dir.next(&mut d, &mut buf) {
+            Ok(Some(v)) => v,
+            Ok(None) => break,
+            Err(_) => { ok = false
+                break }
+        }
+        if item.kind == dir.Kind.Dir || item.len == 0 || buf[0] == 46 { continue }
+        let name = &buf[0..item.len]
+        if !str.ends_with(name, ".kicad_sym") { continue }
+        var joined: [u8; >..] = []
+        fs_path.join(&mut joined, location, name)
+        if !add_library(c, &joined, fs_path.stem(name)) { ok = false }
+    }
+    let closed = dir.close(d).is_ok()
+    let end = c.libraries.len()
+    vec.sort(&mut c.libraries[n..end], fn(a: Library, b: Library) -> bool { str.less(&a.name, &b.name) })
+    closed && ok
+}
+
+fn expand(out: &mut [u8; >..], parent: &[u8], uri: &[u8]) -> bool {
+    if uri.len() == 0 || uri.len() > 4096 || str.find(uri, 0).is_some() { return false }
+    if !str.starts_with(uri, "${") {
+        fs_path.join(out, parent, uri)
+        return true
+    }
+    let end = str.find(uri, 125).unwrap_or(0)
+    if end <= 2 { return false }
+    let key = &uri[2..end]
+    if str.eq(key, "KIPRJMOD") {
+        if parent.len() == 0 { out.push(46) } else { out.extend(parent) }
+    } else {
+        if !str.starts_with(key, "KICAD") || !str.ends_with(key, "_SYMBOL_DIR") { return false }
+        var value: [u8; 4097] = undefined
+        let n = env.get(key, &mut value).unwrap_or(0)
+        if n == 0 || n >= value.len() { return false }
+        out.extend(&value[0..n])
+    }
+    out.extend(&uri[end + 1..uri.len()])
+    true
+}
+
+fn table(c: &mut Catalog, location: &[u8]) -> bool {
+    let stamp = match file.stamp(location) { Ok(v) => v, Err(_) => return false }
+    var bytes: [u8; >..] = []
+    var t = sx.tree()
+    if !read_file(&mut bytes, location, stamp) || !sx.parse(&mut t, &bytes) ||
+        !str.eq(sx.head(&t, sx.ROOT), "sym_lib_table") { return false }
+    let parent = fs_path.dirname(location)
+    var k = sx.child(&t, sx.ROOT, "lib")
+    while k != sx.NONE {
+        let kind = sx.arg(&t, sx.child(&t, k, "type"), 1)
+        if str.eq(sx.head(&t, k), "lib") && str.eq_ignore_case(kind, "KiCad") && sx.child(&t, k, "disabled") == sx.NONE {
+            let alias = sx.arg(&t, sx.child(&t, k, "name"), 1)
+            let uri = sx.arg(&t, sx.child(&t, k, "uri"), 1)
+            var file_name: [u8; >..] = []
+            if expand(&mut file_name, parent, uri) { let _ = add_library(c, &file_name, alias) }
+        }
+        k = sx.next(&t, k)
+    }
+    true
+}
+
+fn register(c: &mut Catalog, location: &[u8]) -> bool {
+    if location.len() == 0 || location.len() > 4096 || str.find(location, 0).is_some() { return false }
+    if file.is_dir(location) { return folder(c, location) }
+    if str.eq(fs_path.basename(location), "sym-lib-table") { return table(c, location) }
+    file.exists(location) && add_library(c, location, fs_path.stem(location))
+}
+
+fn environment(c: &mut Catalog, key: &[u8], suffix: &[u8]) {
+    var buf: [u8; 4097] = undefined
+    let n = env.get(key, &mut buf).unwrap_or(0)
+    if n == 0 || n + suffix.len() >= buf.len() { return }
+    for i in 0..suffix.len() { buf[n + i] = suffix[i] }
+    let _ = register(c, &buf[0..n + suffix.len()])
+}
+
+// An explicit location is a .kicad_sym file, a sym-lib-table or a folder.
+// With no location, use configured paths before the stock installations.
+pub fn discover(c: &mut Catalog, location: &[u8]) -> bool {
+    if location.len() > 0 { return register(c, location) && c.libraries.len() > 0 }
+    var buf: [u8; 8193] = undefined
+    let n = env.get("ROOKCAD_SYMBOL_PATH", &mut buf).unwrap_or(0)
+    if n > 0 && n < buf.len() {
+        let folders = &buf[0..n]
+        let windows = n > 2 && buf[1] == b':' && (buf[2] == 47 || buf[2] == 92)
+        let sep = if windows || str.find(folders, b';').is_some() { b';' } else { b':' }
+        var it = str.split(folders, sep)
+        while let Some(item) = it.next() { let _ = register(c, item) }
+    }
+    environment(c, "ROOKCAD_SYMBOL_DIR", "")
+    environment(c, "KICAD10_SYMBOL_DIR", "")
+    environment(c, "KICAD9_SYMBOL_DIR", "")
+    environment(c, "KICAD8_SYMBOL_DIR", "")
+    environment(c, "KICAD_SYMBOL_DIR", "")
+    environment(c, "HOME", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols")
+    environment(c, "ProgramFiles", "/KiCad/10.0/share/kicad/symbols")
+    let defaults: [&[u8]; 7] = [
+        "/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols",
+        "/Applications/KiCad.app/Contents/SharedSupport/symbols",
+        "/usr/local/share/kicad/symbols", "/usr/share/kicad/symbols", "/app/share/kicad/symbols",
+        "/snap/kicad/current/usr/share/kicad/symbols", "C:/Program Files/KiCad/10.0/share/kicad/symbols",
+    ]
+    for item in defaults { let _ = register(c, item) }
+    c.libraries.len() > 0
+}
