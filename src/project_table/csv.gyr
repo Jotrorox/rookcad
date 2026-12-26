@@ -1,0 +1,230 @@
+use encoding.csv
+use encoding.csv.write as csv_write
+use encoding.csv.write.Writer
+use collections.map
+use collections.vec
+use storage
+use storage.documents
+use fmt
+use str
+use str.utf8
+
+const FILE_LIMIT: usize = 128 * 1024 * 1024
+const METADATA: usize = 4
+const SHEET_ID: usize = MAX_COLUMNS
+const ITEM_ID: usize = MAX_COLUMNS + 1
+const LOCAL_ID: usize = MAX_COLUMNS + 2
+const VERSION: usize = MAX_COLUMNS + 3
+
+// Keep fields that could be interpreted as formulas inert in spreadsheets.
+// A doubled leading apostrophe or escaped sentinel round-trips literally.
+fn escape(value: &[u8]) -> bool {
+    if value.len() == 0 { return false }
+    if value[0] == 39 || str.eq(value, "<empty>") || str.eq(value, "<varies>") ||
+        str.eq(value, "<source>") || str.eq(value, "<keep>") { return true }
+    let v = str.trim(value)
+    v.len() > 0 && (v[0] == 61 || v[0] == 43 || v[0] == 45 || v[0] == 64)
+}
+
+fn literal(value: &[u8]) -> &[u8] {
+    if value.len() > 0 && value[0] == 39 && escape(&value[1..value.len()]) { return &value[1..value.len()] }
+    value
+}
+
+fn safe(w: &mut Writer, value: &[u8]) {
+    if !escape(value) { w.field(value)
+        return }
+    var buf: [u8; ..513] = []
+    buf.push(39).unwrap()
+    buf.extend(value)
+    w.field(&buf)
+}
+
+fn write_cell(w: &mut Writer, t: &Table, id: usize) {
+    if id == NONE { w.field("")
+        return }
+    let v = &t.cells[id]
+    if v.value.kind == VARIES { w.field("<varies>") } else if v.value.kind == INHERIT { w.field("<source>") } else if v.value.kind == ABSENT { w.field("") } else if v.column >= CUSTOM && v.value.length == 0 { w.field("<empty>") } else { safe(w, bytes(t, v.value)) }
+}
+
+fn table_csv(t: &Table, output: &mut [u8]) -> usize {
+    var w = csv.writer(output)
+    w.field("Sheet").field("UID").field("Local").field("Revision")
+    var indices: [usize; >..] = []
+    for col in 0..t.columns.len() {
+        indices.push(NONE)
+        if col < CUSTOM { w.field(&t.columns[col]) } else {
+            var name: [u8; ..70] = []
+            name.extend("Field:")
+            name.extend(&t.columns[col])
+            w.field(&name)
+        }
+    }
+    w.end_row()
+    for i in &t.visible {
+        let row = &t.rows[i]
+        safe(&mut w, &t.sources[row.sheet].id)
+        var buf: [u8; 32] = undefined
+        let n = fmt.write(&mut buf, "id-{}", row.uid).unwrap()
+        w.field(&buf[0..n])
+        safe(&mut w, &row.local)
+        let m = fmt.write(&mut buf, "rev-{}", row.revision).unwrap()
+        w.field(&buf[0..m])
+        var id = row.head
+        while id != NONE {
+            indices[t.cells[id].column] = id
+            id = t.cells[id].next
+        }
+        for col in 0..indices.len() {
+            write_cell(&mut w, t, indices[col])
+            indices[col] = NONE
+        }
+        w.end_row()
+        if csv_write.written(&w) > FILE_LIMIT { return 0 }
+    }
+    csv_write.written(&w)
+}
+
+pub fn export_csv(t: &mut Table, out: &mut [u8; >..]) -> bool {
+    var dry: [u8; 1] = undefined
+    let size = table_csv(t, &mut dry)
+    if size == 0 || size > FILE_LIMIT || !storage.grow(out, size) || table_csv(t, out) != size {
+        return fail(t, "Component CSV exceeds 128 MiB. Narrow the filter.")
+    }
+    t.error.clear()
+    true
+}
+
+fn identify(t: &mut Table, field: &[u8]) -> usize {
+    if str.eq_ignore_case(field, "Sheet") { return SHEET_ID }
+    if str.eq_ignore_case(field, "UID") { return ITEM_ID }
+    if str.eq_ignore_case(field, "Local") { return LOCAL_ID }
+    if str.eq_ignore_case(field, "Revision") { return VERSION }
+    if str.starts_with(field, "Field:") { return add_field(t, &field[6..field.len()]) }
+    let id = column(t, field, false)
+    if id >= CUSTOM { return NONE }
+    id
+}
+
+fn read_columns(t: &mut Table, header: &mut csv.Record, cols: &mut [usize; >..]) -> bool {
+    if csv.len(header) < METADATA + 1 || csv.len(header) > MAX_COLUMNS + METADATA {
+        return fail(t, "Expected four identity columns and at least one editable column")
+    }
+    var present: [map.Slot<usize, bool>; >..] = []
+    var scratch: [u8; 70] = undefined
+    while let Some(field) = csv.next_field(header) {
+        let key = match csv.text(field, &mut scratch) { Some(v) => v, None => return fail(t, "Column name is too long") }
+        let col = identify(t, key)
+        if col == NONE { return fail(t, "Unknown column. Prefix custom property names with Field:") }
+        if map.insert(&mut present, col, true).is_some() { return fail(t, "Duplicate column in CSV header") }
+        cols.push(col)
+    }
+    for i in 0..METADATA {
+        if !map.contains(&present, MAX_COLUMNS + i) { return fail(t, "Keep Sheet, UID, Local and Revision in the CSV") }
+    }
+    true
+}
+
+fn number(value: &[u8], key: &[u8]) -> Option<u64> {
+    if !str.starts_with(value, key) { return None }
+    let digits = &value[key.len()..value.len()]
+    if digits.len() == 0 || (digits.len() > 1 && digits[0] == 48) { return None }
+    for ch in digits { if ch < 48 || ch > 57 { return None } }
+    str.parse_u64(digits)
+}
+
+struct Lookup {
+    sheets: [map.Slot<&[u8], usize>; >..], rows: [map.Slot<(usize, u64), usize>; >..],
+    seen: [map.Slot<usize, bool>; >..],
+}
+
+fn locate(t: &mut Table, index: &mut Lookup, cols: &[usize], line: &mut csv.Record) -> usize {
+    var sheet = NONE
+    var uid: Option<u64> = None
+    var rev: Option<u64> = None
+    var local: Name = []
+    var scratch: [u8; 257] = undefined
+    for col in cols {
+        let field = csv.next_field(line).unwrap()
+        if col < MAX_COLUMNS { continue }
+        let value = match csv.text(field, &mut scratch) { Some(v) => literal(v), None => return NONE }
+        if col == SHEET_ID { sheet = map.get(&index.sheets, value).unwrap_or(NONE) }
+        if col == ITEM_ID { uid = number(value, "id-") }
+        if col == VERSION { rev = number(value, "rev-") }
+        if col == LOCAL_ID && value.len() <= 64 { local.extend(value) }
+    }
+    if uid.is_none() || rev.is_none() || sheet == NONE { return NONE }
+    let id = map.get(&index.rows, (sheet, uid.unwrap())).unwrap_or(NONE)
+    if id == NONE || !str.eq(&local, &t.rows[id].local) { return NONE }
+    if t.rows[id].revision != rev.unwrap() {
+        let _ = fail(t, "Stale package revision. Re-export the table before editing.")
+        return NONE
+    }
+    if map.insert(&mut index.seen, id, true).is_some() {
+        let _ = fail(t, "Duplicate package in CSV")
+        return NONE
+    }
+    id
+}
+
+fn decode_cell(t: &mut Table, b: &mut Batch, row: usize, col: usize, value: &[u8]) -> bool {
+    if str.eq(value, "<keep>") { return true }
+    if str.eq(value, "<source>") { return use_source(t, b, row, col) }
+    if str.eq(value, "<empty>") { return put(t, b, row, col, "") }
+    if str.eq(value, "<varies>") {
+        if original(t, cell(t, row, col)).kind != VARIES { return fail(t, "Only mixed gate properties may use <varies>") }
+        return revert_cell(t, b, row, col)
+    }
+    if col >= CUSTOM && value.len() == 0 { return remove(t, b, row, col) }
+    put(t, b, row, col, literal(value))
+}
+
+fn read_csv(t: &mut Table, data: &[u8]) -> bool {
+    if data.len() > FILE_LIMIT || !utf8.valid(data) { return fail(t, "Expected UTF-8 CSV up to 128 MiB") }
+    let start: usize = if str.starts_with(data, "\u{FEFF}") { 3 } else { 0 }
+    var reader = csv.reader_with(&data[start..data.len()], csv.Options { skip_empty: true, ..csv.RFC4180 })
+    var header = match csv.next_record(&mut reader) { Ok(Some(v)) => v, _ => return fail(t, "Missing or malformed CSV header") }
+    var cols: [usize; >..] = []
+    if !read_columns(t, &mut header, &mut cols) { return false }
+    var index = Lookup { sheets: [], rows: [], seen: [] }
+    for i in 0..t.sources.len() { let _ = map.insert(&mut index.sheets, &t.sources[i].id, i) }
+    for i in 0..t.rows.len() {
+        let v = &t.rows[i]
+        if map.insert(&mut index.rows, (v.sheet, v.uid), i).is_some() { return fail(t, "Ambiguous project UID") }
+    }
+    var b = batch()
+    while true {
+        var line = match csv.next_record(&mut reader) {
+            Ok(Some(v)) => v, Ok(None) => break, Err(_) => return fail(t, "Malformed quoted field in CSV"),
+        }
+        if csv.len(&line) != cols.len() { return fail(t, "CSV row and header have different column counts") }
+        let row = locate(t, &mut index, &cols, &mut line)
+        if row == NONE {
+            if t.error.len() == 0 { return fail(t, "Missing or changed package identity in CSV") }
+            return false
+        }
+        csv.reset(&mut line)
+        var scratch: [u8; 513] = undefined
+        for col in &cols {
+            let item = csv.next_field(&mut line).unwrap()
+            if col >= MAX_COLUMNS { continue }
+            let value = match csv.text(item, &mut scratch) { Some(v) => v, None => return fail(t, "CSV value is too long") }
+            if !decode_cell(t, &mut b, row, col, value) { return false }
+        }
+    }
+    commit(t, &b)
+}
+
+pub fn import_csv(t: &mut Table, data: &[u8]) -> bool {
+    t.error.clear()
+    let before = t.columns.len()
+    if read_csv(t, data) { return true }
+    vec.truncate(&mut t.columns, before)
+    false
+}
+
+pub fn import_file(t: &mut Table, name: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    if !documents.read_bytes(&mut data, name, FILE_LIMIT) { return fail(t, "Cannot read CSV or file exceeds 128 MiB") }
+    import_csv(t, &data)
+}

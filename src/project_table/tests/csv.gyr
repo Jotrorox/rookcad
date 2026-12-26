@@ -1,0 +1,63 @@
+use project_table as grid
+use str
+use fmt
+
+#[test]
+fn project_csv_round_trip_is_literal_and_stale_or_duplicate_rows_are_atomic() {
+    var t = grid.empty()
+    packages(&mut t)
+    let note = grid.add_field(&mut t, "Note, with quotes \"")
+    let opt = grid.add_field(&mut t, "DNP")
+    var b = grid.batch()
+    assert(grid.put(&mut t, &mut b, 0, note, " =SUM(1,2)"))
+    assert(grid.put(&mut t, &mut b, 1, note, "a \"quoted\" value"))
+    assert(grid.put(&mut t, &mut b, 2, note, "'first"))
+    assert(grid.put(&mut t, &mut b, 0, opt, "<source>"))
+    assert(grid.put(&mut t, &mut b, 1, opt, ""))
+    assert(grid.put(&mut t, &mut b, 0, grid.DNP, "yes"))
+    assert(grid.use_source(&mut t, &mut b, 1, grid.CUSTOM))
+    assert(grid.put(&mut t, &mut b, 0, grid.REF, "R12"))
+    assert(grid.commit(&mut t, &b) && t.changed == 8)
+    var data: [u8; >..] = []
+    assert(grid.export_csv(&mut t, &mut data))
+    assert(str.contains(&data, "' =SUM(1,2)") && str.contains(&data, "'<source>"))
+    assert(str.contains(&data, "''first") && str.contains(&data, "<empty>"))
+    var copy = grid.empty()
+    packages(&mut copy)
+    assert(grid.import_csv(&mut copy, &data) && copy.changed == 8)
+    for row in 0..3 {
+        for col in 0..t.columns.len() {
+            assert(str.eq(grid.text(&t, row, col), grid.text(&copy, row, col)))
+            assert(grid.state(&t, row, col) == grid.state(&copy, row, col))
+        }
+    }
+    assert(grid.undo(&mut copy) && !grid.can_undo(&copy) && copy.changed == 0)
+    packages(&mut copy)
+    copy.rows[1].revision += 1
+    assert(!grid.import_csv(&mut copy, &data) && str.contains(&copy.error, "Stale"))
+    assert(copy.columns.len() == grid.CUSTOM + 1 && copy.changed == 0)
+    packages(&mut copy)
+    let first = str.find(&data, 10).unwrap() + 1
+    var dup: [u8; >..] = []
+    dup.extend(&data)
+    dup.extend(&data[first..data.len()])
+    assert(!grid.import_csv(&mut copy, &dup) && str.contains(&copy.error, "Duplicate"))
+    assert(copy.columns.len() == grid.CUSTOM + 1 && copy.changed == 0)
+}
+
+#[test]
+fn project_csv_accepts_reordered_columns_and_row_subsets_with_full_identity() {
+    var t = grid.empty()
+    packages(&mut t)
+    var input: [u8; 1024] = undefined
+    let size = fmt.write(&mut input, "\u{FEFF}Value,UID,Local,Revision,Sheet,Field:Quote\r\n100k,id-32,R2,rev-{},control,@local\r\n", t.rows[1].revision).unwrap()
+    assert(grid.import_csv(&mut t, &input[0..size]))
+    assert(t.changed == 2 && str.eq(grid.text(&t, 1, grid.VALUE), "100k"))
+    assert(str.eq(grid.text(&t, 1, grid.column(&t, "Quote", true)), "@local"))
+    assert(!grid.import_csv(&mut t, "Sheet,UID,Local,Value,Field:Bad\n"))
+    assert(!grid.import_csv(&mut t, "Sheet,UID,Revision,Local,Value,Value\n"))
+    assert(!grid.import_csv(&mut t, "Sheet,UID,Revision,Local,Width\n"))
+    assert(!grid.import_csv(&mut t, "Sheet,UID,Revision,Local,Value\ncontrol,id-30,rev-2,R5,6\n"))
+    assert(grid.column(&t, "Bad", true) == grid.NONE && t.changed == 2 && grid.undo(&mut t))
+    assert(t.changed == 0)
+}
