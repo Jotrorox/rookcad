@@ -1,0 +1,76 @@
+use circuit as c
+use circuit.Sheet
+use fmt
+use os.file
+use os.sys
+use storage
+
+pub const PDF: u8 = 1
+pub const SVG: u8 = 2
+pub const BOM: u8 = 3
+pub const NETLIST: u8 = 4
+pub const PINS: u8 = 5
+pub const PACKAGE: u8 = 6
+
+const MAX_FILE: usize = 240 * 1024 * 1024
+
+// Exclusive create also handles a competing exporter between the destination
+// check and the write. Only a file this call created can be removed on error.
+fn create(path: &[u8], data: &[u8]) -> bool {
+    let flags = sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL
+    var f = match file.open_with(path, flags, file.MODE) { Ok(f) => f, Err(_) => return false }
+    let ok = file.write(&mut f, data).is_ok() && file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if !ok || !closed { let _ = file.remove(path) }
+    ok && closed
+}
+
+fn save(path: &[u8], encode: fn(&mut [u8]) -> usize) -> bool {
+    var data: [u8; >..] = []
+    if !storage.grow(&mut data, 65536) { return false }
+    var n = encode(&mut data[0..data.len()])
+    if n > data.len() {
+        if n > MAX_FILE || !storage.grow(&mut data, n) { return false }
+        n = encode(&mut data[0..data.len()])
+    }
+    n > 0 && n <= data.len() && create(path, &data[0..n])
+}
+
+fn parts_list(s: &Sheet, path: &[u8], opt: &Settings) -> bool {
+    save(path, fn(buf: &mut [u8]) -> usize {
+        var w = fmt.writer(buf)
+        table(&mut w, s, &opt.page, variant(opt))
+        fmt.written(&w)
+    })
+}
+
+pub fn export(s: &Sheet, path: &[u8], kind: u8) -> bool {
+    let opt = settings()
+    write(s, path, kind, &opt)
+}
+
+pub fn write(s: &Sheet, path: &[u8], kind: u8, opt: &Settings) -> bool {
+    if opt.active == 0 { return write_effective(s, path, kind, opt) }
+    var selected = c.empty()
+    effective_sheet(&mut selected, s, opt) && write_effective(&selected, path, kind, opt)
+}
+
+// This also allows the CLI to preflight physical footprints on the exact
+// population being released, after resolving alternative packages.
+pub fn write_effective(s: &Sheet, path: &[u8], kind: u8, opt: &Settings) -> bool {
+    if path.len() == 0 || path.len() > 2048 || file.exists(path) || !valid_page(&opt.page) || !c.valid(s) { return false }
+    if kind == BOM { return parts_list(s, path, opt) }
+    var graph = c.graph()
+    let report = c.analyze(&mut graph, s)
+    if kind == SVG {
+        var d = document()
+        if !plot(&mut d, s, &mut graph, opt, "") { return false }
+        return write_svg(&d, path)
+    }
+    if report.errors > 0 { return false }
+    var l = list()
+    if !connections(&mut l, s, &mut graph) { return false }
+    if kind == NETLIST { return save(path, fn(buf: &mut [u8]) -> usize { netlist(s, &l, variant(opt), buf) }) }
+    if kind == PINS { return save(path, fn(buf: &mut [u8]) -> usize { pin_list(s, &l, buf) }) }
+    false
+}

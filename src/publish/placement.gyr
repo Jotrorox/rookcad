@@ -1,0 +1,330 @@
+use circuit as c
+use circuit.{Part, Sheet}
+use collections.map
+use fmt
+use str
+use symbols as sy
+
+// A small occupancy raster is used only to score alternative label positions.
+// Exact geometry stays in the display list. A distant stray note cannot force
+// an unbounded allocation, nor can this grid change electrical connectivity.
+const CELLS: usize = 1024
+struct Coverage { x: f64, y: f64, scale: f64, mask: [u8; >..] }
+fn coverage() -> Coverage { Coverage { x: 0.0, y: 0.0, scale: 1.0, mask: [] } }
+
+fn cell_index(v: f64) -> usize { v.max(0.0).min((CELLS - 1) as f64) as usize }
+
+fn penalty(grid: &mut Coverage, b: Bounds, set: u8) -> f64 {
+    let x = cell_index((b.left - grid.x) * grid.scale)
+    let y = cell_index((b.top - grid.y) * grid.scale)
+    let u = 1 + cell_index((b.right - grid.x) * grid.scale)
+    let v = 1 + cell_index((b.bottom - grid.y) * grid.scale)
+    var cost: usize = 0
+    for j in y..v {
+        let start = j * CELLS
+        for i in x..u {
+            let at = start + i
+            cost += grid.mask[at] as usize
+            if set != 0 { grid.mask[at] = grid.mask[at].max(set) }
+        }
+    }
+    cost as f64 / ((u - x) * (v - y)) as f64
+}
+
+fn block_text(grid: &mut Coverage, d: &Document, first: usize) {
+    for i in first..d.captions.len() { let _ = penalty(grid, text_box(&d.captions[i]), 10) }
+}
+
+fn occupy(grid: &mut Coverage, bounds: Bounds, s: &Sheet, bodies: &[Bounds]) {
+    let span = (bounds.right - bounds.left).max(bounds.bottom - bounds.top)
+    grid.scale = (CELLS as f64 / (span + 32.0)).min(12.0)
+    grid.x = bounds.left - 16.0
+    grid.y = bounds.top - 16.0
+    let row: [u8; CELLS] = [0; CELLS]
+    for _i in 0..CELLS { grid.mask.extend(&row) }
+    for w in &s.wires {
+        let wire_box = Bounds { left: c.units(w.a.x.min(w.b.x)) - 0.08, top: c.units(w.a.y.min(w.b.y)) - 0.08,
+            right: c.units(w.a.x.max(w.b.x)) + 0.08, bottom: c.units(w.a.y.max(w.b.y)) + 0.08 }
+        let _ = penalty(grid, wire_box, 6)
+    }
+    for box in bodies { let _ = penalty(grid, box, 8) }
+}
+
+// A caption stack stays together while alternatives are tested around a
+// component. The first open location wins, otherwise use minimum overlap.
+fn position(grid: &mut Coverage, b: Bounds, w: f64, h: f64, above: bool) -> (f64, f64) {
+    let cx = (b.left + b.right - w) * 0.5
+    let cy = (b.top + b.bottom - h) * 0.5
+    let ax = b.right + 0.62
+    let bx = b.left - w - 0.62
+    let ay = b.top - h - 0.48
+    let by = b.bottom + 0.48
+    let options = [(ax, cy), (bx, cy), (cx, ay), (cx, by),
+        (ax, b.top), (bx, b.top), (ax, b.bottom - h), (bx, b.bottom - h),
+        (b.left, ay), (b.right - w, ay), (b.left, by), (b.right - w, by)]
+    var best: f64 = 20.0
+    var chosen: usize = 0
+    for k in 0..options.len() {
+        let i = if above && k < 4 { (k + 2) % 4 } else { k }
+        let (x, y) = options[i]
+        let box = Bounds { left: x - 0.2, top: y - 0.16, right: x + w + 0.2, bottom: y + h + 0.16 }
+        let score = penalty(grid, box, 0)
+        if score < best {
+            chosen = i
+            best = score
+            if best == 0.0 { break }
+        }
+    }
+    options[chosen]
+}
+
+fn reference(part: &Part) -> Key {
+    var tag = designator(part)
+    if part.units <= 1 || part.unit == 0 { return tag }
+    var n = part.unit
+    var suffix: [u8; ..4] = []
+    while n > 0 {
+        n -= 1
+        suffix.push(65 + (n % 26) as u8).unwrap()
+        n /= 26
+    }
+    while let Some(ch) = suffix.pop() { tag.push(ch).unwrap() }
+    tag
+}
+
+fn web_link(url: &[u8]) -> bool {
+    if !str.starts_with(url, "https://") && !str.starts_with(url, "http://") { return false }
+    for b in url { if b <= 32 || b >= 127 { return false } }
+    true
+}
+
+fn field_stack(d: &mut Document, grid: &mut Coverage, s: &Sheet, p: &Part, b: Bounds) {
+    var tag = reference(p)
+    if p.dnp { tag.extend("  DNP") }
+    let h: f64 = if p.value.len() == 0 { 1.05 } else { 2.23 }
+    let w = measure(&tag, 1.0, true).max(measure(&p.value, 0.94, false))
+    let (x, y) = position(grid, b, w, h, p.kind == c.IC || p.kind == c.REG || b.right - b.left >= b.bottom - b.top)
+    let first = d.captions.len()
+    let index = caption(d, x, y + 0.80, 1.0, if p.dnp { OMIT } else { REF }, true, false, &tag)
+    let uri = property(s, p, "Datasheet")
+    if index != END && web_link(uri) {
+        let span = store(d, uri)
+        d.captions[index].uri = span
+    }
+    let _ = caption(d, x, y + 1.99, 0.94, INK, false, false, &p.value)
+    block_text(grid, d, first)
+}
+
+fn marker(d: &mut Document, p: &Part) -> usize {
+    let q = c.world(p, 0, if p.kind == c.GND { 3 } else { -2 })
+    let anchor_x = c.units(q.x)
+    let anchor_y = c.units(q.y)
+    let dx = q.x - p.at.x
+    let dy = q.y - p.at.y
+    let width = measure(&p.value, 0.95, true)
+    let x = if dx == 0 { anchor_x - width * 0.5 } else if dx < 0 { anchor_x - width } else { anchor_x }
+    let y = anchor_y + if dy < 0 { 0.0 } else if dy > 0 { 0.25 } else { 0.32 }
+    caption(d, x, y, 0.95, SIGNAL, true, false, &p.value)
+}
+
+fn close_to(x: f64, y: f64, u: f64, v: f64) -> bool {
+    (x - u).abs() < 0.000001 && (y - v).abs() < 0.000001
+}
+
+fn pin_text(d: &mut Document, s: &Sheet, p: &Part, j: usize, shape: &[c.Segment], box: Bounds, page: &Page) {
+    let q = c.pin_at(s, p, j)
+    let x = c.units(q.x)
+    let y = c.units(q.y)
+    if c.terminal_marked(s, p, j) {
+        segment(d, x - 0.26, y - 0.26, x + 0.26, y + 0.26, 0.11, REF)
+        segment(d, x - 0.26, y + 0.26, x + 0.26, y - 0.26, 0.11, REF)
+    }
+    if !page.pin_numbers && !page.pin_names { return }
+    // A visible lead has one endpoint at the electrical anchor, in every
+    // orientation. Derive label direction from the transformed lead itself.
+    var u = x
+    var v = y
+    var numbers = page.pin_numbers
+    var names = page.pin_names
+    if p.symbol != 0 {
+        let e = c.entry(s, p)
+        let pin = &s.library.pins[e.pin + j]
+        if pin.hidden { return }
+        let tip = c.local_to_world(p, sy.tip(pin))
+        u = c.units(tip.x)
+        v = c.units(tip.y)
+        names = names && e.meta.show_names
+        numbers = numbers && e.meta.show_numbers
+    } else {
+        for line in shape {
+        if close_to(x, y, line.x, line.y) { u = line.u
+            v = line.v
+            break }
+        if close_to(x, y, line.u, line.v) { u = line.x
+            v = line.y
+            break }
+        }
+    }
+    if close_to(x, y, u, v) || (x != u && y != v) { return }
+    let vertical = x == u
+    let number = c.terminal_number(s, p, j)
+    if numbers && number.len() > 0 {
+        let length = (x - u).abs() + (y - v).abs()
+        let size = (length * 0.85 / measure(number, 1.0, false).max(0.01)).min(0.59)
+        let half = measure(number, size, false) * 0.5
+        let cx = if vertical { x - 0.25 } else { (x + u) * 0.5 - half }
+        let cy = if vertical { (y + v) * 0.5 + half } else { y - 0.25 }
+        let _ = caption(d, cx, cy, size, SUBTLE, false, vertical, number)
+    }
+    if !names || p.kind == c.JACK || p.kind == c.LED || p.kind == c.CAP || p.kind == c.RES { return }
+    let name = c.terminal_name(s, p, j)
+    if name.len() == 0 || str.eq(name, "~") { return }
+    let available = if vertical { (box.bottom - box.top) * 0.5 - (y - v).abs() } else { (box.right - box.left) * 0.5 - (x - u).abs() }
+    let size = ((available - 0.5).max(0.5) / measure(name, 1.0, false).max(0.01)).min(0.66)
+    let width = measure(name, size, false)
+    if vertical && p.kind == c.REG {
+        let _ = caption(d, u - width * 0.5, v + if v < y { -0.65 } else { 1.0 }, size, INK, false, false, name)
+    } else {
+        let a = if vertical { x + size * 0.35 } else if x < u { u + 0.38 } else { u - width - 0.38 }
+        let b = if !vertical { y + size * 0.35 } else if y > v { v - 0.38 } else { v + width + 0.38 }
+        let _ = caption(d, a, b, size, INK, false, vertical, name)
+    }
+}
+
+fn body_text(d: &mut Document, s: &Sheet, p: &Part) {
+    let entry = c.entry(s, p)
+    for i in entry.text..entry.text + entry.texts {
+        let t = &s.library.texts[i]
+        let q = c.local_to_world(p, t.at)
+        let vertical = (t.angle / 90 + p.turn as u16) % 2 == 1
+        let size = c.units(t.size)
+        var lines = str.lines(&t.value)
+        var total: usize = 0
+        while let Some(_line) = str.next(&mut lines) { total += 1 }
+        var rows = str.lines(&t.value)
+        var delta = (0.35 - (total as f64 - 1.0) * 0.62) * size
+        while let Some(line) = str.next(&mut rows) {
+            let half = measure(line, size, false) * 0.5
+            let x = c.units(q.x) + if vertical { delta } else { -half }
+            let y = c.units(q.y) + if vertical { half } else { delta }
+            let _ = caption(d, x, y, size, INK, false, vertical, line)
+            delta += size * 1.24
+        }
+    }
+}
+
+fn junction(d: &mut Document, graph: &mut c.Graph, q: c.Point) {
+    if c.junction(graph, q) {
+        let x = c.units(q.x)
+        let y = c.units(q.y)
+        segment(d, x, y, x, y, 0.33, SIGNAL)
+    }
+}
+
+fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8], page: &PrintedPage) -> bool {
+    var bounds = INITIAL
+    for w in &s.wires {
+        let x = c.units(w.a.x)
+        let y = c.units(w.a.y)
+        let u = c.units(w.b.x)
+        let v = c.units(w.b.y)
+        segment(d, x, y, u, v, 0.096, SIGNAL)
+        include(&mut bounds, x, y)
+        include(&mut bounds, u, v)
+    }
+    var shapes: [Bounds; >..] = []
+    var segments: [c.Segment; >..<] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        var b = INITIAL
+        include(&mut b, c.units(p.at.x), c.units(p.at.y))
+        c.draw_shape(s, p, &mut segments)
+        let pen = if c.named(p.kind) || p.kind == c.POWER_FLAG { SIGNAL } else { INK }
+        if p.symbol != 0 { body_text(d, s, p) }
+        for index in 0..segments.len() {
+            let l = segments[index]
+            let width: f64 = if p.symbol == 0 { 0.115 } else {
+                let v = s.library.strokes[c.entry(s, p).stroke + index].width
+                if v == 0 { 0.115 } else { c.units(v) }
+            }
+            segment(d, l.x, l.y, l.u, l.v, width, pen)
+            include(&mut b, l.x, l.y)
+            include(&mut b, l.u, l.v)
+        }
+        shapes.push(b)
+        include(&mut bounds, b.left, b.top)
+        include(&mut bounds, b.right, b.bottom)
+        if c.physical(p.kind) {
+            for j in 0..c.count(p) { pin_text(d, s, p, j, &segments, b, &opt.page) }
+            if p.dnp {
+                segment(d, b.left, b.top, b.right, b.bottom, 0.12, OMIT)
+                segment(d, b.right, b.top, b.left, b.bottom, 0.12, OMIT)
+            }
+        }
+    }
+    for w in &s.wires {
+        junction(d, graph, w.a)
+        junction(d, graph, w.b)
+    }
+    var grid = coverage()
+    occupy(&mut grid, bounds, s, &shapes)
+    var labels: [map.Slot<u32, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if p.kind == c.NOTE {
+            var buf: [u8; 8192] = undefined
+            let n = match expand(opt, name, &p.value, &mut buf) { Some(n) => n, None => return false }
+            let _ = caption(d, c.units(p.at.x), c.units(p.at.y), 1.05, INK, false, false, &buf[0..n])
+        } else if c.named(p.kind) || p.kind == c.POWER_FLAG {
+            let id = marker(d, p)
+            if id == END { continue }
+            let net = c.graph_net(graph, p.at)
+            if net != 0 {
+                // A circular list makes repeated labels clickable in both
+                // outputs without guessing a destination from their text.
+                if let Some(first) = map.get(&labels, net) {
+                    let old = d.captions[first].target
+                    d.captions[id].target = if old == END { first } else { old }
+                    d.captions[first].target = id
+                } else { let _ = map.insert(&mut labels, net, id) }
+            }
+        }
+    }
+    block_text(&mut grid, d, page.first_text)
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if c.physical(p.kind) { field_stack(d, &mut grid, s, p, shapes[i]) }
+    }
+    fit(d, page, opt, bounds)
+    !d.failed
+}
+
+fn plot(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8]) -> bool {
+    if d.failed || !valid_page(&opt.page) || !text_ok(name) || name.len() > 256 || !d.pages.try_reserve(1) { return false }
+    let (w,h) = dimensions(&opt.page)
+    var buf: [u8; 8192] = undefined
+    let n = match expand(opt, name, &opt.page.title, &mut buf) { Some(n) => n, None => return false }
+    let title = store(d, &buf[0..n])
+    let author = store(d, &opt.page.author)
+    let page = PrintedPage { width: w, height: h, first_line: d.lines.len(), first_text: d.captions.len(), title: title, author: author }
+    if !contents(d, s, graph, opt, name, &page) {
+        d.failed = true
+        return false
+    }
+    if opt.page.frame { border(d, &page, opt, name) }
+    if opt.page.monochrome {
+        for i in page.first_line..d.lines.len() { d.lines[i].color = mono(d.lines[i].color) }
+        for i in page.first_text..d.captions.len() { d.captions[i].color = mono(d.captions[i].color) }
+    }
+    d.pages.push(page)
+    !d.failed
+}
+
+// Project assembly resolves channels one at a time. The display list copies
+// the visible data, so the caller can reuse a single sheet for every page.
+pub fn append(d: &mut Document, s: &Sheet, opt: &Settings, name: &[u8]) -> bool {
+    if !c.valid(s) { return false }
+    var graph = c.graph()
+    let _ = c.analyze(&mut graph, s)
+    plot(d, s, &mut graph, opt, name)
+}

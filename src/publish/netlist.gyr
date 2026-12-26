@@ -1,0 +1,118 @@
+use circuit as c
+use circuit.Sheet
+use collections.map
+use collections.vec
+use encoding.json
+use fmt
+
+// Group pin occurrences by the independent graph for the exact revision being
+// written. Dense IDs follow natural reference order, not graph hash slots.
+const END: usize = 0xFFFFFFFF
+struct Connection { id: usize, pin: usize, next: usize }
+struct Net { first: usize, last: usize, label: usize }
+struct List {
+    connections: [Connection; >..], nets: [Net; >..], packages: [usize; >..],
+}
+
+fn list() -> List { List { connections: [], nets: [], packages: [] } }
+
+fn connections(l: &mut List, s: &Sheet, graph: &mut c.Graph) -> bool {
+    var ids: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        if c.physical(s.parts[i].kind) { ids.push(i) }
+    }
+    vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { ref_before(&s.parts[a], &s.parts[b]) })
+    var groups: [map.Slot<u32, usize>; >..] = []
+    for i in &ids {
+        let p = &s.parts[i]
+        if c.first_unit(s, i) { l.packages.push(i) }
+        if !l.connections.try_reserve(c.count(p)) { return false }
+        for j in 0..c.count(p) {
+            let at = c.pin_at(s, p, j)
+            let net = c.graph_net(graph, at)
+            if net == 0 { return false }
+            let index = l.connections.len()
+            if let Some(k) = map.get(&groups, net) {
+                let v = &mut l.nets[k]
+                l.connections[v.last].next = index
+                v.last = index
+            } else {
+                if !l.nets.try_reserve(1) || map.try_insert(&mut groups, net, l.nets.len()).is_err() { return false }
+                l.nets.push(Net { first: index, last: index, label: c.graph_label(graph, at) })
+            }
+            l.connections.push(Connection { id: i, pin: j, next: END })
+        }
+    }
+    true
+}
+
+fn label(s: &Sheet, net: Net) -> &[u8] {
+    if net.label < s.parts.len() { &s.parts[net.label].value } else { "" }
+}
+
+fn object_id(uid: u64) -> [u8; ..20] {
+    var b: [u8; 20] = undefined
+    let n = fmt.write(&mut b, "{}", uid).unwrap()
+    var out: [u8; ..20] = []
+    out.extend(&b[0..n])
+    out
+}
+
+fn netlist(s: &Sheet, l: &List, build: &[u8], out: &mut [u8]) -> usize {
+    var w = json.writer(out)
+    w.begin_object().key("format").str("RookCAD netlist").key("version").uint(1)
+    w.key("project").str(&object_id(s.project)).key("variant").str(build)
+    w.key("parts").begin_array()
+    for i in &l.packages {
+        let p = &s.parts[i]
+        w.begin_object().key("reference").str(&designator(p))
+        w.key("value").str(&p.value).key("footprint").str(&p.footprint).key("mpn").str(&p.mpn)
+        w.key("dnp").boolean(p.dnp).key("on_board").boolean(!p.exclude_board).key("in_bom").boolean(!p.exclude_bom)
+        w.key("fields").begin_object()
+        for f in &p.fields { w.key(&f.name).str(&f.value) }
+        w.end().end()
+    }
+    w.end().key("nets").begin_array()
+    for i in 0..l.nets.len() {
+        let net = l.nets[i]
+        w.begin_object().key("id").uint(i as u64 + 1).key("name").str(label(s, net))
+        w.key("nodes").begin_array()
+        var j = net.first
+        while j != END {
+            let x = l.connections[j]
+            let p = &s.parts[x.id]
+            w.begin_object().key("reference").str(&designator(p)).key("id").str(&object_id(p.uid))
+            w.key("unit").uint(p.unit as u64).key("pin").str(c.terminal_number(s, p, x.pin))
+            w.key("name").str(c.terminal_name(s, p, x.pin)).key("type").str(c.role_name(c.terminal_role(s, p, x.pin)))
+            w.key("no_connect").boolean(c.terminal_marked(s, p, x.pin)).end()
+            j = x.next
+        }
+        w.end().end()
+    }
+    w.end().end()
+    match w.finish() { Ok(n) => n, Err(e) => e.needed }
+}
+
+fn pin_list(s: &Sheet, l: &List, out: &mut [u8]) -> usize {
+    var w = fmt.writer(out)
+    fmt.add_str(&mut w, "Net ID,Net,Reference,Unit,Pin,Pin name,Type,No connect,DNP\r\n")
+    for i in 0..l.nets.len() {
+        let net = l.nets[i]
+        var j = net.first
+        while j != END {
+            let x = l.connections[j]
+            let p = &s.parts[x.id]
+            emit(&mut w, "{},", i + 1)
+            csv(&mut w, label(s, net))
+            fmt.add_str(&mut w, ",")
+            csv(&mut w, &designator(p))
+            emit(&mut w, ",{},", p.unit)
+            csv(&mut w, c.terminal_number(s, p, x.pin))
+            fmt.add_str(&mut w, ",")
+            csv(&mut w, c.terminal_name(s, p, x.pin))
+            emit(&mut w, ",{},{},{}\r\n", c.role_name(c.terminal_role(s, p, x.pin)), c.terminal_marked(s, p, x.pin), p.dnp)
+            j = x.next
+        }
+    }
+    fmt.written(&w)
+}

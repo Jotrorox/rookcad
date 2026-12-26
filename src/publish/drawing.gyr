@@ -1,0 +1,297 @@
+// Both vector outputs use one display list in paper millimetres. Keep all
+// positions in f64 until the sheet's exact bounds and fit are known.
+use circuit as c
+use circuit.{Sheet, Part}
+use collections.map
+use fmt
+use str
+use str.utf8
+
+const INK: u32 = 0x182D40
+const SIGNAL: u32 = 0x00715C
+const REF: u32 = 0x154879
+const SUBTLE: u32 = 0x556779
+const FRAME: u32 = 0x778795
+const OMIT: u32 = 0xAA3F32
+const LIGHT: u32 = 0xB6C2C9
+
+struct Span { start: usize, end: usize }
+const EMPTY: Span = Span { start: 0, end: 0 }
+struct PrintedPage {
+    width: f64, height: f64, first_line: usize, first_text: usize, title: Span, author: Span,
+}
+struct Stroke {
+    x: f64, y: f64, u: f64, v: f64, width: f64, color: u32, dot: bool,
+}
+struct Caption {
+    x: f64, y: f64, width: f64, size: f64, color: u32,
+    bold: bool, vertical: bool, text: Span, uri: Span, target: usize, page: usize,
+}
+
+pub struct Document {
+    pages: [PrintedPage; >..], lines: [Stroke; >..],
+    captions: [Caption; >..], data: [u8; >..], failed: bool,
+}
+
+pub fn document() -> Document {
+    Document { pages: [], lines: [], captions: [], data: [], failed: false }
+}
+
+fn bytes(d: &Document, text: Span) -> &[u8] { &d.data[text.start..text.end] }
+fn store(d: &mut Document, value: &[u8]) -> Span {
+    let n = d.data.len()
+    if !d.data.try_reserve(value.len()) {
+        d.failed = true
+        return EMPTY
+    }
+    d.data.extend(value)
+    Span { start: n, end: d.data.len() }
+}
+
+// Standard Helvetica advances for printable ASCII, in thousandths of an em.
+// Vector text and its link rectangle share a width even on a headless host.
+const HELVETICA: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+const HELVETICA_BOLD: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+]
+
+fn advance(cp: u32, bold: bool) -> f64 {
+    if cp >= 32 && cp <= 126 {
+        let i = cp as usize - 32
+        let n = if bold { HELVETICA_BOLD[i] } else { HELVETICA[i] }
+        return n as f64 * 0.001
+    }
+    if cp >= 0x300 && cp <= 0x36F { return 0.0 }
+    if cp == 0x3A9 || cp == 0x2126 { return 0.8 }
+    if cp >= 0x2E80 { 1.0 } else { 0.62 }
+}
+
+fn measure(text: &[u8], size: f64, bold: bool) -> f64 {
+    var width: f64 = 0.0
+    var chars = utf8.chars(text)
+    while let Some(cp) = utf8.next(&mut chars) { width += advance(cp, bold) }
+    width * size
+}
+
+fn segment(d: &mut Document, x: f64, y: f64, u: f64, v: f64, width: f64, color: u32) {
+    if !d.lines.try_reserve(1) { d.failed = true
+        return }
+    d.lines.push(Stroke { x: x, y: y, u: u, v: v, width: width, color: color, dot: x == u && y == v })
+}
+
+fn caption(d: &mut Document, x: f64, y: f64, size: f64, color: u32, bold: bool, vertical: bool, text: &[u8]) -> usize {
+    if text.len() == 0 { return END }
+    if !d.captions.try_reserve(1) || !utf8.valid(text) || !text_ok(text) {
+        d.failed = true
+        return END
+    }
+    let i = d.captions.len()
+    let span = store(d, text)
+    d.captions.push(Caption { x: x, y: y, width: measure(text, size, bold), size: size, color: color,
+        bold: bold, vertical: vertical, text: span, uri: EMPTY, target: END, page: d.pages.len() })
+    i
+}
+
+fn mono(hex: u32) -> u32 {
+    if hex == FRAME || hex == LIGHT { return 0x777777 }
+    if hex == SUBTLE { return 0x444444 }
+    0
+}
+
+fn page_title(w: &mut fmt.Writer, opt: &Settings, name: &[u8], text: &[u8]) {
+    let p = &opt.page
+    var start: usize = 0
+    while start < text.len() {
+        let at = match str.find_str(&text[start..text.len()], "${") {
+            Some(i) => start + i,
+            None => break,
+        }
+        let end = match str.find(&text[at + 2..text.len()], b'}') {
+            Some(j) => at + 2 + j,
+            None => break,
+        }
+        fmt.add_str(w, &text[start..at])
+        let key = &text[at + 2..end]
+        match key {
+            "TITLE" => fmt.add_str(w, &p.title),
+            "SHEET" => fmt.add_str(w, name),
+            "PROJECT" => fmt.add_str(w, &p.project),
+            "REVISION" => fmt.add_str(w, &p.revision),
+            "COMPANY" => fmt.add_str(w, &p.company),
+            "AUTHOR" => fmt.add_str(w, &p.author),
+            "DATE" => fmt.add_str(w, &p.date),
+            "PAGE" => emit(w, "{}", p.page),
+            "PAGES" => emit(w, "{}", p.pages),
+            "VARIANT" => fmt.add_str(w, variant(opt)),
+            _ => {
+                var found = false
+                for item in &opt.variables {
+                    if str.eq(&item.key, key) { fmt.add_str(w, &item.text)
+                        found = true
+                        break }
+                }
+                if !found { fmt.add_str(w, &text[at..end + 1]) }
+            }
+        }
+        start = end + 1
+    }
+    fmt.add_str(w, &text[start..text.len()])
+}
+
+fn expand(opt: &Settings, name: &[u8], text: &[u8], buf: &mut [u8]) -> Option<usize> {
+    var w = fmt.writer(buf)
+    page_title(&mut w, opt, name, text)
+    if fmt.written(&w) > buf.len() { None } else { Some(fmt.written(&w)) }
+}
+
+fn fitted(d: &mut Document, x: f64, y: f64, size: f64, width: f64, color: u32, bold: bool, text: &[u8]) {
+    if text.len() == 0 { return }
+    let pts = size.min(width / measure(text, 1.0, bold).max(0.01))
+    let _ = caption(d, x, y, pts, color, bold, false, text)
+}
+
+fn centered(d: &mut Document, x: f64, y: f64, size: f64, color: u32, text: &[u8]) {
+    let _ = caption(d, x - measure(text, size, false) * 0.5, y, size, color, false, false, text)
+}
+
+fn block(d: &mut Document, x: f64, y: f64, width: f64, tag: &[u8], text: &[u8]) {
+    segment(d, x, y, x, y + 17.0, 0.22, FRAME)
+    fitted(d, x + 3.0, y + 5.2, 2.45, width - 6.0, SUBTLE, false, tag)
+    fitted(d, x + 3.0, y + 12.6, 3.8, width - 6.0, INK, true, text)
+}
+
+fn border(d: &mut Document, p: &PrintedPage, opt: &Settings, name: &[u8]) {
+    let a = p.width - 9.0
+    let b = p.height - 9.0
+    let bar = b - 17.0
+    segment(d, 9.0, 9.0, a, 9.0, 0.26, FRAME)
+    segment(d, 9.0, 9.0, 9.0, b, 0.26, FRAME)
+    segment(d, a, 9.0, a, b, 0.26, FRAME)
+    segment(d, 9.0, b, a, b, 0.26, FRAME)
+    segment(d, 9.0, bar, a, bar, 0.32, INK)
+
+    // Cross references read from either side of a folded drawing.
+    let cols = ((a - 9.0) / 37.0).round().max(4.0) as usize
+    let rows = ((bar - 9.0) / 37.0).round().max(3.0).min(26.0) as usize
+    for i in 0..cols {
+        let step = (a - 9.0) / cols as f64
+        let x = 9.0 + step * i as f64
+        let text = fmt.text(n = 8, "{}", i + 1)
+        centered(d, x + step * 0.5, 6.0, 2.2, SUBTLE, fmt.bytes(&text))
+        centered(d, x + step * 0.5, b + 4.7, 2.2, SUBTLE, fmt.bytes(&text))
+        if i > 0 {
+            segment(d, x, 5.0, x, 9.0, 0.2, LIGHT)
+            segment(d, x, b, x, b + 4.0, 0.2, LIGHT)
+        }
+    }
+    for i in 0..rows {
+        let step = (bar - 9.0) / rows as f64
+        let y = 9.0 + step * i as f64
+        let text: [u8; 1] = [65 + i as u8]
+        centered(d, 5.0, y + step * 0.5 + 0.75, 2.2, SUBTLE, &text)
+        centered(d, a + 4.0, y + step * 0.5 + 0.75, 2.2, SUBTLE, &text)
+        if i > 0 {
+            segment(d, 5.0, y, 9.0, y, 0.2, LIGHT)
+            segment(d, a, y, a + 4.0, y, 0.2, LIGHT)
+        }
+    }
+
+    let page = &opt.page
+    let unit = (a - 9.0).min(315.0)
+    var at = a
+    let number = fmt.text(n = 24, "{} / {}", page.page, page.pages)
+    let sheet = unit * 0.135
+    at -= sheet
+    block(d, at, bar, sheet, "SHEET", fmt.bytes(&number))
+    if page.revision.len() > 0 {
+        let w = unit * 0.10
+        at -= w
+        block(d, at, bar, w, "REV", &page.revision)
+    }
+    if page.date.len() > 0 {
+        let w = unit * 0.145
+        at -= w
+        block(d, at, bar, w, "DATE", &page.date)
+    }
+    if page.author.len() > 0 {
+        let w = unit * 0.175
+        at -= w
+        block(d, at, bar, w, "DESIGNED BY", &page.author)
+    }
+    let build = variant(opt)
+    if build.len() > 0 {
+        let w = unit * 0.16
+        at -= w
+        block(d, at, bar, w, "VARIANT", build)
+    }
+    var buf: [u8; 1024] = undefined
+    var w = fmt.writer(&mut buf)
+    for field in [&page.company[0..page.company.len()], &page.project[0..page.project.len()], name] {
+        if field.len() == 0 { continue }
+        if fmt.written(&w) > 0 { fmt.add_str(&mut w, "   /   ") }
+        fmt.add_str(&mut w, field)
+    }
+    if fmt.written(&w) == 0 { fmt.add_str(&mut w, "SCHEMATIC") }
+    fitted(d, 12.0, bar + 5.2, 2.45, at - 15.0, SUBTLE, false, &buf[0..fmt.written(&w)])
+    fitted(d, 12.0, bar + 12.6, 4.4, at - 15.0, INK, true, bytes(d, p.title))
+}
+
+struct Bounds { left: f64, top: f64, right: f64, bottom: f64 }
+const INITIAL: Bounds = Bounds { left: 1000000000.0, top: 1000000000.0, right: -1000000000.0, bottom: -1000000000.0 }
+
+fn include(b: &mut Bounds, x: f64, y: f64) {
+    b.left = b.left.min(x)
+    b.top = b.top.min(y)
+    b.right = b.right.max(x)
+    b.bottom = b.bottom.max(y)
+}
+
+fn text_box(t: &Caption) -> Bounds {
+    if t.vertical {
+        return Bounds { left: t.x - t.size * 0.8, top: t.y - t.width,
+            right: t.x + t.size * 0.26, bottom: t.y }
+    }
+    Bounds { left: t.x, top: t.y - t.size * 0.8, right: t.x + t.width, bottom: t.y + t.size * 0.26 }
+}
+
+fn fit(d: &mut Document, page: &PrintedPage, opt: &Settings, content: Bounds) {
+    var bounds = content
+    for i in page.first_text..d.captions.len() {
+        let b = text_box(&d.captions[i])
+        include(&mut bounds, b.left, b.top)
+        include(&mut bounds, b.right, b.bottom)
+    }
+    let pad: f64 = if opt.page.frame { 16.0 } else { 7.0 }
+    let width = page.width - pad * 2.0
+    let height = page.height - pad * 2.0 - if opt.page.frame { 17.0 } else { 0.0 }
+    let scale = (width / (bounds.right - bounds.left).max(1.0)).min(height / (bounds.bottom - bounds.top).max(1.0)).min(6.0)
+    let x = pad + (width - (bounds.right + bounds.left) * scale) * 0.5
+    let y = pad + (height - (bounds.bottom + bounds.top) * scale) * 0.5
+    for i in page.first_line..d.lines.len() {
+        let v = &mut d.lines[i]
+        v.x = x + v.x * scale
+        v.y = y + v.y * scale
+        v.u = x + v.u * scale
+        v.v = y + v.v * scale
+        v.width = if v.dot { (scale * 0.33).min(1.9) } else { v.width * scale.min(3.5) }
+    }
+    for i in page.first_text..d.captions.len() {
+        let t = &mut d.captions[i]
+        t.x = x + t.x * scale
+        t.y = y + t.y * scale
+        t.width *= scale
+        t.size *= scale
+    }
+}

@@ -34,35 +34,42 @@ fn ref_before(a: &Part, b: &Part) -> bool {
     }
 }
 
-fn custom_field(p: &Part, name: &[u8]) -> &[u8] {
-    for i in 0..p.fields.len() { if str.eq_ignore_case(&p.fields[i].name, name) { return &p.fields[i].value } }
-    ""
-}
-
-fn property(p: &Part, name: &[u8]) -> &[u8] {
+fn property(s: &Sheet, p: &Part, name: &[u8]) -> &[u8] {
     if str.eq_ignore_case(name, "Value") { return &p.value }
     if str.eq_ignore_case(name, "Footprint") { return &p.footprint }
     if str.eq_ignore_case(name, "MPN") { return &p.mpn }
     if str.eq_ignore_case(name, "DNP") { return if p.dnp { "yes" } else { "no" } }
     if str.eq_ignore_case(name, "On board") { return if p.exclude_board { "no" } else { "yes" } }
-    custom_field(p, name)
+    // A placed field (including an intentional blank) overrides the
+    // library default. Keep long catalog values out of the undo records.
+    for i in 0..p.fields.len() { if str.eq_ignore_case(&p.fields[i].name, name) { return &p.fields[i].value } }
+    if p.symbol != 0 {
+        let entry = c.entry(s, p)
+        if str.eq_ignore_case(name, "Symbol") { return &entry.meta.id }
+        if str.eq_ignore_case(name, "Datasheet") { return &entry.meta.datasheet }
+        if str.eq_ignore_case(name, "Description") { return &entry.meta.description }
+        for i in entry.field..entry.field + entry.fields {
+            if str.eq_ignore_case(&s.library.fields[i].name, name) { return &s.library.fields[i].value }
+        }
+    }
+    ""
 }
 
 // Include population state even when a custom grouping omits the DNP
 // column. A fitted part must never share a quantity with an unplaced one.
-fn key_hash(p: &Part, opt: &Page) -> usize {
+fn key_hash(s: &Sheet, p: &Part, opt: &Page) -> usize {
     var hash: usize = if p.dnp { 1 } else { 0 }
     for key in &opt.group_by {
-        for b in property(p, &key) { hash = (hash ^ b as usize) *% 16777619 }
+        for b in property(s, p, &key) { hash = (hash ^ b as usize) *% 16777619 }
         hash = (hash ^ 255) *% 16777619
     }
     hash
 }
 
-fn equivalent(a: &Part, b: &Part, opt: &Page) -> bool {
+fn equivalent(s: &Sheet, a: &Part, b: &Part, opt: &Page) -> bool {
     if a.dnp != b.dnp { return false }
     for key in &opt.group_by {
-        if !str.eq(property(a, &key), property(b, &key)) { return false }
+        if !str.eq(property(s, a, &key), property(s, b, &key)) { return false }
     }
     true
 }
@@ -75,7 +82,7 @@ fn row_before(a: Row, b: Row, s: &Sheet, p: &Page) -> bool {
     if str.eq_ignore_case(&p.sort_by, "Quantity") {
         if a.count != b.count { return (a.count < b.count) != p.descending }
     } else if !str.eq_ignore_case(&p.sort_by, "References") {
-        match str.cmp(property(x, &p.sort_by), property(y, &p.sort_by)) {
+        match str.cmp(property(s, x, &p.sort_by), property(s, y, &p.sort_by)) {
             str.Ordering.Less => return !p.descending,
             str.Ordering.Greater => return p.descending,
             str.Ordering.Equal => {}
@@ -104,12 +111,12 @@ fn cell(w: &mut Writer, s: &Sheet, row: Row, next: &[usize], name: &[u8], build:
     } else if str.eq_ignore_case(name, "Variant") {
         csv(w, build)
     } else {
-        let v = property(&s.parts[row.first], name)
+        let v = property(s, &s.parts[row.first], name)
         var i = next[row.first]
         while i != c.NONE {
             // A broad group can contain distinct supplier codes. Never
             // promote a single member's code to an entire group by accident.
-            if !str.eq(v, property(&s.parts[i], name)) {
+            if !str.eq(v, property(s, &s.parts[i], name)) {
                 csv(w, "(varies)")
                 return
             }
@@ -143,8 +150,8 @@ pub fn table(w: &mut Writer, s: &Sheet, opt: &Page, build: &[u8]) {
             continue
         }
         let p = &s.parts[i]
-        var k = key_hash(p, opt) & (capacity - 1)
-        while buckets[k] != c.NONE && !equivalent(p, &s.parts[rows[buckets[k]].first], opt) { k = (k + 1) & (capacity - 1) }
+        var k = key_hash(s, p, opt) & (capacity - 1)
+        while buckets[k] != c.NONE && !equivalent(s, p, &s.parts[rows[buckets[k]].first], opt) { k = (k + 1) & (capacity - 1) }
         if buckets[k] == c.NONE {
             buckets[k] = rows.len()
             rows.push(Row { first: i, last: i, count: 1 })

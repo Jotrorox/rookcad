@@ -1,0 +1,67 @@
+use fmt
+use fmt.{Writer, add_str}
+
+fn xml(w: &mut Writer, data: &[u8]) {
+    var start: usize = 0
+    for i in 0..data.len() {
+        let entity = match data[i] {
+            34 => "&quot;",
+            38 => "&amp;",
+            60 => "&lt;",
+            62 => "&gt;",
+            _ => continue,
+        }
+        add_str(w, &data[start..i])
+        add_str(w, entity)
+        start = i + 1
+    }
+    add_str(w, &data[start..data.len()])
+}
+
+fn svg_content(w: &mut Writer, d: &Document) {
+    let p = &d.pages[0]
+    add_str(w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    add_str(w, "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"")
+    emit(w, " width=\"{:.3}mm\" height=\"{:.3}mm\" viewBox=\"0 0 {:.3} {:.3}\">\n", p.width, p.height, p.width, p.height)
+    add_str(w, "<title>")
+    xml(w, bytes(d, p.title))
+    emit(w, "</title>\n<rect width=\"{:.3}\" height=\"{:.3}\" fill=\"white\"/>\n<g stroke-linecap=\"round\">\n", p.width, p.height)
+    for v in &d.lines {
+        if v.dot {
+            emit(w, "<circle cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" fill=\"#{:06x}\"/>\n", v.x, v.y, v.width * 0.5, v.color)
+        } else {
+            emit(w, "<path d=\"M{:.4} {:.4}L{:.4} {:.4}\" stroke=\"#{:06x}\" stroke-width=\"{:.5}\"/>\n", v.x, v.y, v.u, v.v, v.color, v.width)
+        }
+    }
+    add_str(w, "</g>\n<g font-family=\"Arial, Helvetica, sans-serif\" xml:space=\"preserve\">\n")
+    for i in 0..d.captions.len() {
+        let t = &d.captions[i]
+        let external = t.uri.end > t.uri.start
+        if external {
+            add_str(w, "<a xlink:href=\"")
+            xml(w, bytes(d, t.uri))
+            add_str(w, "\">")
+        } else if t.target != END {
+            emit(w, "<a xlink:href=\"#field-{}\">", t.target)
+        }
+        emit(w, "<text id=\"field-{}\" x=\"{:.4}\" y=\"{:.4}\" font-size=\"{:.5}\" fill=\"#{:06x}\"", i, t.x, t.y, t.size, t.color)
+        if t.bold { add_str(w, " font-weight=\"bold\"") }
+        if t.vertical { emit(w, " transform=\"rotate(-90 {:.4} {:.4})\"", t.x, t.y) }
+        if t.width > 0.0 { emit(w, " textLength=\"{:.4}\" lengthAdjust=\"spacingAndGlyphs\"", t.width) }
+        add_str(w, ">")
+        xml(w, bytes(d, t.text))
+        add_str(w, "</text>")
+        if external || t.target != END { add_str(w, "</a>") }
+        add_str(w, "\n")
+    }
+    add_str(w, "</g>\n</svg>\n")
+}
+
+pub fn write_svg(d: &Document, path: &[u8]) -> bool {
+    if d.failed || d.pages.len() != 1 { return false }
+    save(path, fn(buf: &mut [u8]) -> usize {
+        var w = fmt.writer(buf)
+        svg_content(&mut w, d)
+        fmt.written(&w)
+    })
+}
