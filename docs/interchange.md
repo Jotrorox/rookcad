@@ -293,6 +293,12 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   written in descending order. Group members match by name after removing
   each side's prefix. Unused members keep separate port anchors. KiCad
   bundles write these individual ports and retain the original bus artwork.
+- Net labels and sheet pins resolve printable KiCad escapes such as
+  `GPIO{slash}AD0` to the same electrical name as `GPIO/AD0`. Updating
+  an unedited label in a source copy preserves its original spelling.
+  Formatting braces in `I2C_{SYS}{SDA SCL}` and `SWD{~{RESET} CLK}`
+  stay with the subscript or overbar. The groups expand to two members
+  apiece. A scalar sheet pin such as `D[0]` stays one literal name.
 - [KiCad bus aliases](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#bus-aliases)
   are available across the whole hierarchy. A group such as
   `PORT{USB}` uses the alias named `USB` and prefixes each expanded

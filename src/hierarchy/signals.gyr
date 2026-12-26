@@ -30,12 +30,67 @@ fn vector(out: &mut [Name; >..<], prefix: &[u8], text: &[u8], range: &[u8]) -> b
     true
 }
 
+// A brace following a formatting introducer is part of the printed
+// signal, not the start of a bus group. Permit nested markup in both
+// the group prefix and member names. Malformed markup stays invalid.
+pub fn after_markup(text: &[u8], at: usize) -> usize {
+    if at == 0 || at >= text.len() || text[at] != 123 { return at }
+    let prev = text[at - 1]
+    if prev != 126 && prev != 94 && prev != 95 && prev != 36 { return at }
+    var depth: usize = 1
+    for i in at + 1..text.len() {
+        let c = text[i]
+        if c == 96 { return at }
+        if c == 123 { depth += 1 }
+        if c == 125 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    at
+}
+
+pub fn signal_delimiter(text: &[u8], ch: u8) -> Option<usize> {
+    var i: usize = 0
+    while i < text.len() {
+        if text[i] == 123 {
+            let end = after_markup(text, i)
+            if end != i { i = end
+                continue }
+        }
+        if text[i] == ch { return Some(i) }
+        i += 1
+    }
+    None
+}
+
 fn token(text: &[u8]) -> bool {
     if !nonempty(text) { return false }
-    for b in text {
-        if b == 32 || b == 96 || b == 64 || b == 123 || b == 125 || b == 91 || b == 93 || b == 44 { return false }
+    var i: usize = 0
+    while i < text.len() {
+        let b = text[i]
+        if b == 123 {
+            let end = after_markup(text, i)
+            if end == i { return false }
+            i = end
+            continue
+        }
+        if b == 32 || b == 96 || b == 64 || b == 125 || b == 91 || b == 93 || b == 44 { return false }
+        i += 1
     }
     true
+}
+
+// Quoted scalar bindings must stay literal when read as expressions,
+// including a single member whose printed name looks like a bus.
+pub fn scalar_expression(name: &[u8]) -> Option<Expression> {
+    if name.len() > 192 || !nonempty(name) || str.find(name, 96).is_some() { return None }
+    var text: Expression = []
+    let quote = !token(name)
+    if quote { text.push(96).unwrap() }
+    text.extend(name)
+    if quote { text.push(96).unwrap() }
+    Some(text)
 }
 
 fn alias_index(p: &Project, key: &[u8]) -> Option<usize> {
@@ -59,7 +114,7 @@ fn parse_signal(p: &Project, src: &[u8], prefix: &[u8], out: &mut [Name; >..<], 
         let a = match alias_index(p, &src[1..len]) { Some(i) => i, None => return false }
         return parse_signal(p, &p.aliases[a].members, prefix, out, depth + 1)
     }
-    if let Some(brace) = str.find(src, 123) {
+    if let Some(brace) = signal_delimiter(src, 123) {
         if src[len - 1] != 125 || brace + 1 >= len - 1 { return false }
         var group: Name = []
         group.extend(prefix)
@@ -96,7 +151,7 @@ fn parse_signal(p: &Project, src: &[u8], prefix: &[u8], out: &mut [Name; >..<], 
         }
         return !quoted && !comma && start == len && out.len() > before
     }
-    if let Some(bracket) = str.find(src, 91) {
+    if let Some(bracket) = signal_delimiter(src, 91) {
         if src[len - 1] != 93 || !token(&src[0..bracket]) { return false }
         return vector(out, prefix, &src[0..bracket], &src[bracket + 1..len - 1])
     }
