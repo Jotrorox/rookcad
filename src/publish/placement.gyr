@@ -49,7 +49,31 @@ fn occupy(grid: &mut Coverage, bounds: Bounds, s: &Sheet, bodies: &[Bounds]) {
             right: c.units(w.a.x.max(w.b.x)) + 0.08, bottom: c.units(w.a.y.max(w.b.y)) + 0.08 }
         let _ = penalty(grid, wire_box, 6)
     }
-    for box in bodies { let _ = penalty(grid, box, 8) }
+    for i in 0..bodies.len() {
+        if s.parts[i].kind != c.ART { let _ = penalty(grid, bodies[i], 8) }
+    }
+}
+
+// A border around a circuit must leave room for the references inside it.
+// Mark only the drawn ink. Divide oblique strokes into short spans, so a
+// diagonal leader never reserves its full bounding rectangle.
+fn occupy_graphics(grid:&mut Coverage, d:&Document, first:usize) {
+    for i in first..d.lines.len() {
+        let l = &d.lines[i]
+        if !l.exact { continue }
+        let r = l.width * 0.5 + 0.075
+        let span = (l.x - l.u).abs().min((l.y - l.v).abs())
+        let n: usize = if l.rectangle { 1 } else { (span * grid.scale * 0.5).ceil().max(1.0).min(512.0) as usize }
+        let dx = (l.u - l.x) / n as f64
+        let dy = (l.v - l.y) / n as f64
+        for j in 0..n {
+            let x = l.x + dx * j as f64
+            let y = l.y + dy * j as f64
+            let b = Bounds { left:x + dx.min(0.0) - r, top:y + dy.min(0.0) - r,
+                right:x + dx.max(0.0) + r, bottom:y + dy.max(0.0) + r }
+            let _ = penalty(grid, b, 5)
+        }
+    }
 }
 
 // A caption stack stays together while alternatives are tested around a
@@ -148,6 +172,8 @@ fn pin_text(d: &mut Document, s: &Sheet, p: &Part, j: usize, shape: &[c.Segment]
     var v = y
     var numbers = page.pin_numbers
     var names = page.pin_names
+    var gap: f64 = 0.38
+    var bubble: f64 = 0.0
     if p.symbol != 0 {
         let e = c.entry(s, p)
         let pin = &s.library.pins[e.pin + j]
@@ -157,6 +183,9 @@ fn pin_text(d: &mut Document, s: &Sheet, p: &Part, j: usize, shape: &[c.Segment]
         v = c.units(tip.y)
         names = names && e.meta.show_names
         numbers = numbers && e.meta.show_numbers
+        let decoration = c.units(sy.decoration(pin))
+        if sy.clocked(pin) { gap += decoration }
+        if sy.inverted(pin) { bubble = decoration }
     } else {
         for line in shape {
         if close_to(x, y, line.x, line.y) { u = line.u
@@ -171,24 +200,24 @@ fn pin_text(d: &mut Document, s: &Sheet, p: &Part, j: usize, shape: &[c.Segment]
     let vertical = x == u
     let number = c.terminal_number(s, p, j)
     if numbers && number.len() > 0 {
-        let length = (x - u).abs() + (y - v).abs()
+        let length = ((x - u).abs() + (y - v).abs() - bubble).max(0.0)
         let size = (length * 0.85 / measure(number, 1.0, false).max(0.01)).min(0.59)
         let half = measure(number, size, false) * 0.5
-        let cx = if vertical { x - 0.25 } else { (x + u) * 0.5 - half }
-        let cy = if vertical { (y + v) * 0.5 + half } else { y - 0.25 }
-        let _ = caption(d, cx, cy, size, SUBTLE, false, vertical, number)
+        let cx = if vertical { x - 0.25 } else { x + (if x < u { length } else { -length }) * 0.5 - half }
+        let cy = if vertical { y + (if y < v { length } else { -length }) * 0.5 + half } else { y - 0.25 }
+        if size > 0.0 { let _ = caption(d, cx, cy, size, SUBTLE, false, vertical, number) }
     }
     if !names || p.kind == c.JACK || p.kind == c.LED || p.kind == c.CAP || p.kind == c.RES { return }
     let name = c.terminal_name(s, p, j)
     if name.len() == 0 || str.eq(name, "~") { return }
     let available = if vertical { (box.bottom - box.top) * 0.5 - (y - v).abs() } else { (box.right - box.left) * 0.5 - (x - u).abs() }
-    let size = ((available - 0.5).max(0.5) / measure(name, 1.0, false).max(0.01)).min(0.66)
+    let size = ((available - gap - 0.12).max(0.5) / measure(name, 1.0, false).max(0.01)).min(0.66)
     let width = measure(name, size, false)
     if vertical && p.kind == c.REG {
         let _ = caption(d, u - width * 0.5, v + if v < y { -0.65 } else { 1.0 }, size, INK, false, false, name)
     } else {
-        let a = if vertical { x + size * 0.35 } else if x < u { u + 0.38 } else { u - width - 0.38 }
-        let b = if !vertical { y + size * 0.35 } else if y > v { v - 0.38 } else { v + width + 0.38 }
+        let a = if vertical { x + size * 0.35 } else if x < u { u + gap } else { u - width - gap }
+        let b = if !vertical { y + size * 0.35 } else if y > v { v - gap } else { v + width + gap }
         let _ = caption(d, a, b, size, INK, false, vertical, name)
     }
 }
@@ -312,6 +341,7 @@ fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, na
     }
     var grid = coverage()
     occupy(&mut grid, bounds, s, &shapes)
+    occupy_graphics(&mut grid,d,page.first_line)
     var labels: [map.Slot<usize, usize>; >..] = []
     var scoped: [map.Slot<u64, usize>; >..] = []
     for r in routes {
