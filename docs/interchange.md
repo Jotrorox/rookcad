@@ -302,7 +302,9 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
 - [KiCad bus aliases](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#bus-aliases)
   are available across the whole hierarchy. A group such as
   `PORT{USB}` uses the alias named `USB` and prefixes each expanded
-  member with `PORT.`. Conflicting definitions stop the import.
+  member with `PORT.`. Each alias definition can hold 4096 bytes. A long
+  definition keeps its compact caption on the page. A class flag on the
+  bus applies to the expanded signals. Conflicting definitions stop the import.
   Project bundles put compatible aliases in the root KiCad schematic.
   The companion netlist preserves nested expressions and any native names
   that could change the meaning of a literal bus member in KiCad.

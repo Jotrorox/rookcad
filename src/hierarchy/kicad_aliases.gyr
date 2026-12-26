@@ -5,16 +5,16 @@ use collections.map
 // The KiCad definition syntax accepts a list of signal names and
 // vectors. Keep those compact. Richer nested expressions can still use
 // their scalar expansion, with the original retained in the sidecar.
-fn alias_body(p: &Project, a: &Alias) -> Option<Expression> {
+fn alias_body(p: &Project, a: &Alias) -> Option<AliasBody> {
     let v = &a.members
     if v.len() == 0 { return None }
     let braces = v[0] == 123 && v[v.len() - 1] == 125
     let body = if braces { &v[1..v.len() - 1] } else { &v[0..v.len()] }
-    var compact = body.len() > 0 && body.len() <= 510
+    var compact = body.len() > 0 && body.len() <= MAX_ALIAS_BYTES - 2
     for ch in body {
         if ch == 123 || ch == 125 || ch == 64 || ch == 96 || ch == 44 { compact = false }
     }
-    var text: Expression = []
+    var text: AliasBody = []
     if compact {
         var words = str.split(body, 32)
         while let Some(word) = words.next() {
@@ -29,7 +29,7 @@ fn alias_body(p: &Project, a: &Alias) -> Option<Expression> {
         for item in &names {
             if !literal_member(&item) { return None }
             if text.len() > 0 { text.extend(" ") }
-            if text.len() + item.len() > 510 { return None }
+            if text.len() + item.len() > MAX_ALIAS_BYTES - 2 { return None }
             text.extend(&item)
         }
     }
@@ -56,4 +56,51 @@ fn write_aliases(w: &mut Writer, p: &Project) {
         }
         add_str(w, "))")
     }
+}
+
+// Only an entire token inside a group can be an alias. Expand it without
+// its braces to retain prefixes and preserve vector ranges when possible.
+pub fn resolve_bus_aliases(aliases: &[Alias], name: &[u8], out: &mut AliasBody) -> bool {
+    out.clear()
+    if name.len() == 0 || name.len() > MAX_ALIAS_BYTES { return false }
+    var start: usize = 0
+    var depth: usize = 0
+    var skip: usize = 0
+    for i in 0..name.len() + 1 {
+        if i < skip { continue }
+        let ch = if i < name.len() { name[i] } else { 0 }
+        if ch == 123 {
+            skip = after_markup(name, i)
+            if skip > i { continue }
+        }
+        if i < name.len() && ch != 123 && ch != 125 && ch != 32 { continue }
+        if start < i {
+            let word = &name[start..i]
+            var bound = false
+            if depth > 0 && ch != 123 {
+                for a in aliases {
+                    if !str.eq(&a.name, word) { continue }
+                    let n = a.members.len()
+                    let side: usize = if n > 2 && a.members[0] == 123 && a.members[n - 1] == 125 { 1 } else { 0 }
+                    if n == 0 || n - 2 * side + out.len() > MAX_ALIAS_BYTES { return false }
+                    out.extend(&a.members[side..n - side])
+                    bound = true
+                    break
+                }
+            }
+            if !bound {
+                if out.len() + word.len() > MAX_ALIAS_BYTES { return false }
+                out.extend(word)
+            }
+        }
+        if i == name.len() { break }
+        if ch == 123 { depth += 1 }
+        if ch == 125 {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        if out.push(ch).is_none() { return false }
+        start = i + 1
+    }
+    depth == 0
 }
