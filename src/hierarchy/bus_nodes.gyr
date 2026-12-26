@@ -1,0 +1,73 @@
+use drawing as dr
+use circuit as c
+use str
+use collections.map
+
+fn nonphysical(item: &Label) -> bool { item.implicit || item.virtual }
+
+fn bus_pin_marker(part: &c.Part) -> bool {
+    part.kind == c.ART && part.kiid.len() != 0 && str.starts_with(&part.value, BORDER_PIN)
+}
+
+// A bus can pass a signal between two children without a single wire
+// or scalar label on this sheet. Give that signal a graph vertex, never
+// an invented electrical pin at the common position of the bus artwork.
+fn bus_node(p: &mut Project, g: &mut Network, sheet: usize, marker: &c.Part, kind: u8, name: &Name) -> bool {
+    let existing = label_number(g, sheet, name)
+    var node = NONE
+    if let Some(i) = existing {
+        let v = &mut p.labels[i]
+        if kind == c.LABEL || (kind == c.GLOBAL_LABEL && v.global) { return true }
+        if kind == c.PORT {
+            v.port = true
+            return true
+        }
+        node = v.net
+    } else {
+        node = new_vertex(g, sheet, marker.uid, marker.at)
+        if node == NONE { return false }
+    }
+    let id = str.hash_seeded(name, marker.uid).max(1)
+    var part = c.make_part(marker.uid, kind, 1, marker.at)
+    part.label_source = c.BUS_CONTACT
+    part.label_shape = marker.label_shape
+    if !label(p, g, sheet, &part, node, name, marker.at, false, id) { return false }
+    p.labels[p.labels.len() - 1].virtual = true
+    true
+}
+
+fn collect_bus_nodes(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet) -> bool {
+    var pins: [map.Slot<&[u8], usize>; >..] = []
+    var members: [Name; >..<] = []
+    var body: AliasBody = []
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if bus_pin_marker(part) {
+            let _ = map.insert(&mut pins, &part.kiid, i)
+            continue
+        }
+        if dr.bus_item(part) != dr.BUS_NAME { continue }
+        let kind = match part.label_source { c.BUS_PORT => c.PORT, c.GLOBAL_BUS => c.GLOBAL_LABEL, _ => continue }
+        let text = match dr.read(s, part) { Some(v) => v, None => return false }
+        if !resolve_bus_aliases(&p.aliases, &text.text, &mut body) || !expand(p, &body, &mut members) {
+            note(p, sheet, part.uid, part.at, true, "Invalid bus label ", &text.text)
+            continue
+        }
+        for item in &members {
+            if !bus_node(p, g, sheet, part, kind, item) { return false }
+        }
+    }
+    if pins.len() > 0 {
+        for i in 0..p.ports.len() {
+            let port = &p.ports[i]
+            if port.bus_pin.len() == 0 || p.sheets[port.sheet].parent != sheet { continue }
+            let k = match map.get(&pins, &port.kiid) { Some(k) => k, None => continue }
+            if !expand(p, &port.parent, &mut members) { continue }
+            for item in &members {
+                if !bus_node(p, g, sheet, &s.parts[k], c.LABEL, item) { return false }
+            }
+        }
+    }
+    declared_members(p, g, sheet, s)
+    true
+}
