@@ -1,0 +1,60 @@
+use editor as ed
+use project
+use str
+
+fn start_review(p: &Project, e: &mut ed.Editor, code: u8) -> bool {
+    if e.menu != ed.PROJECT || code != ed.review_action(e) { return show_status(e, "Select a reviewable project check.") }
+    if code == ed.H_WAIVE && ed.dirty(e) {
+        return show_status(e, "Save this drawing so the exception can be checked against the project on disk.")
+    }
+    let row = selected_row(e)
+    let v = &mut e.hierarchy
+    v.target = row
+    v.edit_time = p.changed
+    v.edit_size = p.bytes
+    v.edit_group = 0
+    v.edit_revision = e.revision
+    v.from_canvas = false
+    v.form = code
+    v.status.clear()
+    v.values = [[], [], [], []]
+    ed.hierarchy_input(e, 0)
+    true
+}
+
+fn save_review(p: &mut Project, e: &mut ed.Editor) -> bool {
+    let v = &mut e.hierarchy
+    let row = v.target
+    let restoring = v.form == ed.H_RESTORE
+    if restoring {
+        var found = false
+        for item in &p.waivers {
+            if str.eq(&waiver_tag(p, item), &row.tag) && str.eq(&item.key.reason, &row.detail) { found = true }
+        }
+        if !found { return show_status(e, "This exception changed. Reopen Exclusions.") }
+        if !restore_issue(p, &row.tag) { return show_status(e, &p.error) }
+    } else {
+        if e.revision != v.edit_revision || (v.active.len() > 0 && !project.saved_source(e)) {
+            return show_status(e, "This drawing changed. Save or reload it before excluding the issue.")
+        }
+        if !compile(p) { return show_status(e, &p.error) }
+        // A pad can keep its identity while another sheet changes the net.
+        // Match the displayed issue and location again before persisting.
+        var found = false
+        for x in &p.issues {
+            if !str.eq(&issue_tag(p, x), &row.tag) { continue }
+            if str.eq(&issue_description(x), &row.name) && x.at.x == row.at.x && x.at.y == row.at.y &&
+                x.error == (row.accent == 2) { found = true }
+        }
+        if !found { return show_status(e, "This result changed. Reopen Checks before reviewing it.") }
+        if !waive_issue(p, &row.tag, str.trim(&v.values[0])) { return show_status(e, &p.error) }
+    }
+    if !save(p) { return show_status(e, &p.error) }
+    let pos = e.row
+    if refresh_view(e, false) {
+        e.row = pos.min(v.matches.len().max(1) - 1)
+        v.status.clear()
+        if restoring { v.status.extend("Project check restored. Review the current result in Checks.") } else { v.status.extend("Excluded in this instance. Review the reason or restore the check in Exclusions.") }
+    }
+    true
+}

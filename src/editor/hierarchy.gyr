@@ -58,7 +58,8 @@ pub const NETS_TAB: u8 = 1
 pub const PARTS_TAB: u8 = 2
 pub const PORTS_TAB: u8 = 3
 pub const ISSUES_TAB: u8 = 4
-pub const TARGETS_TAB: u8 = 5
+pub const WAIVERS_TAB: u8 = 5
+pub const TARGETS_TAB: u8 = 6
 pub const PROJECT_ROWS: usize = 9
 
 // The editor keeps a filtered view of a single tab. The much larger project
@@ -67,12 +68,12 @@ pub const PROJECT_ROWS: usize = 9
 pub struct ProjectRow {
     pub name: [u8; ..640], pub detail: [u8; ..640], pub scope: [u8; ..256],
     pub sheet: usize, pub uid: u64, pub at: c.Point, pub index: usize,
-    pub indent: usize, pub accent: u8,
+    pub indent: usize, pub accent: u8, pub tag: [u8; ..384],
 }
 
 pub fn project_row() -> ProjectRow {
     ProjectRow { name: [], detail: [], scope: [], sheet: 0, uid: 0, at: c.nm(0, 0), index: 0,
-        indent: 0, accent: 0 }
+        indent: 0, accent: 0, tag: [] }
 }
 
 pub struct Hierarchy {
@@ -105,7 +106,7 @@ pub fn hierarchy_filter(e: &mut Editor) {
     for i in 0..v.rows.len() {
         let r = &v.rows[i]
         if v.query.len() == 0 || matches(&r.name, &v.query) || matches(&r.detail, &v.query) ||
-            matches(&r.scope, &v.query) { v.matches.push(i) }
+            matches(&r.scope, &v.query) || matches(&r.tag, &v.query) { v.matches.push(i) }
     }
 }
 
@@ -131,13 +132,14 @@ fn replace_hierarchy_selection(e: &mut Editor, bytes: &[u8]) {
 }
 
 pub fn hierarchy_text(e: &mut Editor, bytes: &[u8]) {
-    if e.hierarchy.actions || bytes.len() == 0 || !utf8.valid(bytes) { return }
+    if e.hierarchy.form == H_RESTORE || e.hierarchy.actions || bytes.len() == 0 || !utf8.valid(bytes) { return }
     for ch in bytes { if ch < 32 || ch == 127 { return } }
     replace_hierarchy_selection(e, bytes)
 }
 
 fn hierarchy_edit_key(e: &mut Editor, key: Key, mods: win.Mods) -> bool {
     let h = &mut e.hierarchy
+    if h.form == H_RESTORE { return false }
     let field = if h.form != 0 { &h.values[h.input] } else { &h.query }
     h.caret = h.caret.min(field.len())
     h.anchor = h.anchor.min(field.len())
@@ -200,7 +202,8 @@ pub fn hierarchy_fields(form: u8) -> usize {
     match form {
         PROJECT_BIND | H_CLASS | H_PAIR | H_OVERRIDE | H_REPLACE | H_BUS => 4,
         H_REFERENCE | H_DUPLICATE | H_SHEET => 3,
-        H_GLOBAL | H_DETACH | H_EXTRACT => 1,
+        H_GLOBAL | H_DETACH | H_EXTRACT | H_WAIVE => 1,
+        H_RESTORE => 0,
         _ => 2,
     }
 }
@@ -234,7 +237,8 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
                 hierarchy_text(e, &clip[0..n])
             }
             Key.C => {
-                if form != 0 { win.clipboard_set(&e.hierarchy.values[e.hierarchy.input]) }
+                if form == H_RESTORE { win.clipboard_set(&e.hierarchy.target.tag) }
+                else if form != 0 { win.clipboard_set(&e.hierarchy.values[e.hierarchy.input]) }
                 else if e.row < e.hierarchy.matches.len() {
                     let i = e.hierarchy.matches[e.row]
                     win.clipboard_set(&e.hierarchy.rows[i].name)
@@ -257,9 +261,11 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
         Key.Tab => {
             if form != 0 {
                 let n = hierarchy_fields(form)
+                if n == 0 { return 0 }
                 hierarchy_input(e, (e.hierarchy.input + if mods.shift { n - 1 } else { 1 }) % n)
             } else {
-                return hierarchy_tab(e, (tab.min(ISSUES_TAB) + if mods.shift { 4 } else { 1 }) % 5)
+                let section = if tab == TARGETS_TAB { NETS_TAB } else { tab }
+                return hierarchy_tab(e, (section + if mods.shift { 5 } else { 1 }) % 6)
             }
         }
         _ => if form == 0 {

@@ -1,0 +1,98 @@
+use hierarchy as h
+use editor as ed
+use circuit as c
+use str
+use project
+use os.temp
+use os.dir
+
+#[test]
+fn navigator_excludes_and_restores_a_channel_without_editing_the_active_sheet() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-navigator-waive-", &mut root).unwrap()
+    let path = command_file(&root, "io.rooksch")
+    let manifest = command_file(&root, "board.rookpro")
+    var s = c.empty()
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "SYNC", c.OUTPUT)
+    assert(project.write(&s, &path))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "host", &path, 0) && h.add_sheet(&mut p, "host/capture", &path, 100))
+    assert(h.write(&p, &manifest))
+    review_renamed_channel(&manifest)
+    assert(h.load(&mut p, &manifest) && p.waivers.len() == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+fn review_renamed_channel(manifest: &[u8]) {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1024.0, 768.0, 1.0)
+    var r = project.recovery()
+    assert(h.open_in_editor(&mut e, &mut r, manifest))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(project.saved_source(&e))
+    let _ = ed.hierarchy_tab(&mut e, ed.ISSUES_TAB)
+    assert(h.refresh_view(&mut e, false) && e.hierarchy.errors == 1)
+    ed.hierarchy_text(&mut e, "multiple_drivers:pin:1")
+    assert(e.hierarchy.matches.len() == 1 && ed.hierarchy_actions(&e)[0] == ed.H_WAIVE)
+    assert(ed.hierarchy_action(&mut e, 0) == ed.PROJECT_REFRESH)
+    assert(h.start_form(&mut e, e.hierarchy.request, "") && !h.submit_form(&mut e))
+    assert(str.contains(&e.hierarchy.status, "one-line reason") && str.eq(&e.hierarchy.target.scope, "host/capture"))
+    ed.hierarchy_text(&mut e, "Capture device drives the line only during self-test")
+    assert(h.submit_form(&mut e) && e.hierarchy.errors == 0 && e.hierarchy.form == 0)
+    assert(project.saved_source(&e) && e.sheet.policy.count == 0)
+    let _ = ed.hierarchy_tab(&mut e, ed.WAIVERS_TAB)
+    assert(h.refresh_view(&mut e, false) && e.hierarchy.rows.len() == 1)
+    assert(str.contains(&e.hierarchy.rows[0].detail, "self-test") && ed.review_action(&e) == ed.H_RESTORE)
+    assert(h.choose_row(&mut e, &mut r))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(str.eq(&e.hierarchy.active, "host/capture") && e.selected == 0)
+    let _ = ed.hierarchy_tab(&mut e, ed.WAIVERS_TAB)
+    assert(h.refresh_view(&mut e, false) && h.start_form(&mut e, ed.H_RESTORE, ""))
+    ed.hierarchy_text(&mut e, "ignored")
+    assert(e.hierarchy.values[0].len() == 0)
+    assert(h.submit_form(&mut e) && e.hierarchy.errors == 1 && e.hierarchy.matches.len() == 0)
+    assert(project.saved_source(&e))
+}
+
+#[test]
+fn review_form_detects_an_updated_result_on_a_different_sheet() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-stale-waiver-", &mut root).unwrap()
+    let src = command_file(&root, "src.rooksch")
+    let peer = command_file(&root, "peer.rooksch")
+    let manifest = command_file(&root, "board.rookpro")
+    var s = c.empty()
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "TEST", c.OUTPUT)
+    assert(project.write(&s, &src))
+    s.parts[0].number = 2
+    assert(project.write(&s, &peer))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "host", &src, 0) && h.add_sheet(&mut p, "aux", &peer, 0) && h.write(&p, &manifest))
+    review_stale_issue(&manifest, &peer)
+    assert(h.load(&mut p, &manifest) && p.waivers.len() == 0 && h.compile(&mut p) && p.errors == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+fn revise_peer(peer: &[u8]) {
+    var s = c.empty()
+    assert(project.load(&mut s, peer))
+    s.parts[0].table[0].role = c.INPUT
+    assert(project.write(&s, peer))
+}
+
+fn review_stale_issue(manifest: &[u8], peer: &[u8]) {
+    var e = ed.init()
+    ed.start(&mut e)
+    var r = project.recovery()
+    assert(h.open_in_editor(&mut e, &mut r, manifest))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    let _ = ed.hierarchy_tab(&mut e, ed.ISSUES_TAB)
+    assert(h.refresh_view(&mut e, false) && h.start_form(&mut e, ed.H_WAIVE, ""))
+    ed.hierarchy_text(&mut e, "One source per assembly")
+    revise_peer(peer)
+    assert(!h.submit_form(&mut e) && str.contains(&e.hierarchy.status, "result changed"))
+}
