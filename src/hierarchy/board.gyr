@@ -1,0 +1,100 @@
+use circuit as c
+
+// The board uses the KiCad sheet-symbol path (without the root document
+// UUID). Keep paths once per sheet and retain the original coordinate
+// system for a cross-probe into each instance of a reused diagram.
+struct BoardPage { first: usize, end: usize, id: Id, file: Path, stamp: u64, size: u64 }
+pub struct BoardSource {
+    pub component: usize, pub sheet: usize, pub uid: u64, pub local: Reference,
+    pub delta: c.Point,
+}
+pub struct BoardMap {
+    pages: [BoardPage; >..<], data: [u8; >..<], origins: [BoardSource; >..<],
+    pub manifest: Path, stamp: u64, size: u64,
+}
+
+pub fn board_map() -> BoardMap { BoardMap { pages: [], data: [], origins: [], manifest: [], stamp: 0, size: 0 } }
+pub fn clear_board_map(b: &mut BoardMap) {
+    b.pages.clear()
+    b.data.clear()
+    b.origins.clear()
+    b.manifest.clear()
+    b.stamp = 0
+    b.size = 0
+}
+pub fn mapped(b: &BoardMap) -> bool { b.pages.len() > 0 }
+pub fn board_origin(b: &BoardMap, part: usize) -> Option<BoardSource> {
+    if part >= b.origins.len() || b.origins[part].component == NONE { None } else { Some(b.origins[part]) }
+}
+
+pub fn board_prefix(b: &BoardMap, part: usize) -> &[u8] {
+    if part >= b.origins.len() || b.origins[part].sheet >= b.pages.len() { return &b.data[0..0] }
+    let page = &b.pages[b.origins[part].sheet]
+    &b.data[page.first..page.end]
+}
+
+pub fn board_current(b: &BoardMap) -> bool {
+    if b.manifest.len() > 0 && !current(&b.manifest, b.stamp, b.size) { return false }
+    for pg in &b.pages {
+        if !current(&pg.file, pg.stamp, pg.size) { return false }
+    }
+    true
+}
+
+fn board_routes(p: &mut Project, book: &Book, s: &mut c.Sheet, out: &mut BoardMap) -> bool {
+    out.manifest = p.manifest
+    out.stamp = p.changed
+    out.size = p.bytes
+    for i in 0..p.sheets.len() {
+        let v = &p.sheets[i]
+        var path: [u8; >..] = []
+        section_path(p, book, i, &mut path)
+        let first = out.data.len()
+        let root = 1 + book.pages[book.root].doc.len()
+        out.data.extend(&path[root..path.len()])
+        out.pages.push(BoardPage { first: first, end: out.data.len(), id: v.id, file: v.file, stamp: v.updated, size: v.bytes })
+    }
+    var component: usize = 0
+    var label: usize = 0
+    for i in 0..s.parts.len() {
+        let v = &mut s.parts[i]
+        var item = BoardSource { component: NONE, sheet: NONE, local: [], uid: 0, delta: c.nm(0, 0) }
+        if c.physical(v.kind) {
+            if component >= p.components.len() { return fail(p, "Missing component mapping") }
+            let original = &p.components[component]
+            if v.uid != identity(&p.sheets[original.sheet], original.uid) { return fail(p, "Inconsistent component identity") }
+            item = BoardSource { component: component, sheet: original.sheet, uid: original.uid, local: original.local,
+                delta: c.nm(original.at.x - v.at.x, original.at.y - v.at.y) }
+            component += 1
+        } else if c.named(v.kind) {
+            while label < p.labels.len() && p.labels[label].implicit { label += 1 }
+            if label == p.labels.len() { return fail(p, "Missing net mapping") }
+            let key = k_net_name(p, book, &p.nets[p.labels[label].net])
+            if !assign(&mut v.value, &key) { return problem(p, "KiCad board net name is too long ", &key) }
+            label += 1
+        }
+        out.origins.push(item)
+    }
+    // A name collision across sheets must block the change before any PCB
+    // file is created, even if the native project naming was unambiguous.
+    if !c.valid(s) || !same_partition(p, s) { return fail(p, "KiCad net names would change the electrical connections") }
+    if !current_project(p) { return fail(p, "Project changed while preparing board data") }
+    true
+}
+
+pub fn board_sheet(p: &mut Project, s: &mut c.Sheet, out: &mut BoardMap) -> bool {
+    clear_board_map(out)
+    var staged = c.empty()
+    if !assemble(p, &mut staged) { return false }
+    var book = new_book()
+    if !layout(p, &mut book) { return fail(p, "Cannot build schematic instance paths") }
+    if !board_routes(p, &book, &mut staged, out) { clear_board_map(out)
+        return false }
+    c.copy(s, &staged)
+    true
+}
+
+pub fn board_sheet_id(b: &BoardMap, sheet: usize) -> &[u8] {
+    if sheet >= b.pages.len() { return &b.data[0..0] }
+    &b.pages[sheet].id
+}

@@ -1,0 +1,61 @@
+use circuit as c
+use hierarchy as h
+use str
+
+// Use the very same instance IDs, paths and local net names as a KiCad
+// project bundle. An empty PCB path starts a placement draft.
+pub fn project_plan(p: &mut Plan, s: &mut c.Sheet, source: &[u8], pcb: &[u8]) -> bool {
+    reset_plan(p)
+    var design = h.empty()
+    if !h.load(&mut design, source) || !h.board_sheet(&mut design, s, &mut p.sources) {
+        return fail(&mut p.report, "Cannot prepare project for PCB review", &design.error)
+    }
+    if pcb.len() == 0 { return prepare_board(p, s, source) }
+    if !read_board(&mut p.board, pcb, &mut p.report) { return false }
+    var roots = project_libraries(pcb)
+    add_local_roots(&mut roots, &p.sources.manifest)
+    compare_loaded(p, s, &roots)
+}
+
+fn instance_change(design: &mut h.Project, source_part: &h.BoardSource, row: &Change) -> bool {
+    if row.kind == REFERENCE { return h.set_ref(design, source_part.sheet, &source_part.local, &row.board) }
+    if row.kind == DNP || row.kind == BOM {
+        return h.set_field(design, source_part.sheet, &source_part.local, if row.kind == DNP { "DNP" } else { "ExcludeBOM" },
+            if str.eq(&row.board, "yes") { "true" } else { "false" })
+    }
+    if row.kind == PROPERTY { return h.set_field(design, source_part.sheet, &source_part.local, &row.field, &row.board) }
+    if row.kind == VALUE || row.kind == MPN || row.kind == FOOTPRINT {
+        return h.set_field(design, source_part.sheet, &source_part.local, title(row.kind), &row.board)
+    }
+    false
+}
+
+// Only the new manifest changes. Preserve source files, other instances of
+// the same drawing, and any prior overrides outside the reviewed selection.
+pub fn back_project(p: &Plan, s: &c.Sheet, path: &[u8], r: &mut Report) -> bool {
+    r = report()
+    if !h.mapped(&p.sources) || !str.ends_with(path, ".rookpro") { return fail(r, "Choose a new .rookpro file", "") }
+    var expected = c.empty()
+    c.copy(&mut expected, s)
+    if !back(p, &mut expected) { return fail(r, "Review is stale or changes conflict", "") }
+    var design = h.empty()
+    if !h.load(&mut design, &p.sources.manifest) { return fail(r, "Cannot reopen project", &design.error) }
+    for row in &p.changes {
+        if !row.selected || !row.back { continue }
+        let source_part = match h.board_origin(&p.sources, row.part) { Some(v) => v, None => return fail(r, "Missing component mapping", &row.reference) }
+        if source_part.sheet >= design.sheets.len() || !str.eq(&design.sheets[source_part.sheet].id, h.board_sheet_id(&p.sources, source_part.sheet)) ||
+            !instance_change(&mut design, &source_part, &row) {
+            return fail(r, "Cannot apply an instance override", &row.reference)
+        }
+    }
+    var check = c.empty()
+    var origins = h.board_map()
+    if !h.board_sheet(&mut design, &mut check, &mut origins) {
+        return fail(r, "Invalid project after back annotation", &design.error)
+    }
+    if signature(&check) != signature(&expected) || !current(p, s) {
+        return fail(r, "Project changed or the selected changes could not be verified", "")
+    }
+    if !h.write(&design, path) { return fail(r, "Choose a new writable .rookpro file", path) }
+    true
+}

@@ -1,0 +1,74 @@
+use hierarchy as h
+use circuit as c
+use interchange as ix
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn board_fixture(root: &[u8], source: &[u8], design: &mut h.Project) {
+    dir.create(&import_path(root, "Example.pretty")).unwrap()
+    for rel in ["fp-lib-table", "Example.pretty/InputTerminal.kicad_mod", "Example.pretty/Resistor_0805.kicad_mod"] {
+        var data: [u8; >..] = []
+        let _ = file.read_to(&import_path("examples/exchange", rel), &mut data).unwrap()
+        file.write_all(&import_path(root, rel), &data).unwrap()
+    }
+    assert(h.load(design, "examples/hierarchy/blocks.rookpro"))
+    for ref in ["J1", "J2", "J3", "J4"] {
+        assert(h.set_field(design, 0, ref, "Footprint", "Example:InputTerminal"))
+    }
+    for i in 1..3 {
+        for ref in ["R1", "C1"] { assert(h.set_field(design, i, ref, "Footprint", "Example:Resistor_0805")) }
+    }
+    assert(h.write(design, source))
+}
+
+#[test]
+fn project_board_routes_and_applies_overrides_per_channel() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-board-", &mut root).unwrap()
+    let source = import_path(&root, "base.rookpro")
+    let revised = import_path(&root, "changed.rookpro")
+    let restore = import_path(&root, "restored.rookpro")
+    let pcb = import_path(&root, "draft.kicad_pcb")
+    let patched = import_path(&root, "second.kicad_pcb")
+    var design = h.empty()
+    board_fixture(&root, &source, &mut design)
+    var s = c.empty()
+    var plan = ix.plan()
+    let built = ix.project_plan(&mut plan, &mut s, &source, "")
+    if !built { fmt.println("Failed to prepare project {}", &plan.report.message) }
+    assert(built && plan.changes.len() == 8 && plan.conflicts == 0)
+    var r = ix.report()
+    assert(ix.forward_report(&plan, &s, &pcb, &mut r))
+    assert(ix.project_plan(&mut plan, &mut s, &source, &pcb))
+    assert(plan.matched == 8 && plan.changes.len() == 0 && plan.conflicts == 0)
+    let one = ix.probe(&plan, &s, "R101.1").unwrap()
+    let two = ix.probe(&plan, &s, "R201.1").unwrap()
+    assert(str.eq(&one.net, "/IN1") && str.eq(&two.net, "/IN2") && c.same(one.schematic, two.schematic))
+    assert(!str.eq(h.board_prefix(&plan.sources, one.part), h.board_prefix(&plan.sources, two.part)))
+    assert(h.board_prefix(&plan.sources, two.part).len() == 37)
+    assert(h.board_prefix(&plan.sources, ix.probe(&plan, &s, "J1").unwrap().part).len() == 0)
+    let origin = h.board_origin(&plan.sources, two.part).unwrap()
+    assert(str.eq(h.board_sheet_id(&plan.sources, origin.sheet), "headers/filter2") && str.eq(&origin.local, "R1"))
+    assert(h.set_field(&mut design, 2, "R1", "Value", "4k7") && h.set_field(&mut design, 2, "R1", "DNP", "true"))
+    assert(h.set_ref(&mut design, 2, "R1", "R205") && h.write(&design, &revised))
+    assert(ix.project_plan(&mut plan, &mut s, &revised, &pcb) && plan.changes.len() == 3)
+    for row in &plan.changes { assert(row.forward && row.back && str.eq(&row.reference, "R205")) }
+    assert(ix.forward_report(&plan, &s, &patched, &mut r))
+    let complete = ix.back_project(&plan, &s, &restore, &mut r)
+    if !complete { fmt.println("Back annotation failed {}", &r.message) }
+    assert(complete && !ix.back_project(&plan, &s, &restore, &mut r))
+    assert(ix.project_plan(&mut plan, &mut s, &restore, &pcb) && plan.changes.len() == 0)
+    assert(ix.project_plan(&mut plan, &mut s, &revised, &patched) && plan.changes.len() == 0)
+    let now = ix.probe(&plan, &s, "R205").unwrap()
+    assert(str.eq(&now.uuid, &two.uuid) && str.eq(&s.parts[now.part].value, "4k7") && s.parts[now.part].dnp)
+    let other = ix.probe(&plan, &s, "R101").unwrap()
+    assert(str.eq(&other.uuid, &one.uuid) && str.eq(&s.parts[other.part].value, "1k") && !s.parts[other.part].dnp)
+    assert(ix.project_plan(&mut plan, &mut s, &source, &patched))
+    file.write_all(&source, "{}").unwrap()
+    let blocked = import_path(&root, "stale.kicad_pcb")
+    assert(!ix.forward_report(&plan, &s, &blocked, &mut r) && !file.exists(&blocked))
+    dir.remove_all(&root).unwrap()
+}

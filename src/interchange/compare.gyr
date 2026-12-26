@@ -1,6 +1,7 @@
 use circuit as c
 use str
 use footprints as fp
+use hierarchy as h
 use sexpr as sx
 use collections.map
 use os.path as paths
@@ -23,7 +24,7 @@ fn compare_properties(p: &mut Plan, s: &c.Sheet, i: usize) -> bool {
     let ref = ref_name(v)
     let target = split_ref(&b.reference)
     let can_name = if let Some((n, _num)) = target {
-        v.symbol != 0 || str.eq(&b.reference[0..n], c.ref_prefix(v))
+        (v.symbol != 0 && !h.mapped(&p.sources)) || str.eq(&b.reference[0..n], c.ref_prefix(v))
     } else { false }
     if !different(p, s, i, REFERENCE, &ref, &b.reference, true, can_name) ||
         !different(p, s, i, VALUE, &v.value, &b.value, true, b.val_node != sx.NONE) ||
@@ -113,6 +114,11 @@ pub fn compare_with(p: &mut Plan, s: &c.Sheet, path: &[u8], roots: &fp.Roots) ->
 fn compare_loaded(p: &mut Plan, s: &c.Sheet, roots: &fp.Roots) -> bool {
     p.signature = signature(s)
     p.fingerprint = bytes(p.signature, &p.board.src.data)
+    if h.mapped(&p.sources) {
+        for i in 0..s.parts.len() {
+            if c.physical(s.parts[i].kind) { p.fingerprint = bytes(p.fingerprint, h.board_prefix(&p.sources, i)) }
+        }
+    }
     if !match_packages(p, s) { return false }
     var pins: [map.Slot<PinKey, usize>; >..] = []
     if !compare_signals(p, s, &mut pins) { return false }
@@ -133,14 +139,18 @@ fn compare_loaded(p: &mut Plan, s: &c.Sheet, roots: &fp.Roots) -> bool {
 }
 fn project_libraries(source: &[u8]) -> fp.Roots {
     var roots = fp.discover()
+    add_local_roots(&mut roots, source)
+    roots
+}
+
+fn add_local_roots(roots: &mut fp.Roots, source: &[u8]) {
     if source.len() > 0 {
         let folder = paths.dirname(source)
         var table: [u8; >..] = []
         paths.join(&mut table, folder, "fp-lib-table")
-        let _ = fp.add_table(&mut roots, &table)
-        let _ = fp.add_root(&mut roots, folder)
+        let _ = fp.add_table(roots, &table)
+        let _ = fp.add_root(roots, folder)
     }
-    roots
 }
 
 pub fn compare(p: &mut Plan, s: &c.Sheet, path: &[u8]) -> bool {
@@ -153,6 +163,10 @@ pub fn compare(p: &mut Plan, s: &c.Sheet, path: &[u8]) -> bool {
 pub fn create_plan(p: &mut Plan, s: &c.Sheet, source: &[u8]) -> bool {
     reset_plan(p)
     if !c.valid(s) { return fail(&mut p.report, "Invalid native schematic", "") }
+    prepare_board(p, s, source)
+}
+
+fn prepare_board(p: &mut Plan, s: &c.Sheet, source: &[u8]) -> bool {
     p.creating = true
     clear_board(&mut p.board)
     p.board.src.data.extend("(kicad_pcb (version 20260206) (generator \"rookcad\")\n")

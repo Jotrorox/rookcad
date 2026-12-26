@@ -2,6 +2,7 @@ use circuit as c
 use str
 use collections.map
 use handoff
+use hierarchy
 use sexpr as sx
 use math.scalar64
 
@@ -35,7 +36,7 @@ pub fn title(kind: u8) -> &[u8] {
         PAD_NET => "Pad net",
         RENAME_NET => "Rename net",
         ADD => "Add footprint",
-        BOM => "Exclude from BOM",
+        BOM => "Exclude source_part BOM",
         ORPHAN => "Extra footprint",
         WRONG_LINK => "Different symbol",
         PIN_MISMATCH => "Pin/pad mismatch",
@@ -74,15 +75,16 @@ pub struct Plan {
     pub conflicts: usize, pub fingerprint: u64, pub matched: usize,
     packages: [Package; >..<], owners: [usize; >..<], pins: [Pin; >..<],
     groups: [Group; >..<], labels: [usize; >..<], pads: [usize; >..<], additions: [Addition; >..<],
-    signature: u64, ready: bool, pub creating: bool,
+    signature: u64, ready: bool, pub creating: bool, pub sources: hierarchy.BoardMap,
 }
 pub fn plan() -> Plan {
     Plan { report: report(), board: board(), changes: [], conflicts: 0, matched: 0,
         packages: [], owners: [], pins: [], groups: [], labels: [], pads: [], additions: [],
-        fingerprint: 0, signature: 0, ready: false, creating: false }
+        fingerprint: 0, signature: 0, ready: false, creating: false, sources: hierarchy.board_map() }
 }
 
 fn reset_plan(p: &mut Plan) {
+    hierarchy.clear_board_map(&mut p.sources)
     p.ready = false
     p.creating = false
     p.report = report()
@@ -139,7 +141,7 @@ fn signature(s: &c.Sheet) -> u64 {
     h
 }
 fn current(p: &Plan, s: &c.Sheet) -> bool {
-    if !p.ready || !c.valid(s) || signature(s) != p.signature { return false }
+    if !p.ready || !hierarchy.board_current(&p.sources) || !c.valid(s) || signature(s) != p.signature { return false }
     if p.creating { return true }
     var data: [u8; >..<] = []
     load_bytes(&mut data, &p.board.path) && str.eq(&p.board.src.data, &data)
@@ -238,12 +240,26 @@ fn match_packages(p: &mut Plan, s: &c.Sheet) -> bool {
         p.owners[i] = part
         p.packages[part].match_id = i
         p.matched += 1
-        if v.symbol.len() == 0 {
-            let id = handoff.symbol_uuid(s.project, &s.parts[part])
-            if !record_change(p, LINK, part, &v.reference, "", &id, "", true, false, i, 0) { return false }
+        let existing_path = attribute(&p.board.src.tree, v.node, "path")
+        let prefix = hierarchy.board_prefix(&p.sources, part)
+        if v.symbol.len() == 0 || (hierarchy.mapped(&p.sources) && !right_path(existing_path, prefix, &v.symbol)) {
+            let id = if v.symbol.len() == 0 { handoff.symbol_uuid(s.project, &s.parts[part]) } else { v.symbol }
+            if !record_change(p, LINK, part, &v.reference, "", &id, if v.symbol.len() == 0 { "" } else { "Different sheet path" }, true, false, i, 0) { return false }
         }
     }
     true
+}
+
+fn right_path(actual: &[u8], prefix: &[u8], id: &[u8]) -> bool {
+    actual.len() == prefix.len() + 1 + id.len() && actual[prefix.len()] == b'/' &&
+        str.eq_ignore_case(&actual[0..prefix.len()], prefix) && str.eq_ignore_case(&actual[prefix.len() + 1..actual.len()], id)
+}
+
+fn source_position(p: &Plan, part: usize, flat: c.Point) -> c.Point {
+    if let Some(source_part) = hierarchy.board_origin(&p.sources, part) {
+        return c.nm(flat.x + source_part.delta.x, flat.y + source_part.delta.y)
+    }
+    flat
 }
 
 pub fn locate(p: &Plan, s: &c.Sheet, i: usize) -> Option<Probe> {
@@ -252,7 +268,7 @@ pub fn locate(p: &Plan, s: &c.Sheet, i: usize) -> Option<Probe> {
     if part >= s.parts.len() { return None }
     let v = &p.board.placements[i]
     var result = Probe { part: part, placement: i, reference: ref_name(&s.parts[part]), uuid: v.uuid,
-        layer: [], schematic: s.parts[part].at, board: v.at, pad: [], net: [] }
+        layer: [], schematic: source_position(p, part, s.parts[part].at), board: v.at, pad: [], net: [] }
     result.layer.extend(if v.back { "B.Cu" } else { "F.Cu" })
     Some(result)
 }
@@ -286,7 +302,7 @@ pub fn probe(p: &Plan, s: &c.Sheet, name: &[u8]) -> Option<Probe> {
         result.board.x += (cs * q.x as f64 + sn * q.y as f64).round() as i64
         result.board.y += (cs * q.y as f64 - sn * q.x as f64).round() as i64
         result.part = p.pins[idx].part
-        result.schematic = c.pin_at(s, &s.parts[result.part], p.pins[idx].number)
+        result.schematic = source_position(p, result.part, c.pin_at(s, &s.parts[result.part], p.pins[idx].number))
         let net = pad_net(&p.board, j)
         if number.len() > 32 || net.len() > 256 { return None }
         result.pad.extend(number)
