@@ -1,0 +1,122 @@
+use hierarchy as h
+use circuit as c
+use project
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+
+#[test]
+fn kicad_bus_and_hierarchy_round_trip() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-bus-", &mut root).unwrap()
+    let target = import_path(&root, "board")
+    let converted = import_path(&root, "native")
+    let back = import_path(&root, "again")
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro") && h.bundle(&mut p, &target))
+    var result = kp.empty()
+    let ok = kp.convert(&mut result, &import_path(&target, "RookCAD.kicad_sch"), &converted)
+    if !ok { fmt.println("Bus import failed {}", &result.report.message) }
+    assert(ok)
+    var q = h.empty()
+    assert(h.load(&mut q, &result.manifest) && h.compile(&mut q))
+    assert(q.sheets.len() == p.sheets.len() && q.links.len() == p.links.len() && q.nets.len() == p.nets.len())
+    assert(q.errors == 0 && q.warnings == 0)
+    for name in ["J1.1", "J2.1", "J3.1", "J4.1", "J1.2"] {
+        for other in ["R101.1", "R201.1", "R101.2", "R201.2", "GND"] {
+            assert((h.find_net(&p, name).unwrap() == h.find_net(&p, other).unwrap()) ==
+                (h.find_net(&q, name).unwrap() == h.find_net(&q, other).unwrap()))
+        }
+    }
+    assert(h.bundle(&mut q, &back))
+    var content: [u8; >..] = []
+    let _ = file.read_to(&import_path(&back, "RookCAD.kicad_sch"), &mut content).unwrap()
+    assert(str.contains(&content, "(bus_entry (at ") && str.contains(&content, "(label \"{IN1 IN2 OUT1 OUT2}\""))
+    dir.remove_all(&root).unwrap()
+}
+
+fn bus_source(path: &[u8], extra: &[u8]) {
+    var out: [u8; >..] = []
+    out.extend("(kicad_sch(version 20260101)(uuid \"00000000-0000-0000-0000-000000000001\")(lib_symbols)")
+    out.extend("(label \"D[0..1]\" (at 127 127 0) (uuid \"00000000-0000-0000-0000-000000000002\"))")
+    out.extend("(bus (pts (xy 127 127) (xy 127 128.27)) (uuid \"00000000-0000-0000-0000-000000000003\"))")
+    out.extend("(bus (pts (xy 127 134.62) (xy 127 128.27)) (uuid \"00000000-0000-0000-0000-000000000004\"))")
+    out.extend("(bus (pts (xy 127 134.62) (xy 127 135.89)) (uuid \"00000000-0000-0000-0000-000000000005\"))")
+    out.extend("(bus_entry (at 127 128.27) (size -2.54 2.54) (uuid \"00000000-0000-0000-0000-000000000006\"))")
+    out.extend("(bus_entry (at 127 134.62) (size -2.54 2.54) (uuid \"00000000-0000-0000-0000-000000000007\"))")
+    out.extend("(wire (pts (xy 124.46 130.81)(xy 116.84 130.81)) (uuid \"00000000-0000-0000-0000-000000000008\"))")
+    out.extend("(wire (pts (xy 116.84 137.16)(xy 124.46 137.16)) (uuid \"00000000-0000-0000-0000-000000000009\"))")
+    out.extend("(label \"D0\" (at 116.84 130.81 180) (uuid \"00000000-0000-0000-0000-000000000010\"))")
+    out.extend("(label \"D1\" (at 116.84 137.16 180) (uuid \"00000000-0000-0000-0000-000000000011\"))")
+    out.extend(extra)
+    out.extend(")")
+    file.write_all(path, &out).unwrap()
+}
+
+#[test]
+fn kicad_vector_bus_and_differential_update() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-vector-", &mut root).unwrap()
+    let source = import_path(&root, "source.kicad_sch")
+    let copy = import_path(&root, "copy.kicad_sch")
+    let native = import_path(&root, "main.rooksch")
+    let bad = import_path(&root, "bad.kicad_sch")
+    bus_source(&source, "")
+    var r = ix.report()
+    var s = c.empty()
+    let ok = ix.read(&mut s, &source, &mut r)
+    if !ok { fmt.println("Vector import failed {}", &r.message) }
+    assert(ok && s.parts.len() == 8 && s.wires.len() == 0)
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        assert(v.group != 0 && v.group == s.parts[0].group)
+        if c.named(v.kind) { assert(v.turn == 3) }
+    }
+    assert(project.write(&s, &native) && project.load(&mut s, &native))
+    let complete = ix.update(&s, &source, &copy, &mut r)
+    if !complete { fmt.println("Vector update failed {}", &r.message) }
+    assert(complete)
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    let _ = file.read_to(&source, &mut before).unwrap()
+    let _ = file.read_to(&copy, &mut after).unwrap()
+    assert(str.eq(&before, &after))
+    s.parts[0].at.x += c.GRID
+    assert(!ix.update(&s, &source, &bad, &mut r) && !file.exists(&bad))
+    bus_source(&bad, "(wire (pts (xy 121.92 130.81)(xy 121.92 129.54)) (uuid \"00000000-0000-0000-0000-000000000012\"))")
+    assert(!ix.read(&mut s, &bad, &mut r) && s.parts.len() == 8 && s.wires.len() == 0)
+    assert(str.contains(&r.message, "additional electrical contact"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_rotated_breakout_is_an_editable_group() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rotated-bus-", &mut root).unwrap()
+    let path = import_path(&root, "sheet.rooksch")
+    let target = import_path(&root, "board")
+    var marker = c.make_part(23, c.LABEL, 1, c.pt(4, 6))
+    marker.value.clear()
+    marker.value.extend("D[0..3]")
+    marker.turn = 3
+    var s = c.empty()
+    assert(h.bus_group(&mut s, &marker, -1, 7, c.LABEL))
+    assert(project.write(&s, &path))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "test", &path, 0) && h.bundle(&mut p, &target))
+    var restored = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut restored, &import_path(&target, "RookCAD.kicad_sch"), &mut r))
+    assert(restored.parts.len() == s.parts.len() && restored.parts[0].turn == marker.turn)
+    for i in 0..s.parts.len() {
+        let v = &restored.parts[i]
+        assert(v.group != 0 && v.group == restored.parts[0].group && v.kind == s.parts[i].kind)
+        assert(c.same(s.parts[i].at, v.at) && s.parts[i].turn == v.turn)
+        if c.named(v.kind) { assert(str.eq(&v.value, &s.parts[i].value)) }
+    }
+    dir.remove_all(&root).unwrap()
+}

@@ -1,0 +1,166 @@
+use circuit as c
+use hierarchy as h
+use sexpr as sx
+use str
+use collections.map
+
+// KiCad bus strokes, entries and wires are three different item types.
+// Only the individual scalar wires can carry electrical current. Never
+// collapse a whole group onto a shared electrical anchor.
+const SPINE: u8 = 0
+const TAP: u8 = 1
+const FEEDER: u8 = 2
+struct BusSpan { start: c.Point, end: c.Point, kind: u8 }
+struct BusImport {
+    segments: [map.Slot<BusSpan, usize>; >..],
+    labels: [map.Slot<c.Point, usize>; >..],
+    skip: [map.Slot<usize, bool>; >..],
+    feeders: [BusSpan; >..],
+}
+
+fn empty_buses() -> BusImport { BusImport { segments: [], labels: [], skip: [], feeders: [] } }
+fn bus_span(a: c.Point, b: c.Point, kind: u8) -> BusSpan {
+    if a.x < b.x || (a.x == b.x && a.y < b.y) { BusSpan { start: a, end: b, kind: kind } } else { BusSpan { start: b, end: a, kind: kind } }
+}
+
+fn bus_endpoints(t: &sx.Tree, k: usize, kind: u8) -> Option<(c.Point, c.Point)> {
+    if kind == TAP {
+        let q = match origin(t, sx.child(t, k, "at")) { Some(v) => v, None => return None }
+        let size = sx.child(t, k, "size")
+        let x = sx.nm(t, size, 1).unwrap_or(3 * c.LIMIT)
+        let y = sx.nm(t, size, 2).unwrap_or(3 * c.LIMIT)
+        if x < -2 * c.LIMIT || y < -2 * c.LIMIT || x > 2 * c.LIMIT || y > 2 * c.LIMIT || (x == 0 && y == 0) { return None }
+        let pin = c.nm(q.x + x, q.y + y)
+        if !c.inside(pin) { return None }
+        return Some((q, pin))
+    }
+    let pts = sx.child(t, k, "pts")
+    let first = sx.child(t, pts, "xy")
+    let second = sx.next(t, first)
+    if !str.eq(sx.head(t, second), "xy") || sx.next(t, second) != sx.NONE { return None }
+    let a = match origin(t, first) { Some(v) => v, None => return None }
+    let b = match origin(t, second) { Some(v) => v, None => return None }
+    if c.same(a, b) { return None }
+    Some((a, b))
+}
+
+fn index_buses(g: &mut BusImport, t: &sx.Tree, r: &mut Report) -> bool {
+    var node = sx.first(t, sx.ROOT)
+    while node != sx.NONE {
+        let k = node
+        node = sx.next(t, k)
+        let tag = sx.head(t, k)
+        if label_kind(tag) != 0 {
+            if let Some(q) = origin(t, sx.child(t, k, "at")) {
+                if map.insert(&mut g.labels, q, k).is_some() { let _ = map.insert(&mut g.labels, q, sx.NONE) }
+            }
+        } else if str.eq(tag, "bus") || str.eq(tag, "bus_entry") || str.eq(tag, "wire") {
+            let kind = if str.eq(tag, "bus") { SPINE } else if str.eq(tag, "wire") { FEEDER } else { TAP }
+            let (a, b) = match bus_endpoints(t, k, kind) { Some(v) => v, None => return fail(r, "Invalid bus or wire endpoints", item_id(t, k)) }
+            if map.insert(&mut g.segments, bus_span(a, b, kind), k).is_some() { return fail(r, "Repeated bus or wire segment", item_id(t, k)) }
+        }
+    }
+    true
+}
+
+fn segment_node(g: &BusImport, a: c.Point, b: c.Point, kind: u8) -> usize {
+    let k = map.get(&g.segments, bus_span(a, b, kind)).unwrap_or(sx.NONE)
+    if map.contains(&g.skip, k) { sx.NONE } else { k }
+}
+
+// Recover the editable bus produced by the project exporter, including
+// rotated and left-facing groups. Compare actual lines and terminal names
+// before replacing anything. A similar-looking drawing is insufficient.
+fn linear_bus(g: &mut BusImport, t: &sx.Tree, pos: &c.Part, members: &[h.Name],
+    sign: i32, pitch: i32, items: &mut [usize; >..<], feeders: &mut [BusSpan; >..<]) -> u8 {
+    items.clear()
+    feeders.clear()
+    let last = (members.len() as i32 - 1) * pitch + 1
+    var prev = pos.at
+    var scope: u8 = 0
+    for i in 0..members.len() {
+        let y = 1 + i as i32 * pitch
+        let tap = c.world(pos, 0, y)
+        let pin = c.world(pos, sign * 2, y + 2)
+        let end = c.world(pos, sign * (8 + members[i].len() as i32 / 3), y + 2)
+        let spine = segment_node(g, prev, tap, SPINE)
+        let entry = segment_node(g, tap, pin, TAP)
+        let wire = segment_node(g, pin, end, FEEDER)
+        let label = map.get(&g.labels, end).unwrap_or(sx.NONE)
+        if spine == sx.NONE || entry == sx.NONE || wire == sx.NONE || label == sx.NONE || map.contains(&g.skip, label) { return 0 }
+        let kind = label_kind(sx.head(t, label))
+        if !str.eq(sx.arg(t, label, 1), &members[i]) || (scope != 0 && kind != scope) { return 0 }
+        scope = kind
+        for k in [spine, entry, wire, label] { items.push(k) }
+        feeders.push(BusSpan { start: pin, end: end, kind: FEEDER })
+        prev = tap
+    }
+    let tail = segment_node(g, prev, c.world(pos, 0, last + 1), SPINE)
+    if tail == sx.NONE { return 0 }
+    items.push(tail)
+    scope
+}
+
+fn find_bus(g: &mut BusImport, t: &sx.Tree, k: usize, s: &mut c.Sheet, r: &mut Report) -> bool {
+    let title = sx.arg(t, k, 1)
+    if title.len() < 3 || title.len() > 158 || (!str.contains(title, "{") && !str.contains(title, "[")) { return true }
+    let at = match origin(t, sx.child(t, k, "at")) { Some(q) => q, None => return fail(r, "Invalid bus label position", title) }
+    let project = h.empty()
+    var members: [h.Name; >..<] = []
+    if !h.expand(&project, title, &mut members) || members.len() < 2 { return true }
+    var marker = c.make_part(local_id(item_id(t, k)), c.LABEL, 1, at)
+    marker.value.clear()
+    marker.value.extend(title)
+    var nodes: [usize; >..<] = []
+    var feeders: [BusSpan; >..<] = []
+    for turn in 0..4 {
+        marker.turn = turn as u8
+        let start = c.world(&marker, 0, 1)
+        if segment_node(g, at, start, SPINE) == sx.NONE { continue }
+        for sign in [1 as i32, -1 as i32] {
+            if segment_node(g, start, c.world(&marker, sign * 2, 3), TAP) == sx.NONE { continue }
+            for pitch in 4..41 {
+                if segment_node(g, start, c.world(&marker, 0, pitch as i32 + 1), SPINE) == sx.NONE { continue }
+                let kind = linear_bus(g, t, &marker, &members, sign, pitch as i32, &mut nodes, &mut feeders)
+                if kind == 0 { continue }
+                var group = c.empty()
+                if !h.bus_group(&mut group, &marker, sign, pitch as i32, kind) { return fail(r, "Could not reconstruct bus", title) }
+                for j in 0..group.parts.len() {
+                    let p = c.copy_part(s, &group, &group.parts[j])
+                    if !add_part(s, p, r) { return false }
+                }
+                r.labels += members.len()
+                for n in &nodes { let _ = map.insert(&mut g.skip, n, true) }
+                let _ = map.insert(&mut g.skip, k, true)
+                for f in &feeders { g.feeders.push(f) }
+                return true
+            }
+        }
+    }
+    true
+}
+
+fn collect_buses(g: &mut BusImport, t: &sx.Tree, s: &mut c.Sheet, r: &mut Report) -> bool {
+    if sx.child(t, sx.ROOT, "bus") == sx.NONE { return true }
+    if !index_buses(g, t, r) { return false }
+    var n = sx.child(t, sx.ROOT, "label")
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), "label") && !map.contains(&g.skip, n) && !find_bus(g, t, n, s, r) { return false }
+        n = sx.next(t, n)
+    }
+    true
+}
+
+// A branch ending inside a feeder cannot be replaced by a decorative
+// stroke. Keep the import transactional if any extra contact would be lost.
+fn verify_feeders(g: &BusImport, geom: &Geometry, vertical: bool, r: &mut Report) -> bool {
+    for f in &g.feeders {
+        if (f.start.x == f.end.x) != vertical { continue }
+        let span = bus_span(f.start, f.end, FEEDER)
+        let i = first_cut(&geom.anchors, span.start, vertical)
+        if i < geom.anchors.len() && before(geom.anchors[i].at, span.end, vertical) {
+            return fail(r, "Bus feeder has an additional electrical contact", "")
+        }
+    }
+    true
+}

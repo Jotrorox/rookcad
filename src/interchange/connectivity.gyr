@@ -7,7 +7,7 @@ use collections.vec
 // KiCad can leave a label on the interior of a wire. Native sheets store
 // exactly connected endpoints. Split spans at real anchors only, never just
 // because two lines happen to cross.
-struct Anchor { at: c.Point, junction: bool, split: bool }
+struct Anchor { at: c.Point, junction: bool, split: bool, feeder: bool }
 struct Geometry {
     anchors: [Anchor; >..<], opens: [map.Slot<c.Point, usize>; >..],
 }
@@ -15,7 +15,7 @@ fn geometry() -> Geometry { Geometry { anchors: [], opens: [] } }
 
 fn anchor(g: &mut Geometry, at: c.Point, junction: bool) -> bool {
     if !g.anchors.try_reserve(1) { return false }
-    g.anchors.push(Anchor { at: at, junction: junction, split: false })
+    g.anchors.push(Anchor { at: at, junction: junction, split: false, feeder: false })
     true
 }
 
@@ -39,7 +39,7 @@ fn first_cut(anchors: &[Anchor], start: c.Point, v: bool) -> usize {
     lo
 }
 
-fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], v: bool, r: &mut Report) -> bool {
+fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], buses: &BusImport, v: bool, r: &mut Report) -> bool {
     if v {
         vec.sort(&mut g.anchors, fn(a: Anchor, b: Anchor) -> bool { vertical(a.at, b.at) })
     } else {
@@ -49,10 +49,13 @@ fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..],
             if keep == 0 || !c.same(g.anchors[i].at, g.anchors[keep - 1].at) {
                 g.anchors[keep] = g.anchors[i]
                 keep += 1
+            } else if g.anchors[i].feeder || g.anchors[keep - 1].feeder {
+                return fail(r, "Bus feeder has an additional electrical contact", "")
             } else if g.anchors[i].junction { g.anchors[keep - 1].junction = true }
         }
         while g.anchors.len() > keep { let _ = g.anchors.pop() }
     }
+    if !verify_feeders(buses, g, v, r) { return false }
     let n = s.wires.len()
     for i in 0..n {
         let w = s.wires[i]
@@ -64,6 +67,7 @@ fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..],
         var extra: u64 = 0
         while k < g.anchors.len() && before(g.anchors[k].at, end, v) {
             let at = g.anchors[k].at
+            if g.anchors[k].feeder { return fail(r, "Bus feeder has an additional electrical contact", "") }
             if g.anchors[k].split && !g.anchors[k].junction {
                 return fail(r, "Ambiguous wire crossing. Add a junction in KiCad first.", "")
             }
@@ -113,7 +117,10 @@ fn import_marker(t: &sx.Tree, node: usize, g: &mut Geometry, junction: bool, r: 
     true
 }
 
-fn normalize(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], r: &mut Report) -> bool {
+fn normalize(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], buses: &BusImport, r: &mut Report) -> bool {
+    for f in &buses.feeders {
+        g.anchors.push(Anchor { at: f.start, junction: false, split: false, feeder: true })
+    }
     var choices: [c.PinChoice; >..<] = []
     for i in 0..s.parts.len() {
         choices.clear()
@@ -139,5 +146,5 @@ fn normalize(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], r: &
     for item in map.entries(&g.opens) {
         if item.val == 0 { return fail(r, "No-connect marker is not on a pin", "") }
     }
-    normalize_axis(s, g, sources, false, r) && normalize_axis(s, g, sources, true, r)
+    normalize_axis(s, g, sources, buses, false, r) && normalize_axis(s, g, sources, buses, true, r)
 }
