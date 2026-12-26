@@ -139,17 +139,18 @@ fn place_block(s: &mut c.Sheet, p: &mut h.Project, child: usize, info: &ix.Struc
     buses && h.import_bus_sheet(p, child, s)
 }
 
-fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Path; >..]) -> bool {
-    var p = h.empty()
+// Assemble the editable pages and compiled occurrence graph before
+// publishing any manifest, footprint library or diagnostic report.
+fn walk_tree(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Path; >..],
+    p: &mut h.Project, queue: &mut [Instance; >..]) -> bool {
     var scanned: [ScannedSheet; >..] = []
-    if !survey_project(result, root, &mut scanned, &mut p) { return false }
+    if !survey_project(result, root, &mut scanned, p) { return false }
     var d = documents.document()
     let source_settings = load_settings(result, &root, &mut d)
     let policy = erc_settings(result, source_settings)
     let grid = connection_grid(result, source_settings)
-    var queue: [Instance; >..] = []
     let first = destination(folder, 1)
-    if !h.add_sheet(&mut p, "root", &first, 0) { return fail(result, &p.error) }
+    if !h.add_sheet(p, "root", &first, 0) { return fail(result, &p.error) }
     queue.push(Instance { source: root, drawing: 0, parent: h.NONE, context: [], fingerprint: 0, first_binding: 0 })
     var s = c.empty()
     var info = ix.structure()
@@ -172,12 +173,12 @@ fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Pa
             return fail(result, "A reused source file changed during import")
         }
         for v in &info.refs {
-            if !h.set_ref(&mut p, i, &v.old, &v.new_ref) { return fail(result, &p.error) }
+            if !h.set_ref(p, i, &v.old, &v.new_ref) { return fail(result, &p.error) }
         }
         queue[i].first_binding = p.ports.len()
         for child in &info.children {
             let index = queue.len()
-            if !enqueue(result, &mut p, &mut queue, folder, i, &info, &child) { return false }
+            if !enqueue(result, p, queue, folder, i, &info, &child) { return false }
             if item.drawing != i {
                 // All instances use the original drawing. Its block may
                 // have been expanded to separately wired scalar contacts.
@@ -185,7 +186,7 @@ fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Pa
                 let base = p.ports.len() - child.count
                 if start + child.count > base { return fail(result, "Reused sheet contact mismatch") }
                 for k in 0..child.count { p.ports[base + k].bus_group = p.ports[start + k].bus_group }
-            } else if !place_block(&mut s, &mut p, index, &info, &child) {
+            } else if !place_block(&mut s, p, index, &info, &child) {
                 ix.warning(&mut result.report, ix.SIMPLIFIED, i + 1, "Sheet outline simplified to port labels", &child.file, &child.uuid)
             }
         }
@@ -198,11 +199,18 @@ fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Pa
         }
         i += 1
     }
-    if !h.check_sheet_ids(&mut p) || !h.compile(&mut p) { return fail(result, &p.error) }
+    if !h.check_sheet_ids(p) || !h.compile(p) { return fail(result, &p.error) }
     if p.links.len() < p.ports.len() { return fail(result, "Unresolved sheet ports. Check parent pins and child hierarchical labels.") }
-    if !read_settings(result, &mut p, &root, source_settings) { return false }
+    if !read_settings(result, p, &root, source_settings) { return false }
     result.errors = p.errors
     result.warnings = p.warnings
+    true
+}
+
+fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Path; >..]) -> bool {
+    var p = h.empty()
+    var queue: [Instance; >..] = []
+    if !walk_tree(result, root, folder, created, &mut p, &mut queue) { return false }
     let manifest = destination(folder, 0)
     var modules = handoff.copies()
     for part in &p.components {
