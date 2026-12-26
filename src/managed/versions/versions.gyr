@@ -1,0 +1,154 @@
+use managed as m
+use project
+use circuit as c
+use collections.vec
+use crypto.sha256
+use encoding.hex
+use encoding.json
+use fmt
+use os.dir
+use os.file
+use str
+use time
+
+// A completed snapshot has two fixed filenames. No paths from the manifest
+// are followed. The native sheet stands alone and can be opened directly.
+pub struct Revision {
+    pub version: u8, pub project: [u8; ..20], pub kiid: [u8; ..36],
+    pub at: [u8; ..40], pub message: [u8; ..512],
+    pub parts: usize, pub wires: usize, pub sha256: [u8; ..64],
+}
+pub struct Snapshot {
+    pub name: [u8; ..1024], pub meta: Revision, pub intact: bool,
+}
+
+const SHEET_BYTES: usize = 128 * 1024 * 1024
+const REVISION = "revision.json"
+const DRAWING = "sheet.rooksch"
+
+fn joined(root: &[u8], name: &[u8]) -> [u8; ..4096] {
+    var path: [u8; ..4096] = []
+    if root.len() == 0 || root.len() + name.len() + 1 > 4096 { return path }
+    path.extend(root)
+    path.push(47).unwrap()
+    path.extend(name)
+    path
+}
+
+fn regular(path: &[u8], limit: usize) -> bool {
+    let info = match file.lstat(path) { Ok(stat) => stat, Err(_) => return false }
+    info.kind == file.Kind.File && info.size > 0 && info.size <= limit as u64
+}
+
+fn digest(data: &[u8]) -> [u8; ..64] {
+    var buf: [u8; 64] = undefined
+    let size = hex.encode(&sha256.digest_of(data), &mut buf).unwrap()
+    var text: [u8; ..64] = []
+    text.extend(&buf[0..size])
+    text
+}
+
+fn read_meta(root: &[u8]) -> Option<Revision> {
+    let info = match file.lstat(root) { Ok(stat) => stat, Err(_) => return None }
+    let path = joined(root, REVISION)
+    if info.kind != file.Kind.Dir || !regular(&path, 8192) { return None }
+    var buf: [u8; >..] = []
+    if !m.read_bytes(&mut buf, &path, 8192) { return None }
+    var tape: [json.Node; 64] = [json.NODE; 64]
+    let value = match json.parse(&buf, &mut tape) { Ok(v) => v, Err(_) => return None }
+    if !m.strict(value, "version project kiid at message parts wires sha256") { return None }
+    let rev = match json.decode<Revision>(value) { Ok(v) => v, Err(_) => return None }
+    if rev.version != 1 || !m.clean(&rev.message) || time.parse_rfc3339(&rev.at).is_err() ||
+        str.parse_u64(&rev.project).unwrap_or(0) == 0 || !c.valid_kiid(&rev.kiid) ||
+        rev.parts > c.PARTS || rev.wires > c.WIRES || rev.sha256.len() != 64 || !hex.is_valid(&rev.sha256) { return None }
+    Some(rev)
+}
+
+fn verified(root: &[u8], rev: &Revision, bytes: &mut [u8; >..]) -> bool {
+    let path = joined(root, DRAWING)
+    regular(&path, SHEET_BYTES) && m.read_bytes(bytes, &path, SHEET_BYTES) && str.eq(&digest(bytes), &rev.sha256)
+}
+
+fn manifest(s: &c.Sheet, root: &[u8], message: &[u8]) -> bool {
+    let path = joined(root, DRAWING)
+    var bytes: [u8; >..] = []
+    if !regular(&path, SHEET_BYTES) || !m.read_bytes(&mut bytes, &path, SHEET_BYTES) { return false }
+    var data: [u8; 8192] = undefined
+    var rev = Revision { version: 1, project: [], kiid: s.kiid, at: m.now(), message: [],
+        parts: s.parts.len(), wires: s.wires.len(), sha256: digest(&bytes) }
+    let n = fmt.write(&mut data, "{}", s.project).unwrap()
+    rev.project.extend(&data[0..n])
+    rev.message.extend(message)
+    var w = json.writer(&mut data)
+    json.encode(&mut w, &rev)
+    let size = match w.finish() { Ok(n) => n, Err(_) => return false }
+    m.create(&joined(root, REVISION), &data[0..size])
+}
+
+// Write the manifest last. Listing skips interrupted writes and invalid
+// metadata, and leaves incomplete directories available for inspection.
+pub fn snapshot(s: &c.Sheet, root: &[u8], message: &[u8]) -> bool {
+    let path = joined(root, DRAWING)
+    if path.len() == 0 || message.len() > 512 || !m.clean(message) || !c.valid(s) || dir.create(root).is_err() { return false }
+    if !project.write_new(s, &path) {
+        let _ = dir.remove(root)
+        return false
+    }
+    manifest(s, root, message)
+}
+
+pub fn inspect(root: &[u8]) -> Option<Revision> {
+    let rev = match read_meta(root) { Some(v) => v, None => return None }
+    var bytes: [u8; >..] = []
+    if verified(root, &rev, &mut bytes) { Some(rev) } else { None }
+}
+
+pub fn restore(root: &[u8], dest: &[u8]) -> bool {
+    let rev = match read_meta(root) { Some(v) => v, None => return false }
+    var bytes: [u8; >..] = []
+    if !verified(root, &rev, &mut bytes) { return false }
+    var tmp = c.empty()
+    if !project.load(&mut tmp, &joined(root, DRAWING)) || tmp.project != str.parse_u64(&rev.project).unwrap_or(0) ||
+        !str.eq(&tmp.kiid, &rev.kiid) || tmp.parts.len() != rev.parts || tmp.wires.len() != rev.wires { return false }
+    // Preserve the exact bytes that passed the checksum.
+    m.create(dest, &bytes)
+}
+
+fn visit(root: &[u8], name: &[u8], out: &mut [Snapshot; >..<]) -> bool {
+    if !m.clean(name) { return true }
+    let path = joined(root, name)
+    let rev = match read_meta(&path) { Some(v) => v, None => return true }
+    var bytes: [u8; >..] = []
+    if out.len() >= 50000 || !out.try_reserve(1) { return false }
+    var row = Snapshot { name: [], meta: rev, intact: verified(&path, &rev, &mut bytes) }
+    row.name.extend(name)
+    out.push(row)
+    true
+}
+
+pub fn history(root: &[u8], out: &mut [Snapshot; >..<]) -> bool {
+    var folder = match dir.open(root) { Ok(d) => d, Err(_) => return false }
+    out.clear()
+    var name: [u8; 1024] = undefined
+    var ok = true
+    loop {
+        match dir.next(&mut folder, &mut name) {
+            Ok(Some(e)) => {
+                if e.kind == dir.Kind.Dir && !visit(root, &name[0..e.len], out) {
+                    ok = false
+                    break
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                ok = false
+                break
+            }
+        }
+    }
+    if dir.close(folder).is_err() || !ok { return false }
+    vec.sort(out, fn(a: Snapshot, b: Snapshot) -> bool {
+        if str.eq(&a.meta.at, &b.meta.at) { str.less(&a.name, &b.name) } else { str.less(&b.meta.at, &a.meta.at) }
+    })
+    true
+}

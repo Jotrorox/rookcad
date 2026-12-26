@@ -171,7 +171,8 @@ JSON or your own file. Search by typing, then use the arrow keys to browse
 revisions. To assign a component, select its schematic symbol before
 opening the catalog. Review the current MPN, lifecycle and stock, then
 choose **Assign to part**. The quantity field calculates the offer for
-that many units. **Source CSV** uses the same number as a board count
+that many units. **Import quotes** imports supplier CSV data into a new
+catalog file, then loads that version into the browser. **Source CSV** uses the same number as a board count
 for the whole fitted assembly. Use the CLI for a named variant.
 
 **Run batch edit script** applies an entire JSON script as one undo step.
@@ -222,3 +223,33 @@ with the current sheet, including unsaved edits. In the review panel,
 export is a read-only review aid. Use the JSON discussion to continue
 editing. The comparison covers one sheet at a time. It omits unplaced
 library records and separate settings files.
+
+## Keep and recover sheet versions
+
+```sh
+./rookcad --snapshot assigned.rooksch assembly-01 "Added manufacturer assignments"
+./rookcad --history .
+./rookcad --restore assembly-01 recovered.rooksch
+./rookcad --diff assembly-01/sheet.rooksch recovered.rooksch recovery-check.html
+```
+
+**Save version snapshot** writes a new folder containing the complete
+current native sheet, including unsaved edits, as `sheet.rooksch`.
+`revision.json` records the UTC timestamp, project ID, object counts,
+descriptive message and SHA-256 checksum. The editor uses the folder
+name as its message. The CLI accepts an optional single-line message
+of up to 512 UTF-8 bytes.
+
+**Restore snapshot to a new sheet** asks you to choose `revision.json`
+and a fresh output filename. Restore checks the stored bytes against
+the manifest and validates the sheet before writing an exact copy.
+This also works on the CLI with the snapshot folder as input. Use
+`--history` on the parent directory to list snapshots newest first and
+check each checksum. It returns a nonzero exit code for damaged sheets
+and skips directories without a valid manifest.
+
+A snapshot covers one native sheet and its embedded definitions. Keep
+the catalog, reviews, variants, other sheets and project settings in
+version control alongside it. The checksum detects accidental damage.
+Access control and protection against deliberate changes are handled
+by your storage or version control system.

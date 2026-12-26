@@ -3,6 +3,8 @@ use editor.Editor
 use managed as m
 use ui
 use project
+use managed.versions
+use os.path as paths
 use circuit as c
 use win
 use win.{Event, Button, Key}
@@ -13,7 +15,11 @@ fn managed_command(e: &mut Editor, code: u8) {
     if e.blocked || e.verifying { return }
     ed.finish_field(e)
     var path: [u8; 2048] = undefined
-    if code == ed.REVIEW || code == ed.LOAD_REVIEW {
+    if code == ed.SNAPSHOT || code == ed.RESTORE_VERSION {
+        ed.cancel(e)
+        version_gui(e, code)
+    } else if code == ed.QUOTES { quotes_gui(e) }
+    else if code == ed.REVIEW || code == ed.LOAD_REVIEW {
         let n = if code == ed.LOAD_REVIEW { win.open_file_dialog(ed.managed_title(code), &mut path) } else { 0 }
         if n != 0 || code == ed.REVIEW { let _ = ed.managed_review(e, &path[0..n]) }
     } else if code == ed.CATALOG || code == ed.LOAD_CATALOG || code == ed.SOURCE {
@@ -38,6 +44,53 @@ fn managed_command(e: &mut Editor, code: u8) {
         let n = win.open_file_dialog(ed.managed_title(code), &mut path)
         if n != 0 { let _ = ed.managed_run(e, &path[0..n]) }
     }
+}
+
+fn version_gui(e: &mut Editor, code: u8) {
+    var path: [u8; 2048] = undefined
+    if code == ed.SNAPSHOT {
+        let n = win.save_file_dialog("Create a new snapshot folder", "Revision 1", &mut path)
+        if n == 0 { return }
+        let name = paths.basename(&path[0..n])
+        if versions.snapshot(&e.sheet, &path[0..n], name) {
+            ed.note(e, "Saved snapshot. The current sheet is unchanged.")
+        } else { ed.note(e, "Cannot create snapshot. Choose a new folder name.") }
+        return
+    }
+    let n = win.open_file_dialog("Choose revision.json inside a snapshot", &mut path)
+    if n == 0 { return }
+    let root = paths.dirname(&path[0..n])
+    if !str.eq(paths.basename(&path[0..n]), "revision.json") || versions.inspect(root).is_none() {
+        ed.note(e, "Expected revision.json and an intact sheet in the snapshot folder")
+        return
+    }
+    var dest: [u8; 2048] = undefined
+    let size = win.save_file_dialog(ed.managed_title(code), "Restored.rooksch", &mut dest)
+    if size == 0 { return }
+    if versions.restore(root, &dest[0..size]) {
+        ed.note(e, "Restored to a new sheet. Open the copy to inspect it.")
+    } else { ed.note(e, "Cannot restore. Check snapshot and choose a new filename.") }
+}
+
+fn quotes_gui(e: &mut Editor) {
+    var path: [u8; 2048] = undefined
+    if e.managed.db.currency.len() == 0 {
+        let n = win.open_file_dialog(ed.managed_title(ed.LOAD_CATALOG), &mut path)
+        if n == 0 || !ed.managed_catalog(e, &path[0..n], false) { return }
+    }
+    let n = win.open_file_dialog(ed.managed_title(ed.QUOTES), &mut path)
+    if n == 0 { return }
+    var dest: [u8; 2048] = undefined
+    let size = win.save_file_dialog("Save the updated catalog", "Catalog.json", &mut dest)
+    if size == 0 { return }
+    if !m.quotes(&mut e.managed.db, &path[0..n], &dest[0..size]) {
+        var buf: [u8; 176] = undefined
+        let k = fmt.write(&mut buf, "CSV row {}   {}", e.managed.db.row, &e.managed.db.error).unwrap()
+        ed.note(e, &buf[0..k])
+        return
+    }
+    let _ = ed.managed_catalog(e, "", false)
+    ed.note(e, "Saved updated supplier quotes in a new catalog")
 }
 
 fn managed_capture(e: &mut Editor, view: &[u8]) {
@@ -87,6 +140,7 @@ fn managed_press(e: &mut Editor, code: u8) {
         ui.MANAGE_JUMP => ed.managed_jump(e),
         ui.MANAGE_PREV => ed.managed_history(e, false),
         ui.MANAGE_NEXT => ed.managed_history(e, true),
+        ui.MANAGE_IMPORT => quotes_gui(e),
         ui.MANAGE_HTML => {
             var path: [u8; 2048] = undefined
             let n = win.save_file_dialog("Export interactive review", "Review.html", &mut path)
