@@ -41,13 +41,14 @@ struct PinCheck {
 
 struct PartCheck {
     kind: u8, definition: u16, number: u32, nc: u8,
-    table: [Terminal; ..8], value: [u8; ..32], footprint: [u8; ..96],
+    exclude_board: bool, refbase: [u8; ..16],
+    table: [Terminal; ..8], value: [u8; ..192], footprint: [u8; ..256],
     pins: [PinCheck; ..8], reference: u64,
     unknown: bool, shorted: bool, missing: bool, duplicate: bool, repeated: u8, empty: bool,
 }
 
 const NEW_PART: PartCheck = PartCheck {
-    kind: 0, definition: 0, number: 0, nc: 0, table: [], value: [], footprint: [],
+    exclude_board: false, refbase: [], kind: 0, definition: 0, number: 0, nc: 0, table: [], value: [], footprint: [],
     pins: [], reference: 0, unknown: true, shorted: false, missing: false,
     duplicate: false, repeated: 0, empty: false,
 }
@@ -121,7 +122,7 @@ fn changed_anchors(g: &mut Graph) {
 
 fn fields_changed(v: &PartCheck, p: &Part) -> bool {
     if v.kind != p.kind || v.definition != p.definition || v.number != p.number ||
-        v.nc != p.nc || v.table.len() != p.table.len() ||
+        v.exclude_board != p.exclude_board || !str.eq(&v.refbase, &p.refbase) || v.nc != p.nc || v.table.len() != p.table.len() ||
         !str.eq(&v.value, &p.value) || !str.eq(&v.footprint, &p.footprint) { return true }
     for j in 0..p.table.len() {
         let t = &p.table[j]
@@ -137,14 +138,17 @@ fn check_fields(v: &mut PartCheck, p: &Part) {
     v.number = p.number
     v.nc = p.nc
     v.table = p.table
+    v.refbase = p.refbase
+    v.exclude_board = p.exclude_board
     v.value = p.value
     v.footprint = p.footprint
     v.unknown = !known_definition(p) || !valid_table(p)
     v.reference = 0
     if v.unknown || !physical(p.kind) { return }
-    v.reference = (p.number as u64 << 8) | prefix(p.kind)[0] as u64
+    v.reference = p.number as u64
+    for ch in ref_prefix(p) { v.reference = (v.reference *% 1099511628211) ^ ch as u64 }
     let sep = str.find(&p.footprint, b':').unwrap_or(0)
-    v.missing = sep == 0 || sep + 1 >= p.footprint.len()
+    v.missing = !p.exclude_board && (sep == 0 || sep + 1 >= p.footprint.len())
     v.empty = str.trim(&p.value).len() == 0
     v.repeated = 0
     for j in 0..count(p) {
@@ -249,6 +253,11 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
                 v.shorted = label >= s.parts.len() || !str.eq(&p.value, &s.parts[label].value)
             }
             if v.shorted { add_issue(g, s, SHORT, i, p.at, NONE) }
+            continue
+        }
+        if p.kind == POWER_FLAG {
+            let r = v.pins[0].net
+            if affected(c, r) { c.anchors[r].powered = true }
             continue
         }
         if !physical(p.kind) { continue }

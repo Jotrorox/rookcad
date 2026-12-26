@@ -1,0 +1,70 @@
+use circuit as c
+use editor as ed
+use project
+use handoff
+use os.file
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn imported_ids_fields_and_assembly_intent_survive_save_and_history() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.sheet.kiid.extend("ed719ee7-5170-4c98-a316-bdbb3a23dbfe")
+    let p = &mut e.sheet.parts[4]
+    p.refbase.extend("RT")
+    p.kiid.extend("131dd6dd-4787-4712-a1cd-508e7f2ef6a1")
+    p.dnp = true
+    p.exclude_bom = true
+    p.exclude_board = true
+    p.locked = true
+    p.group = 78342718235789314
+    p.footprint = []
+    p.footprint.extend("Mechanical:")
+    for _i in 0..120 { p.footprint.push(b'A').unwrap() }
+    ed.reset(&mut e)
+    e.sheet.parts[4].locked = false
+    ed.publish_records(&mut e, &[4], &[])
+    assert(!ed.committed(&e).parts[4].locked)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[4].locked)
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-identity-", &mut root).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&root)
+    path.extend("/example.rooksch")
+    assert(project.write(&e.sheet, &path))
+    var s = c.empty()
+    assert(project.load(&mut s, &path))
+    assert(str.eq(&s.kiid, &e.sheet.kiid))
+    let copy = &s.parts[4]
+    assert(copy.locked && copy.dnp && copy.exclude_bom && copy.exclude_board)
+    assert(copy.group == 78342718235789314 && copy.footprint.len() == 131)
+    assert(str.eq(c.ref_prefix(copy), "RT") && c.next_number(&s, "RT") == 2)
+    assert(str.eq(&handoff.symbol_uuid(s.project, copy), &e.sheet.parts[4].kiid))
+    var sch: [u8; >..] = []
+    assert(handoff.schematic_bytes(&s, &mut sch))
+    assert(str.contains(&sch, &s.kiid) && str.contains(&sch, &copy.kiid))
+    assert(str.contains(&sch, "(in_bom no) (on_board no) (dnp yes)"))
+    assert(str.contains(&sch, "\"Reference\" \"RT1\""))
+    s.parts[4].kiid[0] = b'Z'
+    assert(!c.valid(&s))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn long_field_edit_and_deep_undo() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 4
+    ed.action(&mut e, ed.VALUE)
+    for _i in 0..10 { ed.type_text(&mut e, "1234567890") }
+    ed.finish_field(&mut e)
+    assert(e.sheet.parts[4].value.len() == 100)
+    for i in 0..120 { ed.set_grid(&mut e, i as i64 + 50000) }
+    for _i in 0..121 { ed.undo(&mut e, false) }
+    assert(!ed.dirty(&e) && str.eq(&e.sheet.parts[4].value, "1k"))
+    for _i in 0..121 { ed.undo(&mut e, true) }
+    assert(e.sheet.grid == 50119 && e.sheet.parts[4].value.len() == 100)
+}

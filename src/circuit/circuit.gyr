@@ -1,11 +1,12 @@
 use fmt
+use str
 use os.clock
 
 // The snap grid is a preference for new gestures. Changing it never rescales
 // the drawing or a symbol's fixed 50 mil local units.
 pub const GRID: i64 = 1270000
 pub const LIMIT: i64 = 32768 * GRID
-pub const VERSION: u8 = 2
+pub const VERSION: u8 = 3
 
 pub const RES: u8 = 1
 pub const CAP: u8 = 2
@@ -17,6 +18,9 @@ pub const POWER: u8 = 7
 pub const LABEL: u8 = 8
 pub const IC: u8 = 9
 pub const NOTE: u8 = 50
+pub const GLOBAL_LABEL: u8 = 51
+pub const PORT: u8 = 52
+pub const POWER_FLAG: u8 = 53
 pub const PARTS: usize = 65536
 pub const WIRES: usize = 262144
 pub const NONE: usize = PARTS + WIRES
@@ -32,24 +36,30 @@ pub struct Terminal {
 pub struct Part {
     pub uid: u64,
     pub definition: u16,
+    pub kiid: [u8; ..36],
+    pub refbase: [u8; ..16],
+    pub unit: u16, pub units: u16, pub package: u64,
+    pub locked: bool, pub group: u64,
+    pub dnp: bool, pub exclude_bom: bool, pub exclude_board: bool,
     pub mirror: bool,
     pub external: bool,
     pub nc: u8,
-    pub footprint: [u8; ..96],
-    pub mpn: [u8; ..48],
+    pub footprint: [u8; ..256],
+    pub mpn: [u8; ..96],
     pub fields: [Field; ..8],
     pub table: [Terminal; ..8],
     pub kind: u8,
     pub number: u32,
     pub at: Point,
     pub turn: u8,
-    pub value: [u8; ..32],
+    pub value: [u8; ..192],
 }
 
 pub struct Sheet {
     pub version: u8,
     pub grid: i64,
     pub project: u64,
+    pub kiid: [u8; ..36],
     pub parts: [Part; >..<],
     pub wires: [Wire; >..<],
 }
@@ -74,6 +84,9 @@ pub fn name(kind: u8) -> &[u8] {
         POWER => "Power",
         IC => "Custom IC",
         NOTE => "Text note",
+        GLOBAL_LABEL => "Global label",
+        PORT => "Hierarchical port",
+        POWER_FLAG => "Power flag",
         _ => "Net label",
     }
 }
@@ -117,9 +130,11 @@ pub fn make_part_v1(uid: u64, kind: u8, number: u32, at: Point) -> Part {
         POWER => "+3V3",
         IC => "DIP-8",
         NOTE => "Note",
+        POWER_FLAG => "PWR_FLAG",
         _ => "NET",
     }
-    var p = Part { uid: uid, definition: 1, external: false, mirror: false, nc: 0, footprint: [], mpn: [], fields: [], table: [], kind: kind, number: number, at: at, turn: 0, value: [] }
+    var p = Part { uid: uid, definition: 1, kiid: [], refbase: [], unit: 1, units: 1, package: 0,
+        locked: false, group: 0, dnp: false, exclude_bom: false, exclude_board: false, external: false, mirror: false, nc: 0, footprint: [], mpn: [], fields: [], table: [], kind: kind, number: number, at: at, turn: 0, value: [] }
     let footprint: &[u8] = match kind {
         RES => "Resistor_SMD:R_0805_2012Metric",
         CAP => "Capacitor_SMD:C_0805_2012Metric",
@@ -137,7 +152,7 @@ pub fn make_part_v1(uid: u64, kind: u8, number: u32, at: Point) -> Part {
         }
     }
     for c in value { let _ = p.value.push(c) }
-    if kind == LABEL {
+    if kind == LABEL || kind == PORT || kind == GLOBAL_LABEL {
         var buf: [u8; 12] = undefined
         let n = fmt.write(&mut buf, "{}", number).unwrap()
         p.value.extend(&buf[0..n])
@@ -148,24 +163,44 @@ pub fn make_part_v1(uid: u64, kind: u8, number: u32, at: Point) -> Part {
 pub fn next_part(s: &Sheet, kind: u8, at: Point) -> Part {
     var n: u32 = 1
     for p in &s.parts {
-        if shares_ref(p.kind, kind) && p.number >= n { n = p.number + 1 }
+        if ((physical(kind) && str.eq(prefix(kind), ref_prefix(&p))) || p.kind == kind) && p.number >= n { n = p.number + 1 }
     }
     part(kind, n, at)
 }
 
-fn shares_ref(a: u8, b: u8) -> bool {
-    a == b || ((a == REG || a == IC) && (b == REG || b == IC))
+pub fn ref_prefix(p: &Part) -> &[u8] {
+    if p.refbase.len() > 0 { &p.refbase } else { prefix(p.kind) }
 }
 
-pub fn named(kind: u8) -> bool { kind >= GND && kind <= LABEL }
+pub fn next_number(s: &Sheet, base: &[u8]) -> u32 {
+    var n: u32 = 1
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if str.eq(ref_prefix(p), base) && p.number >= n { n = p.number + 1 }
+    }
+    n
+}
 
-pub fn physical(kind: u8) -> bool { !named(kind) && kind != NOTE }
+pub fn same_package(a: &Part, b: &Part) -> bool {
+    a.uid == b.uid || (a.package != 0 && a.package == b.package)
+}
+
+pub fn first_unit(s: &Sheet, i: usize) -> bool {
+    let p = &s.parts[i]
+    if p.package == 0 { return true }
+    for j in 0..i { if same_package(&s.parts[j], p) { return false } }
+    true
+}
+
+pub fn named(kind: u8) -> bool { (kind >= GND && kind <= LABEL) || kind == GLOBAL_LABEL || kind == PORT }
+
+pub fn physical(kind: u8) -> bool { !named(kind) && kind != NOTE && kind != POWER_FLAG }
 
 pub fn count(p: &Part) -> usize {
     if p.kind == IC { p.table.len() } else { pins(p.kind) }
 }
 pub fn pins(kind: u8) -> usize {
-    if kind == NOTE { 0 } else if kind == IC { 8 } else if kind == REG { 3 } else if named(kind) { 1 } else { 2 }
+    if kind == NOTE { 0 } else if kind == IC { 8 } else if kind == REG { 3 } else if named(kind) || kind == POWER_FLAG { 1 } else { 2 }
 }
 
 pub fn world(p: &Part, local_x: i32, y: i32) -> Point {
@@ -219,6 +254,7 @@ pub fn clear(s: &mut Sheet) {
     s.version = VERSION
     s.grid = GRID
     s.project = fresh()
+    s.kiid.clear()
     s.parts.clear()
     s.wires.clear()
 }
@@ -260,12 +296,13 @@ pub fn demo(s: &mut Sheet) {
     for i in 0..s.wires.len() { s.wires[i].uid = i as u64 + 101 }
 }
 
-pub fn empty() -> Sheet { Sheet { version: VERSION, grid: GRID, project: 1, parts: [], wires: [] } }
+pub fn empty() -> Sheet { Sheet { version: VERSION, grid: GRID, project: 1, kiid: [], parts: [], wires: [] } }
 
 pub fn copy(dest: &mut Sheet, s: &Sheet) {
     dest.version = s.version
     dest.grid = s.grid
     dest.project = s.project
+    dest.kiid = s.kiid
     dest.parts.clear()
     dest.wires.clear()
     for p in &s.parts { dest.parts.push(p) }

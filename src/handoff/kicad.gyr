@@ -18,6 +18,20 @@ fn uuid(w: &mut Writer, project: u64, id: u64, tag: u8) {
     fmt.add_u64_fmt(w, id & 0xFFFFFFFFFFFF, 16, false, 12, true)
 }
 
+pub fn symbol_uuid(project: u64, p: &Part) -> [u8; ..36] {
+    if p.kiid.len() != 0 { return p.kiid }
+    var buf: [u8; 36] = undefined
+    var w = fmt.writer(&mut buf)
+    uuid(&mut w, project, p.uid, 1)
+    var id: [u8; ..36] = []
+    id.extend(&buf)
+    id
+}
+
+fn root_id(w: &mut Writer, s: &Sheet) {
+    if s.kiid.len() == 0 { uuid(w, s.project, 0, 0) } else { add_str(w, &s.kiid) }
+}
+
 fn identity(w: &mut Writer, project: u64, id: u64, tag: u8) {
     add_str(w, " (uuid \"")
     uuid(w, project, id, tag)
@@ -58,7 +72,7 @@ fn definition(w: &mut Writer, original: Part, embedded: bool) {
     var p = original
     p.at = pt(0, 0)
     emit(w, "\n (symbol \"{}S{}\" (pin_names (offset 0.6) (hide yes)) (in_bom yes) (on_board yes)", if embedded { "RookCAD:" } else { "" }, p.uid)
-    field(w, "Reference", c.prefix(p.kind), pt(-115, -80), false)
+    field(w, "Reference", c.ref_prefix(&p), pt(-115, -80), false)
     field(w, "Value", &p.value, pt(-115, -80), false)
     emit(w, "\n  (symbol \"S{}_1_1\"", p.uid)
     let shape = c.shape(&p)
@@ -81,7 +95,8 @@ fn definition(w: &mut Writer, original: Part, embedded: bool) {
     add_str(w, "))")
 }
 
-fn instance(w: &mut Writer, project: u64, p: &Part) {
+fn instance(w: &mut Writer, s: &Sheet, p: &Part) {
+    let project = s.project
     if !c.physical(p.kind) {
         add_str(w, if p.kind == c.NOTE { "\n (text " } else { "\n (global_label " })
         quoted(w, &p.value, false)
@@ -89,16 +104,17 @@ fn instance(w: &mut Writer, project: u64, p: &Part) {
         add_str(w, " (at ")
         xy(w, p.at)
         add_str(w, " 0) (effects (font (size 1.27 1.27)) (justify left))")
-        identity(w, project, p.uid, 1)
+        emit(w, " (uuid \"{}\")", &symbol_uuid(project, p))
         add_str(w, ")")
         return
     }
     emit(w, "\n (symbol (lib_id \"RookCAD:S{}\") (at ", p.uid)
     xy(w, p.at)
-    add_str(w, " 0) (unit 1) (in_bom yes) (on_board yes)")
-    identity(w, project, p.uid, 1)
-    var buf: [u8; 20] = undefined
-    let n = fmt.write(&mut buf, "{}{}", c.prefix(p.kind), p.number).unwrap()
+    emit(w, " 0) (unit 1) (in_bom {}) (on_board {}) (dnp {})",
+        if p.exclude_bom { "no" } else { "yes" }, if p.exclude_board { "no" } else { "yes" }, if p.dnp { "yes" } else { "no" })
+    emit(w, " (uuid \"{}\")", &symbol_uuid(project, p))
+    var buf: [u8; 40] = undefined
+    let n = fmt.write(&mut buf, "{}{}", c.ref_prefix(p), p.number).unwrap()
     let dx: i64 = if p.kind == c.REG { 6 } else if p.kind == c.IC { 5 } else { 4 }
     let x = p.at.x + dx * c.GRID
     field(w, "Reference", &buf[0..n], c.nm(x, p.at.y - 2 * c.GRID), false)
@@ -113,7 +129,7 @@ fn instance(w: &mut Writer, project: u64, p: &Part) {
         add_str(w, ")")
     }
     add_str(w, "\n  (instances (project \"RookCAD\" (path \"/")
-    uuid(w, project, 0, 0)
+    root_id(w, s)
     emit(w, "\" (reference \"{}\") (unit 1)))))", &buf[0..n])
     for j in 0..c.count(p) {
         if c.marked(p, j) {
@@ -149,7 +165,9 @@ fn junction(w: &mut Writer, graph: &mut c.Graph, project: u64, q: Point) {
 
 fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph) {
     add_str(w, "(kicad_sch (version 20250114) (generator \"rookcad\")")
-    identity(w, s.project, 0, 0)
+    add_str(w, " (uuid \"")
+    root_id(w, s)
+    add_str(w, "\")")
     add_str(w, " (paper \"A4\")\n (lib_symbols")
     for p in &s.parts {
         if c.physical(p.kind) { definition(w, p, true) }
@@ -167,6 +185,6 @@ fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph) {
         junction(w, graph, s.project, line.a)
         junction(w, graph, s.project, line.b)
     }
-    for p in &s.parts { instance(w, s.project, &p) }
+    for p in &s.parts { instance(w, s, &p) }
     add_str(w, "\n (sheet_instances (path \"/\" (page \"1\"))))\n")
 }

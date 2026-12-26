@@ -1,10 +1,9 @@
-use collections.vec
+use publish
 use storage
 use circuit as c
-use circuit.{Part, Sheet}
+use circuit.Sheet
 use fmt
 use fmt.{Writer, add_str}
-use str
 use os.file
 use os.dir
 use os.sys
@@ -30,80 +29,23 @@ fn quoted(w: &mut Writer, bytes: &[u8], csv: bool) {
     add_str(w, "\"")
 }
 
-fn refdes(w: &mut Writer, p: &Part) { emit(w, "{}{}", c.prefix(p.kind), p.number) }
-
-fn same_line(a: &Part, b: &Part) -> bool {
-    str.eq(&a.value, &b.value) && str.eq(&a.footprint, &b.footprint) && str.eq(&a.mpn, &b.mpn)
-}
-
-fn before(a: &Part, b: &Part) -> bool {
-    let x = c.prefix(a.kind)[0]
-    let y = c.prefix(b.kind)[0]
-    x < y || (x == y && a.number < b.number)
-}
-
-fn hash(seed: u32, text: &[u8]) -> u32 {
-    var h = seed
-    for b in text { h = (h ^ b as u32) *% 16777619 }
-    h *% 16777619
-}
-
-// Insert references in natural order. The first member of each group
-// fixes its output row. Chains avoid a second scan per distinct part.
-fn bom(w: &mut Writer, s: &Sheet) {
-    var ids: [usize; >..] = []
-    var next: [usize; >..] = []
-    for i in 0..s.parts.len() {
-        next.push(c.NONE)
-        if c.physical(s.parts[i].kind) { ids.push(i) }
-    }
-    vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { before(&s.parts[a], &s.parts[b]) })
-    var rows: [usize; >..] = []
-    var cap: usize = 16
-    while cap < ids.len() * 2 { cap *= 2 }
-    var heads: [usize; >..] = []
-    var tails: [usize; >..] = []
-    for _i in 0..cap {
-        heads.push(c.NONE)
-        tails.push(c.NONE)
-    }
-    for i in &ids {
-        let p = &s.parts[i]
-        let h = hash(hash(hash(2166136261, &p.value), &p.footprint), &p.mpn)
-        var k = h as usize & (cap - 1)
-        while heads[k] != c.NONE && !same_line(p, &s.parts[heads[k]]) { k = (k + 1) & (cap - 1) }
-        if heads[k] == c.NONE {
-            rows.push(i)
-            heads[k] = i
-        } else { next[tails[k]] = i }
-        tails[k] = i
-    }
-    add_str(w, "References,Quantity,Value,Footprint,MPN\r\n")
-    for first in &rows {
-        let p = &s.parts[first]
-        add_str(w, "\"")
-        var qty: usize = 0
-        var i = first
-        while i != c.NONE {
-            if qty > 0 { add_str(w, ", ") }
-            refdes(w, &s.parts[i])
-            qty += 1
-            i = next[i]
-        }
-        emit(w, "\",{},", qty)
-        quoted(w, &p.value, true)
-        add_str(w, ",")
-        quoted(w, &p.footprint, true)
-        add_str(w, ",")
-        quoted(w, &p.mpn, true)
-        add_str(w, "\r\n")
-    }
-}
-
 pub fn export_file(s: &Sheet, path: &[u8], csv: bool) -> bool {
     var graph = c.graph()
     if !c.valid(s) || (!csv && c.analyze(&mut graph, s).errors != 0) { return false }
     output(s, path, if csv { 4 } else { 0 }, &mut graph)
+}
+
+// Produce an in-memory schematic for a reviewed update. Diagnostics are
+// available to callers before generation, including for incomplete designs.
+pub fn schematic_bytes(s: &Sheet, out: &mut [u8; >..]) -> bool {
+    if !c.valid(s) || out.len() != 0 { return false }
+    var g = c.graph()
+    var dry: [u8; 1] = undefined
+    c.update_graph(&mut g, s)
+    let size = generate(s, 0, &mut dry, &mut g)
+    if size > SIZE || !storage.grow(out, size) { return false }
+    c.update_graph(&mut g, s)
+    generate(s, 0, out, &mut g) == size
 }
 
 fn output(s: &Sheet, path: &[u8], kind: usize, graph: &mut c.Graph) -> bool {
@@ -178,7 +120,7 @@ fn generate(s: &Sheet, kind: usize, buffer: &mut [u8], graph: &mut c.Graph) -> u
         }
         2 => add_str(&mut w, "(sym_lib_table (version 7) (lib (name \"RookCAD\") (type \"KiCad\") (uri \"${KIPRJMOD}/RookCAD.kicad_sym\") (options \"\") (descr \"RookCAD sheet symbols\")))\n"),
         3 => add_str(&mut w, "{}\n"),
-        _ => bom(&mut w, s),
+        _ => publish.bom(&mut w, s),
     }
     fmt.written(&w)
 }

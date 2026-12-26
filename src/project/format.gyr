@@ -8,15 +8,20 @@ use encoding.json.write.Full
 use collections.vec
 
 type ID = [u8; ..20]
+struct Properties {
+    kiid: [u8; ..36], refbase: [u8; ..16], unit: u16, units: u16, package: ID,
+    locked: bool, group: ID, dnp: bool, exclude_bom: bool, exclude_board: bool,
+}
 struct Symbol {
+    properties: Option<Properties>,
     id: ID, kind: u8, definition: Option<u16>, number: u32, at: Point, turn: u8, mirror: bool,
-    value: [u8; ..32], footprint: [u8; ..96], mpn: [u8; ..48], nc: u8,
+    value: [u8; ..192], footprint: [u8; ..256], mpn: [u8; ..96], nc: u8,
     external: bool, table: [Terminal; ..8], fields: Option<[c.Field; ..8]>,
 }
 struct Span { id: ID, a: Point, b: Point }
 // Only version zero counted grid steps. Both subsequent versions use nm.
 struct Steps { x: i32, y: i32 }
-struct OldPart { kind: u8, number: u32, at: Steps, turn: u8, value: [u8; ..32] }
+struct OldPart { kind: u8, number: u32, at: Steps, turn: u8, value: [u8; ..192] }
 struct OldWire { a: Steps, b: Steps }
 
 fn decimal(n: u64) -> ID {
@@ -41,11 +46,17 @@ fn encode(s: &Sheet, out: &mut [u8]) -> Result<usize, Full> {
     vec.sort(&mut wires, fn(a: usize, b: usize) -> bool { s.wires[a].uid < s.wires[b].uid })
     var w = json.writer(out)
     w.begin_object().key("version").uint(c.VERSION as u64).key("project").str(&decimal(s.project)).key("grid_nm").int(s.grid)
+    w.key("kiid").str(&s.kiid)
     write_definitions(&mut w, s)
     w.key("parts").begin_array()
     for i in &parts {
         let p = &s.parts[i]
-        let v = Symbol { id: decimal(p.uid), kind: p.kind, definition: Some(p.definition), number: p.number, at: p.at, turn: p.turn,
+        let properties = if p.kiid.len() > 0 || p.refbase.len() > 0 || p.units != 1 || p.unit != 1 || p.package != 0 ||
+            p.locked || p.group != 0 || p.dnp || p.exclude_bom || p.exclude_board {
+            Some(Properties { kiid: p.kiid, refbase: p.refbase, unit: p.unit, units: p.units, package: decimal(p.package),
+                locked: p.locked, group: decimal(p.group), dnp: p.dnp, exclude_bom: p.exclude_bom, exclude_board: p.exclude_board })
+        } else { None }
+        let v = Symbol { properties: properties, id: decimal(p.uid), kind: p.kind, definition: Some(p.definition), number: p.number, at: p.at, turn: p.turn,
             mirror: p.mirror, value: p.value, footprint: p.footprint, mpn: p.mpn, nc: p.nc, external: p.external, table: p.table, fields: Some(p.fields) }
         json.encode(&mut w, &v)
     }
@@ -71,6 +82,11 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
         let project = json.as_str(json.get(v, "project")).unwrap_or("")
         staging.project = str.parse_u64(project).unwrap_or(0)
     }
+    if ver >= 3 {
+        let kiid = match json.as_str(json.get(v, "kiid")) { Some(id) => id, None => return false }
+        if kiid.len() > 36 { return false }
+        staging.kiid.extend(kiid)
+    }
     var items = json.iter(parts)
     while let Some(item) = json.next(&mut items) {
         if staging.parts.len() >= c.PARTS { return false }
@@ -86,7 +102,20 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
             let t = match json.decode<Symbol>(item) { Ok(t) => t, Err(_) => return false }
             if !valid_point(t.at, ver) || (ver >= 2 && (t.definition.is_none() || t.fields.is_none())) { return false }
             p = Part { uid: str.parse_u64(&t.id).unwrap_or(0), kind: t.kind, definition: t.definition.unwrap_or(1), number: t.number, at: t.at, turn: t.turn,
-                mirror: t.mirror, value: t.value, footprint: t.footprint, mpn: t.mpn, nc: t.nc, external: t.external, table: t.table, fields: t.fields.unwrap_or([]) }
+                mirror: t.mirror, value: t.value, footprint: t.footprint, mpn: t.mpn, nc: t.nc, external: t.external, table: t.table, fields: t.fields.unwrap_or([]), ..c.make_part_v1(0, c.NOTE, 1, t.at) }
+            if let Some(extra) = t.properties {
+                if ver < 3 { return false }
+                p.kiid = extra.kiid
+                p.refbase = extra.refbase
+                p.unit = extra.unit
+                p.units = extra.units
+                p.package = match str.parse_u64(&extra.package) { Some(x) => x, None => return false }
+                p.group = match str.parse_u64(&extra.group) { Some(x) => x, None => return false }
+                p.dnp = extra.dnp
+                p.exclude_bom = extra.exclude_bom
+                p.exclude_board = extra.exclude_board
+                p.locked = extra.locked
+            }
         }
         staging.parts.push(p)
     }
