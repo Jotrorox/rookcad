@@ -402,6 +402,28 @@ to 8 MiB and a CSV to 128 MiB. The manifest limits still apply when saving.
 
 ## Rules and checks
 
+Open **Project navigator → Rules**. For example, in the
+[controller project](../examples/controller/f405.rookpro), select
+**USB** and choose **Show nets** to see both data signals. Press **Esc**
+to return. Selecting the **USB_D+** assignment instead shows only that
+signal. A pattern can match a signal even when a higher-priority class
+supplies its width.
+
+- Use **Add class** or select a class and choose **Edit**. Switch between
+  **Routing**, **Pairs and targets** and **Appearance** with the section
+  buttons or Page Up and Page Down. Dimensions default to millimetres.
+  You can also enter `6 mil`, `150 um` or `180000 nm`. Leave a setting
+  empty to inherit it. Appearance settings are saved for KiCad exchange.
+  The native canvas and published drawings still use their own wire styles.
+- Choose **Assign** to select a class and match a net, bus or pattern.
+  **Actions → Class precedence** changes how overlapping assignments
+  combine. **Add pair** records positive and negative nets and lets you
+  swap their polarity.
+- **Apply** checks the saved project and any unsaved active drawing
+  before writing the project manifest. Existing electrical errors can
+  remain, but a new error blocks the edit. **Esc** cancels the form.
+  **Remove** asks for confirmation before deleting a rule.
+
 Use **Nets → Actions** to assign classes, define differential pairs, add
 global names or author bus aliases. A class has a unique `name`, a list
 of `nets`, optional `patterns` and the optional nonnegative integer settings

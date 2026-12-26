@@ -35,7 +35,8 @@ Press **Cmd+K** on macOS or **Ctrl+K** elsewhere to search commands.
 **A** opens the symbol sidebar, **W** starts a wire and **Shift+Space**
 switches between 90°, 45° and free-angle wiring. **I** lists electrical
 checks and **Home** fits the sheet. Use **Project navigator** for sheets,
-nets, components, project checks and exclusions. In a project, the footer
+nets, components, ports, checks, exclusions and [rules](docs/hierarchy.md#rules-and-checks).
+In a project, the footer
 shows separate results for the active sheet and the whole circuit.
 
 ## Try a design

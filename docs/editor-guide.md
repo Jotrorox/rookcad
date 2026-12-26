@@ -56,6 +56,11 @@ Use **Trace project net** to follow it across sheets. When viewing a
 drawing on its own, **Open project** loads the project for tracing.
 The same commands can be assigned keyboard shortcuts.
 
+Open **Project navigator → Rules** to edit a net class, assignment or
+differential pair. Select a row and choose **Show nets** to see which
+signals it matches. **Esc** returns to the list. The [project rules
+guide](hierarchy.md#rules-and-checks) covers precedence and units.
+
 A worker updates connectivity and rechecks affected nets. **Nets pending**
 hides old markers, highlights and check results until the latest revision
 is ready. Ordinary edits can continue. For a complex connected move, the
