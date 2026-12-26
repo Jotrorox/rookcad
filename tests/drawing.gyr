@@ -1,3 +1,5 @@
+use editor as ed
+
 use publish
 use project
 use handoff
@@ -142,4 +144,69 @@ fn keep_drawings_across_save_publish_and_kicad_without_parts() {
     publish.table(&mut w,&loaded,&opt.page,"")
     assert(!str.contains(&buf[0..fmt.written(&w)],"A1"))
     dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn three_click_arc_and_restylable_properties_follow_undo() {
+    var e = ed.init()
+    ed.action(&mut e,ed.GRAPHIC_ARC)
+    assert(e.tool == ed.SKETCH)
+    ed.sketch_press(&mut e,c.pt(-3,0))
+    ed.sketch_press(&mut e,c.pt(-3,0))
+    assert(e.art.stage == 1)
+    ed.sketch_press(&mut e,c.pt(0,-3))
+    assert(e.art.stage == 2)
+    ed.sketch_back(&mut e)
+    assert(e.art.stage == 1 && e.current == 0)
+    ed.sketch_press(&mut e,c.pt(0,-3))
+    ed.sketch_press(&mut e,c.pt(3,0))
+    assert(e.sheet.parts.len() == 1 && e.selected == 0 && e.current == 1)
+    let uid = e.sheet.parts[0].uid
+    let original = dr.read(&e.sheet,&e.sheet.parts[0]).unwrap()
+    assert(c.same(original.delta,c.pt(6,0)) && c.same(original.mid,c.pt(3,-3)))
+    ed.action(&mut e,ed.VALUE)
+    assert(e.menu == ed.DRAWING && e.art.index == 0)
+    ed.graphic_control(&mut e,ed.ART_WIDTH,false)
+    ed.graphic_replace(&mut e.art,"3",false,false)
+    assert(!ed.graphic_apply(&mut e))
+    assert(e.current == 1 && e.art.message.len() != 0)
+    e.art.selected = true
+    ed.graphic_replace(&mut e.art,"0.3",false,false)
+    ed.graphic_control(&mut e,ed.ART_COLOR,false)
+    ed.graphic_replace(&mut e.art,"#7388bc",false,false)
+    ed.graphic_control(&mut e,ed.ART_PATTERN,false)
+    ed.graphic_control(&mut e,ed.ART_MID_Y,false)
+    ed.graphic_replace(&mut e.art,"-2.54",false,false)
+    assert(ed.graphic_apply(&mut e))
+    let changed = dr.read(&e.sheet,&e.sheet.parts[0]).unwrap()
+    assert(changed.style.width == 300000 && changed.style.pattern == dr.DASH && changed.style.color == 0x7388bc)
+    assert(changed.mid.y == -2540000 && e.sheet.parts[0].uid == uid)
+    ed.undo(&mut e,false)
+    assert(dr.read(&e.sheet,&e.sheet.parts[0]).unwrap().style.width == original.style.width)
+    ed.undo(&mut e,false)
+    assert(e.sheet.parts.len() == 0)
+    ed.undo(&mut e,true)
+    ed.undo(&mut e,true)
+    assert(e.sheet.parts[0].uid == uid && dr.color(&e.sheet,&e.sheet.parts[0]) == changed.style.color)
+}
+
+#[test]
+fn multiline_text_and_hollow_drawing_hit_testing() {
+    var e = ed.init()
+    ed.graphic_command(&mut e,ed.GRAPHIC_NOTE)
+    ed.graphic_replace(&mut e.art,"Main rail\r\nR = 4.7 kΩ",false,false)
+    assert(ed.graphic_apply(&mut e))
+    assert(e.tool == ed.PLACE && e.sheet.parts.len() == 0)
+    ed.press(&mut e,1,false)
+    assert(e.sheet.parts.len() == 1 && e.tool == ed.SELECT)
+    let p = e.sheet.parts[0]
+    assert(str.eq(&dr.read(&e.sheet,&p).unwrap().text,"Main rail\nR = 4.7 kΩ"))
+    assert(dr.hit(&e.sheet,&p,0.0,0.0))
+    ed.graphic_command(&mut e,ed.GRAPHIC_RECT)
+    ed.sketch_press(&mut e,c.pt(-8,-8))
+    ed.sketch_press(&mut e,c.pt(8,8))
+    let rect = &e.sheet.parts[1]
+    assert(dr.hit(&e.sheet,rect,-8.0,0.0))
+    assert(!dr.hit(&e.sheet,rect,0.0,0.0))
+    assert(c.valid(&e.sheet))
 }
