@@ -119,7 +119,7 @@ fn import_label(s: &mut c.Sheet, t: &sx.Tree, k: usize, kind: u8, r: &mut Report
     add_part(s, p, r)
 }
 
-fn import_fields(p: &mut c.Part, t: &sx.Tree, item: usize, r: &mut Report) -> bool {
+fn import_fields(s: &mut c.Sheet, p: &mut c.Part, t: &sx.Tree, item: usize, r: &mut Report) -> bool {
     let val = value(t, item, "Value")
     let footprint = value(t, item, "Footprint")
     let mpn = value(t, item, "MPN")
@@ -157,26 +157,14 @@ fn import_fields(p: &mut c.Part, t: &sx.Tree, item: usize, r: &mut Report) -> bo
         if str.eq_ignore_case(name, "RookCAD_Library") && str.starts_with(attribute(t, item, "lib_id"), "RookCAD:") {
             continue
         }
-        // Embedded definitions already expose these standard library fields.
-        if str.eq_ignore_case(name, "Description") || str.eq_ignore_case(name, "Datasheet") { continue }
-        var field = c.Field { name: [], value: [] }
-        var ok = name.len() > 0 && str.trim(name).len() == name.len() && str.find(name, b'=').is_none() &&
-            one_line(name) && one_line(text)
-        for b in name { if field.name.push(b).is_none() { ok = false
-            break } }
-        for b in text { if field.value.push(b).is_none() { ok = false
-            break } }
-        var replaced = false
-        if ok {
-            for j in 0..p.fields.len() {
-                if str.eq_ignore_case(&p.fields[j].name, name) {
-                    p.fields[j] = field
-                    replaced = true
-                    break
-                }
-            }
+        // Keep per-instance documentation overrides. Larger values which
+        // duplicate the embedded library entry already live in its metadata.
+        if text.len() > c.MAX_FIELD_VALUE && p.symbol != 0 {
+            let meta = &c.entry(s, p).meta
+            if (str.eq_ignore_case(name, "Description") && str.eq(text, &meta.description)) ||
+                (str.eq_ignore_case(name, "Datasheet") && str.eq(text, &meta.datasheet)) { continue }
         }
-        if !ok || (!replaced && p.fields.push(field).is_none()) {
+        if !c.set_field(s, p, name, text) {
             warn(r, "Custom field retained only in original KiCad source", name)
             r.ignored += 1
         }
@@ -285,7 +273,7 @@ fn import_symbol(s: &mut c.Sheet, t: &sx.Tree, k: usize, lib: usize, def: usize,
     p.mirror = sx.child(t, k, "mirror") != sx.NONE
     p.refbase.clear()
     p.refbase.extend(&reference[0..n])
-    if !import_fields(&mut p, t, k, r) { return false }
+    if !import_fields(s, &mut p, t, k, r) { return false }
     if model.units > 1 {
         p.package = uid
         if str.ends_with(reference, "?") {
