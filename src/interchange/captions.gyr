@@ -1,3 +1,4 @@
+use handoff
 use circuit as c
 use str
 use sexpr as sx
@@ -81,26 +82,98 @@ fn patch_visibility(edits: &mut Patches, t: &sx.Tree, f: usize, hidden: bool) {
     }
 }
 
-// Update only the location and visibility of the edited property. Existing
-// font sizes, angles, justification and vendor extensions stay in the source.
-fn patch_anchor(edits: &mut Patches, t: &sx.Tree, f: usize, s: &c.Sheet, a: &c.Part, b: &c.Part, key: &[u8]) -> bool {
+// Update only changed lettering options. Unrecognized vendor children,
+// comments and the exact spelling of unchanged numbers stay in the source.
+fn letter_option(edits: &mut Patches, t: &sx.Tree, parent: usize, doc: &Document, item: usize, key: &[u8]) {
+    type_option(edits, t, parent, doc, item, key)
+    let token = flag_node(t, parent, key)
+    if token != sx.NONE { change(edits, t, token, "") }
+}
+
+fn patch_lettering(edits: &mut Patches, t: &sx.Tree, f: usize, doc: &Document, a: &c.FieldStyle, b: &c.FieldStyle) {
+    if a.show_name != b.show_name { letter_option(edits, t, f, doc, sx.ROOT, "show_name") }
+    if a.manual != b.manual { letter_option(edits, t, f, doc, sx.ROOT, "do_not_autoplace") }
+    let old = sx.child(t, f, "effects")
+    if old == sx.NONE { art_copy(edits, t, f, doc, sx.ROOT, "effects")
+        return }
+    let effects = sx.child(&doc.tree, sx.ROOT, "effects")
+    if a.horizontal != b.horizontal || a.vertical != b.vertical { type_option(edits, t, old, doc, effects, "justify") }
+    let font = sx.child(t, old, "font")
+    if font == sx.NONE { art_copy(edits, t, old, doc, effects, "font")
+        return }
+    let next = sx.child(&doc.tree, effects, "font")
+    if a.height != b.height || a.width != b.width { type_option(edits, t, font, doc, next, "size") }
+    if !str.eq(&a.face, &b.face) { type_option(edits, t, font, doc, next, "face") }
+    if a.thickness != b.thickness { type_option(edits, t, font, doc, next, "thickness") }
+    if a.bold != b.bold { letter_option(edits, t, font, doc, next, "bold") }
+    if a.italic != b.italic { letter_option(edits, t, font, doc, next, "italic") }
+    if a.ink != b.ink { type_option(edits, t, font, doc, next, "color") }
+}
+
+fn patch_anchor(edits: &mut Patches, t: &sx.Tree, f: usize, old: &c.Sheet, s: &c.Sheet, a: &c.Part, b: &c.Part, key: &[u8]) -> bool {
     if !c.physical(b.kind) { return false }
-    let reference = str.eq_ignore_case(key, "Reference")
-    if !reference && !str.eq_ignore_case(key, "Value") { return false }
-    let old = if reference { a.captions.reference } else { a.captions.value }
-    let now = if reference { b.captions.reference } else { b.captions.value }
-    if c.same_anchor(old, now) { return false }
-    if old.hidden != now.hidden { patch_visibility(edits, t, f, now.hidden) }
-    if old.fixed == now.fixed && c.same(old.offset, now.offset) { return false }
-    let (r, v) = c.caption_centers(s, b)
-    let q = if reference { r } else { v }
+    let first = c.display_slot(old, a, key)
+    let last = c.display_slot(s, b, key)
+    if first == c.NONE || last == c.NONE { return false }
+    let prior = c.field_layout(old, a, first)
+    let now = c.field_layout(s, b, last)
+    let before = handoff.placed_style(a, prior.style)
+    let after = handoff.placed_style(b, now.style)
+    let styled = !c.same_field_style(&before, &after)
+    let supplied = styled && sx.child(t, f, "effects") == sx.NONE
+    if styled {
+        var doc = document()
+        var bytes: [u8; 4096] = undefined
+        let n = handoff.property_bytes(s, b, last, key, "", &mut bytes)
+        doc.data.extend(&bytes[0..n])
+        if n == 0 || !sx.parse(&mut doc.tree, &doc.data) { edits.failed = true
+            return true }
+        patch_lettering(edits, t, f, &doc, &before, &after)
+    }
+    if prior.anchor.hidden != now.anchor.hidden {
+        if supplied { reveal(edits, t, f) } else { patch_visibility(edits, t, f, now.anchor.hidden) }
+    }
     let at = sx.child(t, f, "at")
-    if at != sx.NONE { move_xy(edits, t, at, q) } else {
+    let rotated = before.rotated != after.rotated
+    let changed = prior.anchor.fixed != now.anchor.fixed || !c.same(prior.anchor.offset, now.anchor.offset) ||
+        (!now.anchor.fixed && !now.anchor.hidden && !c.same(c.display_position(old, a, &prior), c.display_position(s, b, &now)))
+    if at == sx.NONE {
+        if !changed && !rotated && (now.anchor.hidden || prior.anchor.hidden == now.anchor.hidden) { return false }
         var pos: [u8; >..] = []
         pos.extend(" (at ")
-        emit_xy(&mut pos, q)
-        pos.extend(" 0)")
+        emit_xy(&mut pos, c.display_position(s, b, &now))
+        pos.extend(if after.rotated { " 90)" } else { " 0)" })
         insert(edits, t, f, &pos)
+        return true
     }
-    true
+    if rotated {
+        let angle = sx.nth(t, at, 3)
+        if angle == sx.NONE { insert(edits, t, at, if after.rotated { " 90" } else { " 0" }) } else { change(edits, t, angle, if after.rotated { "90" } else { "0" }) }
+    }
+    if changed { move_xy(edits, t, at, c.display_position(s, b, &now)) }
+    changed
+}
+
+// Preserve page appearance across the source's local coordinate frame,
+// including built-in symbols whose rotation was baked into the library.
+// An automatic anchor gains an explicit point in a generated schematic.
+fn same_page_field(s: &c.Sheet, p: &c.Part, slot: usize, check: &c.Sheet, q: &c.Part, key: usize) -> bool {
+    let a = c.field_layout(s, p, slot)
+    let b = c.field_layout(check, q, key)
+    if a.anchor.hidden != b.anchor.hidden { return false }
+    if (a.anchor.fixed || b.anchor.fixed) && !c.same(c.display_position(s, p, &a), c.display_position(check, q, &b)) { return false }
+    var prior = c.page_style(p, a.style)
+    var after = c.page_style(q, b.style)
+    if prior.width == prior.height { prior.width = 0 }
+    if after.width == after.height { after.width = 0 }
+    if a.anchor.hidden && !b.anchor.fixed && c.same_field_style(&b.style, &c.DEFAULT_FIELD_STYLE) {
+        // A hidden, unstyled field at the origin has no stored axis.
+        prior.rotated = false
+    }
+    c.same_field_style(&prior, &after)
+}
+
+fn pending_property(t: &sx.Tree, node: usize, s: &c.Sheet, p: &c.Part, slot: usize) -> bool {
+    !c.same_field_layout(&c.field_layout(s, p, slot), &c.default_layout(slot)) &&
+        property(t, node, c.display_name(s, p, slot)) == sx.NONE
 }

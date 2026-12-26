@@ -72,10 +72,16 @@ fn move_field(edits: &mut Patches, t: &sx.Tree, field: usize, a: &c.Part, b: &c.
         move_xy(edits, t, at, c.nm(b.at.x + offset.x, b.at.y + offset.y))
     }
 }
-fn update_property(edits: &mut Patches, t: &sx.Tree, k: usize, b: &c.Part, key: &[u8], val: &[u8]) {
+fn update_property(edits: &mut Patches, t: &sx.Tree, k: usize, s: &c.Sheet, b: &c.Part, key: &[u8], val: &[u8]) {
     let node = property(t, k, key)
     if node != sx.NONE {
         set_string(edits, t, sx.nth(t, node, 2), val)
+        return
+    }
+    if c.physical(b.kind) {
+        var bytes: [u8; 4096] = undefined
+        let n = handoff.property_bytes(s, b, c.display_slot(s, b, key), key, val, &mut bytes)
+        if n == 0 { edits.failed = true } else { insert(edits, t, k, &bytes[0..n]) }
         return
     }
     var data: [u8; >..] = []
@@ -104,9 +110,10 @@ fn set_yes(edits: &mut Patches, t: &sx.Tree, k: usize, key: &[u8], value: bool) 
     insert(edits, t, k, &data)
 }
 
-fn update_reference(edits: &mut Patches, t: &sx.Tree, k: usize, b: &c.Part, root: &[u8]) {
+fn update_reference(edits: &mut Patches, t: &sx.Tree, k: usize, s: &c.Sheet, b: &c.Part) {
+    let root = &s.kiid
     let ref = ref_name(b)
-    update_property(edits, t, k, b, "Reference", &ref)
+    update_property(edits, t, k, s, b, "Reference", &ref)
     var project = sx.first(t, sx.child(t, k, "instances"))
     while project != sx.NONE {
         var entry = sx.child(t, project, "path")
@@ -176,16 +183,16 @@ fn existing_definition(old: &mut c.Library, s: &c.Sheet, a: &c.Part, b: &c.Part)
 
 fn patch_symbol(edits: &mut Patches, t: &sx.Tree, node: usize, old: &c.Sheet, s: &c.Sheet,
     a: &c.Part, b: &c.Part, r: &mut Report) -> bool {
-    if !str.eq(&a.value, &b.value) { update_property(edits, t, node, b, "Value", &b.value) }
+    if !str.eq(&a.value, &b.value) || (c.physical(b.kind) && pending_property(t, node, s, b, c.FIELD_VALUE)) { update_property(edits, t, node, s, b, "Value", &b.value) }
     if !c.physical(b.kind) { return true }
-    if !str.eq(&ref_name(a), &ref_name(b)) { update_reference(edits, t, node, b, &s.kiid) }
-    if !str.eq(&a.footprint, &b.footprint) { update_property(edits, t, node, b, "Footprint", &b.footprint) }
-    if !str.eq(&a.mpn, &b.mpn) { update_property(edits, t, node, b, "MPN", &b.mpn) }
+    if !str.eq(&ref_name(a), &ref_name(b)) || pending_property(t, node, s, b, c.FIELD_REF) { update_reference(edits, t, node, s, b) }
+    if !str.eq(&a.footprint, &b.footprint) || pending_property(t, node, s, b, c.FIELD_FOOTPRINT) { update_property(edits, t, node, s, b, "Footprint", &b.footprint) }
+    if !str.eq(&a.mpn, &b.mpn) || pending_property(t, node, s, b, c.FIELD_MPN) { update_property(edits, t, node, s, b, "MPN", &b.mpn) }
     for k in 0..c.field_count(s, b) {
         let v = c.field_at(s, b, k)
         let i = c.field_index(old, a, v.name)
         if i == c.NONE || !str.eq(c.field_at(old, a, i).value, v.value) {
-            update_property(edits, t, node, b, v.name, v.value)
+            update_property(edits, t, node, s, b, v.name, v.value)
         }
         if i != c.NONE && !str.eq(c.field_at(old, a, i).name, v.name) {
             set_string(edits, t, sx.nth(t, property(t, node, v.name), 1), v.name)
@@ -207,7 +214,7 @@ fn patch_existing(edits: &mut Patches, t: &sx.Tree, node: usize, old: &c.Sheet, 
         if str.eq(sx.head(t, f), "property") {
             let key = sx.arg(t, f, 1)
             if c.field_index(old, a, key) != c.NONE && c.field_index(s, b, key) == c.NONE { change(edits, t, f, "") }
-            else if !patch_anchor(edits, t, f, s, a, b, key) { move_field(edits, t, f, a, b) }
+            else if !patch_anchor(edits, t, f, old, s, a, b, key) { move_field(edits, t, f, a, b) }
         }
         f = sx.next(t, f)
     }
