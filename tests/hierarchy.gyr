@@ -820,3 +820,84 @@ fn hierarchy_multigate_kicad_and_package_references() {
     }
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn hierarchy_standalone_bus_placement_and_undo() {
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    ed.reset(&mut e)
+    assert(h.start_form(&mut e, ed.H_BUS, ""))
+    ed.hierarchy_text(&mut e, "D[3..0]")
+    assert(h.submit_form(&mut e) && e.tool == ed.PROJECT)
+    assert(e.hierarchy.plan.len() == 14 && e.sheet.parts.len() == 0)
+    assert(h.place_interface(&mut e, c.pt(-10, -8)))
+    assert(e.grouped == 14 && e.sheet.parts.len() == 14 && e.sheet.parts[0].kind == c.ART)
+    assert(str.eq(&e.sheet.parts[4].value, "D3") && str.eq(&e.sheet.parts[13].value, "D0"))
+    var graph = c.graph()
+    c.update_graph(&mut graph, &e.sheet)
+    assert(c.graph_net(&mut graph, e.sheet.parts[4].at) != c.graph_net(&mut graph, e.sheet.parts[7].at))
+    for part in &e.sheet.parts { assert(part.group != 0 && part.group == e.sheet.parts[0].group) }
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 0)
+    ed.undo(&mut e, true)
+    assert(e.sheet.parts.len() == 14 && c.valid(&e.sheet))
+    assert(h.start_form(&mut e, ed.H_BUS, ""))
+    ed.hierarchy_text(&mut e, "{MOSI MISO CLK}")
+    assert(h.submit_form(&mut e))
+    assert(!h.place_interface(&mut e, c.nm(c.LIMIT, c.LIMIT)) && e.sheet.parts.len() == 14)
+    ed.cancel(&mut e)
+    assert(e.tool == ed.SELECT && e.sheet.parts.len() == 14)
+}
+
+#[test]
+fn hierarchy_canvas_groups_verify_port_signatures_and_navigation() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookinterfaces-", &mut root).unwrap()
+    let manifest = hierarch_example(&root)
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    var r = project.recovery()
+    assert(h.open_in_editor(&mut e, &mut r, &manifest))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(h.refresh_view(&mut e, false))
+    let start = e.sheet.parts.len()
+    assert(h.start_form(&mut e, ed.H_SHEET, ""))
+    assert(str.eq(&e.hierarchy.values[0], "main/ch1"))
+    assert(h.submit_form(&mut e))
+    let anchor = c.pt(22, -9)
+    assert(h.place_interface(&mut e, anchor) && e.grouped == 9)
+    assert(e.sheet.parts[start + 4].kind == c.LABEL && str.eq(&e.sheet.parts[start + 4].value, "DATA1"))
+    assert(h.start_form(&mut e, ed.H_BUS, ""))
+    ed.hierarchy_text(&mut e, "DATA[1..2]")
+    assert(h.submit_form(&mut e) && h.place_interface(&mut e, c.pt(-18, -9)))
+    assert(h.refresh_view(&mut e, false) && e.hierarchy.errors == 0)
+    project.save_async(&mut r, &mut e, &e.path)
+    project.flush(&mut r, &mut e)
+    assert(!ed.dirty(&e))
+    ed.cancel(&mut e)
+    ed.fit(&mut e)
+    ed.motion(&mut e, ed.screen_x(&e, anchor.x), ed.screen_y(&e, anchor.y))
+    assert(h.follow_block(&mut e, &mut r))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(str.eq(&e.hierarchy.active, "main/ch1"))
+    hierarch_verify_interfaces(&manifest)
+    dir.remove_all(&root).unwrap()
+}
+
+fn hierarch_verify_interfaces(manifest: &[u8]) {
+    var p = h.empty()
+    assert(h.load(&mut p, manifest) && h.compile(&mut p))
+    assert(p.errors == 0 && p.nets.len() == 6)
+    assert(h.set_port(&mut p, 1, "@BUS", "{DATA2 ENABLE}", "in"))
+    assert(h.compile(&mut p) && hierarch_mentions(&p, "Sheet pins changed"))
+    assert(h.load(&mut p, manifest))
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    let index = s.parts.len() - 1
+    s.parts[index].value.clear()
+    s.parts[index].value.extend("WRONG")
+    assert(h.compile_active(&mut p, 0, &s) && hierarch_mentions(&p, "Members changed"))
+}

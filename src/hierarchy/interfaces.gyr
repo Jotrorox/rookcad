@@ -1,0 +1,239 @@
+use editor as ed
+use circuit as c
+use str
+use fmt
+use project
+use collections.map
+use collections.intern
+
+const BUS_COLOR: u32 = 0x78BAFF
+const BOX_COLOR: u32 = 0x6CE1BD
+const PORT_COLOR: u32 = 0xDCE9F9
+struct Contact { pin: Name, signal: Name, role: u8 }
+struct Marker { sheet: bool, key: Name, signature: u64 }
+
+fn child_id(p: &Project, parent: usize, key: &[u8]) -> Option<usize> {
+    if parent >= p.sheets.len() || p.sheets[parent].id.len() + 1 + key.len() > 256 { return None }
+    var id = p.sheets[parent].id
+    id.push(47).unwrap()
+    id.extend(key)
+    sheet_id(p, &id)
+}
+
+fn contacts(p: &Project, marker: &Marker, parent: usize, list: &mut [Contact; >..<]) -> bool {
+    list.clear()
+    var names: [Name; >..<] = []
+    if !marker.sheet {
+        if !expand(p, &marker.key, &mut names) { return false }
+        for name in &names { list.push(Contact { pin: [], signal: name, role: PASSIVE }) }
+        return true
+    }
+    let child = match child_id(p, parent, &marker.key) { Some(i) => i, None => return false }
+    var pins: [Name; >..<] = []
+    for port in &p.ports {
+        if port.sheet != child { continue }
+        if !expand(p, &port.local, &mut pins) || !expand(p, &port.parent, &mut names) ||
+            pins.len() != names.len() || list.len() + pins.len() > MEMBERS { return false }
+        for i in 0..pins.len() {
+            list.push(Contact { pin: pins[i], signal: names[i], role: port.direction })
+        }
+    }
+    true
+}
+
+fn member_stamp(list: &[Contact]) -> u64 {
+    var stamp: u64 = 317
+    for v in list {
+        stamp = str.hash_seeded(&v.pin, stamp ^ v.role as u64)
+        stamp = str.hash_seeded(&v.signal, stamp)
+    }
+    stamp
+}
+
+fn encode_marker(v: &Marker) -> Option<Name> {
+    var buf: [u8; 192] = undefined
+    let n = fmt.write(&mut buf, "{}{}:{}", if v.sheet { "RookCAD:sheet:" } else { "RookCAD:bus:" },
+        v.signature, &v.key).unwrap_or(0)
+    if n == 0 { return None }
+    var tag: Name = []
+    tag.extend(&buf[0..n])
+    Some(tag)
+}
+
+fn decode_marker(v: &c.Part) -> Option<Marker> {
+    if v.kind != c.ART { return None }
+    let text = &v.value
+    let sheet = str.starts_with(text, "RookCAD:sheet:")
+    if !sheet && !str.starts_with(text, "RookCAD:bus:") { return None }
+    let start: usize = if sheet { 14 } else { 12 }
+    let n = match str.find(&text[start..text.len()], 58) { Some(n) => start + n, None => return None }
+    var m = Marker { sheet: sheet, key: [], signature: str.parse_u64(&text[start..n]).unwrap_or(0) }
+    m.key.extend(&text[n + 1..text.len()])
+    Some(m)
+}
+
+fn check_interfaces(p: &mut Project, sheet: usize, s: &c.Sheet) {
+    var markers: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        if decode_marker(&s.parts[i]).is_some() { markers.push(i) }
+    }
+    if markers.len() == 0 { return }
+    // A project may reuse the same drawing under different parents. Resolve
+    // the relative child key independently for each occurrence and compare
+    // the current ordered bindings with the placed group's actual labels.
+    var pool = intern.new()
+    var counts: [map.Slot<(u64, u32), usize>; >..] = []
+    var sizes: [map.Slot<u64, usize>; >..] = []
+    for item in &s.parts {
+        if !c.named(item.kind) || item.group == 0 { continue }
+        let key = (item.group, intern.intern(&mut pool, &item.value))
+        let count = map.get(&counts, key).unwrap_or(0)
+        let size = map.get(&sizes, item.group).unwrap_or(0)
+        let _ = map.insert(&mut counts, key, count + 1)
+        let _ = map.insert(&mut sizes, item.group, size + 1)
+    }
+    var list: [Contact; >..<] = []
+    for i in &markers {
+        let v = &s.parts[i]
+        let m = decode_marker(v).unwrap()
+        var ok = v.group != 0 && contacts(p, &m, sheet, &mut list) && member_stamp(&list) == m.signature &&
+            list.len() == map.get(&sizes, v.group).unwrap_or(0)
+        if ok {
+            for entry in &list {
+                let key = (v.group, intern.intern(&mut pool, &entry.signal))
+                let count = map.get(&counts, key).unwrap_or(0)
+                if count == 0 { ok = false
+                    break }
+                let _ = map.insert(&mut counts, key, count - 1)
+            }
+        }
+        if !ok {
+            note(p, sheet, v.uid, v.at, true,
+                if m.sheet { "Sheet pins changed. Recreate block " } else { "Members changed. Recreate bus " }, &m.key)
+        }
+    }
+}
+
+fn piece(kind: u8, a: c.Point, b: c.Point, color: u32) -> ed.HierarchyPiece {
+    ed.HierarchyPiece { kind: kind, a: a, b: b, text: [], tag: [], color: color, heavy: false, contact: c.LABEL }
+}
+
+fn line(v: &mut ed.Hierarchy, x: i32, y: i32, a: i32, b: i32, color: u32) {
+    v.plan.push(piece(ed.H_LINE, c.pt(x, y), c.pt(a, b), color))
+}
+
+fn caption(v: &mut ed.Hierarchy, x: i32, y: i32, text: &[u8], color: u32) {
+    var t = piece(ed.H_TEXT, c.pt(x, y), c.pt(x, y), color)
+    t.text.extend(text)
+    v.plan.push(t)
+}
+
+fn contact(v: &mut ed.Hierarchy, x: i32, y: i32, kind: u8, name: &[u8]) {
+    var pin = piece(ed.H_CONTACT, c.pt(x, y), c.pt(x, y), BOX_COLOR)
+    pin.text.extend(name)
+    pin.contact = kind
+    v.plan.push(pin)
+}
+
+fn bus_geometry(v: &mut ed.Hierarchy, m: &Marker, tag: Name, members: &[Contact], sign: i32, pitch: i32, kind: u8) {
+    var spine = piece(ed.H_LINE, c.pt(0, -1), c.pt(0, (members.len() as i32 - 1) * pitch + 1), BUS_COLOR)
+    spine.tag = tag
+    spine.heavy = true
+    v.plan.push(spine)
+    caption(v, 0, -3, &m.key, BUS_COLOR)
+    var y: i32 = 0
+    for item in members {
+        let x = sign * (8 + item.signal.len() as i32 / 3)
+        line(v, 0, y, 2 * sign, y + 2, BUS_COLOR)
+        line(v, 2 * sign, y + 2, x, y + 2, PORT_COLOR)
+        contact(v, x, y + 2, kind, &item.signal)
+        y += pitch
+    }
+}
+
+fn sheet_geometry(v: &mut ed.Hierarchy, m: &Marker, tag: Name, members: &[Contact], sign: i32, pitch: i32) {
+    var width = (m.key.len() as i32 + 8).max(22)
+    for pin in members { width = width.max(pin.pin.len() as i32 + 11) }
+    let height = (members.len() as i32 * pitch + 9).max(14)
+    var box = piece(ed.H_RECT, c.pt(0, 0), c.pt(width, height), BOX_COLOR)
+    box.tag = tag
+    box.heavy = true
+    v.plan.push(box)
+    caption(v, width / 2, 3, &m.key, BOX_COLOR)
+    line(v, 0, 6, width, 6, BOX_COLOR)
+    let border: i32 = if sign < 0 { 0 } else { width }
+    var y: i32 = 9
+    for pin in members {
+        let x = border + sign * (7 + pin.signal.len() as i32 / 3)
+        line(v, border, y, x, y, PORT_COLOR)
+        contact(v, x, y, c.LABEL, &pin.signal)
+        var buf: [u8; 240] = undefined
+        let n = fmt.write(&mut buf, "{}    {}", direction_name(pin.role), &pin.pin).unwrap()
+        caption(v, width / 2, y, &buf[0..n], PORT_COLOR)
+        y += pitch
+    }
+}
+
+fn plan_interface(p: &Project, e: &mut ed.Editor) -> bool {
+    let v = &mut e.hierarchy
+    let data = v.values
+    let side = str.trim(&data[1])
+    let sign: i32 = if str.eq_ignore_case(side, "left") { -1 } else if str.eq_ignore_case(side, "right") { 1 } else { 0 }
+    let pitch = str.parse_u32(str.trim(&data[2])).unwrap_or(0)
+    if sign == 0 || pitch < 4 || pitch > 40 { return show_status(e, "Choose left or right and a spacing of 4 to 40 grid steps.") }
+    let active = active_page(p, &e.path, &v.active)
+    var marker = Marker { sheet: v.form == ed.H_SHEET, key: [], signature: 0 }
+    let mut_key = str.trim(&data[0])
+    var kind = c.LABEL
+    if marker.sheet {
+        let child = sheet_id(p, mut_key).unwrap_or(NONE)
+        if child == NONE || active == NONE || p.sheets[child].parent != active {
+            return show_status(e, "Open the parent drawing first and choose one of its direct child sheets.")
+        }
+        let start = p.sheets[active].id.len() + 1
+        if !assign(&mut marker.key, &mut_key[start..mut_key.len()]) { return show_status(e, "Child sheet name is too long.") }
+    } else {
+        if !assign(&mut marker.key, mut_key) { return show_status(e, "Use a shorter alias for the bus expression.") }
+        let label = str.trim(&data[3])
+        if str.eq_ignore_case(label, "global") { kind = c.GLOBAL_LABEL }
+        else if str.eq_ignore_case(label, "port") { kind = c.PORT }
+        else if !str.eq_ignore_case(label, "local") { return show_status(e, "Choose local, global or port labels.") }
+    }
+    var members: [Contact; >..<] = []
+    if !contacts(p, &marker, active, &mut members) { return show_status(e, "Invalid member expression, alias or sheet binding.") }
+    marker.signature = member_stamp(&members)
+    let tag = match encode_marker(&marker) {
+        Some(key) => key, None => return show_status(e, "Use a shorter sheet name or an alias for the bus expression.")
+    }
+    if members.len() * pitch as usize + 12 > 65536 || members.len() * 3 + 3 + e.sheet.parts.len() > c.PARTS {
+        return show_status(e, "This group exceeds the available sheet area or object count.")
+    }
+    v.plan.clear()
+    if marker.sheet { sheet_geometry(v, &marker, tag, &members, sign, pitch as i32) }
+    else { bus_geometry(v, &marker, tag, &members, sign, pitch as i32, kind) }
+    v.form = 0
+    ed.hierarchy_plan_ready(e)
+    true
+}
+
+pub fn follow_block(e: &mut ed.Editor, r: &mut project.Recovery) -> bool {
+    let index = ed.pick(e)
+    if index >= e.sheet.parts.len() || e.hierarchy.manifest.len() == 0 { return false }
+    let group = e.sheet.parts[index].group
+    if group == 0 { return false }
+    for v in &e.sheet.parts {
+        if v.group != group { continue }
+        if let Some(marker) = decode_marker(&v) {
+            if !marker.sheet { return false }
+            var p = empty()
+            if !load(&mut p, &e.hierarchy.manifest) { ed.note(e, &p.error)
+                return true }
+            let active = active_page(&p, &e.path, &e.hierarchy.active)
+            if let Some(i) = child_id(&p, active, &marker.key) {
+                let _ = jump(e, r, p.manifest, p.sheets[i].file, entry(&p, i, 0, c.nm(0, 0)))
+            } else { ed.note(e, "This child sheet no longer belongs to the active drawing.") }
+            return true
+        }
+    }
+    false
+}
