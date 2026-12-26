@@ -17,7 +17,7 @@ struct Symbol {
     properties: Option<Properties>,
     id: ID, kind: u8, definition: Option<u16>, number: u32, at: Point, turn: u8, mirror: bool,
     value: [u8; ..192], footprint: [u8; ..256], mpn: [u8; ..96], nc: u8,
-    external: bool, table: [Terminal; ..8], fields: Option<[c.Field; ..8]>,
+    external: bool, table: [Terminal; ..8],
 }
 struct Span { id: ID, a: Point, b: Point }
 // Only version zero counted grid steps. Both subsequent versions use nm.
@@ -69,9 +69,25 @@ fn encode(s: &Sheet, out: &mut [u8]) -> Result<usize, Full> {
             choice += p.choice_count
             Some(Reference { key: keys[p.symbol as usize - 1], start: offset, count: p.choice_count })
         }
-        let v = Symbol { component: ref, properties: properties, id: decimal(p.uid), kind: p.kind, definition: Some(p.definition), number: p.number, at: p.at, turn: p.turn,
-            mirror: p.mirror, value: p.value, footprint: p.footprint, mpn: p.mpn, nc: p.nc, external: p.external, table: p.table, fields: Some(p.fields) }
-        json.encode(&mut w, &v)
+        // Preserve the native ordered fields array. Only reachable text is
+        // persisted, independent of arena offsets or the number of undo steps.
+        w.begin_object().key("component")
+        if let Some(v) = ref { json.encode(&mut w, &v) } else { w.null() }
+        w.key("properties")
+        if let Some(v) = properties { json.encode(&mut w, &v) } else { w.null() }
+        w.key("id").str(&decimal(p.uid)).key("kind").uint(p.kind as u64)
+        w.key("definition").uint(p.definition as u64).key("number").uint(p.number as u64).key("at")
+        json.encode(&mut w, &p.at)
+        w.key("turn").uint(p.turn as u64).key("mirror").boolean(p.mirror)
+        w.key("value").str(&p.value).key("footprint").str(&p.footprint).key("mpn").str(&p.mpn)
+        w.key("nc").uint(p.nc as u64).key("external").boolean(p.external).key("table").begin_array()
+        for terminal in &p.table { json.encode(&mut w, &terminal) }
+        w.end().key("fields").begin_array()
+        for j in 0..c.field_count(s, p) {
+            let item = c.field_at(s, p, j)
+            w.begin_object().key("name").str(item.name).key("value").str(item.value).end()
+        }
+        w.end().end()
     }
     w.end().key("wires").begin_array()
     for i in &wires {
@@ -102,6 +118,7 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
     }
     if !read_library(staging, v, ver) { return false }
     if json.has(v, "erc") && (ver < 3 || !read_policy(staging, json.get(v, "erc"))) { return false }
+    var fields: [c.CustomField; >..<] = []
     var items = json.iter(parts)
     while let Some(item) = json.next(&mut items) {
         if staging.parts.len() >= c.PARTS { return false }
@@ -115,9 +132,20 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
             p.footprint.clear()
         } else {
             let t = match json.decode<Symbol>(item) { Ok(t) => t, Err(_) => return false }
-            if !valid_point(t.at, ver) || (ver >= 2 && (t.definition.is_none() || t.fields.is_none())) { return false }
+            if !valid_point(t.at, ver) || (ver >= 2 && t.definition.is_none()) { return false }
             p = Part { uid: str.parse_u64(&t.id).unwrap_or(0), kind: t.kind, definition: t.definition.unwrap_or(1), number: t.number, at: t.at, turn: t.turn,
-                mirror: t.mirror, value: t.value, footprint: t.footprint, mpn: t.mpn, nc: t.nc, external: t.external, table: t.table, fields: t.fields.unwrap_or([]), ..c.make_part_v1(0, c.NOTE, 1, t.at) }
+                mirror: t.mirror, value: t.value, footprint: t.footprint, mpn: t.mpn, nc: t.nc, external: t.external, table: t.table, ..c.make_part_v1(0, c.NOTE, 1, t.at) }
+            let properties = json.get(item, "fields")
+            if json.is_array(properties) {
+                if json.len(properties) > c.MAX_FIELDS { return false }
+                fields.clear()
+                var it = json.iter(properties)
+                while let Some(row) = json.next(&mut it) {
+                    let field = match json.decode<c.CustomField>(row) { Ok(f) => f, Err(_) => return false }
+                    fields.push(field)
+                }
+                if !c.load_fields(staging, &mut p, &fields) { return false }
+            } else if ver >= 2 || (json.has(item, "fields") && !json.is_null(properties)) { return false }
             if let Some(link) = t.component {
                 if ver < 3 || (t.kind != c.COMPONENT && t.kind != c.ART) || link.key == 0 || link.key as usize > staging.library.entries.len() ||
                     link.start as usize + link.count as usize > staging.library.choices.len() { return false }

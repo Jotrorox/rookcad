@@ -1,11 +1,66 @@
 use str
 
-// Keep properties on the instance so a clipboard copy, undo patch and
-// background snapshot all describe exactly the same part.
+// Keep the common case small and directly addressable. Longer records
+// share immutable byte ranges. A part owns only a range of descriptors
+// after its short prefix, so history patches never own heap pointers.
+pub const MAX_FIELDS: usize = 256
+pub const MAX_FIELD_NAME: usize = 64
+pub const MAX_FIELD_VALUE: usize = 512
 pub struct Field { pub name: [u8; ..24], pub value: [u8; ..64] }
+pub struct CustomField { pub name: [u8; ..64], pub value: [u8; ..512] }
+pub struct FieldRef { pub start: u32, pub name: u16, pub value: u16 }
+pub struct FieldView { pub name: &[u8], pub value: &[u8], source: u32 }
 
+fn plain_field(name: &[u8], value: &[u8]) -> FieldView {
+    FieldView { name: name, value: value, source: 0 }
+}
+
+pub fn field_count(_s: &Sheet, p: &Part) -> usize {
+    p.fields.len() + p.field_extra as usize
+}
+
+// A view borrows the current part or library until the next mutation.
+pub fn field_at(s: &Sheet, p: &Part, index: usize) -> FieldView {
+    if index < p.fields.len() {
+        let v = &p.fields[index]
+        return plain_field(&v.name, &v.value)
+    }
+    let i = index - p.fields.len()
+    let k = p.field_start as usize
+    if i >= p.field_extra as usize || k + i >= s.library.field_refs.len() { return plain_field("", "") }
+    let link = s.library.field_refs[k + i]
+    let start = link.start as usize
+    let mid = start + link.name as usize
+    let end = mid + link.value as usize
+    if end > s.library.field_bytes.len() { return plain_field("", "") }
+    let data = &s.library.field_bytes
+    FieldView { name: &data[start..mid], value: &data[mid..end], source: (k + i + 1) as u32 }
+}
+
+pub fn field_index(s: &Sheet, p: &Part, name: &[u8]) -> usize {
+    for i in 0..field_count(s, p) {
+        if str.eq_ignore_case(field_at(s, p, i).name, name) { return i }
+    }
+    NONE
+}
+
+pub fn find_field(s: &Sheet, p: &Part, name: &[u8]) -> Option<&[u8]> {
+    let i = field_index(s, p, name)
+    if i == NONE { None } else { Some(field_at(s, p, i).value) }
+}
+
+pub fn valid_field(name: &[u8], value: &[u8]) -> bool {
+    name.len() > 0 && name.len() <= MAX_FIELD_NAME && value.len() <= MAX_FIELD_VALUE &&
+        single_line(name) && single_line(value) && str.trim(name).len() == name.len() &&
+        str.find(name, b'=').is_none() && !str.eq_ignore_case(name, "Reference") &&
+        !str.eq_ignore_case(name, "Value") && !str.eq_ignore_case(name, "Footprint") &&
+        !str.eq_ignore_case(name, "MPN") && !str.eq_ignore_case(name, "RookCAD_Library")
+}
+
+// This comparison is for records in the same immutable arena (undo).
+// Cross-document consumers should compare the views from both sheets.
 pub fn same_fields(a: &Part, b: &Part) -> bool {
-    if a.fields.len() != b.fields.len() { return false }
+    if a.field_start != b.field_start || a.field_extra != b.field_extra || a.fields.len() != b.fields.len() { return false }
     for i in 0..a.fields.len() {
         let x = &a.fields[i]
         let y = &b.fields[i]
@@ -15,17 +70,146 @@ pub fn same_fields(a: &Part, b: &Part) -> bool {
 }
 
 pub fn valid_fields(p: &Part) -> bool {
-    if !physical(p.kind) && p.fields.len() > 0 { return false }
+    let n = p.fields.len() + p.field_extra as usize
+    if n > MAX_FIELDS || (!physical(p.kind) && n > 0) || (p.field_extra == 0 && p.field_start != 0) { return false }
     for i in 0..p.fields.len() {
         let f = &p.fields[i]
-        let k = &f.name
-        if k.len() == 0 || !single_line(k) || !single_line(&f.value) ||
-            str.trim(k).len() != k.len() || str.find(k, b'=').is_some() ||
-            str.eq_ignore_case(k, "Reference") || str.eq_ignore_case(k, "Value") ||
-            str.eq_ignore_case(k, "Footprint") || str.eq_ignore_case(k, "MPN") { return false }
+        if !valid_field(&f.name, &f.value) { return false }
         for j in 0..i {
-            if str.eq_ignore_case(k, &p.fields[j].name) { return false }
+            if str.eq_ignore_case(&f.name, &p.fields[j].name) { return false }
         }
     }
+    true
+}
+
+pub fn valid_instance_fields(s: &Sheet, p: &Part) -> bool {
+    if !valid_fields(p) || p.field_start as usize + p.field_extra as usize > s.library.field_refs.len() { return false }
+    for i in p.fields.len()..field_count(s, p) {
+        let f = field_at(s, p, i)
+        if !valid_field(f.name, f.value) { return false }
+        for j in 0..i { if str.eq_ignore_case(f.name, field_at(s, p, j).name) { return false } }
+    }
+    true
+}
+
+// Pack a complete ordered property list. Build the short prefix, descriptors
+// and any new text before growing either arena. A key or value supplied by
+// the caller may itself be a view into the arena that is about to grow.
+fn pack_fields(s: &mut Sheet, p: &mut Part, items: &[FieldView]) -> bool {
+    if items.len() > MAX_FIELDS || (!physical(p.kind) && items.len() > 0) { return false }
+    var short: [Field; ..8] = []
+    var refs: [FieldRef; ..MAX_FIELDS] = []
+    var data: [u8; >..] = []
+    let a = &mut s.library
+    var unchanged: usize = 0
+    for v in items {
+        if refs.len() == 0 && short.len() < 8 && v.name.len() <= 24 && v.value.len() <= 64 {
+            var f = Field { name: [], value: [] }
+            f.name.extend(v.name)
+            f.value.extend(v.value)
+            short.push(f).unwrap()
+        } else if v.source != 0 {
+            let original = v.source as usize - 1
+            if unchanged == refs.len() && original == p.field_start as usize + unchanged { unchanged += 1 }
+            refs.push(a.field_refs[original]).unwrap()
+        } else {
+            let offset = a.field_bytes.len() + data.len()
+            let size = v.name.len() + v.value.len()
+            if offset + size > 4294967295 || !data.try_reserve(size) { return false }
+            refs.push(FieldRef { start: offset as u32, name: v.name.len() as u16, value: v.value.len() as u16 }).unwrap()
+            data.extend(v.name)
+            data.extend(v.value)
+        }
+    }
+    // Extending the last range leaves every earlier snapshot intact. This
+    // also makes importing a property at a time linear in stored bytes.
+    var start: usize = 0
+    if refs.len() > 0 {
+        if unchanged != refs.len() && p.field_start as usize + unchanged != a.field_refs.len() { unchanged = 0 }
+        start = if unchanged > 0 { p.field_start as usize } else { a.field_refs.len() }
+        let add = refs.len() - unchanged
+        if a.field_refs.len() + add > 4294967295 || !a.field_refs.try_reserve(add) || !a.field_bytes.try_reserve(data.len()) { return false }
+        if add > 0 {
+            a.field_bytes.extend(&data)
+            for i in unchanged..refs.len() { a.field_refs.push(refs[i]) }
+            new_content(a)
+        }
+    }
+    p.fields = short
+    p.field_start = start as u32
+    p.field_extra = refs.len() as u16
+    true
+}
+
+pub fn load_fields(s: &mut Sheet, p: &mut Part, fields: &[CustomField]) -> bool {
+    if fields.len() > MAX_FIELDS { return false }
+    var views: [FieldView; ..MAX_FIELDS] = []
+    for k in 0..fields.len() {
+        let f = &fields[k]
+        if !valid_field(&f.name, &f.value) { return false }
+        for v in &views { if str.eq_ignore_case(v.name, &f.name) { return false } }
+        views.push(plain_field(&f.name, &f.value)).unwrap()
+    }
+    pack_fields(s, p, &views)
+}
+
+fn copy_properties(dst: &mut Sheet, src: &Sheet, p: &mut Part) -> bool {
+    if p.field_extra == 0 { return true }
+    if !valid_instance_fields(src, p) { return false }
+    var views: [FieldView; ..MAX_FIELDS] = []
+    for i in 0..field_count(src, p) {
+        let f = field_at(src, p, i)
+        views.push(plain_field(f.name, f.value)).unwrap()
+    }
+    pack_fields(dst, p, &views)
+}
+
+// The detached form supports table validation, imports and transactions.
+// Validate every edit first. A no-op succeeds and reuses the old handle.
+pub fn set_field_at(s: &mut Sheet, p: &mut Part, index: usize, name: &[u8], value: &[u8]) -> bool {
+    let n = field_count(s, p)
+    if index > n || index >= MAX_FIELDS || n > MAX_FIELDS || !physical(p.kind) || !valid_field(name, value) { return false }
+    let k = field_index(s, p, name)
+    if k != NONE && k != index { return false }
+    if index < n {
+        let prior = field_at(s, p, index)
+        if str.eq(prior.name, name) && str.eq(prior.value, value) { return true }
+    }
+    var views: [FieldView; ..MAX_FIELDS] = []
+    for i in 0..n.max(index + 1) {
+        if i == index { views.push(plain_field(name, value)).unwrap() }
+        else { views.push(field_at(s, p, i)).unwrap() }
+    }
+    pack_fields(s, p, &views)
+}
+
+pub fn set_field(s: &mut Sheet, p: &mut Part, name: &[u8], value: &[u8]) -> bool {
+    let k = field_index(s, p, name)
+    set_field_at(s, p, if k == NONE { field_count(s, p) } else { k }, name, value)
+}
+
+pub fn assign_field(s: &mut Sheet, index: usize, name: &[u8], value: &[u8]) -> bool {
+    if index >= s.parts.len() { return false }
+    var p = s.parts[index]
+    if !set_field(s, &mut p, name, value) { return false }
+    s.parts[index] = p
+    true
+}
+
+pub fn remove_field(s: &mut Sheet, p: &mut Part, key: &[u8]) -> bool {
+    let k = field_index(s, p, key)
+    if k == NONE || field_count(s, p) > MAX_FIELDS { return false }
+    var views: [FieldView; ..MAX_FIELDS] = []
+    for i in 0..field_count(s, p) {
+        if i != k { views.push(field_at(s, p, i)).unwrap() }
+    }
+    pack_fields(s, p, &views)
+}
+
+pub fn erase_field(s: &mut Sheet, index: usize, name: &[u8]) -> bool {
+    if index >= s.parts.len() { return false }
+    var p = s.parts[index]
+    if !remove_field(s, &mut p, name) { return false }
+    s.parts[index] = p
     true
 }
