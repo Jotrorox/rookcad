@@ -2,24 +2,8 @@ use circuit as c
 use str
 use fmt
 
-fn field(p: &c.Part, key: &[u8]) -> &[u8] {
-    for i in 0..p.fields.len() {
-        let f = &p.fields[i]
-        if str.eq_ignore_case(&f.name, key) { return &f.value }
-    }
-    ""
-}
-
-fn set_field(p: &mut c.Part, key: &[u8], value: &[u8]) -> bool {
-    var f = c.Field { name: [], value: [] }
-    if !copy_text(&mut f.name, key) || !copy_text(&mut f.value, value) { return false }
-    for i in 0..p.fields.len() {
-        if str.eq_ignore_case(&p.fields[i].name, key) {
-            p.fields[i] = f
-            return true
-        }
-    }
-    p.fields.push(f).is_some()
+fn field(s: &c.Sheet, p: &c.Part, key: &[u8]) -> &[u8] {
+    c.find_field(s, p, key).unwrap_or("")
 }
 
 pub fn compatible(p: &c.Part, x: &Component) -> bool {
@@ -32,15 +16,15 @@ fn approved(x: &Component) -> bool { str.eq(&x.state, "approved") && !str.eq(&x.
 
 // A new assignment must refer to the current approved revision. The
 // embedded ID + revision distinguish it from a manually typed part number.
-fn bind(p: &mut c.Part, x: &Component) -> bool {
+fn bind(s: &mut c.Sheet, p: &mut c.Part, x: &Component) -> bool {
     var rev: [u8; 10] = undefined
     let n = fmt.write(&mut rev, "{}", x.revision).unwrap()
-    if p.locked || !compatible(p, x) || !set_field(p, "Manufacturer", &x.manufacturer) ||
-        !set_field(p, "ManagedID", &x.id) || !set_field(p, "ManagedRevision", &rev[0..n]) { return false }
+    if p.locked || !compatible(p, x) || !c.set_field(s, p, "Manufacturer", &x.manufacturer) ||
+        !c.set_field(s, p, "ManagedID", &x.id) || !c.set_field(s, p, "ManagedRevision", &rev[0..n]) { return false }
     p.mpn = x.mpn
     p.footprint = x.footprint
     p.value = x.value
-    c.valid_fields(p)
+    c.valid_instance_fields(s, p)
 }
 
 fn assign_index(s: &mut c.Sheet, index: usize, db: &Catalog, id: usize) -> bool {
@@ -51,18 +35,18 @@ fn assign_index(s: &mut c.Sheet, index: usize, db: &Catalog, id: usize) -> bool 
     // must not leave the other units assigned to a different package.
     var key = s.parts[index]
     if key.package == 0 {
-        if !bind(&mut key, x) { return false }
+        if !bind(s, &mut key, x) { return false }
         s.parts[index] = key
         return true
     }
+    var staged: [(usize, c.Part); >..] = []
     for i in 0..s.parts.len() {
         if !c.same_package(&s.parts[i], &key) { continue }
         var copy = s.parts[i]
-        if !bind(&mut copy, x) { return false }
+        if !bind(s, &mut copy, x) || !staged.try_reserve(1) { return false }
+        staged.push((i, copy))
     }
-    for i in 0..s.parts.len() {
-        if c.same_package(&s.parts[i], &key) { let _ = bind(&mut s.parts[i], x) }
-    }
+    for (i, part) in &staged { s.parts[i] = part }
     true
 }
 
@@ -110,11 +94,11 @@ pub struct Match { pub index: usize, pub code: u8 }
 
 // Unmanaged parts can match on exact MPN plus optional manufacturer.
 // Two different managed IDs matching one unqualified MPN are ambiguous.
-fn lookup(db: &Catalog, p: &c.Part) -> Match {
+fn lookup(db: &Catalog, s: &c.Sheet, p: &c.Part) -> Match {
     let missing = db.components.len()
-    let id = field(p, "ManagedID")
-    let rev = field(p, "ManagedRevision")
-    let manufacturer = field(p, "Manufacturer")
+    let id = field(s, p, "ManagedID")
+    let rev = field(s, p, "ManagedRevision")
+    let manufacturer = field(s, p, "Manufacturer")
     if id.len() > 0 || rev.len() > 0 {
         let r = str.parse_u32(rev).unwrap_or(0)
         if r == 0 || id.len() == 0 { return Match { index: missing, code: STALE } }
@@ -137,12 +121,12 @@ fn lookup(db: &Catalog, p: &c.Part) -> Match {
     Match { index: hit, code: if hit == missing { NO_ITEM } else { AVAILABLE } }
 }
 
-pub fn resolve(db: &Catalog, p: &c.Part) -> Match {
-    let hit = lookup(db, p)
+pub fn resolve(db: &Catalog, s: &c.Sheet, p: &c.Part) -> Match {
+    let hit = lookup(db, s, p)
     if hit.code != AVAILABLE { return hit }
     let i = hit.index
     let x = &db.components[i]
-    let m = field(p, "Manufacturer")
+    let m = field(s, p, "Manufacturer")
     if !str.eq(c.ref_prefix(p), &x.prefix) || !str.eq(&p.mpn, &x.mpn) || !str.eq(&p.value, &x.value) ||
         !str.eq(&p.footprint, &x.footprint) || (m.len() > 0 && !str.eq(m, &x.manufacturer)) {
         return Match { index: i, code: CONFLICT }
@@ -170,10 +154,10 @@ pub fn release_code(db: &Catalog, row: usize) -> u8 {
 
 // Keep the table in ID/revision order. Only the newest non-draft record
 // can be selected, even when that record retires an earlier release.
-pub fn candidates(db: &mut Catalog, p: &c.Part, query: &[u8], alternatives: bool) -> usize {
+pub fn candidates(db: &mut Catalog, s: &c.Sheet, p: &c.Part, query: &[u8], alternatives: bool) -> usize {
     db.matches.clear()
     if alternatives {
-        let hit = resolve(db, p)
+        let hit = resolve(db, s, p)
         if hit.index >= db.components.len() || hit.code == CONFLICT { return 0 }
         let base = &db.components[hit.index]
         for id in &base.alternatives {

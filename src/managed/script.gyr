@@ -18,7 +18,7 @@ fn stopped(step: usize, reason: &[u8]) -> Outcome {
 struct Selector {
     id: Option<[u8; ..20]>, ref: Option<[u8; ..32]>, prefix: Option<[u8; ..16]>,
     value: Option<[u8; ..192]>, footprint: Option<[u8; ..256]>, mpn: Option<[u8; ..96]>,
-    field: Option<[u8; ..64]>, equals: Option<[u8; ..256]>, dnp: Option<bool>,
+    field: Option<[u8; ..64]>, equals: Option<[u8; ..512]>, dnp: Option<bool>,
     kind: Option<[u8; ..12]>, unit: Option<u16>, all: Option<bool>,
 }
 
@@ -32,7 +32,7 @@ fn read_selector(v: json.Value) -> Option<Selector> {
     Some(sel)
 }
 
-fn selected(sel: &Selector, p: &c.Part) -> bool {
+fn selected(sel: &Selector, s: &c.Sheet, p: &c.Part) -> bool {
     if let Some(name) = sel.kind {
         if str.eq(&name, "part") && !c.physical(p.kind) { return false }
         if str.eq(&name, "label") && !c.named(p.kind) { return false }
@@ -49,27 +49,14 @@ fn selected(sel: &Selector, p: &c.Part) -> bool {
     if let Some(mpn) = sel.mpn { if !str.eq(&mpn, &p.mpn) { return false } }
     if let Some(flag) = sel.dnp { if flag != p.dnp { return false } }
     if let Some(key) = sel.field {
-        for f in &p.fields {
-            if str.eq_ignore_case(&f.name, &key) { return str.eq(&f.value, &sel.equals.unwrap()) }
-        }
-        return false
+        let v = match c.find_field(s, p, &key) { Some(v) => v, None => return false }
+        return str.eq(v, &sel.equals.unwrap())
     }
     true
 }
 
-fn remove_field(p: &mut c.Part, key: &[u8]) -> bool {
-    for i in 0..p.fields.len() {
-        if str.eq_ignore_case(&p.fields[i].name, key) {
-            for j in i + 1..p.fields.len() { p.fields[j - 1] = p.fields[j] }
-            let _ = p.fields.pop()
-            return true
-        }
-    }
-    false
-}
-
-fn patch_fields(p: &mut c.Part, fields: json.Value) -> bool {
-    if !json.is_object(fields) || json.len(fields) == 0 || json.len(fields) > 256 { return false }
+fn patch_fields(s: &mut c.Sheet, p: &mut c.Part, fields: json.Value) -> bool {
+    if !json.is_object(fields) || json.len(fields) == 0 || json.len(fields) > c.MAX_FIELDS { return false }
     var seen: [[u8; ..64]; >..] = []
     var it = json.iter(fields)
     while let Some(v) = it.next() {
@@ -77,19 +64,19 @@ fn patch_fields(p: &mut c.Part, fields: json.Value) -> bool {
         if !required(&key) || str.eq_ignore_case(&key, "ManagedID") || str.eq_ignore_case(&key, "ManagedRevision") { return false }
         for name in &seen { if str.eq_ignore_case(&key, &name) { return false } }
         seen.push(key)
-        if json.is_null(v) && !remove_field(p, &key) { return false }
+        if json.is_null(v) && !c.remove_field(s, p, &key) { return false }
     }
     // Remove old fields before appending replacements at the capacity limit.
     var n: usize = 0
     var items = json.iter(fields)
     while let Some(value) = items.next() {
         if !json.is_null(value) {
-            let text = match json.decode<[u8; ..256]>(value) { Ok(t) => t, Err(_) => return false }
-            if !set_field(p, &seen[n], &text) { return false }
+            let text = match json.decode<[u8; ..512]>(value) { Ok(t) => t, Err(_) => return false }
+            if !c.set_field(s, p, &seen[n], &text) { return false }
         }
         n += 1
     }
-    c.valid_fields(p)
+    c.valid_instance_fields(s, p)
 }
 
 struct Patch {
@@ -99,21 +86,21 @@ struct Patch {
     unlink: Option<bool>,
 }
 
-fn patch(p: &mut c.Part, data: json.Value) -> bool {
+fn patch(s: &mut c.Sheet, p: &mut c.Part, data: json.Value) -> bool {
     if !strict(data, "value number mpn footprint dnp exclude_bom exclude_board fields unlink") { return false }
     if p.kind == c.ART || p.kind == c.POWER_FLAG { return false }
     if !c.physical(p.kind) && (!json.has(data, "value") || json.len(data) != 1) { return false }
     let change = match json.decode<Patch>(data) { Ok(x) => x, Err(_) => return false }
     if let Some(unlink) = change.unlink {
-        if !unlink || !remove_field(p, "ManagedID") || !remove_field(p, "ManagedRevision") { return false }
+        if !unlink || !c.remove_field(s, p, "ManagedID") || !c.remove_field(s, p, "ManagedRevision") { return false }
     }
-    let bound = field(p, "ManagedID").len() != 0 || field(p, "ManagedRevision").len() != 0
-    var maker: [u8; ..256] = []
+    let bound = field(s, p, "ManagedID").len() != 0 || field(s, p, "ManagedRevision").len() != 0
+    var maker: [u8; ..512] = []
     if bound {
         // A managed identity describes a specific set of buying metadata.
         // Changes to it require an explicit unlink or a fresh assignment.
         if change.value.is_some() || change.footprint.is_some() || change.mpn.is_some() { return false }
-        maker.extend(field(p, "Manufacturer"))
+        maker.extend(field(s, p, "Manufacturer"))
     }
     if let Some(n) = change.number {
         if n == 0 || n > 999999 { return false }
@@ -125,8 +112,8 @@ fn patch(p: &mut c.Part, data: json.Value) -> bool {
     if let Some(b) = change.dnp { p.dnp = b }
     if let Some(b) = change.exclude_bom { p.exclude_bom = b }
     if let Some(b) = change.exclude_board { p.exclude_board = b }
-    if json.has(data, "fields") && !patch_fields(p, json.get(data, "fields")) { return false }
-    !bound || str.eq(&maker, field(p, "Manufacturer"))
+    if json.has(data, "fields") && !patch_fields(s, p, json.get(data, "fields")) { return false }
+    !bound || str.eq(&maker, field(s, p, "Manufacturer"))
 }
 
 fn move_symbol(s: &mut c.Sheet, i: usize, v: json.Value) -> bool {
@@ -194,7 +181,7 @@ fn assertion(s: &c.Sheet, db: &Catalog, v: json.Value) -> bool {
     if json.eq(v, "approved") {
         for i in 0..s.parts.len() {
             let p = &s.parts[i]
-            if c.physical(p.kind) && !p.dnp && !p.exclude_bom && resolve(db, p).code != AVAILABLE { return false }
+            if c.physical(p.kind) && !p.dnp && !p.exclude_bom && resolve(db, s, p).code != AVAILABLE { return false }
         }
         return true
     }
@@ -228,7 +215,7 @@ fn step(s: &mut c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
     var count: usize = 0
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
-        if !selected(&sel, p) { continue }
+        if !selected(&sel, s, p) { continue }
         if moving || p.package == 0 {
             hits.push(i)
             count += 1
@@ -259,7 +246,7 @@ fn step(s: &mut c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
         }
         for i in &hits {
             var changed = s.parts[i]
-            if changed.locked || !patch(&mut changed, json.get(v, "set")) {
+            if changed.locked || !patch(s, &mut changed, json.get(v, "set")) {
                 return stopped(row, "Locked selection or invalid property edit")
             }
             s.parts[i] = changed

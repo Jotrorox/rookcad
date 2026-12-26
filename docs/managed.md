@@ -129,7 +129,10 @@ Omit the operation for a count assertion. Otherwise specify one operation.
   and footprints must match. All units get the same assignment.
 * `set` accepts `value`, numeric `number`, `mpn`, `footprint`, `dnp`,
   `exclude_bom`, `exclude_board` and `fields`. Use null to remove an existing
-  property inside `fields`. Write `"unlink":true` before changing a managed
+  property inside `fields`. Each instance can hold up to 256 named fields.
+  A name can use 64 UTF-8 bytes and a value can use 512 UTF-8 bytes. See
+  [component properties](editor-guide.md#component-properties) for reserved
+  names and editing controls. Write `"unlink":true` before changing a managed
   value, footprint, MPN or manufacturer. It removes the managed ID and
   revision. Notes and labels allow only a value edit.
 * `move` requires exactly one matching object or symbol unit. Set relative `dx_nm`
