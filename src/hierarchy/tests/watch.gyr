@@ -1,0 +1,180 @@
+use hierarchy as h
+use editor as ed
+use circuit as c
+use project
+use os.clock
+use os.temp
+use os.file
+use os.dir
+
+fn prepare_check_fixture(root: &[u8], long_page: bool) {
+    var p = h.empty()
+    var s = c.empty()
+    let a = command_file(root, "first.rooksch")
+    let b = command_file(root, "other.rooksch")
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "SYNC", c.OUTPUT)
+    if long_page {
+        for i in 0..720 {
+            var v = c.make_part(5000 + i as u64, c.RES, (i + 1) as u32, c.pt(i as i32 * 2, 20))
+            v.nc = 3
+            s.parts.push(v)
+        }
+    }
+    assert(project.write(&s, &a))
+    c.clear(&mut s)
+    hierarch_chip(&mut s, 2, c.GLOBAL_LABEL, "SYNC", c.OUTPUT)
+    assert(project.write(&s, &b))
+    assert(h.add_sheet(&mut p, "top", &a, 0) && h.add_sheet(&mut p, "other", &b, 0))
+    assert(h.write(&p, &command_file(root, "board.rookpro")))
+}
+
+fn restore_peer(peer: &[u8]) {
+    var s = c.empty()
+    hierarch_chip(&mut s, 2, c.GLOBAL_LABEL, "SYNC", c.OUTPUT)
+    assert(project.write(&s, peer))
+}
+
+fn load_check_fixture(e: &mut ed.Editor, root: &[u8]) {
+    ed.start(e)
+    let name = command_file(root, "first.rooksch")
+    assert(project.load(&mut e.sheet, &name))
+    ed.reset(e)
+    e.path = name
+    e.hierarchy.manifest = command_file(root, "board.rookpro")
+    e.hierarchy.active.extend("top")
+}
+
+fn poll_background(w: &mut h.Checker, e: &mut ed.Editor, now: u64) -> u64 {
+    var deadline: u64 = 0
+    let _ = h.poll_project(w, e, now, &mut deadline)
+    deadline
+}
+
+fn wait_project(w: &mut h.Checker, e: &mut ed.Editor, now: &mut u64) {
+    let end = clock.monotonic_us() + 15000000
+    loop {
+        let next = poll_background(w, e, now)
+        if !w.busy && w.reviewed == e.revision && e.hierarchy.check_state != ed.PROJECT_WAITING { return }
+        assert(clock.monotonic_us() < end && next > now)
+        now = next
+        clock.sleep(1.ms())
+    }
+}
+
+fn driver_slot(s: &c.Sheet) -> usize {
+    for i in 0..s.parts.len() { if s.parts[i].kind == c.IC { return i } }
+    c.NONE
+}
+
+#[test]
+fn live_project_checks_track_committed_edits_undo_and_external_sheet_changes() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-live-", &mut root).unwrap()
+    prepare_check_fixture(&root, false)
+    var e = ed.init()
+    load_check_fixture(&mut e, &root)
+    var w = h.checker()
+    var now: u64 = 10000000
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.check_state == ed.PROJECT_READY && e.hierarchy.errors == 1 && e.hierarchy.pages == 2)
+    assert(w.sent == 2 && e.hierarchy.warnings == 0)
+    // An on-canvas preview has no committed stamp. A file check must not
+    // accidentally inspect it instead of the committed drawing.
+    let driver = driver_slot(&e.sheet)
+    e.sheet.parts[driver].table[0].role = c.INPUT
+    now += 3000000
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.errors == 1 && w.sent == 0)
+    ed.publish_records(&mut e, &[driver], &[])
+    let due = poll_background(&mut w, &mut e, now)
+    assert(e.hierarchy.check_state == ed.PROJECT_WAITING && !w.busy && due > now)
+    now = due
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.errors == 0 && e.hierarchy.warnings == 0 && w.sent == 1)
+    ed.undo(&mut e, false)
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.errors == 1)
+    ed.undo(&mut e, true)
+    wait_project(&mut w, &mut e, &mut now)
+    let peer = command_file(&root, "other.rooksch")
+    revise_peer(&peer)
+    now += 3000000
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.errors == 0 && e.hierarchy.warnings == 1 && w.sent == 0)
+    file.remove(&peer).unwrap()
+    now += 3000000
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.check_state == ed.PROJECT_FAILED)
+    restore_peer(&peer)
+    now += 3000000
+    wait_project(&mut w, &mut e, &mut now)
+    assert(e.hierarchy.check_state == ed.PROJECT_READY && e.hierarchy.warnings == 0)
+    h.stop_checker(&mut w)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn project_check_discards_partial_transfers_and_stops_with_an_incomplete_page() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-cancel-", &mut root).unwrap()
+    prepare_check_fixture(&root, true)
+    var e = ed.init()
+    load_check_fixture(&mut e, &root)
+    var w = h.checker()
+    var now: u64 = 10000000
+    assert(poll_background(&mut w, &mut e, now) > now && w.busy && w.sent < e.sheet.parts.len())
+    let driver = driver_slot(&e.sheet)
+    e.sheet.parts[driver].table[0].role = c.INPUT
+    ed.publish_records(&mut e, &[driver], &[])
+    wait_project(&mut w, &mut e, &mut now)
+    assert(w.canceled == 1 && w.sent == e.sheet.parts.len())
+    assert(e.hierarchy.errors == 0 && e.hierarchy.warnings == 0 && e.hierarchy.check_state == ed.PROJECT_READY)
+    h.stop_checker(&mut w)
+    let _ = poll_background(&mut w, &mut e, now)
+    assert(w.busy && w.sent < e.sheet.parts.len())
+    h.stop_checker(&mut w)
+    assert(!w.busy)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn sheet_and_project_workers_keep_independent_controller_results_and_accept_deltas() {
+    var e = ed.init()
+    ed.start(&mut e)
+    assert(project.load(&mut e.sheet, "examples/controller/f405.rooksch"))
+    ed.reset(&mut e)
+    e.path.extend("examples/controller/f405.rooksch")
+    e.hierarchy.manifest.extend("examples/controller/f405.rookpro")
+    e.hierarchy.active.extend("controller")
+    var w = h.checker()
+    var a = c.analysis()
+    assert(c.start_analysis(&mut a))
+    var now: u64 = 10000000
+    let end = clock.monotonic_us() + 15000000
+    for step in 0..3 {
+        if step == 1 {
+            for i in 0..e.sheet.parts.len() {
+                if c.physical(e.sheet.parts[i].kind) && e.sheet.parts[i].footprint.len() != 0 {
+                    e.sheet.parts[i].footprint.clear()
+                    ed.publish_records(&mut e, &[i], &[])
+                    break
+                }
+            }
+        }
+        if step == 2 { ed.undo(&mut e, false) }
+        loop {
+            let next = poll_background(&mut w, &mut e, now)
+            if a.revision != e.revision { let _ = ed.poll_nets(&mut e, &mut a) }
+            if a.revision == e.revision && !w.busy && w.reviewed == e.revision { break }
+            assert(clock.monotonic_us() < end)
+            now = next.min(now + 10000)
+            clock.sleep(1.ms())
+        }
+        assert(e.hierarchy.check_state == ed.PROJECT_READY && e.hierarchy.pages == 1)
+        let expected: usize = if step == 1 { 1 } else { 0 }
+        assert(e.hierarchy.errors == expected && c.report().errors == expected)
+        if step == 1 { assert(w.sent == 1 && c.issue(0).code == c.MISSING) }
+    }
+    h.stop_checker(&mut w)
+    c.stop_analysis(&mut a)
+}

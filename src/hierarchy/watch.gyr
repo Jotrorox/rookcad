@@ -1,0 +1,292 @@
+// The window never parses a sibling sheet to repaint its status bar.
+// The checker owns its copy of the active drawing. Each queue is private
+// to this operation and contains bounded values, never borrowed pointers.
+use circuit as c
+use editor as ed
+use scheduling
+use thread
+use str
+
+struct CheckRequest {
+    manifest: Path, file: Path, active: Id, refresh: u64,
+    session: u64, revision: u64, library: u64, policy: c.Policy,
+    project: u64, kiid: [u8; ..36], grid: i64, parts: usize, wires: usize,
+    definitions: usize, records: usize, reset: bool, replace: bool, poll: bool,
+}
+const END_CHECK: CheckRequest = CheckRequest {
+    manifest: [], file: [], active: [], refresh: 0, session: 0, revision: 0, library: 0, policy: c.DEFAULT_POLICY,
+    project: 0, kiid: [], grid: 0, parts: 0, wires: 0, definitions: 0, records: 0, reset: false, replace: false, poll: false,
+}
+
+struct CheckSymbol { index: usize, value: c.Part }
+struct CheckWire { index: usize, value: c.Wire }
+struct CheckPage { parts: [CheckSymbol; ..24], wires: [CheckWire; ..256] }
+struct CheckLibrary { block: c.LibraryPage, abort: bool }
+struct CheckReply {
+    received: bool, ready: bool, active: Id, pages: usize, errors: usize, warnings: usize,
+}
+const DROPPED: CheckReply = CheckReply { received: false, ready: false, active: [], pages: 0, errors: 0, warnings: 0 }
+struct Watched { path: Path, mtime: u64, bytes: u64 }
+
+fn receive_drawing(s: &mut c.Sheet, r: &CheckRequest) -> bool {
+    if r.poll { return true }
+    s.grid = r.grid
+    s.project = r.project
+    s.kiid = r.kiid
+    s.policy = r.policy
+    if r.replace { c.clear_library(&mut s.library) }
+    for _i in 0..r.definitions {
+        let v = thread.qget<CheckLibrary>()
+        if v.abort { return false }
+        c.append_page(&mut s.library, &v.block)
+    }
+    s.library.epoch = r.library
+    while s.parts.len() > r.parts { let _ = s.parts.pop() }
+    while s.wires.len() > r.wires { let _ = s.wires.pop() }
+    var n: usize = 0
+    while n < r.records {
+        let page = thread.qget<CheckPage>()
+        if page.parts.len() == 0 && page.wires.len() == 0 { return false }
+        for item in &page.parts {
+            while s.parts.len() <= item.index { s.parts.push(item.value) }
+            s.parts[item.index] = item.value
+        }
+        for item in &page.wires {
+            while s.wires.len() <= item.index { s.wires.push(item.value) }
+            s.wires[item.index] = item.value
+        }
+        n += page.parts.len() + page.wires.len()
+    }
+    true
+}
+
+fn still_current(files: &[Watched]) -> bool {
+    if files.len() == 0 { return false }
+    for f in files { if !current(&f.path, f.mtime, f.bytes) { return false } }
+    true
+}
+
+fn inspect_drawing(r: &CheckRequest, s: &c.Sheet, files: &mut [Watched; >..<]) -> CheckReply {
+    files.clear()
+    var p = empty()
+    let failed = CheckReply { received: true, active: r.active, ..DROPPED }
+    if !load(&mut p, &r.manifest) { return failed }
+    let i = active_page(&p, &r.file, &r.active)
+    if i == NONE { return CheckReply { received: true, ..DROPPED } }
+    if !compile_active(&mut p, i, s) { return failed }
+    files.push(Watched { path: p.manifest, mtime: p.changed, bytes: p.bytes })
+    for page in &p.sheets {
+        // All instances of the active file are represented by the editor's
+        // committed state, including unsaved edits. Ignore on-disk changes
+        // to it until reload. Sibling and manifest edits are watched.
+        if str.eq(&page.file, &p.sheets[i].file) { continue }
+        files.push(Watched { path: page.file, mtime: page.updated, bytes: page.bytes })
+    }
+    if !still_current(files) {
+        files.clear()
+        return failed
+    }
+    CheckReply { received: true, ready: true, active: p.sheets[i].id,
+        pages: p.sheets.len(), errors: p.errors, warnings: p.warnings }
+}
+
+#[thread]
+fn check_worker() {
+    scheduling.worker_priority()
+    var s = c.empty()
+    var files: [Watched; >..<] = []
+    var result = DROPPED
+    loop {
+        let r = thread.qget<CheckRequest>()
+        if r.manifest.len() == 0 { break }
+        if !receive_drawing(&mut s, &r) {
+            files.clear()
+            result = DROPPED
+        } else if !r.poll || !still_current(&files) {
+            result = inspect_drawing(&r, &s, &mut files)
+        }
+        thread.qput(result)
+    }
+}
+
+pub struct Checker {
+    worker: Option<thread.Thread>, job: CheckRequest, abort: bool,
+    pub busy: bool, pub reviewed: u64, pub canceled: usize, pub sent: usize,
+    changes: [usize; >..<], sent_pages: usize, next: u64,
+    waiting: u64, session: u64, revision: u64, library: u64,
+}
+
+pub fn checker() -> Checker {
+    Checker { worker: None, job: END_CHECK, abort: false, busy: false, reviewed: 0, canceled: 0,
+        sent: 0, changes: [], sent_pages: 0, next: 0, waiting: 0, session: 0, revision: 0, library: 0 }
+}
+
+fn same_drawing(r: &CheckRequest, e: &ed.Editor) -> bool {
+    let v = &e.hierarchy
+    r.revision == e.revision && r.session == e.session && r.refresh == v.check_epoch &&
+        str.eq(&r.manifest, &v.manifest) && str.eq(&r.file, &e.path) && str.eq(&r.active, &v.active)
+}
+
+fn send_drawing(w: &mut Checker, s: &c.Sheet) {
+    // Limit both copying and queue traffic during a frame.
+    for _n in 0..8 {
+        if w.sent_pages < w.job.definitions {
+            let item = CheckLibrary { block: c.library_page(&s.library, w.sent_pages), abort: false }
+            if !thread.qoffer(item) { return }
+            w.sent_pages += 1
+            continue
+        }
+        if w.sent >= w.job.records { return }
+        var packet = CheckPage { parts: [], wires: [] }
+        var n = w.sent
+        while n < w.job.records && packet.parts.len() < 24 && packet.wires.len() < 256 {
+            let id = if !w.job.reset { w.changes[n] } else if n < s.parts.len() { n } else { c.PARTS + n - s.parts.len() }
+            if id < c.PARTS {
+                packet.parts.push(CheckSymbol { index: id, value: s.parts[id] }).unwrap()
+            } else {
+                let j = id - c.PARTS
+                packet.wires.push(CheckWire { index: j, value: s.wires[j] }).unwrap()
+            }
+            n += 1
+        }
+        if !thread.qoffer(packet) { return }
+        w.sent = n
+    }
+}
+
+fn cancel_check(w: &mut Checker, block: bool) {
+    if w.abort { return }
+    if w.sent_pages < w.job.definitions {
+        let item = CheckLibrary { block: c.EMPTY_LIBRARY_PAGE, abort: true }
+        if block { thread.qput(item) } else if !thread.qoffer(item) { return }
+    } else if w.sent < w.job.records {
+        let packet = CheckPage { parts: [], wires: [] }
+        if block { thread.qput(packet) } else if !thread.qoffer(packet) { return }
+    }
+    w.abort = true
+}
+
+fn dispatch_check(w: &mut Checker, e: &ed.Editor, poll: bool) -> bool {
+    if w.worker.is_none() {
+        let t = match thread.spawn(check_worker) { Ok(t) => t, Err(_) => return false }
+        w.worker = Some(t)
+    }
+    let v = &e.hierarchy
+    let s = ed.committed(e)
+    let replace = !poll && (w.library != s.library.epoch || w.session != e.session)
+    let delta = if w.session == e.session && w.session != 0 && !poll { ed.committed_changes(e, w.revision) } else { None }
+    w.changes.clear()
+    if let Some(changes) = delta {
+        for id in changes {
+            if id < s.parts.len() || (id >= c.PARTS && id - c.PARTS < s.wires.len()) { w.changes.push(id) }
+        }
+    }
+    w.job = CheckRequest { manifest: v.manifest, file: e.path, active: v.active, refresh: v.check_epoch,
+        session: e.session, revision: e.revision, library: s.library.epoch, policy: s.policy, project: s.project, kiid: s.kiid,
+        grid: s.grid, parts: s.parts.len(), wires: s.wires.len(), definitions: if replace { c.library_pages(&s.library) } else { 0 },
+        records: if poll { 0 } else if delta.is_some() { w.changes.len() } else { s.parts.len() + s.wires.len() },
+        reset: delta.is_none(), replace: replace, poll: poll }
+    w.busy = true
+    w.abort = false
+    w.sent = 0
+    w.sent_pages = 0
+    w.waiting = 0
+    thread.qput(w.job)
+    send_drawing(w, s)
+    true
+}
+
+fn wake(deadline: &mut u64, next: u64) {
+    if deadline == 0 || deadline > next { deadline = next }
+}
+
+fn accept_check(w: &mut Checker, e: &mut ed.Editor, result: &CheckReply, deliver: bool, now: u64) -> bool {
+    w.busy = false
+    if result.received {
+        w.session = w.job.session
+        w.revision = w.job.revision
+        w.library = w.job.library
+    } else { w.session = 0 }
+    if !deliver || !result.received || w.abort {
+        w.canceled += 1
+        w.job = END_CHECK
+        return false
+    }
+    let v = &mut e.hierarchy
+    let state = if result.ready { ed.PROJECT_READY } else { ed.PROJECT_FAILED }
+    let update = state != v.check_state || v.errors != result.errors || v.warnings != result.warnings ||
+        v.pages != result.pages || !str.eq(&v.active, &result.active)
+    v.active = result.active
+    w.job.active = result.active
+    v.check_state = state
+    v.errors = result.errors
+    v.warnings = result.warnings
+    v.pages = result.pages
+    w.reviewed = e.revision
+    w.next = now + 2000000
+    update
+}
+
+pub fn poll_project(w: &mut Checker, e: &mut ed.Editor, now: u64, deadline: &mut u64) -> bool {
+    let v = &mut e.hierarchy
+    let visible = v.manifest.len() > 0 && v.active.len() > 0 && !v.pending && e.menu != ed.PROJECT
+    var redraw = false
+    if w.busy {
+        let deliver = visible && same_drawing(&w.job, e)
+        if deliver { send_drawing(w, ed.committed(e)) } else { cancel_check(w, false) }
+        var result: CheckReply = undefined
+        if !thread.qpoll(&mut result) {
+            wake(deadline, now + 5000)
+            if visible && !deliver && v.check_state != ed.PROJECT_WAITING {
+                v.check_state = ed.PROJECT_WAITING
+                return true
+            }
+            return false
+        }
+        redraw = accept_check(w, e, &result, deliver, now)
+    }
+    if !visible || v.active.len() == 0 { return redraw }
+    let poll = same_drawing(&w.job, e)
+    if !poll {
+        if v.check_state != ed.PROJECT_WAITING {
+            v.check_state = ed.PROJECT_WAITING
+            redraw = true
+        }
+        // Coalesce bursts of ordinary edits. The first result for a newly
+        // opened document and explicit navigator refreshes need no delay.
+        if w.waiting != e.revision {
+            w.waiting = e.revision
+            w.next = if w.session == e.session && w.revision != e.revision { now + 160000 } else { now }
+        }
+    }
+    if now < w.next {
+        wake(deadline, w.next)
+        return redraw
+    }
+    if !dispatch_check(w, e, poll) {
+        v.check_state = ed.PROJECT_FAILED
+        w.next = now + 2000000
+        wake(deadline, w.next)
+        return true
+    }
+    wake(deadline, now + 5000)
+    redraw
+}
+
+pub fn stop_checker(w: &mut Checker) {
+    if let Some(t) = w.worker {
+        if w.busy {
+            cancel_check(w, true)
+            let _ = thread.qget<CheckReply>()
+        }
+        thread.qput(END_CHECK)
+        thread.join(t)
+        w.worker = None
+    }
+    w.busy = false
+    w.job = END_CHECK
+    w.session = 0
+    w.waiting = 0
+    w.reviewed = 0
+    w.next = 0
+}

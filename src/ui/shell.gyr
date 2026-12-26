@@ -13,6 +13,12 @@ fn add(b: &mut Buttons, code: u8, x: f32, y: f32, w: f32, h: f32) {
     b.push(Button { code: code, x: x, y: y, w: w, h: h }).unwrap()
 }
 
+fn project_status(e: &Editor) -> bool {
+    e.hierarchy.manifest.len() > 0 && e.hierarchy.active.len() > 0
+}
+
+fn status_start(e: &Editor) -> f32 { e.w - if project_status(e) { 648.0 } else { 500.0 } }
+
 fn buttons(e: &Editor) -> Buttons {
     var b: Buttons = []
     let tools: [u8; 5] = [ed.NEW, ed.OPEN, ed.SAVE, ed.BACK, ed.FORWARD]
@@ -28,7 +34,8 @@ fn buttons(e: &Editor) -> Buttons {
     add(&mut b, ed.PLUS, e.w - 88.0, 10.0, 32.0, 34.0)
     add(&mut b, ed.FIT, e.w - 48.0, 10.0, 32.0, 34.0)
     add(&mut b, ed.COMMANDS, e.w - 278.0, 10.0, 88.0, 34.0)
-    add(&mut b, ed.CHECKS, e.w - 500.0, e.h - 26.0, 136.0, 23.0)
+    add(&mut b, ed.CHECKS, status_start(e), e.h - 26.0, 145.0, 23.0)
+    if project_status(e) { add(&mut b, ed.PROJECT_CHECK, e.w - 501.0, e.h - 26.0, 164.0, 23.0) }
     add(&mut b, ed.GRID_STEP, e.w - 149.0, e.h - 26.0, 137.0, 23.0)
     if e.hidden { return b }
     let side = e.w - SIDE
@@ -140,7 +147,8 @@ fn title(code: u8) -> &[u8] {
 fn tip(code: u8) -> &[u8] {
     match code {
         ed.COMMANDS => "Search commands    Cmd / Ctrl + K",
-        ed.CHECKS => "Inspect electrical checks",
+        ed.CHECKS => "Check the active sheet",
+        ed.PROJECT_CHECK => "Check the whole project",
         ed.FP_BROWSE => "Browse available footprints and verify pad numbers",
         ed.GRID_STEP => "Cycle snap spacing for new gestures",
         ed.BUNDLE => "Create a new folder with schematic, library and BOM",
@@ -235,14 +243,8 @@ fn paint_button(d: &mut Draw, e: &Editor, b: Button) {
         } else { paint_field(d, e, b, false) }
     } else if k == ed.FP_BROWSE {
         text(d, b.x + 11.0, y + 4.0, 12.5, "Browse…", MINT)
-    } else if k == ed.CHECKS {
-        let r = c.report()
-        let count = r.errors + r.warnings
-        var msg: [u8; 64] = undefined
-        let n = if c.pending() { fmt.write(&mut msg, "Nets pending…").unwrap() } else if count == 0 { fmt.write(&mut msg, "Checks passed").unwrap() } else { fmt.write(&mut msg, "{} err   {} warn", r.errors, r.warnings).unwrap() }
-        let tint = if c.pending() { WARM } else if r.errors > 0 { 0xFFABA0 } else if count > 0 { WARM } else { MINT }
-        rect(d, b.x + 9.0, y - 3.0, 6.0, 6.0, 3.0, tint)
-        text(d, b.x + 22.0, y + 4.0, 12.0, &msg[0..n], tint)
+    } else if k == ed.CHECKS || k == ed.PROJECT_CHECK {
+        check_status(d, e, b, y)
     } else if k == ed.GRID_STEP {
         var label: [u8; 48] = undefined
         let n = fmt.write(&mut label, "Grid {} mm", &millimetres(e.sheet.grid)).unwrap()
@@ -409,13 +411,42 @@ fn millimetres(nm: i64) -> [u8; ..24] {
     out
 }
 
+fn check_status(d: &mut Draw, e: &Editor, b: Button, y: f32) {
+    let full = b.code == ed.PROJECT_CHECK
+    let scoped = project_status(e)
+    let r = c.report()
+    let errors = if full { e.hierarchy.errors } else { r.errors }
+    let warnings = if full { e.hierarchy.warnings } else { r.warnings }
+    let failed = full && e.hierarchy.check_state == ed.PROJECT_FAILED
+    let pending = if full { e.hierarchy.check_state != ed.PROJECT_READY } else { c.pending() }
+    let tint = if failed { 0xFFABA0 } else if pending { WARM } else if errors > 0 { 0xFFABA0 }
+        else if warnings > 0 { WARM } else { MINT }
+    let prefix = if full { "Project " } else if scoped { "Sheet " } else { "" }
+    var buf: [u8; 96] = undefined
+    var n: usize = 0
+    if failed { n = fmt.write(&mut buf, "Project unavailable").unwrap() }
+    else if pending { n = fmt.write(&mut buf, "{}checking…", prefix).unwrap() }
+    else if errors + warnings == 0 {
+        n = if scoped { fmt.write(&mut buf, "{}clear", prefix).unwrap() } else { fmt.write(&mut buf, "Checks passed").unwrap() }
+    } else {
+        n = fmt.write(&mut buf, "{}{} err  {} warn", prefix, errors, warnings).unwrap()
+        if run_width(d.face, 11.5 * d.scale, &buf[0..n]) > (b.w - 22.0) * d.scale {
+            n = fmt.write(&mut buf, "{}{}E {}W", prefix, errors, warnings).unwrap()
+        }
+    }
+    rect(d, b.x + 7.0, y - 3.0, 6.0, 6.0, 3.0, tint)
+    gfx.push_clip(d.r, (b.x + 16.0) * d.scale, b.y * d.scale, (b.w - 16.0) * d.scale, b.h * d.scale)
+    text(d, b.x + 19.0, y + 4.0, 11.5, &buf[0..n], tint)
+    gfx.pop_clip(d.r)
+}
+
 fn status(d: &mut Draw, e: &Editor, code: u8) {
     let y = e.h - FOOT
     rect(d, 0.0, y, e.w, FOOT, 0.0, BAR)
     rect(d, 0.0, y, e.w, 1.0, 0.0, EDGE)
     text(d, 18.0, y + 20.0, 13.0, mode_name(e), MINT)
     let a = d.scale
-    gfx.push_clip(d.r, 90.0 * a, y * a, (e.w - 600.0) * a, FOOT * a)
+    gfx.push_clip(d.r, 90.0 * a, y * a, (status_start(e) - 96.0).max(0.0) * a, FOOT * a)
     var q = d.target.at
     var x: f32 = 90.0
     if ed.canvas(e) && e.note.len() == 0 && (e.tool == ed.WIRE || e.tool == ed.NC || e.tool == ed.JOIN || (e.tool == ed.PLACE && c.named(e.ghost.kind))) {
@@ -438,7 +469,7 @@ fn status(d: &mut Draw, e: &Editor, code: u8) {
     if ed.canvas(e) {
         let p = d.target.at
         let n = fmt.write(&mut buf, "X {}  Y {} mm", &millimetres(p.x), &millimetres(p.y)).unwrap_or(0)
-        mono(d, e.w - 253.0, y + 19.0, 10.5, &buf[0..n], MUTED, true)
+        mono(d, e.w - 162.0, y + 19.0, 10.5, &buf[0..n], MUTED, true)
     }
 }
 
@@ -458,7 +489,7 @@ fn shell(d: &mut Draw, e: &Editor) {
     let list = buttons(e)
     var hot: u8 = 0
     for b in &list {
-        if b.code != ed.CHECKS && b.code != ed.GRID_STEP { paint_button(d, e, b) }
+        if b.code != ed.CHECKS && b.code != ed.PROJECT_CHECK && b.code != ed.GRID_STEP { paint_button(d, e, b) }
         if contains(b, e) { hot = b.code }
     }
     if ed.dirty(e) { rect(d, 224.0, 14.0, 6.0, 6.0, 3.0, WARM) }
@@ -478,5 +509,5 @@ fn shell(d: &mut Draw, e: &Editor) {
             }
         }
     }
-    for b in &list { if b.code == ed.CHECKS || b.code == ed.GRID_STEP { paint_button(d, e, b) } }
+    for b in &list { if b.code == ed.CHECKS || b.code == ed.PROJECT_CHECK || b.code == ed.GRID_STEP { paint_button(d, e, b) } }
 }
