@@ -132,7 +132,50 @@ fn write_styles(w: &mut Writer, src: &Origin, count: u16) {
     }
 }
 
+// Match an unchanged custom field by name first. On a rename, keep the
+// existing field's position, text style, visibility and any extensions.
+fn write_field(w: &mut Writer, src: &Origin, s: &Symbol, index: usize) -> bool {
+    let field = &s.fields[index]
+    var k = sx.child(src.tree, src.root, "property")
+    var slot: usize = 0
+    var prev = sx.NONE
+    while k != sx.NONE {
+        if str.eq(sx.head(src.tree, k), "property") {
+            let name = sx.arg(src.tree, k, 1)
+            if str.eq(name, &field.name) {
+                add_str(w, "\n    ")
+                revised(w, src, k, 2, &field.value)
+                return true
+            }
+            if !builtin(name) {
+                if slot == index && property_value(s, name).is_none() { prev = k }
+                slot += 1
+            }
+        }
+        k = sx.next(src.tree, k)
+    }
+    if prev == sx.NONE {
+        new_property(w, src, &field.name, &field.value, 0, true)
+        return true
+    }
+    let (a, b) = sx.span(src.tree, prev)
+    let (key, end_key) = sx.span(src.tree, sx.nth(src.tree, prev, 1))
+    let (value, end_value) = sx.span(src.tree, sx.nth(src.tree, prev, 2))
+    if key <= a || end_key > value || end_value >= b { return false }
+    add_str(w, "\n    ")
+    add_str(w, &src.bytes[a..key])
+    quoted(w, &field.name)
+    add_str(w, &src.bytes[end_key..value])
+    quoted(w, &field.value)
+    add_str(w, &src.bytes[end_value..b])
+    true
+}
+
 fn header(w: &mut Writer, src: &Origin, s: &Symbol, derived: bool) -> bool {
+    write_header(w, src, s, derived, false)
+}
+
+fn write_header(w: &mut Writer, src: &Origin, s: &Symbol, derived: bool, reconcile: bool) -> bool {
     add_str(w, "(symbol ")
     quoted(w, &s.name)
     if derived {
@@ -151,8 +194,13 @@ fn header(w: &mut Writer, src: &Origin, s: &Symbol, derived: bool) -> bool {
         if str.eq(key, "property") {
             let item = sx.nth(src.tree, k, 2)
             if item == sx.NONE || sx.list(src.tree, item) { return false }
+            let name = sx.arg(src.tree, k, 1)
+            if reconcile && !builtin(name) {
+                k = sx.next(src.tree, k)
+                continue
+            }
             add_str(w, "\n    ")
-            if let Some(value) = property_value(s, sx.arg(src.tree, k, 1)) {
+            if let Some(value) = property_value(s, name) {
                 revised(w, src, k, 2, value)
             } else { original(w, src, k) }
         } else if !str.eq(key, "symbol") && !str.eq(key, "extends") && (derived ||
@@ -173,7 +221,11 @@ fn header(w: &mut Writer, src: &Origin, s: &Symbol, derived: bool) -> bool {
     new_property(w, src, "Description", &s.description, 0, true)
     if s.keywords.len() != 0 { new_property(w, src, "ki_keywords", &s.keywords, 0, true) }
     if s.filters.len() != 0 { new_property(w, src, "ki_fp_filters", &s.filters, 0, true) }
-    for prop in &s.fields { new_property(w, src, &prop.name, &prop.value, 0, true) }
+    for i in 0..s.fields.len() {
+        if reconcile {
+            if !write_field(w, src, s, i) { return false }
+        } else { new_property(w, src, &s.fields[i].name, &s.fields[i].value, 0, true) }
+    }
     true
 }
 

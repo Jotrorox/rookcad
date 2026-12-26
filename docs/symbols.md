@@ -61,7 +61,9 @@ select and remove alternate functions.
 
 The symbol inspector controls the name, reference prefix, value, footprint,
 description, datasheet and extra properties. Write a custom property as
-`Manufacturer = Example`. Set **In BOM** and **On board** independently.
+`Manufacturer = Example`. To rename one, edit the name before the equals
+sign. To delete it, clear the whole field and press Enter. Set **In BOM**
+and **On board** independently.
 For a power symbol, **Global** controls its scope. Pin name and number
 visibility apply to the entire component.
 
@@ -140,7 +142,9 @@ Updating an inherited symbol's drawing in place is disabled to keep its
 parent relationship intact. Use a new name or a new library to save an
 independent drawing. Each saved unit needs unique, nonempty pin numbers.
 Check legacy symbols against their datasheets before correcting ambiguous
-pin numbers. The editor supports up to 4,096 unit and style combinations.
+pin numbers. You can repair several missing or duplicate numbers one at a
+time. Saving stays disabled until every number is valid. The editor
+supports up to 4,096 unit and style combinations.
 
 ## Command line
 
