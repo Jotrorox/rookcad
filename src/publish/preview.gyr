@@ -7,9 +7,27 @@ pub struct PreviewText { pub x: f32, pub y: f32, pub size: f32, pub text: [u8; .
 pub struct PreviewPicture { pub uid: u64, pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 pub struct Preview {
     pub width: f32, pub height: f32, pub large: bool, pub valid: bool,
-    pub strokes: [PreviewStroke; ..2048], pub text: [PreviewText; ..192], pub pictures: [PreviewPicture; ..512],
+    pub strokes: [PreviewStroke; >..<], pub text: [PreviewText; ..192], pub pictures: [PreviewPicture; ..512],
 }
-pub const NO_PREVIEW: Preview = Preview { width: 0.0, height: 0.0, large: false, valid: false, strokes: [], text: [], pictures: [] }
+pub fn empty_preview() -> Preview {
+    Preview { width: 0.0, height: 0.0, large: false, valid: false, strokes: [], text: [], pictures: [] }
+}
+
+const PROOF_LINES: usize = 32768
+
+// A small library can still expand into millions of strokes on repeated
+// placements. Count instances before building the print display list.
+fn over_budget(s: &c.Sheet) -> bool {
+    if s.parts.len() > 2048 || s.wires.len() > 4096 || c.total_pins(s) > 4096 { return true }
+    var strokes = s.wires.len()
+    for p in &s.parts {
+        if p.symbol == 0 { continue }
+        if !c.valid_symbol(s, &p) { return true }
+        strokes += c.entry(s, &p).strokes
+        if strokes > PROOF_LINES { return true }
+    }
+    false
+}
 
 pub fn preview(out: &mut Preview, s: &c.Sheet, t: &Ticket) -> bool {
     out.strokes.clear()
@@ -21,16 +39,19 @@ pub fn preview(out: &mut Preview, s: &c.Sheet, t: &Ticket) -> bool {
     out.height = h as f32
     // Keep an interactive edit on a connector backplane or a large board
     // independent of graph compilation. Full publishing runs on the worker.
-    out.large = s.parts.len() > 512 || s.wires.len() > 1600 || s.library.strokes.len() > 4096 ||
-        c.total_pins(s) > 1024
+    out.large = over_budget(s)
     if out.large { return true }
     var opt = settings()
     if !resolve_ticket(&mut opt, t) { return false }
-    var selected = c.empty()
     var d = document()
     d.proof = true
-    if !effective_sheet(&mut selected, s, &opt) || !append(&mut d, &selected, &opt, "") { return false }
-    if d.lines.len() > 2048 {
+    if opt.active == 0 {
+        if !append(&mut d, s, &opt, "") { return false }
+    } else {
+        var selected = c.empty()
+        if !effective_sheet(&mut selected, s, &opt) || !append(&mut d, &selected, &opt, "") { return false }
+    }
+    if d.lines.len() > PROOF_LINES || d.pictures.len() > 512 || !out.strokes.try_reserve(d.lines.len()) {
         out.large = true
         return true
     }
@@ -39,7 +60,7 @@ pub fn preview(out: &mut Preview, s: &c.Sheet, t: &Ticket) -> bool {
     }
     for l in &d.lines {
         out.strokes.push(PreviewStroke { x: l.x as f32, y: l.y as f32, u: l.u as f32, v: l.v as f32,
-            width: l.width as f32, color: l.color, rectangle: l.rectangle }).unwrap()
+            width: l.width as f32, color: l.color, rectangle: l.rectangle })
     }
     for item in &d.captions {
         let v = bytes(&d, item.text)
