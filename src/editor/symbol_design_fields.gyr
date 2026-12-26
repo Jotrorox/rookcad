@@ -1,0 +1,308 @@
+use symbols as sy
+use sexpr as sx
+use circuit as c
+use str
+use str.utf8
+use fmt
+use gfx.grapheme
+use win
+use win.Key
+
+fn field_metric(bytes: &mut [u8; ..1024], nm: i64) {
+    var buf: [u8; 48] = undefined
+    var n = fmt.write(&mut buf, "{:.6}", nm as f64 / 1000000.0).unwrap()
+    while n > 1 && buf[n - 1] == b'0' { n -= 1 }
+    if buf[n - 1] == b'.' { n -= 1 }
+    bytes.extend(&buf[0..n])
+}
+
+pub fn design_value(d: &Designer, code: u8) -> [u8; ..1024] {
+    var bytes: [u8; ..1024] = []
+    let s = &d.symbol
+    let i = d.selection.first
+    match code {
+        SD_NAME => bytes.extend(&s.name),
+        SD_PREFIX => bytes.extend(&s.prefix),
+        SD_VALUE => bytes.extend(&s.value),
+        SD_FOOTPRINT => bytes.extend(&s.footprint),
+        SD_DESCRIPTION => bytes.extend(&s.description),
+        SD_DATASHEET => bytes.extend(&s.datasheet),
+        SD_KEYWORDS => bytes.extend(&s.keywords),
+        SD_FILTERS => bytes.extend(&s.filters),
+        SD_PROPERTY => if d.attribute < s.fields.len() {
+            bytes.extend(&s.fields[d.attribute].name)
+            bytes.extend(" = ")
+            bytes.extend(&s.fields[d.attribute].value)
+        },
+        SD_NUMBER => if i < s.pins.len() { bytes.extend(&s.pins[i].number) },
+        SD_LABEL => if i < s.pins.len() { bytes.extend(&s.pins[i].name) },
+        SD_LENGTH => if i < s.pins.len() { field_metric(&mut bytes, s.pins[i].length) },
+        SD_WIDTH => if i < s.body_strokes { field_metric(&mut bytes, s.strokes[i].width) },
+        SD_CAPTION => if i < s.texts.len() { bytes.extend(&s.texts[i].value) },
+        SD_SIZE => if i < s.texts.len() { field_metric(&mut bytes, s.texts[i].size) },
+        SD_X | SD_Y => {
+            let at = match d.selection.kind {
+                SD_PIN => s.pins[i].at, SD_TEXT => s.texts[i].at, SD_LINE => s.strokes[i].a, _ => ORIGIN,
+            }
+            field_metric(&mut bytes, if code == SD_X { at.x } else { at.y })
+        }
+        SD_FUNCTION => if d.alternate < s.alternates.len() { bytes.extend(&s.alternates[d.alternate].name) },
+        SD_GRID => field_metric(&mut bytes, d.grid),
+        _ => {}
+    }
+    bytes
+}
+
+pub fn design_field(d: &mut Designer, code: u8) {
+    if code == SD_ADD_ALT { d.alternate = sx.NONE }
+    if code == SD_ADD_FIELD { d.attribute = d.symbol.fields.len() }
+    d.field = if code == SD_ADD_ALT { SD_FUNCTION } else if code == SD_ADD_FIELD { SD_PROPERTY } else { code }
+    d.text = design_value(d, d.field)
+    d.caret = d.text.len()
+    d.anchor = 0
+    d.marked.clear()
+    d.selecting = false
+    d.prompt.clear()
+    d.popup = 0
+    if d.field == SD_PROPERTY { design_note(d, "Enter a property as Name = Value", false) }
+}
+
+pub fn design_cancel_field(d: &mut Designer) {
+    if d.field == SD_FUNCTION && d.alternate == sx.NONE {
+        design_select(d, d.selection.kind, d.selection.first, d.selection.last)
+    }
+    if d.attribute >= d.symbol.fields.len() { d.attribute = 0 }
+    d.field = 0
+    d.marked.clear()
+    d.selecting = false
+    d.prompt.clear()
+}
+
+fn design_assign(s: &mut sy.Symbol, d: &Designer) -> bool {
+    let v = str.trim(&d.text)
+    let sel = d.selection
+    let i = sel.first
+    match d.field {
+        SD_NAME => {
+            if !sy.name_ok(v) || v.len() > 192 { return false }
+            if str.eq(&s.name, &s.value) { s.value.clear()
+                s.value.extend(v) }
+            s.name.clear()
+            s.name.extend(v)
+        }
+        SD_PREFIX => {
+            if !c.valid_prefix(v) { return false }
+            s.prefix.clear()
+            s.prefix.extend(v)
+        }
+        SD_VALUE => {
+            if v.len() > 192 { return false }
+            s.value.clear()
+            s.value.extend(v)
+        }
+        SD_FOOTPRINT => {
+            if v.len() > 256 { return false }
+            s.footprint.clear()
+            s.footprint.extend(v)
+        }
+        SD_DESCRIPTION => { s.description.clear()
+            s.description.extend(v) }
+        SD_DATASHEET => { s.datasheet.clear()
+            s.datasheet.extend(v) }
+        SD_KEYWORDS => {
+            if v.len() > 512 { return false }
+            s.keywords.clear()
+            s.keywords.extend(v)
+        }
+        SD_FILTERS => {
+            if v.len() > 512 { return false }
+            s.filters.clear()
+            s.filters.extend(v)
+        }
+        SD_PROPERTY => {
+            let (left, right) = match str.split_once(v, b'=') { Some(pair) => pair, None => return false }
+            let key = str.trim(left)
+            let value = str.trim(right)
+            if key.len() == 0 || key.len() > 64 || value.len() > 512 { return false }
+            var item = sy.Property { name: [], value: [] }
+            item.name.extend(key)
+            item.value.extend(value)
+            if d.attribute < s.fields.len() {
+                s.fields[d.attribute] = item
+            } else {
+                if !s.fields.try_reserve(1) { return false }
+                s.fields.push(item)
+            }
+        }
+        SD_NUMBER => {
+            if sel.kind != SD_PIN || v.len() == 0 || v.len() > 32 { return false }
+            s.pins[i].number.clear()
+            s.pins[i].number.extend(v)
+        }
+        SD_LABEL => {
+            if sel.kind != SD_PIN || v.len() > 128 { return false }
+            s.pins[i].name.clear()
+            s.pins[i].name.extend(v)
+        }
+        SD_FUNCTION => {
+            if sel.kind != SD_PIN || v.len() == 0 || v.len() > 128 { return false }
+            for j in 0..s.alternates.len() {
+                if j != d.alternate && s.alternates[j].pin == i && str.eq(&s.alternates[j].name, v) { return false }
+            }
+            if d.alternate >= s.alternates.len() {
+                if !s.alternates.try_reserve(1) { return false }
+                var item = sy.Alternate { pin: i, name: [], role: s.pins[i].role, shape: s.pins[i].shape }
+                item.name.extend(v)
+                s.alternates.push(item)
+            } else {
+                s.alternates[d.alternate].name.clear()
+                s.alternates[d.alternate].name.extend(v)
+            }
+        }
+        SD_CAPTION => {
+            if sel.kind != SD_TEXT || v.len() > 256 || v.len() == 0 { return false }
+            s.texts[i].value.clear()
+            s.texts[i].value.extend(v)
+        }
+        SD_LENGTH | SD_WIDTH | SD_SIZE => {
+            let nm = sx.millimetres(v).unwrap_or(-1)
+            if nm < 0 || nm > c.LIMIT { return false }
+            for j in sel.first..sel.last + 1 {
+                if d.field == SD_LENGTH && sel.kind == SD_PIN { s.pins[j].length = nm }
+                else if d.field == SD_WIDTH && sel.kind == SD_LINE { s.strokes[j].width = nm }
+                else if d.field == SD_SIZE && sel.kind == SD_TEXT { s.texts[j].size = nm }
+                else { return false }
+            }
+        }
+        SD_X | SD_Y => {
+            let nm = sx.millimetres(v).unwrap_or(c.LIMIT + 1)
+            if nm < -c.LIMIT || nm > c.LIMIT { return false }
+            let at = match sel.kind {
+                SD_PIN => s.pins[i].at, SD_TEXT => s.texts[i].at, SD_LINE => s.strokes[i].a, _ => return false,
+            }
+            let shift = sy.Point { x: if d.field == SD_X { nm - at.x } else { 0 }, y: if d.field == SD_Y { nm - at.y } else { 0 } }
+            for j in sel.first..sel.last + 1 {
+                match sel.kind {
+                    SD_PIN => { s.pins[j].at = translated(s.pins[j].at, shift) }
+                    SD_TEXT => { s.texts[j].at = translated(s.texts[j].at, shift) }
+                    SD_LINE => {
+                        s.strokes[j].a = translated(s.strokes[j].a, shift)
+                        s.strokes[j].b = translated(s.strokes[j].b, shift)
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn design_commit(d: &mut Designer) -> bool {
+    if d.field == 0 || d.field == SD_SEARCH { return true }
+    let old = design_value(d, d.field)
+    if str.eq(&old, &d.text) {
+        design_cancel_field(d)
+        return true
+    }
+    var stage = sy.empty()
+    if !sy.copy(&mut stage, &d.symbol) || !design_assign(&mut stage, d) {
+        design_note(d, if d.field == SD_PROPERTY { "Use Name = Value with a unique, nonempty name." } else { "Check the value or length. Coordinates and sizes use millimetres." }, true)
+        return false
+    }
+    let problem = sy.validate(&stage)
+    if problem.len() != 0 { design_note(d, problem, true)
+        return false }
+    if !sy.redraw_pins(&mut stage) || !sy.copy(&mut d.symbol, &stage) || !design_publish(d, false) { return false }
+    if d.field == SD_FUNCTION && d.alternate == sx.NONE { d.alternate = d.symbol.alternates.len() - 1 }
+    design_cancel_field(d)
+    true
+}
+
+pub fn design_text(d: &mut Designer, bytes: &[u8]) {
+    if d.field == 0 || !utf8.valid(bytes) { return }
+    for ch in bytes { if ch < 32 || ch == 127 { return } }
+    let a = d.anchor.min(d.caret)
+    let b = d.anchor.max(d.caret)
+    if a + bytes.len() + d.text.len() - b > 1024 {
+        design_note(d, "The field can hold up to 1024 UTF-8 bytes.", true)
+        return
+    }
+    var text: [u8; ..1024] = []
+    text.extend(&d.text[0..a])
+    text.extend(bytes)
+    text.extend(&d.text[b..d.text.len()])
+    d.text = text
+    d.anchor = a + bytes.len()
+    d.caret = d.anchor
+    d.marked.clear()
+    d.prompt.clear()
+    if d.field == SD_SEARCH {
+        let _ = sy.search(&mut d.source, &d.text)
+        d.row = 0
+        d.first = 0
+    }
+}
+
+fn design_tab(d: &mut Designer, reverse: bool) {
+    let code = d.field
+    if !design_commit(d) { return }
+    var order: [u8; ..12] = []
+    if !d.details {
+        order.extend(&[SD_NAME, SD_PREFIX, SD_VALUE, SD_FOOTPRINT, SD_DESCRIPTION, SD_DATASHEET, SD_KEYWORDS, SD_FILTERS])
+        if d.symbol.fields.len() > 0 { order.push(SD_PROPERTY).unwrap() }
+    } else if d.selection.kind == SD_PIN {
+        order.extend(&[SD_NUMBER, SD_LABEL, SD_LENGTH, SD_X, SD_Y])
+        if d.alternate < d.symbol.alternates.len() { order.push(SD_FUNCTION).unwrap() }
+    } else if d.selection.kind == SD_LINE { order.extend(&[SD_WIDTH, SD_X, SD_Y]) }
+    else if d.selection.kind == SD_TEXT { order.extend(&[SD_CAPTION, SD_SIZE, SD_X, SD_Y]) }
+    for i in 0..order.len() {
+        if code == order[i] {
+            let next = if reverse { (i + order.len() - 1) % order.len() } else { (i + 1) % order.len() }
+            design_field(d, order[next])
+            return
+        }
+    }
+}
+
+pub fn design_typing(d: &mut Designer, key: Key, mods: win.Mods) {
+    if d.marked.len() != 0 || d.field == 0 { return }
+    let ctrl = mods.cmd || mods.ctrl
+    let a = d.anchor.min(d.caret)
+    let b = d.anchor.max(d.caret)
+    match key {
+        Key.Return | Key.PadEnter => { let _ = design_commit(d) }
+        Key.Escape => design_cancel_field(d),
+        Key.Tab => design_tab(d, mods.shift),
+        Key.Home | Key.End | Key.Left | Key.Right => {
+            d.caret = match key {
+                Key.Home => 0, Key.End => d.text.len(),
+                Key.Left => if ctrl { 0 } else if !mods.shift && a < b { a } else { grapheme.prev(&d.text, a) },
+                _ => if ctrl { d.text.len() } else if !mods.shift && a < b { b } else { grapheme.next(&d.text, b) },
+            }
+            if !mods.shift { d.anchor = d.caret }
+        }
+        Key.Backspace | Key.Delete => {
+            if a == b {
+                d.anchor = match key {
+                    Key.Backspace => grapheme.prev(&d.text, a),
+                    _ => grapheme.next(&d.text, b),
+                }
+            }
+            design_text(d, "")
+        }
+        Key.A => if ctrl { d.anchor = 0
+            d.caret = d.text.len() },
+        Key.C | Key.X => if ctrl && a != b {
+            win.clipboard_set(&d.text[a..b])
+            if let Key.X = key { design_text(d, "") }
+        },
+        Key.V => if ctrl {
+            var bytes: [u8; 1024] = undefined
+            let n = win.clipboard_get(&mut bytes)
+            design_text(d, &bytes[0..n])
+        },
+        Key.Z => if ctrl && d.field != SD_SEARCH { design_field(d, d.field) },
+        _ => {}
+    }
+}

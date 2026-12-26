@@ -1,0 +1,290 @@
+use symbols as sy
+use circuit as c
+use str
+use fmt
+use sexpr as sx
+
+pub fn design_expand(d: &mut Designer, style: bool) -> bool {
+    if (d.symbol.units as usize + 1) * (d.symbol.styles as usize + 1) > 4096 ||
+        d.symbol.units == 65535 || d.symbol.styles == 65535 { return false }
+    let count = if style { d.symbol.units as usize } else { d.symbol.styles as usize }
+    var stage: [u32; >..] = []
+    var page = sy.empty()
+    if !stage.try_reserve(count) || !d.changes.try_reserve(count) { return false }
+    for i in 0..count {
+        let u = if style { i as u16 + 1 } else { d.symbol.unit }
+        let a = if style { d.symbol.style } else { i as u16 + 1 }
+        if !design_restore(&mut page, d, design_page(d, u, a)) {
+            design_note(d, "Load every unit from the original symbol library first.", true)
+            return false
+        }
+        if style {
+            page.styles += 1
+            page.style = page.styles
+        } else {
+            page.units += 1
+            page.unit = page.units
+            page.pins.clear()
+            page.alternates.clear()
+            if !sy.redraw_pins(&mut page) { return false }
+        }
+        let key = c.intern(&mut d.history, &page, "Symbol editor")
+        if key == 0 { return false }
+        stage.push(key)
+    }
+    while d.changes.len() > d.cursor { let _ = d.changes.pop() }
+    if d.saved > d.cursor { d.saved = 0 }
+    let group = d.cursor + 1
+    for key in &stage { d.changes.push(DesignStep { key: key, group: group }) }
+    d.cursor = d.changes.len()
+    design_switch(d, if style { d.symbol.unit } else { page.units }, if style { page.styles } else { d.symbol.style })
+}
+
+fn design_delete(d: &mut Designer) -> bool {
+    let choice = d.selection
+    let n = choice.last + 1 - choice.first
+    let s = &mut d.symbol
+    match choice.kind {
+        SD_PIN => {
+            var out: usize = 0
+            for i in 0..s.alternates.len() {
+                var a = s.alternates[i]
+                if a.pin >= choice.first && a.pin <= choice.last { continue }
+                if a.pin > choice.last { a.pin -= n }
+                s.alternates[out] = a
+                out += 1
+            }
+            while s.alternates.len() > out { let _ = s.alternates.pop() }
+            for i in choice.last + 1..s.pins.len() { s.pins[i - n] = s.pins[i] }
+            for _i in 0..n { let _ = s.pins.pop() }
+        }
+        SD_TEXT => {
+            for i in choice.last + 1..s.texts.len() { s.texts[i - n] = s.texts[i] }
+            for _i in 0..n { let _ = s.texts.pop() }
+        }
+        SD_LINE => {
+            for i in choice.last + 1..s.strokes.len() { s.strokes[i - n] = s.strokes[i] }
+            for _i in 0..n { let _ = s.strokes.pop() }
+            s.body_strokes -= n
+        }
+        _ => return false,
+    }
+    design_select(d, 0, 0, 0)
+    d.offset = d.offset.min(d.symbol.pins.len().max(1) - 1)
+    design_publish(d, choice.kind == SD_PIN)
+}
+
+fn design_duplicate(d: &mut Designer) -> bool {
+    let sel = d.selection
+    let n = sel.last + 1 - sel.first
+    let s = &mut d.symbol
+    let shift = sy.Point { x: d.grid, y: d.grid }
+    var first: usize = 0
+    match sel.kind {
+        SD_PIN => {
+            if s.pins.len() + n > c.MAX_PINS || !s.pins.try_reserve(n) || !s.alternates.try_reserve(s.alternates.len()) {
+                return false
+            }
+            first = s.pins.len()
+            let old = s.alternates.len()
+            var max_num = design_number(s)
+            for i in sel.first..sel.last + 1 {
+                var p = s.pins[i]
+                p.number = max_num
+                if p.angle % 180 == 0 { p.at.y += 2 * c.GRID * n as i64 } else { p.at.x += 2 * c.GRID * n as i64 }
+                s.pins.push(p)
+                if i < sel.last {
+                    var buf: [u8; 32] = undefined
+                    let val = str.parse_u64(&max_num).unwrap() + 1
+                    let len = fmt.write(&mut buf, "{}", val).unwrap()
+                    max_num.clear()
+                    max_num.extend(&buf[0..len])
+                }
+            }
+            for j in 0..old {
+                let a = s.alternates[j]
+                if a.pin >= sel.first && a.pin <= sel.last {
+                    s.alternates.push(sy.Alternate { pin: first + a.pin - sel.first, ..a })
+                }
+            }
+        }
+        SD_TEXT => {
+            first = s.texts.len()
+            if !s.texts.try_reserve(n) { return false }
+            for i in sel.first..sel.last + 1 {
+                let t = s.texts[i]
+                s.texts.push(sy.Text { at: translated(t.at, shift), ..t })
+            }
+        }
+        SD_LINE => {
+            first = s.body_strokes
+            if !s.strokes.try_reserve(n) { return false }
+            while s.strokes.len() > s.body_strokes { let _ = s.strokes.pop() }
+            for i in sel.first..sel.last + 1 {
+                let l = s.strokes[i]
+                s.strokes.push(sy.Stroke { a: translated(l.a, shift), b: translated(l.b, shift), width: l.width })
+            }
+            s.body_strokes += n
+        }
+        _ => return false,
+    }
+    if !design_publish(d, true) { return false }
+    design_select(d, sel.kind, first, first + n - 1)
+    true
+}
+
+fn design_turn_point(p: sy.Point, center: sy.Point, mirror: bool) -> sy.Point {
+    let dx = p.x - center.x
+    let dy = p.y - center.y
+    if mirror { sy.Point { x: center.x - dx, y: p.y } } else { sy.Point { x: center.x + dy, y: center.y - dx } }
+}
+
+fn design_turn(d: &mut Designer, mirror: bool) -> bool {
+    let sel = d.selection
+    if sel.kind == 0 {
+        if d.tool == SD_PIN {
+            d.auto_angle = false
+            d.angle = (d.angle + 90) % 360
+            return true
+        }
+        return false
+    }
+    if sel.kind == SD_LINE {
+        var low = d.symbol.strokes[sel.first].a
+        var high = low
+        for i in sel.first..sel.last + 1 {
+            design_extent(&mut low, &mut high, d.symbol.strokes[i].a)
+            design_extent(&mut low, &mut high, d.symbol.strokes[i].b)
+        }
+        let mid = sy.Point { x: (low.x + high.x) / 2, y: (low.y + high.y) / 2 }
+        for i in sel.first..sel.last + 1 {
+            let item = d.symbol.strokes[i]
+            d.symbol.strokes[i].a = design_turn_point(item.a, mid, mirror)
+            d.symbol.strokes[i].b = design_turn_point(item.b, mid, mirror)
+        }
+    } else if sel.kind == SD_TEXT {
+        let old = d.symbol.texts[sel.first].angle
+        d.symbol.texts[sel.first].angle = if mirror { (540 - old) % 360 } else { (old + 90) % 360 }
+    } else if sel.kind == SD_PIN {
+        for i in sel.first..sel.last + 1 {
+            let a = d.symbol.pins[i].angle
+            d.symbol.pins[i].angle = if mirror { (540 - a) % 360 } else { (a + 90) % 360 }
+        }
+    }
+    design_publish(d, sel.kind == SD_PIN)
+}
+
+fn design_arrange(d: &mut Designer, code: u8) -> bool {
+    let sel = d.selection
+    if sel.kind != SD_PIN { return false }
+    let first = d.symbol.pins[sel.first]
+    let last = d.symbol.pins[sel.last]
+    let side = first.angle % 180 == 0
+    let dir = if side { last.at.y - first.at.y } else { last.at.x - first.at.x }
+    let pitch = if dir < 0 { -2 * c.GRID } else { 2 * c.GRID }
+    let start = str.parse_u32(&first.number).unwrap_or(1) as usize
+    for i in sel.first..sel.last + 1 {
+        var p = d.symbol.pins[i]
+        let delta = pitch * (i - sel.first) as i64
+        if code == SD_RENUMBER {
+            var buf: [u8; 32] = undefined
+            let n = fmt.write(&mut buf, "{}", start + i - sel.first).unwrap()
+            p.number.clear()
+            p.number.extend(&buf[0..n])
+        } else if side {
+            p.at.x = first.at.x
+            if code == SD_SPACE { p.at.y = first.at.y + delta }
+        } else {
+            p.at.y = first.at.y
+            if code == SD_SPACE { p.at.x = first.at.x + delta }
+        }
+        d.symbol.pins[i] = p
+    }
+    design_publish(d, true)
+}
+
+pub fn design_action(d: &mut Designer, code: u8) -> bool {
+    if code >= SD_PICK && code <= SD_TEXT { design_tool(d, code)
+        return true }
+    let sel = d.selection
+    match code {
+        SD_UNDO | SD_REDO => { design_undo(d, code == SD_REDO)
+            return true }
+        SD_GRID => {
+            d.grid = if d.grid == c.GRID { c.GRID / 2 } else if d.grid == c.GRID / 2 { 100000 } else if d.grid == 100000 { 2 * c.GRID } else { c.GRID }
+            return true
+        }
+        SD_SYMBOL | SD_SELECTION => {
+            d.details = code == SD_SELECTION && sel.kind != 0
+            d.scroll = 0
+            return true
+        }
+        SD_PREV | SD_NEXT => {
+            let u = d.symbol.unit
+            let n = d.symbol.units
+            let unit: u16 = if code == SD_PREV { if u == 1 { n } else { u - 1 } } else if u == n { 1 } else { u + 1 }
+            return design_switch(d, unit, d.symbol.style)
+        }
+        SD_UNIT | SD_NEW_STYLE => return design_expand(d, code == SD_NEW_STYLE),
+        SD_STYLE => return design_switch(d, d.symbol.unit, if d.symbol.style == d.symbol.styles { 1 } else { d.symbol.style + 1 }),
+        SD_ROTATE | SD_MIRROR => return design_turn(d, code == SD_MIRROR),
+        SD_DUPLICATE => return design_duplicate(d),
+        SD_DELETE => return design_delete(d),
+        SD_ALIGN | SD_SPACE | SD_RENUMBER => return design_arrange(d, code),
+        SD_NAMES => { d.symbol.show_names = !d.symbol.show_names }
+        SD_NUMBERS => { d.symbol.show_numbers = !d.symbol.show_numbers }
+        SD_BOARD => { d.symbol.on_board = !d.symbol.on_board }
+        SD_BOM => { d.symbol.in_bom = !d.symbol.in_bom }
+        SD_POWER => {
+            d.symbol.power = !d.symbol.power
+            d.symbol.global = d.symbol.power
+        }
+        SD_GLOBAL => { d.symbol.global = !d.symbol.global }
+        SD_HIDE => {
+            if sel.kind != SD_PIN { return false }
+            let hidden = !d.symbol.pins[sel.first].hidden
+            for i in sel.first..sel.last + 1 { d.symbol.pins[i].hidden = hidden }
+        }
+        SD_ALT => {
+            if sel.kind != SD_PIN || d.symbol.alternates.len() == 0 { return false }
+            let n = d.symbol.alternates.len()
+            let start = if d.alternate == sx.NONE { 0 } else { d.alternate + 1 }
+            for i in 0..n {
+                let row = (start + i) % n
+                if d.symbol.alternates[row].pin == sel.first {
+                    d.alternate = row
+                    return true
+                }
+            }
+            return false
+        }
+        SD_DEL_ALT => {
+            if d.alternate >= d.symbol.alternates.len() { return false }
+            for i in d.alternate + 1..d.symbol.alternates.len() { d.symbol.alternates[i - 1] = d.symbol.alternates[i] }
+            let _ = d.symbol.alternates.pop()
+            design_select(d, sel.kind, sel.first, sel.last)
+        }
+        SD_FIELD => {
+            if d.symbol.fields.len() == 0 { return false }
+            d.attribute = (d.attribute + 1) % d.symbol.fields.len()
+            return true
+        }
+        _ => return false,
+    }
+    design_publish(d, code == SD_HIDE)
+}
+
+pub fn design_option(d: &mut Designer, code: u8, option: u8) -> bool {
+    let sel = d.selection
+    if sel.kind != SD_PIN { return false }
+    if code == SD_ROLE || code == SD_SHAPE {
+        for i in sel.first..sel.last + 1 {
+            if code == SD_ROLE { d.symbol.pins[i].role = option } else { d.symbol.pins[i].shape = option }
+        }
+    } else if d.alternate < d.symbol.alternates.len() {
+        if code == SD_ALT_ROLE { d.symbol.alternates[d.alternate].role = option }
+        else if code == SD_ALT_SHAPE { d.symbol.alternates[d.alternate].shape = option }
+        else { return false }
+    } else { return false }
+    design_publish(d, true)
+}
