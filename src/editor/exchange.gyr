@@ -1,0 +1,143 @@
+use circuit as c
+use str
+use win.Key
+
+pub const IMPORT_KICAD: u8 = 195
+pub const REVIEW_PCB: u8 = 196
+pub const UPDATE_KICAD: u8 = 197
+pub const IMPORT_PROJECT: u8 = 198
+pub const TO_PCB: u8 = 199
+pub const FROM_PCB: u8 = 200
+pub const FOCUS_PCB: u8 = 201
+
+pub fn exchange_title(k: u8) -> &[u8] {
+    match k {
+        IMPORT_KICAD => "Import KiCad schematic",
+        REVIEW_PCB => "Review KiCad PCB changes and cross-probe",
+        UPDATE_KICAD => "Update original KiCad schematic in a copy",
+        IMPORT_PROJECT => "Import KiCad project",
+        TO_PCB => "Write updated KiCad PCB copy",
+        FROM_PCB => "Apply PCB changes to schematic",
+        FOCUS_PCB => "Locate component on schematic",
+        _ => "",
+    }
+}
+
+// The palette stores display rows, never pointers into a retained file.
+// Applying a selection reopens and checks the design against the preview.
+pub struct Exchange {
+    pub path: [u8; ..2048], pub revision: u64, pub fingerprint: u64,
+    pub conflicts: usize, pub changes: usize, pub selected: usize,
+    pub placements: bool, pub reverse: bool,
+}
+pub fn exchange() -> Exchange {
+    Exchange { path: [], revision: 0, fingerprint: 0, conflicts: 0, changes: 0,
+        selected: 0, placements: false, reverse: false }
+}
+pub struct ReviewRow {
+    pub key: [u8; ..32], pub field: [u8; ..48], pub pad: [u8; ..32],
+    pub schematic: [u8; ..256], pub board: [u8; ..256],
+    pub forward: bool, pub back: bool, pub selected: bool, pub part: usize,
+}
+pub const REVIEW_ROWS: usize = 10
+static var review: [ReviewRow; ..c.PARTS * 2] = []
+static var filtered: [usize; ..c.PARTS * 2] = []
+static var last_query: [u8; ..48] = []
+static var last_tab: bool = false
+static var fresh: bool = false
+
+pub fn begin_review(e: &mut Editor, path: &[u8], fingerprint: u64, conflicts: usize, changes: usize) {
+    review.clear()
+    fresh = false
+    e.exchange = exchange()
+    e.exchange.path.extend(path)
+    e.exchange.revision = e.revision
+    e.exchange.fingerprint = fingerprint
+    e.exchange.conflicts = conflicts
+    e.exchange.changes = changes
+    e.exchange.placements = changes == 0
+    e.menu = REVIEW_PCB
+    e.row = 0
+    e.query.clear()
+}
+pub fn review_push(e: &mut Editor, row: ReviewRow) -> bool {
+    if review.push(row).is_none() {
+        note(e, "Too many rows for the review window. Use --eco for the full listing.")
+        e.menu = 0
+        return false
+    }
+    if row.selected { e.exchange.selected += 1 }
+    true
+}
+pub fn review_selected(index: usize) -> bool { index < review.len() && review[index].selected }
+
+pub fn exchange_rows(e: &Editor) -> usize {
+    if fresh && last_tab == e.exchange.placements && str.eq(&last_query, &e.query) { return filtered.len() }
+    filtered.clear()
+    last_tab = e.exchange.placements
+    last_query = e.query
+    fresh = true
+    let a = if last_tab { e.exchange.changes } else { 0 }
+    let b = if last_tab { review.len() } else { e.exchange.changes }
+    for i in a..b {
+        let v = &review[i]
+        if e.query.len() == 0 || matches(&v.key, &e.query) || matches(&v.board, &e.query) ||
+            matches(&v.schematic, &e.query) || matches(&v.field, &e.query) || matches(&v.pad, &e.query) {
+            filtered.push(i).unwrap()
+        }
+    }
+    filtered.len()
+}
+
+pub fn exchange_row(index: usize) -> ReviewRow { review[filtered[index]] }
+pub fn exchange_toggle(e: &mut Editor, index: usize) {
+    if index >= exchange_rows(e) { return }
+    e.row = index
+    let v = &mut review[filtered[index]]
+    let ok = if e.exchange.reverse { v.back } else { v.forward }
+    if !ok { return }
+    v.selected = !v.selected
+    if v.selected { e.exchange.selected += 1 } else { e.exchange.selected -= 1 }
+}
+
+pub fn exchange_direction(e: &mut Editor, reverse: bool) {
+    e.exchange.reverse = reverse
+    e.exchange.placements = false
+    e.exchange.selected = 0
+    for i in 0..e.exchange.changes {
+        let v = &mut review[i]
+        v.selected = if reverse { v.back } else { v.forward }
+        if v.selected { e.exchange.selected += 1 }
+    }
+    e.row = 0
+}
+
+pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
+    let n = exchange_rows(e)
+    let last = n.max(1) - 1
+    match k {
+        Key.Escape => { e.menu = 0 }
+        Key.Return | Key.PadEnter => {
+            if e.exchange.placements { return FOCUS_PCB }
+            exchange_toggle(e, e.row)
+        }
+        Key.Tab => {
+            e.exchange.placements = !e.exchange.placements
+            e.row = 0
+        }
+        Key.Up => scroll_menu(e, false),
+        Key.Down => scroll_menu(e, true),
+        Key.Left => exchange_direction(e, false),
+        Key.Right => exchange_direction(e, true),
+        Key.PageDown => { e.row = (e.row + REVIEW_ROWS).min(last) }
+        Key.PageUp => { e.row = e.row.max(REVIEW_ROWS) - REVIEW_ROWS }
+        Key.Home => { e.row = 0 }
+        Key.End => { e.row = last }
+        Key.Backspace | Key.Delete => {
+            while let Some(ch) = e.query.pop() { if ch & 0xC0 != 0x80 { break } }
+            e.row = 0
+        }
+        _ => {}
+    }
+    0
+}

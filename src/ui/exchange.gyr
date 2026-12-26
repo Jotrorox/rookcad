@@ -1,0 +1,110 @@
+use editor as ed
+use editor.Editor
+use str.utf8
+use fmt
+use win.Key
+
+const REVIEW_W: f32 = 816.0
+const REVIEW_H: f32 = 522.0
+const REVIEW_TOP: f32 = 122.0
+const REVIEW_STEP: f32 = 32.0
+const REVIEW_FOOT: f32 = REVIEW_TOP + REVIEW_STEP * ed.REVIEW_ROWS as f32
+
+fn review_left(e: &Editor) -> f32 { (e.w - REVIEW_W) * 0.5 }
+fn review_top(e: &Editor) -> f32 { (e.h - REVIEW_H) * 0.5 }
+fn review_first(e: &Editor) -> usize { e.row / ed.REVIEW_ROWS * ed.REVIEW_ROWS }
+
+fn exchange_click(e: &mut Editor) -> u8 {
+    let x = e.mx - review_left(e)
+    let y = e.my - review_top(e)
+    if x < 0.0 || x >= REVIEW_W || y < 0.0 || y >= REVIEW_H {
+        e.menu = 0
+    } else if y >= 46.0 && y <= 80.0 {
+        if x >= 18.0 && x < 164.0 { ed.exchange_direction(e, false) }
+        else if x >= 164.0 && x < 310.0 { ed.exchange_direction(e, true) }
+        else if x >= 310.0 && x < 456.0 && !e.exchange.placements { return ed.exchange_key(e, Key.Tab) }
+    } else if y >= REVIEW_TOP && y < REVIEW_FOOT {
+        let i = review_first(e) + ((y - REVIEW_TOP) / REVIEW_STEP) as usize
+        if i < ed.exchange_rows(e) {
+            e.row = i
+            if !e.exchange.placements { ed.exchange_toggle(e, i) }
+        }
+    } else if y >= REVIEW_FOOT + 32.0 && y <= REVIEW_FOOT + 66.0 {
+        if x >= 644.0 && x < 798.0 && !e.exchange.placements && e.exchange.selected > 0 {
+            return if e.exchange.reverse { ed.FROM_PCB } else { ed.TO_PCB }
+        }
+        if x >= 505.0 && x < 634.0 { return ed.FOCUS_PCB }
+        if x >= 18.0 && x < 100.0 { e.menu = 0 }
+    }
+    0
+}
+
+fn review_button(d: &mut Draw, x: f32, y: f32, w: f32, label: &[u8], active: bool) {
+    rect(d, x, y, w, 33.0, 6.0, if active { ACTIVE } else { HOVER })
+    mono(d, x + w * 0.5, y + 21.0, 12.0, label, if active { MINT } else { FG }, true)
+}
+
+fn review_text(d: &mut Draw, x: f32, y: f32, bytes: &[u8], limit: usize, color: u32) {
+    if bytes.len() <= limit { mono(d, x, y, 12.0, bytes, color, false)
+        return }
+    let n = utf8.valid_up_to(&bytes[0..limit - 1])
+    var v: [u8; ..128] = []
+    v.extend(&bytes[0..n])
+    v.extend("…")
+    mono(d, x, y, 12.0, &v, color, false)
+}
+
+fn exchange_palette(d: &mut Draw, e: &Editor) {
+    let x = review_left(e)
+    let y = review_top(e)
+    let n = ed.exchange_rows(e)
+    let placements = e.exchange.placements
+    let reverse = e.exchange.reverse
+    rect(d, x - 1.0, y - 1.0, REVIEW_W + 2.0, REVIEW_H + 2.0, 12.0, 0x4B596C)
+    rect(d, x, y, REVIEW_W, REVIEW_H, 11.0, BAR)
+    text(d, x + 20.0, y + 28.0, 16.0, "Schematic and PCB", FG)
+    var buf: [u8; 144] = undefined
+    let count = fmt.write(&mut buf, "{} changes    {} need review    {} / {}", e.exchange.changes, e.exchange.conflicts, (e.row + 1).min(n), n).unwrap()
+    mono(d, x + 351.0, y + 27.0, 12.0, &buf[0..count], if e.exchange.conflicts > 0 { WARM } else { MUTED }, false)
+    review_button(d, x + 18.0, y + 46.0, 140.0, "Update PCB", !placements && !reverse)
+    review_button(d, x + 164.0, y + 46.0, 140.0, "Update schematic", !placements && reverse)
+    review_button(d, x + 310.0, y + 46.0, 140.0, "Cross-probe", placements)
+    rect(d, x + 468.0, y + 46.0, 330.0, 33.0, 6.0, PANEL)
+    if e.query.len() == 0 { text(d, x + 480.0, y + 67.0, 13.0, "Type to filter by reference or value…", MUTED) }
+    else { review_text(d, x + 480.0, y + 67.0, &e.query, 39, FG) }
+    text(d, x + 51.0, y + 105.0, 12.0, "Ref / pad", MUTED)
+    text(d, x + 163.0, y + 105.0, 12.0, if placements { "Layer" } else { "Change" }, MUTED)
+    text(d, x + 321.0, y + 105.0, 12.0, if placements { "Schematic (mm)" } else { "Schematic" }, if reverse { MINT } else { BLUE })
+    text(d, x + 563.0, y + 105.0, 12.0, if placements { "Board (mm)" } else { "Board" }, if reverse { BLUE } else { MINT })
+    rect(d, x + 18.0, y + 114.0, 780.0, 1.0, 0.0, EDGE)
+    if n == 0 {
+        text(d, x + 22.0, y + 147.0, 14.0, if e.query.len() > 0 { "No matching rows" } else if placements { "No matching placements" } else { "No differences found" }, MUTED)
+    }
+    let start = review_first(e).min(n)
+    for i in start..(start + ed.REVIEW_ROWS).min(n) {
+        let v = ed.exchange_row(i)
+        let at = y + REVIEW_TOP + (i - start) as f32 * REVIEW_STEP
+        let hot = e.mx >= x && e.mx < x + REVIEW_W && e.my >= at && e.my < at + REVIEW_STEP
+        if hot || i == e.row { rect(d, x + 12.0, at, REVIEW_W - 24.0, 31.0, 5.0, if i == e.row { ACTIVE } else { HOVER }) }
+        let can_apply = if reverse { v.back } else { v.forward }
+        if !placements {
+            mono(d, x + 31.0, at + 20.0, 13.0, if !can_apply { "–" } else if v.selected { "[x]" } else { "[ ]" }, if v.selected { MINT } else { MUTED }, true)
+        }
+        let m = if v.pad.len() == 0 { fmt.write(&mut buf, "{}", &v.key).unwrap() } else { fmt.write(&mut buf, "{}.{}", &v.key, &v.pad).unwrap() }
+        review_text(d, x + 51.0, at + 20.0, &buf[0..m], 14, BLUE)
+        review_text(d, x + 163.0, at + 20.0, &v.field, 20, if placements || can_apply { FG } else { WARM })
+        review_text(d, x + 321.0, at + 20.0, &v.schematic, 31, FG)
+        review_text(d, x + 563.0, at + 20.0, &v.board, 31, FG)
+    }
+    let y0 = y + REVIEW_FOOT
+    rect(d, x + 18.0, y0, 780.0, 1.0, 0.0, EDGE)
+    text(d, x + 20.0, y0 + 20.0, 12.0, if placements { "Enter   Locate component        Tab   Show changes" }
+        else { "Click or Enter   Toggle row         Tab   Cross-probe         Gray dash   Unavailable in this direction" }, MUTED)
+    review_button(d, x + 18.0, y0 + 32.0, 82.0, "Close", false)
+    if !placements {
+        let count = fmt.write(&mut buf, "{} selected across all rows", e.exchange.selected).unwrap()
+        text(d, x + 118.0, y0 + 53.0, 13.0, &buf[0..count], MUTED)
+        review_button(d, x + 644.0, y0 + 32.0, 154.0, if reverse { "Apply to sheet" } else { "Save PCB copy" }, e.exchange.selected > 0)
+    }
+    if e.row < n { review_button(d, x + 505.0, y0 + 32.0, 129.0, "Locate", placements) }
+}
