@@ -1,6 +1,7 @@
 use circuit as c
 use collections.vec
 use os.clock
+use sexpr as sx
 use str
 
 // A browser keeps the sorted pin-number set once, after its catalog's
@@ -86,15 +87,47 @@ fn compatible_file(index: &Catalog, m: &Model) -> bool {
     true
 }
 
+fn is_required(index: &Catalog, number: &[u8]) -> bool {
+    var position = index.text_end
+    while position < index.text.len() {
+        let start = position + 1
+        position = start + index.text[position] as usize
+        if str.eq(&index.text[start..position], number) { return true }
+    }
+    false
+}
+
+// A small pin set usually rejects a large package at one of its first
+// pads. Avoid constructing thousands of shapes in that case. Any retained
+// package still goes through the full parser and exact set comparison.
+fn candidate(index: &Catalog, m: &mut Model, t: &sx.Tree) -> bool {
+    if index.required <= 8 {
+        var k = sx.child(t, sx.ROOT, "pad")
+        while k != sx.NONE {
+            if str.eq(sx.head(t, k), "pad") && !is_required(index, sx.arg(t, k, 1)) {
+                let p = match read_pad(t, k) { Ok(p) => p, Err(_) => return false }
+                if p.electrical { return false }
+            }
+            k = sx.next(t, k)
+        }
+    }
+    reset(m)
+    parse_tree(m, t) && compatible_file(index, m)
+}
+
 // Compact the candidate list in place. Accepted names never move again
 // during this pass, so a user can preview or assign as results arrive.
 pub fn advance_filter(index: &mut Catalog, r: &Roots, until: u64) {
     var m = model()
+    var t = sx.tree()
+    var data: [u8; >..] = []
+    var path: Path = []
     while pending(index) {
         let i = index.hits[index.tested]
         let entry = index.names[i]
         if entry.match_state == 0 {
-            let ok = load(&mut m, r, value(index, entry)) == OK && compatible_file(index, &m)
+            let ok = locate(&mut path, r, value(index, entry)) == OK &&
+                read_tree(&mut t, &mut data, &path) == OK && candidate(index, &mut m, &t)
             index.names[i].match_state = if ok { 1 } else { 2 }
         }
         if index.names[i].match_state == 1 {
