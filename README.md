@@ -22,7 +22,9 @@ tools/build-gyr.sh .gyr/source
 
 The [build script](tools/build-gyr.sh) makes a local compiler under
 `.gyr/compiler`. The [patch](tools/gyr-desktop.patch) raises the analysis
-limits needed by this application. The original source tree stays unchanged.
+limits needed by this application. It also checks for event registrations
+and executor spawns before tracing potential waiters through the entire
+call graph. The original source tree stays unchanged.
 Keep the source directory in place because the compiler uses its libraries.
 For a compatible existing Gyr checkout, supply its path to the script and
 skip the clone and checkout steps.

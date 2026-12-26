@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the stock Gyr sources with larger analysis tables for desktop apps.
+# Build the stock Gyr sources with the local analysis patch for desktop apps.
 # All changes live under .gyr/. The source checkout is only read.
 set -eu
 cd "$(dirname "$0")/.."
