@@ -1,0 +1,122 @@
+use symbols as sy
+
+// A manually placed field belongs to its gate, not to the package. Its
+// centre is expressed in the symbol's local coordinates in nanometres.
+// Rotation and reflection move the centre but leave the text readable.
+pub struct FieldAnchor { pub offset: Point, pub fixed: bool, pub hidden: bool }
+pub struct Captions { pub reference: FieldAnchor, pub value: FieldAnchor }
+pub const AUTO_ANCHOR: FieldAnchor = FieldAnchor { offset: Point { x: 0, y: 0 }, fixed: false, hidden: false }
+pub const AUTO_CAPTIONS: Captions = Captions { reference: AUTO_ANCHOR, value: AUTO_ANCHOR }
+
+pub fn same_anchor(a: FieldAnchor, b: FieldAnchor) -> bool {
+    a.fixed == b.fixed && a.hidden == b.hidden && same(a.offset, b.offset)
+}
+
+pub fn same_captions(a: Captions, b: Captions) -> bool {
+    same_anchor(a.reference, b.reference) && same_anchor(a.value, b.value)
+}
+
+fn valid_anchor(a: FieldAnchor) -> bool {
+    if !a.fixed { return a.offset.x == 0 && a.offset.y == 0 }
+    // A reference can be pulled across the sheet. Keep offsets bounded
+    // before applying a transform, including on untrusted file input.
+    let extent = 2 * LIMIT
+    a.offset.x >= -extent && a.offset.x <= extent && a.offset.y >= -extent && a.offset.y <= extent
+}
+
+pub fn valid_captions(p: &Part) -> bool {
+    if !physical(p.kind) { return same_captions(p.captions, AUTO_CAPTIONS) }
+    valid_anchor(p.captions.reference) && valid_anchor(p.captions.value)
+}
+
+pub fn position_field(p: &Part, at: Point) -> FieldAnchor {
+    let x = at.x - p.at.x
+    let y = at.y - p.at.y
+    let a = match p.turn {
+        1 => nm(y, -x), 2 => nm(-x, -y), 3 => nm(-y, x), _ => nm(x, y),
+    }
+    FieldAnchor { offset: nm(if p.mirror { -a.x } else { a.x }, a.y), fixed: true, hidden: false }
+}
+
+pub fn field_center(p: &Part, a: FieldAnchor) -> Point {
+    local_to_world(p, sy.Point { x: a.offset.x, y: a.offset.y })
+}
+
+// Reserve a little extra space for text with wide glyphs. This estimate
+// is used for picking and bounds, never for electrical hit testing.
+pub fn field_half_width(p: &Part, reference: bool) -> i64 {
+    var count: i64 = 0
+    if reference {
+        count = ref_prefix(p).len() as i64 + 1
+        var n = p.number
+        while n >= 10 { n /= 10
+            count += 1 }
+        if p.units > 1 { count += unit_name(p.unit).len() as i64 }
+    } else {
+        for b in &p.value {
+            if b < 128 { count += 1 } else if b >= 192 { count += 2 }
+        }
+    }
+    (count.max(1) * 355600).max(GRID / 2)
+}
+
+// Automatic defaults only depend on this symbol. A full sheet arrangement
+// can also consider other objects, wires and the width of each field.
+pub fn auto_centers(s: &Sheet, p: &Part) -> (Point, Point) {
+    let (a, b) = symbol_bounds(s, p)
+    var x = a.x + (b.x - a.x) / 2
+    var y = a.y - 5 * GRID / 2
+    let half = field_half_width(p, true).max(field_half_width(p, false))
+    if p.symbol != 0 {
+        // Keep the text beside upright two-pin parts. For a larger IC
+        // put the fields above its upper-right corner if power pins exit
+        // from the top. That leaves space for the supply wiring.
+        if count(p) <= 2 && b.y - a.y > b.x - a.x {
+            x = b.x + GRID + half
+            y = a.y + (b.y - a.y) / 2 - 3 * GRID / 4
+        } else {
+            for j in 0..count(p) {
+                let t = &s.library.pins[entry(s, p).pin + j]
+                if t.hidden { continue }
+                let q = pin_at(s, p, j)
+                if q.y != a.y || local_to_world(p, sy.tip(t)).y <= q.y { continue }
+                x = b.x + GRID + half
+                break
+            }
+        }
+    } else if (p.kind == RES || p.kind == CAP || p.kind == LED) && p.turn % 2 == 0 {
+        x = p.at.x + half + if p.kind == LED { 3 * GRID } else { 2 * GRID }
+        y = p.at.y - 3 * GRID / 4
+    } else {
+        let rise: i64 = match p.kind {
+            IC => if p.turn % 2 == 0 { 6 } else { 8 },
+            REG => if p.turn % 2 == 0 { 5 } else { 8 },
+            JACK => 4,
+            _ => 3,
+        }
+        y = p.at.y - rise * GRID
+    }
+    (nm(x, y), nm(x, y + 3 * GRID / 2))
+}
+
+pub fn caption_centers(s: &Sheet, p: &Part) -> (Point, Point) {
+    let a = p.captions.reference
+    let b = p.captions.value
+    if a.fixed && b.fixed { return (field_center(p, a), field_center(p, b)) }
+    let (r, v) = auto_centers(s, p)
+    (if a.fixed { field_center(p, a) } else { r }, if b.fixed { field_center(p, b) } else { v })
+}
+
+pub fn include_captions(p: &Part, lo: Point, hi: Point) -> (Point, Point) {
+    var a = lo
+    var b = hi
+    for j in 0..2 {
+        let anchor = if j == 0 { p.captions.reference } else { p.captions.value }
+        if !anchor.fixed || anchor.hidden { continue }
+        let q = field_center(p, anchor)
+        let half = field_half_width(p, j == 0)
+        a = nm(a.x.min(q.x - half), a.y.min(q.y - GRID))
+        b = nm(b.x.max(q.x + half), b.y.max(q.y + GRID))
+    }
+    (a, b)
+}
