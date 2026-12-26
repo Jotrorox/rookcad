@@ -6,6 +6,19 @@ use collections.map
 
 const AUTO: &[u8] = "{\"version\":1,\"analysis\":\"op\"}\n"
 
+fn record_label(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, names: &mut [map.Slot<u32, usize>; >..], at: c.Point) {
+    let net = remap(p, c.graph_net(g, at))
+    let key = c.graph_name_key(g, at)
+    if key == c.NONE || map.insert(names, net, key).is_some() { return }
+    p.definitions.extend("* ")
+    write_node(&mut p.definitions, net)
+    p.definitions.extend(" = ")
+    for ch in c.label_text(s, key) {
+        if str.is_alnum(ch) || str.find(" .+-_[]/", ch).is_some() { p.definitions.push(ch) } else { p.definitions.push(95) }
+    }
+    p.definitions.push(10)
+}
+
 fn compile_plan(p: &mut Plan, s: &c.Sheet, cfg: json.Value) -> Result<(), Status> {
     if !form_keys(cfg) {
         return Err(fail("Expected version 1 simulation settings. Check for unknown or duplicate keys."))
@@ -34,29 +47,24 @@ fn compile_plan(p: &mut Plan, s: &c.Sheet, cfg: json.Value) -> Result<(), Status
     read_models(p, cfg)?
     read_subcircuits(p, cfg)?
     read_circuit(p, &mut graph, s, cfg)?
-    read_probes(p, &mut graph, s, json.get(cfg, "probes"))?
+    // Use the canonical graph labels for both the deck's node map and
+    // automatic probes, including names supplied by hidden power inputs.
+    var names: [map.Slot<u32, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if c.named(part.kind) { record_label(p, &mut graph, s, &mut names, part.at) }
+        if part.symbol == 0 { continue }
+        for j in 0..c.count(part) {
+            if c.implicit_supply(s, part, j) { record_label(p, &mut graph, s, &mut names, c.pin_at(s, part, j)) }
+        }
+    }
+    read_probes(p, &mut graph, s, json.get(cfg, "probes"), &names)?
     sweep(p, json.get(cfg, "sweep"))?
     analysis(p, option_text(cfg, "analysis", "op")?)?
     if p.analysis == AC && !str.contains(&p.parameters, " AC ") {
         return Err(fail("Set a source amplitude such as AC 1 for an AC analysis."))
     }
 
-    // Keep an unambiguous node map for humans reading the exported deck.
-    // Label punctuation is stripped from comments, never interpreted.
-    var named: [map.Slot<u32, bool>; >..] = []
-    for i in 0..s.parts.len() {
-        let part = &s.parts[i]
-        if !c.named(part.kind) { continue }
-        let net = remap(p, c.graph_net(&mut graph, part.at))
-        if map.insert(&mut named, net, true).is_some() { continue }
-        p.definitions.extend("* ")
-        write_node(&mut p.definitions, net)
-        p.definitions.extend(" = ")
-        for ch in &part.value {
-            if str.is_alnum(ch) || str.find(" .+-_[]/", ch).is_some() { p.definitions.push(ch) } else { p.definitions.push(95) }
-        }
-        p.definitions.push(10)
-    }
     Ok(())
 }
 

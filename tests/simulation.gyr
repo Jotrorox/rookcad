@@ -485,3 +485,130 @@ fn simulation_reverse_sweep_escapes_titles_and_surfaces_solver_warnings() {
     }
     dir.remove_all(&root).unwrap()
 }
+
+use symbols as sy
+
+#[test]
+fn simulation_resolves_implicit_supply_names_and_ground() {
+    var schematic = c.empty()
+    var symbol = sy.empty()
+    symbol.name.extend("SupplyLoad")
+    symbol.value.extend("10k")
+    symbol.prefix.extend("R")
+    for j in 0..2 {
+        let q = c.pt(j as i32 * 4 - 2, 0)
+        var pin = sy.Pin { at: sy.Point { x: q.x, y: q.y }, number: [], name: [], length: c.GRID, angle: 0,
+            role: sy.SUPPLY, shape: 0, hidden: true }
+        if j == 0 { pin.number.extend("1")
+            pin.name.extend("VCC") } else { pin.number.extend("2")
+            pin.name.extend("GND") }
+        symbol.pins.push(pin)
+    }
+    assert(sy.redraw_pins(&mut symbol))
+    let part = c.new_instance(&mut schematic, &symbol, "Local:SupplyLoad", 10, c.pt(0, 0)).unwrap()
+    assert(c.place(&mut schematic, part))
+    let config = "{\"version\":1,\"sources\":[{\"name\":\"V1\",\"positive\":\"VCC\",\"negative\":\"GND\",\"value\":5}]}"
+    var deck: [u8; >..] = []
+    assert(sim.deck(&schematic, config, &mut deck).ok)
+    assert(str.contains(&deck, "* 0 = GND\n") && str.contains(&deck, " = VCC\n"))
+    assert(str.contains(&deck, ".save v(n") && str.contains(&deck, ".save i(V1)"))
+    var explicit: [u8; >..] = []
+    assert(sim.deck(&schematic, "{\"version\":1,\"probes\":[\"V(VCC)\",\"V(R1.1,GND)\"]}", &mut explicit).ok)
+}
+
+fn simulation_reject_library(text: &[u8]) {
+    var out: [u8; >..] = []
+    let result = sim.merge_models("{\"version\":1}", text, &mut out)
+    if result.ok { fmt.eprintln("Invalid library accepted {}", text) }
+    assert(!result.ok && result.message.len() > 0 && out.len() == 0)
+}
+
+#[test]
+fn simulation_library_import_rejects_commands_files_expressions_and_cycles() {
+    simulation_reject_library("* Comments alone\n")
+    simulation_reject_library(".include external.lib\n")
+    simulation_reject_library(".control\nquit\n.endc\n")
+    simulation_reject_library(".MODEL D1 D\n.shell false\n")
+    simulation_reject_library(".SUBCKT X a b\nR1 a b 10\n.control\n.endc\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nV1 a b file=wave.txt\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nR1 a b {resistance}\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nB1 a b V=V(a)-V(b)\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nR1 a b 10\n.ends Y\n")
+    simulation_reject_library(".SUBCKT X a b\nR1 a b 10\n")
+    simulation_reject_library(".SUBCKT X a A\nR1 a b 10\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nD1 a b Absent\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nR1 a b 10\nr1 a b 20\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nX1 a b X\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nX1 a b Y\n.ends\n.SUBCKT Y a b\nX1 b a x\n.ends\n")
+    simulation_reject_library(".SUBCKT X a b\nX1 a b Y\n.ends\n.SUBCKT Y a b c\nR1 b a 2\n.ends\n")
+    simulation_reject_library(".MODEL Bad D (IS='1e-20')\n")
+    simulation_reject_library(".MODEL Bad D (IS=1p is=2p)\n")
+    simulation_reject_library(".MODEL Bad D\n.MODEL bAd NPN\n")
+    simulation_reject_library(".MODEL Bad D\n.end\n.MODEL after D\n")
+    simulation_reject_library(".MODEL Bad D\n+ .include file\n")
+    simulation_reject_library("+ .MODEL Bad D\n")
+    var expansion: [u8; >..] = []
+    expansion.extend(".SUBCKT S0 a b\nR1 a b 1\n.ends\n")
+    for i in 1..19 {
+        fmt.push(&mut expansion, ".SUBCKT S{} a b\nX1 a b S{}\nX2 a b S{}\n.ends\n", i, i - 1, i - 1)
+    }
+    simulation_reject_library(&expansion)
+    var out: [u8; >..] = []
+    let result = sim.merge_models("{\"version\":1}", "* line one\n.MODEL D1 D\n.lib foo\n", &mut out)
+    assert(!result.ok && str.contains(&result.message, "line 3."))
+    assert(!sim.merge_models("{\"version\":1,\"models\":{\"Old\":{\"type\":\"D\"}}}", ".model OLD D", &mut out).ok)
+    assert(out.len() == 0)
+}
+
+#[test]
+fn simulation_imports_spice_suffixes_and_common_primitives() {
+    let source = "* comments\r\n.MODEL 2N-Example npn (IS = 2F, BF=120\r\n+ RE = 2M, RC=3meg, RB=1mil) $ note\r\n.MODEL FET NMOS\n.subckt Stage OUT IN V+ V-\nQ1 OUT IN V- 2N-Example 2\nM1 OUT IN V- V- FET L = 1u W= 10u\nV1 V+ sense DC 0\nF1 OUT V- V1 1\nH1 OUT V- V1 1\nL1 OUT V- 1m\nL2 IN V- 1m IC=1\nK1 L1 L2 0.9\n.ends\n"
+    var config: [u8; >..] = []
+    let result = sim.merge_models("{\"version\":1,\"title\":\"Supply\"}", source, &mut config)
+    if !result.ok { fmt.eprintln("{}", &result.message) }
+    assert(result.ok && str.contains(&config, "Supply"))
+    var s = c.empty()
+    configured(&mut s)
+    var deck: [u8; >..] = []
+    assert(sim.deck(&s, &config, &mut deck).ok)
+    assert(str.contains(&deck, "IS=2e-15") && str.contains(&deck, "RE=2e-3") && str.contains(&deck, "RC=3e6"))
+    assert(str.contains(&deck, "RB=2.54e-5") && str.contains(&deck, "Q1 OUT IN V- 2N-Example AREA=2e0"))
+    assert(str.contains(&deck, "FET L=1e-6") && str.contains(&deck, "K1 L1 L2 9e-1"))
+}
+
+#[test]
+fn simulation_imports_library_and_runs_nested_subcircuit_with_scoped_model() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-library-", &mut root).unwrap()
+    let path = temp_path(&root, "setup.json")
+    let source = "examples/simulation/example-models.lib"
+    let setup = "examples/simulation/library-setup.json"
+    assert(sim.import_library(source, setup, &path).ok)
+    assert(!sim.import_library(source, "--auto", &path).ok)
+    var config: [u8; >..] = []
+    let _ = file.read_to(&path, &mut config).unwrap()
+    var s = c.empty()
+    c.demo(&mut s)
+    var deck: [u8; >..] = []
+    assert(sim.deck(&s, &config, &mut deck).ok)
+    assert(str.contains(&deck, ".subckt Demo-Buffer 1 2 3\nX1 1 2 3 BufferCore"))
+    assert(str.contains(&deck, ".subckt BufferCore IN COM OUT\n.model clamp D"))
+    assert(str.contains(&deck, "R1 internal OUT 1e-3") && str.contains(&deck, ".model 1N-LED D (IS=1e-20"))
+    if sim.available() {
+        run_sim_example(&s, &root, &path, "library")
+        var data: [u8; >..] = []
+        let _ = file.read_to(&temp_path(&root, "library/run-1.csv"), &mut data).unwrap()
+        var lines = str.lines(&data)
+        let _ = lines.next()
+        var count: usize = 0
+        while let Some(line) = lines.next() {
+            let v = columns(line)
+            assert((v[0] - v[1]).abs() < 0.00001)
+            assert((v[1] - v[2] - 0.001 * v[3]).abs() < 0.00001)
+            if count == 100 { assert((v[1] - 5.0).abs() < 0.00001 && v[3] > 0.002 && v[3] < 0.004) }
+            count += 1
+        }
+        assert(count == 101)
+    }
+    dir.remove_all(&root).unwrap()
+}

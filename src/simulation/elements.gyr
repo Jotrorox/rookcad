@@ -1,0 +1,150 @@
+// External SPICE libraries use SPICE suffixes. A bare M means milli,
+// regardless of case, unlike the schematic editor's engineering notation.
+// Normalize all imported quantities to scientific notation immediately.
+use str
+use fmt
+
+fn spice_number(text: &[u8]) -> Option<f64> {
+    if text.len() == 0 || text.len() > 80 { return None }
+    var buf: [u8; ..80] = []
+    buf.extend(text)
+    for i in 0..buf.len() {
+        let c = str.lower(buf[i])
+        if c == b'm' {
+            if i + 3 <= buf.len() && str.eq_ignore_case(&buf[i..i + 3], "mil") {
+                if i + 3 != buf.len() { return None }
+                let n = match number(&buf[0..i]) { Some(v) => v, None => return None }
+                return Some(n * 0.0000254)
+            }
+            if i + 3 > buf.len() || !str.eq_ignore_case(&buf[i..i + 3], "meg") { buf[i] = b'm' }
+            break
+        }
+        if c == b'f' { buf[i] = b'f'
+            break }
+        if str.is_alpha(c) && c != b'e' { break }
+    }
+    number(&buf)
+}
+
+fn amount(text: &[u8], library: bool) -> Option<f64> {
+    if library { spice_number(text) } else { number(text) }
+}
+
+// Numeric vendor names (1N4148), device suffixes (-A) and transistor bins
+// (.1) are common. A model token cannot start a directive or statement.
+fn model_id(id: &[u8]) -> bool {
+    if id.len() == 0 || id.len() > 48 || !str.is_alnum(id[0]) { return false }
+    for ch in id { if !str.is_alnum(ch) && str.find("_.-", ch).is_none() { return false } }
+    true
+}
+
+fn node_id(id: &[u8]) -> bool {
+    if id.len() == 0 || id.len() > 48 || id[0] == b'.' { return false }
+    for ch in id { if !str.is_alnum(ch) && str.find("_.+-", ch).is_none() { return false } }
+    true
+}
+
+struct ElementRef { id: Name, kind: u8, model: Name, nodes: usize }
+
+fn allowed_modifier(kind: u8, attr: &[u8]) -> bool {
+    if kind == b'C' || kind == b'L' { return str.eq_ignore_case(attr, "IC") }
+    if kind != b'Q' && kind != b'D' && kind != b'M' && kind != b'J' { return false }
+    if str.eq_ignore_case(attr, "AREA") || str.eq_ignore_case(attr, "M") ||
+        str.eq_ignore_case(attr, "TEMP") || str.eq_ignore_case(attr, "DTEMP") { return true }
+    if kind != b'M' { return false }
+    let params: [&[u8]; 8] = ["L", "W", "AS", "AD", "PS", "PD", "NRS", "NRD"]
+    for key in params { if str.eq_ignore_case(key, attr) { return true } }
+    false
+}
+
+fn source_line(dst: &mut [u8; >..], parameters: &[u8], external: bool) -> bool {
+    if !external { return source_tokens(parameters, dst) }
+    var source: [u8; >..] = []
+    var list = str.fields(parameters)
+    while let Some(token) = list.next() {
+        if let Some(v) = spice_number(token) { fmt.push(&mut source, " {:e}", v) } else if str.eq_ignore_case(token, "DC") || str.eq_ignore_case(token, "AC") {
+            source.push(32)
+            source.extend(token)
+        } else { return false }
+    }
+    source_tokens(&source, dst)
+}
+
+fn element_line(dst: &mut [u8; >..], text: &[u8], external: bool) -> Option<ElementRef> {
+    if text.len() > LOGICAL_LINE { return None }
+    // Normalize "L = 1u" only at token boundaries. Reject all other
+    // controls, including embedded newlines in settings supplied as JSON.
+    var normalized: [u8; ..LOGICAL_LINE] = []
+    var space = false
+    for ch in text {
+        if lib_space(ch) { space = true
+            continue }
+        if ch < 32 || ch >= 127 { return None }
+        if space && ch != b'=' && normalized.len() > 0 && normalized[normalized.len() - 1] != b'=' { normalized.push(32).unwrap() }
+        space = false
+        normalized.push(ch).unwrap()
+    }
+    var words = str.fields(&normalized)
+    let id = words.next().unwrap_or("")
+    if !model_id(id) || !str.is_alpha(id[0]) { return None }
+    let kind = str.upper(id[0])
+    var terms = str.fields(words.rest())
+    var args: usize = 0
+    var area = false
+    while let Some(item) = terms.next() {
+        if str.find(item, b'=').is_some() { break }
+        args += 1
+        if kind == b'Q' && args == 5 { area = amount(item, external).is_some() }
+    }
+    let terminals: usize = match kind {
+        b'R' | b'C' | b'L' | b'D' | b'V' | b'I' | b'K' => 2,
+        b'F' | b'H' | b'J' => 3,
+        b'Q' => if args >= 5 && !area { 4 } else { 3 },
+        b'M' | b'E' | b'G' => 4,
+        b'X' => if args > 1 && args <= 257 { args - 1 } else { return None },
+        _ => return None,
+    }
+    var item = ElementRef { id: name(id), kind: kind, model: [], nodes: terminals }
+    dst.extend(id)
+    for j in 0..terminals {
+        let node = words.next().unwrap_or("")
+        if !node_id(node) { return None }
+        if kind == b'K' && str.upper(node[0]) != b'L' { return None }
+        if (kind == b'F' || kind == b'H') && j == 2 && str.upper(node[0]) != b'V' { return None }
+        dst.push(32)
+        dst.extend(node)
+    }
+    if kind == b'V' || kind == b'I' {
+        if !source_line(dst, words.rest(), external) { return None }
+        return Some(item)
+    }
+    let arg = words.next().unwrap_or("")
+    if kind == b'J' || kind == b'D' || kind == b'M' || kind == b'Q' || kind == b'X' {
+        if !model_id(arg) { return None }
+        item.model = name(arg)
+        dst.push(32)
+        dst.extend(arg)
+    } else {
+        let n = match amount(arg, external) { Some(v) => v, None => return None }
+        if (kind == b'R' || kind == b'C' || kind == b'L') && n <= 0.0 { return None }
+        if kind == b'K' && (n.abs() > 1.0 || n == 0.0) { return None }
+        fmt.push(dst, " {:e}", n)
+    }
+    var attrs: [Name; ..16] = []
+    while let Some(kv) = words.next() {
+        let (key, value) = match str.split_once(kv, b'=') {
+            Some(v) => v,
+            None => {
+                if attrs.len() != 0 || (kind != b'D' && kind != b'Q' && kind != b'J') { return None }
+                let attr: &[u8] = "AREA"
+                (attr, kv)
+            }
+        }
+        if !allowed_modifier(kind, key) { return None }
+        for previous in &attrs { if str.eq_ignore_case(&previous, key) { return None } }
+        if attrs.push(name(key)).is_none() { return None }
+        let x = match amount(value, external) { Some(v) => v, None => return None }
+        fmt.push(dst, " {}={:e}", key, x)
+    }
+    Some(item)
+}
