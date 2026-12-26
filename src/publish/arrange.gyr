@@ -1,0 +1,105 @@
+use circuit as c
+
+fn cover_caption(grid: &mut Coverage, p: &c.Part, ref: bool, q: c.Point) {
+    let x = c.units(q.x)
+    let y = c.units(q.y)
+    let pad = c.units(c.field_half_width(p, ref)) + 0.12
+    let _ = penalty(grid, Bounds { left: x - pad, right: x + pad, top: y - 0.58, bottom: y + 0.58 }, 10)
+}
+
+fn cover_fields(grid: &mut Coverage, s: &c.Sheet, p: &c.Part, fixed: bool) {
+    let a = p.captions.reference
+    let b = p.captions.value
+    if fixed && !a.fixed && !b.fixed { return }
+    let (r, v) = c.caption_centers(s, p)
+    if !a.hidden && (!fixed || a.fixed) { cover_caption(grid, p, true, r) }
+    if !b.hidden && (!fixed || b.fixed) && p.value.len() > 0 { cover_caption(grid, p, false, v) }
+}
+
+fn object_box(s: &c.Sheet, p: &c.Part) -> Bounds {
+    let (a, b) = c.symbol_bounds(s, p)
+    var box = Bounds { left: c.units(a.x), right: c.units(b.x), top: c.units(a.y), bottom: c.units(b.y) }
+    if p.symbol == 0 {
+        let shape = c.shape(p)
+        for seg in &shape {
+            include(&mut box, seg.x, seg.y)
+            include(&mut box, seg.u, seg.v)
+        }
+        if p.kind == c.NOTE {
+            include(&mut box, c.units(p.at.x) + measure(&p.value, 1.05, false), c.units(p.at.y) - 1.0)
+        } else if c.named(p.kind) || p.kind == c.POWER_FLAG {
+            let q = c.world(p, 0, if p.kind == c.GND { 3 } else { -2 })
+            let w = measure(&p.value, 0.95, true)
+            let x = c.units(q.x) - if q.x == p.at.x { w / 2.0 } else if q.x < p.at.x { w } else { 0.0 }
+            include(&mut box, x, c.units(q.y) - 0.7)
+            include(&mut box, x + w, c.units(q.y) + 0.7)
+        }
+    }
+    box
+}
+
+// An explicit Arrange command records the chosen centres. Simply opening
+// a sheet never rewrites existing labels, including manually placed ones.
+fn arranged(grid: &mut Coverage, p: &c.Part, b: Bounds) -> c.Captions {
+    let ref = !p.captions.reference.hidden
+    let value = !p.captions.value.hidden && p.value.len() > 0
+    var fields = p.captions
+    if !ref && !value { return fields }
+    let rw = if ref { c.units(c.field_half_width(p, true)) * 2.0 } else { 0.0 }
+    let vw = if value { c.units(c.field_half_width(p, false)) * 2.0 } else { 0.0 }
+    let w = rw.max(vw)
+    let h: f64 = if ref && value { 2.55 } else { 1.05 }
+    let above = p.kind == c.IC || p.kind == c.REG || b.right - b.left >= b.bottom - b.top
+    let (x, y) = position(grid, b, w, h, above)
+    for k in 0..2 {
+        if (k == 0 && !ref) || (k == 1 && !value) { continue }
+        let v = y + if k == 1 && ref { 2.025 } else { 0.525 }
+        let q = c.nm(((x + w * 0.5) * c.GRID as f64).round() as i64, (v * c.GRID as f64).round() as i64)
+        if !c.inside(q) { continue }
+        let anchor = c.position_field(p, q)
+        if k == 0 { fields.reference = anchor } else { fields.value = anchor }
+        cover_caption(grid, p, k == 0, q)
+    }
+    fields
+}
+
+pub fn arrange_fields(s: &c.Sheet, selected: &[bool], out: &mut [c.Captions; >..<]) -> bool {
+    if selected.len() != s.parts.len() { return false }
+    out.clear()
+    if s.parts.len() == 0 { return true }
+    var boxes: [Bounds; >..] = []
+    if !boxes.try_reserve(s.parts.len()) || !out.try_reserve(s.parts.len()) { return false }
+    var total = INITIAL
+    for i in 0..s.parts.len() {
+        let box = object_box(s, &s.parts[i])
+        include(&mut total, box.left, box.top)
+        include(&mut total, box.right, box.bottom)
+        boxes.push(box)
+    }
+    var grid = coverage()
+    occupy(&mut grid, total, s, &boxes)
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if c.physical(p.kind) {
+            if !selected[i] || p.locked { cover_fields(&mut grid, s, p, false) }
+        } else if p.kind == c.ART {
+            // Reserve the ink of lines and hollow frames, not their interiors.
+            let entry = c.entry(s, p)
+            if entry.texts > 0 { let _ = penalty(&mut grid, boxes[i], 10) } else {
+                for j in entry.stroke..entry.stroke + entry.strokes {
+                    let seg = &s.library.strokes[j]
+                    let a = c.local_to_world(p, seg.a)
+                    let b = c.local_to_world(p, seg.b)
+                    let r = c.units(seg.width) * 0.5 + 0.08
+                    let _ = penalty(&mut grid, Bounds { left: c.units(a.x.min(b.x)) - r, right: c.units(a.x.max(b.x)) + r,
+                        top: c.units(a.y.min(b.y)) - r, bottom: c.units(a.y.max(b.y)) + r }, 5)
+                }
+            }
+        }
+    }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if selected[i] && !p.locked && c.physical(p.kind) { out.push(arranged(&mut grid, p, boxes[i])) } else { out.push(p.captions) }
+    }
+    true
+}
