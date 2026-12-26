@@ -14,8 +14,9 @@ catalog unchanged.
 ```
 
 Search checks every space-separated word, ignoring ASCII case, across ID,
-manufacturer, MPN, description, value, footprint, approval state and lifecycle.
-It shows each ID's newest revision first.
+manufacturer, MPN, description, value, footprint, approval state, lifecycle,
+supplier and SKU. Supplier terms must match the same offer. Search shows
+each ID's newest revision first.
 
 ## Component revisions
 
@@ -139,6 +140,29 @@ Use `erc` for zero electrical errors, `clean` for zero warnings and errors,
 or `approved` to check all fitted BOM entries against the supplied catalog.
 Unknown keys, duplicate keys, invalid references, edits to locked parts and
 inconsistent packages fail the transaction.
+
+## Check an assembly before release
+
+```sh
+./rookcad --check-script --demo examples/managed/preflight.json priced.json examples/managed/population.json passives
+./rookcad --source --demo priced.json passives.csv 10 examples/managed/population.json passives
+```
+
+`--check-script` runs an entire script on an in-memory copy, including
+any proposed edits. A failure reports the step number and returns a
+nonzero exit status. It writes no files. The catalog is optional. Supply
+a catalog, settings file and variant name to check a particular assembly.
+
+The [preflight example](../examples/managed/preflight.json) checks the
+fictional passives-only variant of the sample board. The order costs
+EUR 1.515000 for ten boards and must stay within the EUR 1.60 budget.
+An object-valued `assert` needs a positive `boards` count. It requires a
+nonempty assembly with available stock and active, current approvals.
+It can also set a minimum quote date (`quoted_since`), a lead-time limit
+(`max_lead_days`) and a `budget` string paired with the catalog `currency`.
+The limits check the offers selected by the same cost calculation as
+`--source`. A stale quote fails even when a more expensive, more recent
+offer exists.
 
 ## Discuss a sheet
 

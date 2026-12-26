@@ -142,6 +142,46 @@ fn move_symbol(s: &mut c.Sheet, i: usize, v: json.Value) -> bool {
     true
 }
 
+fn supply_assertion(s: &c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
+    if !strict(v, "boards currency budget quoted_since max_lead_days") || !currency(&db.currency) {
+        return stopped(row, "Supply check needs a catalog and known options")
+    }
+    let count = json.as_u32(json.get(v, "boards")).unwrap_or(0)
+    if count == 0 { return stopped(row, "Boards must be a positive integer") }
+    if json.has(v, "budget") != json.has(v, "currency") ||
+        (json.has(v, "currency") && !json.eq(json.get(v, "currency"), &db.currency)) {
+        return stopped(row, "Budget needs a matching catalog currency")
+    }
+    var budget: u64 = 18446744073709551615
+    if json.has(v, "budget") {
+        budget = match price(json.as_str(json.get(v, "budget")).unwrap_or("")) {
+            Some(n) => n, None => return stopped(row, "Invalid decimal budget"),
+        }
+    }
+    let since = json.as_str(json.get(v, "quoted_since")).unwrap_or("")
+    if json.has(v, "quoted_since") && !valid_date(since) { return stopped(row, "Invalid minimum quote date") }
+    var days: u32 = 65535
+    if json.has(v, "max_lead_days") {
+        days = json.as_u32(json.get(v, "max_lead_days")).unwrap_or(65536)
+        if days > 65535 { return stopped(row, "Invalid lead-time limit") }
+    }
+    var ids: [usize; >..] = []
+    var orders: [Order; >..] = []
+    if !order_parts(s, &mut ids) || ids.len() == 0 { return stopped(row, "Empty or inconsistent assembly") }
+    let estimate = match plan(s, db, count, &ids, &mut orders) {
+        Some(t) => t, None => return stopped(row, "Price or quantity out of range"),
+    }
+    if estimate.unquoted != 0 { return stopped(row, "Assembly contains unquoted parts") }
+    if estimate.issues != 0 { return stopped(row, "Check lifecycle and approved revisions") }
+    if estimate.total_micros > budget { return stopped(row, "Assembly cost exceeds budget") }
+    for order in &orders {
+        let offer = &db.offers[order.choice.offer]
+        if str.less(&offer.as_of, since) { return stopped(row, "Selected quote predates the minimum quote date") }
+        if offer.lead_days as u32 > days { return stopped(row, "Selected quote exceeds the lead-time limit") }
+    }
+    DONE
+}
+
 fn assertion(s: &c.Sheet, db: &Catalog, v: json.Value) -> bool {
     if json.eq(v, "approved") {
         for i in 0..s.parts.len() {
@@ -159,7 +199,10 @@ fn assertion(s: &c.Sheet, db: &Catalog, v: json.Value) -> bool {
 fn step(s: &mut c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
     if !strict(v, "select expect set move assign assert") { return stopped(row, "Unknown, missing or duplicate operation") }
     if json.has(v, "assert") {
-        if json.len(v) != 1 || !assertion(s, db, json.get(v, "assert")) { return stopped(row, "Assertion failed") }
+        let condition = json.get(v, "assert")
+        if json.len(v) != 1 { return stopped(row, "Assertions are separate operations") }
+        if json.is_object(condition) { return supply_assertion(s, db, condition, row) }
+        if !assertion(s, db, condition) { return stopped(row, "Assertion failed") }
         return DONE
     }
     let sel = match read_selector(json.get(v, "select")) {

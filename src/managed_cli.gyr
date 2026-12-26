@@ -18,6 +18,7 @@ fn managed_help() {
     fmt.println("rookcad --review INPUT NOTES NEW_HTML")
     fmt.println("rookcad --merge-review INPUT BASE_OR_- LEFT RIGHT NEW_NOTES")
     fmt.println("rookcad --annotate INPUT NOTES_OR_- EVENT_JSON NEW_NOTES")
+    fmt.println("rookcad --check-script INPUT SCRIPT [CATALOG [SETTINGS_JSON [VARIANT]]]")
     fmt.println("rookcad --apply INPUT SCRIPT NEW_SHEET [CATALOG]")
     fmt.println("rookcad --source INPUT CATALOG NEW_CSV [COUNT [SETTINGS_JSON [VARIANT]]]")
 }
@@ -60,6 +61,17 @@ fn managed_input(s: &mut c.Sheet, path: &[u8]) -> bool {
     false
 }
 
+fn managed_profile(out: &mut c.Sheet, s: &c.Sheet, start: usize) -> bool {
+    var settings = publish.settings()
+    if (env.count() > start && !publish.read_settings(&mut settings, &managed_arg(start))) ||
+        (env.count() > start + 1 && !publish.select_variant(&mut settings, &managed_arg(start + 1))) ||
+        !publish.effective_sheet(out, s, &settings) {
+        fmt.println("Invalid settings, unknown variant or stale override")
+        return false
+    }
+    true
+}
+
 fn managed_source() -> u8 {
     if !managed_count(5, 8) { return 2 }
     let count: u32 = if env.count() >= 6 { str.parse_u32(&managed_arg(5)).unwrap_or(0) } else { 1 }
@@ -72,13 +84,7 @@ fn managed_source() -> u8 {
     var db = managed.catalog()
     if !managed_input(&mut s, &managed_arg(2)) { return 2 }
     if !managed.load(&mut db, &managed_arg(3)) { return managed_error(&db) }
-    var settings = publish.settings()
-    if (env.count() >= 7 && !publish.read_settings(&mut settings, &managed_arg(6))) ||
-        (env.count() == 8 && !publish.select_variant(&mut settings, &managed_arg(7))) ||
-        !publish.effective_sheet(&mut effective, &s, &settings) {
-        fmt.println("Invalid settings, unknown variant or stale override")
-        return 2
-    }
+    if !managed_profile(&mut effective, &s, 6) { return 2 }
     if let Some(t) = managed.sourcing(&effective, &db, &managed_arg(4), count) {
         let cost: &[u8] = if t.unquoted == 0 { "Total" } else { "Quoted subtotal" }
         fmt.println("{} lines, {} needing review, {} unquoted", t.lines, t.issues, t.unquoted)
@@ -89,16 +95,28 @@ fn managed_source() -> u8 {
     1
 }
 
-fn managed_apply() -> u8 {
-    if !managed_count(5, 6) { return 2 }
+fn managed_apply(check: bool) -> u8 {
+    if check {
+        if !managed_count(4, 7) { return 2 }
+    } else if !managed_count(5, 6) { return 2 }
     var s = c.empty()
     var db = managed.catalog()
     if !managed_input(&mut s, &managed_arg(2)) { return 2 }
-    if env.count() == 6 && !managed.load(&mut db, &managed_arg(5)) { return managed_error(&db) }
+    let catalog: usize = if check { 4 } else { 5 }
+    if env.count() > catalog && !managed.load(&mut db, &managed_arg(catalog)) { return managed_error(&db) }
+    if check && env.count() > 5 {
+        var effective = c.empty()
+        if !managed_profile(&mut effective, &s, 5) { return 2 }
+        c.copy(&mut s, &effective)
+    }
     let outcome = managed.run(&mut s, &db, &managed_arg(3))
     if !outcome.ok {
         fmt.println("Script step {}  {}", outcome.step, &outcome.reason)
         return 1
+    }
+    if check {
+        fmt.println("Script passed. No files written.")
+        return 0
     }
     if !project.write_new(&s, &managed_arg(4)) {
         fmt.println("Cannot create output sheet. Choose a new, writable filename.")
@@ -200,7 +218,8 @@ fn managed_cli(op: &[u8]) -> Option<u8> {
     if str.eq(op, "--snapshot") || str.eq(op, "--restore") { return Some(managed_snapshot(str.eq(op, "--restore"))) }
     if str.eq(op, "--diff") || str.eq(op, "--review") { return Some(managed_visual(str.eq(op, "--review"))) }
     if str.eq(op, "--annotate") { return Some(managed_annotate()) }
-    if str.eq(op, "--apply") { return Some(managed_apply()) }
+    if str.eq(op, "--check-script") { return Some(managed_apply(true)) }
+    if str.eq(op, "--apply") { return Some(managed_apply(false)) }
     if str.eq(op, "--source") { return Some(managed_source()) }
     let list = str.eq(op, "--catalog")
     if !list && !str.eq(op, "--revise") && !str.eq(op, "--quotes") { return None }
