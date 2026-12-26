@@ -17,14 +17,14 @@ struct Page { rows: [Row; ..PAGE] }
 struct DefinitionPage { data: c.LibraryPage }
 struct WirePatch { index: usize, wire: c.Wire }
 struct Job {
-    ticket: publish.Ticket, pages: usize, epoch: u64,
+    policy: c.Policy, ticket: publish.Ticket, pages: usize, epoch: u64,
     kiid: [u8; ..36], kind: u8, path: [u8; ..2048], expected: DiskState,
     state: u64, session: u64, revision: u64, project: u64, grid: i64,
     parts: usize, wires: usize, rows: usize,
 }
-struct Reply { pages: usize, epoch: u64, kiid: [u8; ..36], ok: bool, stamp: DiskState, parts: usize, project: u64, grid: i64 }
-const STOP: Job = Job { pages: 0, epoch: 0, ticket: publish.DEFAULT_TICKET, kiid: [], kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
-const FAILED: Reply = Reply { pages: 0, epoch: 0, kiid: [], ok: false, stamp: MISSING, parts: 0, project: 0, grid: 0 }
+struct Reply { policy: c.Policy, pages: usize, epoch: u64, kiid: [u8; ..36], ok: bool, stamp: DiskState, parts: usize, project: u64, grid: i64 }
+const STOP: Job = Job { policy: c.DEFAULT_POLICY, pages: 0, epoch: 0, ticket: publish.DEFAULT_TICKET, kiid: [], kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
+const FAILED: Reply = Reply { policy: c.DEFAULT_POLICY, pages: 0, epoch: 0, kiid: [], ok: false, stamp: MISSING, parts: 0, project: 0, grid: 0 }
 
 struct Files {
     worker: Option<thread.Thread>,
@@ -60,7 +60,7 @@ fn read_job(sheet: &mut c.Sheet, path: &[u8]) {
     // of a flat reply then guarantees that receiving the owner cannot wait.
     thread.qput(wires)
     let pages = c.library_pages(&sheet.library)
-    thread.qput(Reply { pages: pages, epoch: sheet.library.epoch, kiid: sheet.kiid, ok: true, stamp: before, parts: sheet.parts.len(), project: sheet.project, grid: sheet.grid })
+    thread.qput(Reply { policy: sheet.policy, pages: pages, epoch: sheet.library.epoch, kiid: sheet.kiid, ok: true, stamp: before, parts: sheet.parts.len(), project: sheet.project, grid: sheet.grid })
     for n in 0..pages { thread.qput(DefinitionPage { data: c.library_page(&sheet.library, n) }) }
     var page = Page { rows: [] }
     for i in 0..sheet.parts.len() {
@@ -77,6 +77,7 @@ fn receive_patch(s: &mut c.Sheet, job: &Job) {
     s.project = job.project
     s.kiid = job.kiid
     s.grid = job.grid
+    s.policy = job.policy
     while s.parts.len() > job.parts { let _ = s.parts.pop() }
     while s.wires.len() > job.wires { let _ = s.wires.pop() }
     // Multiple edits may arrive out of slot order. Reserve placeholders for
@@ -168,7 +169,7 @@ fn submit(r: &mut Recovery, e: &Editor, path: &[u8], kind: u8, expected: DiskSta
     }
     let s = ed.committed(e)
     f.page = 0
-    f.job = Job { pages: 0, epoch: s.library.epoch, ticket: e.printing.ticket, kiid: s.kiid, kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
+    f.job = Job { policy: s.policy, pages: 0, epoch: s.library.epoch, ticket: e.printing.ticket, kiid: s.kiid, kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
         revision: e.revision, project: s.project, grid: s.grid, parts: s.parts.len(), wires: s.wires.len(), rows: 0 }
     f.job.path.extend(path)
     f.received = false
@@ -232,6 +233,7 @@ fn advance(f: &mut Files, blocking: bool) -> bool {
         f.incoming.project = f.result.project
         f.incoming.kiid = f.result.kiid
         f.incoming.grid = f.result.grid
+        f.incoming.policy = f.result.policy
         let lines = thread.qget<mem.Buffer<WirePatch>>()
         for item in mem.values(&lines) { f.incoming.wires.push(item.wire) }
         let _ = mem.release(lines)

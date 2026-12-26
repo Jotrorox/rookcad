@@ -1,0 +1,108 @@
+use circuit as c
+use symbols as sy
+use encoding.json
+use encoding.json.write.{Writer, Full}
+use str
+use os.file
+use storage
+
+// Store only overrides in the native file. A standalone policy template
+// can also list every available rule, including inherited defaults.
+fn write_policy(w: &mut Writer, s: &c.Sheet, template: bool) {
+    w.begin_object().key("version").uint(1).key("rules").begin_array()
+    for i in 0..c.RULES {
+        if !template && s.policy.levels[i] == 0 { continue }
+        w.begin_object().key("rule").str(c.rule_key(i as u8 + 1))
+            w.key("level").str(c.level_name(s.policy.levels[i])).end()
+    }
+    w.end().key("pairs").begin_array()
+    for a in 0..c.ROLES {
+        for b in 0..a + 1 {
+            let code = s.policy.pairs[c.pair_index(a as u8, b as u8)]
+            if !template && code == 0 { continue }
+            w.begin_object().key("a").str(c.role_name(a as u8)).key("b").str(c.role_name(b as u8))
+                w.key("level").str(c.level_name(code)).end()
+        }
+    }
+    w.end().key("exclusions").begin_array()
+    for i in 0..s.policy.count as usize {
+        let v = c.exclusion(s, i)
+        w.begin_object().key("id").str(&decimal(v.uid)).key("rule").str(c.rule_key(v.code))
+            w.key("pin").str(&v.pin).key("endpoint").uint(v.endpoint as u64).key("reason").str(&v.reason).end()
+    }
+    w.end().end()
+}
+
+fn policy_text(v: json.Value, name: &[u8]) -> &[u8] {
+    json.as_str(json.get(v, name)).unwrap_or("")
+}
+
+fn read_policy(s: &mut c.Sheet, root: json.Value) -> bool {
+    if json.as_u8(json.get(root, "version")).unwrap_or(0) != 1 { return false }
+    let rules = json.get(root, "rules")
+    let pairs = json.get(root, "pairs")
+    let exceptions = json.get(root, "exclusions")
+    if !json.is_array(rules) || !json.is_array(pairs) || !json.is_array(exceptions) ||
+        json.len(rules) > c.RULES || json.len(pairs) > c.PAIRS || json.len(exceptions) > c.EXCLUSION_LIMIT { return false }
+    var policy = c.DEFAULT_POLICY
+    var seen: [bool; c.RULES] = [false; c.RULES]
+    var it = json.iter(rules)
+    while let Some(row) = json.next(&mut it) {
+        let code = c.parse_rule(policy_text(row, "rule"))
+        if !c.configure(&mut policy, code, c.parse_level(policy_text(row, "level"))) || seen[code as usize - 1] { return false }
+        seen[code as usize - 1] = true
+    }
+    var defined: [bool; c.PAIRS] = [false; c.PAIRS]
+    var mat = json.iter(pairs)
+    while let Some(row) = json.next(&mut mat) {
+        let a = sy.role(policy_text(row, "a")).unwrap_or(255)
+        let b = sy.role(policy_text(row, "b")).unwrap_or(255)
+        if !c.configure_pair(&mut policy, a, b, c.parse_level(policy_text(row, "level"))) || defined[c.pair_index(a, b)] { return false }
+        defined[c.pair_index(a, b)] = true
+    }
+    var entries: [c.Exclusion; >..] = []
+    var exc = json.iter(exceptions)
+    while let Some(row) = json.next(&mut exc) {
+        var item = c.Exclusion { uid: str.parse_u64(policy_text(row, "id")).unwrap_or(0),
+            code: c.parse_rule(policy_text(row, "rule")), endpoint: json.as_u8(json.get(row, "endpoint")).unwrap_or(255),
+            pin: [], reason: [] }
+        let name = match json.as_str(json.get(row, "pin")) { Some(v) => v, None => return false }
+        let reason = policy_text(row, "reason")
+        if name.len() > 32 || reason.len() > 256 { return false }
+        item.pin.extend(name)
+        item.reason.extend(reason)
+        entries.push(item)
+    }
+    c.load_policy(s, policy, &entries)
+}
+
+fn policy_bytes(s: &c.Sheet, data: &mut [u8]) -> Result<usize, Full> {
+    var w = json.writer(data)
+    write_policy(&mut w, s, true)
+    w.finish()
+}
+
+pub fn export_policy(s: &c.Sheet, path: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    var size: usize = 8192
+    while size <= 8 * 1024 * 1024 {
+        if !storage.grow(&mut data, size) { return false }
+        if let Ok(n) = policy_bytes(s, &mut data) { return create_new(path, &data[0..n]) }
+        size *= 2
+    }
+    false
+}
+
+pub fn import_policy(s: &mut c.Sheet, path: &[u8]) -> bool {
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    let n = file.size(&f).unwrap_or(0)
+    var data: [u8; >..] = []
+    let ok = n > 0 && n <= 8 * 1024 * 1024 && storage.grow(&mut data, n as usize) && file.read_exact_at(&f, &mut data, 0).is_ok()
+    let _ = file.close(f)
+    if !ok { return false }
+    var tape: [json.Node; >..] = []
+    let count = (data.len() + 1).min(100000)
+    if !tape.try_reserve(count) { return false }
+    while tape.len() < count { tape.push(json.NODE) }
+    match json.parse(&data, &mut tape) { Ok(v) => read_policy(s, v), Err(_) => false }
+}

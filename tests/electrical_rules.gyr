@@ -1,0 +1,147 @@
+use editor as ed
+use circuit as c
+use project
+use os.temp
+use os.dir
+use os.file
+use str
+
+fn erc_path(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+fn erc_net(s: &mut c.Sheet) {
+    for i in 0..2 {
+        var p = c.make_part(8 + i as u64, c.IC, 1 + i as u32, c.pt(i as i32 * 25, 0))
+        while p.table.len() > 1 { let _ = p.table.pop() }
+        p.table[0].role = if i == 0 { c.OPEN_COLLECTOR } else { c.OUTPUT }
+        s.parts.push(p)
+        s.parts.push(c.make_part(20 + i as u64, c.LABEL, 1, c.pin(&p, 0)))
+    }
+    s.parts.push(c.make_part(33, c.RES, 1, c.pt(40, 4)))
+    assert(c.valid(s))
+}
+
+#[test]
+fn pin_matrix_is_symmetric_and_reorders_promoted_diagnostics() {
+    var s = c.empty()
+    var g = c.graph()
+    erc_net(&mut s)
+    assert(c.recheck(&mut g, &s).warnings == 3)
+    let issue = c.graph_issue(&g, 0)
+    assert(issue.code == c.PIN_CONFLICT && issue.uid == 9)
+    assert(c.configure_pair(&mut s.policy, c.OUTPUT, c.OPEN_COLLECTOR, c.ERROR))
+    assert(c.pair_level(&s.policy, c.OPEN_COLLECTOR, c.OUTPUT) == c.ERROR)
+    assert(c.recheck(&mut g, &s).errors == 1)
+    assert(c.configure_pair(&mut s.policy, c.OPEN_COLLECTOR, c.OUTPUT, c.WARNING))
+    assert(c.configure(&mut s.policy, c.OPEN_PIN, c.ERROR))
+    let swapped = c.recheck(&mut g, &s)
+    assert(swapped.errors == 2 && swapped.warnings == 1)
+    assert(c.graph_issue(&g, 0).code == c.OPEN_PIN && c.graph_issue(&g, 2).code == c.PIN_CONFLICT)
+    assert(c.configure_pair(&mut s.policy, c.OPEN_COLLECTOR, c.OUTPUT, c.IGNORE))
+    assert(c.recheck(&mut g, &s).warnings == 0)
+    assert(!c.configure(&mut s.policy, 0, c.ERROR) && !c.configure_pair(&mut s.policy, 12, 0, 1))
+}
+
+#[test]
+fn open_inputs_and_supplies_still_need_drivers() {
+    var s = c.empty()
+    var g = c.graph()
+    var p = c.part(c.IC, 1, c.pt(0, 0))
+    p.table[0].role = c.INPUT
+    p.table[1].role = c.SUPPLY
+    p.table[2].role = c.UNSPECIFIED
+    s.parts.push(p)
+    assert(c.configure(&mut s.policy, c.OPEN_PIN, c.IGNORE))
+    assert(c.configure(&mut s.policy, c.UNDEFINED_TYPE, c.ERROR))
+    let r = c.analyze(&mut g, &s)
+    assert(r.errors == 1 && r.warnings == 2)
+    assert(c.graph_issue(&g, 0).code == c.UNDEFINED_TYPE && c.graph_issue(&g, 1).code == c.INPUT_FLOATING)
+    assert(c.graph_issue(&g, 2).code == c.UNPOWERED)
+    assert(c.set_marked(&mut s, 0, 0, true))
+    assert(c.recheck(&mut g, &s).warnings == 1)
+}
+
+#[test]
+fn waivers_follow_stable_owner_and_pin_number_through_edits() {
+    var s = c.empty()
+    var g = c.graph()
+    s.parts.push(c.part(c.IC, 1, c.pt(0, 0)))
+    assert(c.recheck(&mut g, &s).warnings == 8)
+    let issue = c.graph_issue(&g, 0)
+    assert(!c.waive(&mut s, &issue, "   "))
+    assert(c.waive(&mut s, &issue, "Reserved for future use"))
+    assert(c.recheck(&mut g, &s).warnings == 7)
+    assert(c.waive(&mut s, &issue, "Application note section 5"))
+    assert(s.policy.count == 1)
+    assert(str.eq(&c.exclusion(&s, 0).reason, "Application note section 5"))
+    s.parts[0].number = 72
+    s.parts[0].at = c.pt(20, 0)
+    s.parts[0].table[0].number = [b'2']
+    s.parts[0].table[1].number = [b'1']
+    assert(c.recheck(&mut g, &s).warnings == 7)
+    assert(c.graph_issue(&g, 0).pin_index == 0 && c.graph_issue(&g, 1).pin_index == 2)
+    s.parts[0].uid = c.fresh()
+    assert(c.recheck(&mut g, &s).warnings == 8)
+    assert(!c.waive(&mut s, &issue, "Stale"))
+    assert(c.restore_issue(&mut s, 0) && !c.restore_issue(&mut s, 0))
+    assert(c.append(&mut s, c.pt(0, 0), c.pt(2, 0)))
+    assert(c.recheck(&mut g, &s).warnings == 10)
+    let first = c.graph_issue(&g, 8)
+    assert(c.waive(&mut s, &first, "External connection"))
+    assert(c.recheck(&mut g, &s).warnings == 9)
+    assert(!c.same(c.graph_issue(&g, 8).at, first.at))
+}
+
+#[test]
+fn electrical_overrides_reach_the_worker_undo_and_snapshot() {
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    erc_net(&mut e.sheet)
+    ed.reset(&mut e)
+    var a = c.analysis()
+    assert(c.start_analysis(&mut a))
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 3)
+    assert(c.waive(&mut e.sheet, &c.issue(0), "Drivers are mutually exclusive"))
+    assert(c.configure(&mut e.sheet.policy, c.OPEN_PIN, c.ERROR))
+    ed.publish_records(&mut e, &[], &[])
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 0 && c.report().errors == 2)
+    ed.undo(&mut e, false)
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().errors == 0 && c.report().warnings == 3)
+    ed.undo(&mut e, true)
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 0 && c.report().errors == 2)
+    c.stop_analysis(&mut a)
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-erc-", &mut root).unwrap()
+    let path = erc_path(&root, "sheet.rooksch")
+    let rules = erc_path(&root, "rules.json")
+    var r = project.recovery()
+    project.save_async(&mut r, &mut e, &path)
+    project.flush(&mut r, &mut e)
+    assert(!ed.dirty(&e))
+    var v = c.empty()
+    assert(project.load(&mut v, &path) && c.same_policy(&v, &e.sheet))
+    assert(project.export_policy(&v, &rules) && !project.export_policy(&v, &rules))
+    let prior = e.sheet.policy
+    e.sheet.policy = c.DEFAULT_POLICY
+    assert(project.import_policy(&mut e.sheet, &rules) && c.same_policy(&v, &e.sheet))
+    assert(prior.count == 1 && c.exclusion(&e.sheet, 0).uid == 9)
+    file.write_all(&rules, "{\"version\":1,\"rules\":[],\"pairs\":[{\"a\":\"input\",\"b\":\"invalid\",\"level\":\"Ignore\"}],\"exclusions\":[]}").unwrap()
+    assert(!project.import_policy(&mut e.sheet, &rules))
+    assert(c.same_policy(&v, &e.sheet))
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    project.open_async(&mut r, &mut e, &path)
+    project.flush(&mut r, &mut e)
+    assert(c.same_policy(&v, &e.sheet))
+    project.release(&mut r, None)
+    dir.remove_all(&root).unwrap()
+}

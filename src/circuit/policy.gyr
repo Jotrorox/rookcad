@@ -1,0 +1,247 @@
+use str
+
+// A zero entry inherits a default. Explicit levels in the pair table
+// override the broader rule, including an explicit "ignore".
+pub const INHERIT: u8 = 0
+pub const IGNORE: u8 = 1
+pub const WARNING: u8 = 2
+pub const ERROR: u8 = 3
+pub const RULES: usize = 19
+pub const ROLES: usize = 12
+pub const PAIRS: usize = 78
+pub const EXCLUSION_LIMIT: usize = 4096
+pub const OFF_GRID: u8 = 16
+pub const UNATTACHED: u8 = 17
+pub const UNDEFINED_TYPE: u8 = 18
+pub const UNCONNECTED_FLAG: u8 = 19
+
+// Rules live with the drawing. The exception range addresses immutable
+// records in the library arena, so an undo does not copy their comments.
+pub struct Policy {
+    pub levels: [u8; RULES], pub pairs: [u8; PAIRS],
+    pub start: u32, pub count: u32,
+}
+pub const DEFAULT_POLICY: Policy = Policy { levels: [0; RULES], pairs: [0; PAIRS], start: 0, count: 0 }
+
+pub struct Exclusion {
+    pub uid: u64, pub code: u8, pub pin: [u8; ..32], pub endpoint: u8, pub reason: [u8; ..256],
+}
+
+pub fn default_level(code: u8) -> u8 {
+    match code {
+        DUP_REF | DUP_PIN | SHORT | NC_USED | DRIVERS | MISSING | UNKNOWN | UNIT_CONFLICT => ERROR,
+        OFF_GRID | UNATTACHED | UNDEFINED_TYPE => IGNORE,
+        _ => WARNING,
+    }
+}
+
+pub fn level_name(level: u8) -> &[u8] {
+    match level { ERROR => "Error", WARNING => "Warning", IGNORE => "Ignore", _ => "Default" }
+}
+
+pub fn severity(p: &Policy, code: u8) -> u8 {
+    if code == 0 || code as usize > RULES { return ERROR }
+    let level = p.levels[code as usize - 1]
+    if level == INHERIT { default_level(code) } else { level }
+}
+
+pub fn configure(p: &mut Policy, code: u8, level: u8) -> bool {
+    if code == 0 || code as usize > RULES || level > ERROR { return false }
+    p.levels[code as usize - 1] = level
+    true
+}
+
+pub fn pair_index(a: u8, b: u8) -> usize {
+    let high = a.max(b) as usize
+    high * (high + 1) / 2 + a.min(b) as usize
+}
+
+pub fn configure_pair(p: &mut Policy, a: u8, b: u8, level: u8) -> bool {
+    if a as usize >= ROLES || b as usize >= ROLES || level > ERROR { return false }
+    p.pairs[pair_index(a, b)] = level
+    true
+}
+
+fn strong(t: u8) -> bool { t == SOURCE || t == OUTPUT }
+fn switched(t: u8) -> bool { t == TRI_STATE || t == OPEN_COLLECTOR || t == OPEN_EMITTER }
+
+pub fn pair_rule(a: u8, b: u8) -> u8 {
+    if strong(a) && strong(b) { DRIVERS } else { PIN_CONFLICT }
+}
+
+pub fn pair_level(p: &Policy, a: u8, b: u8) -> u8 {
+    if a as usize >= ROLES || b as usize >= ROLES { return ERROR }
+    let level = p.pairs[pair_index(a, b)]
+    if level != INHERIT { return level }
+    if strong(a) && strong(b) { return severity(p, DRIVERS) }
+    if (strong(a) && switched(b)) || (strong(b) && switched(a)) ||
+        (a == OPEN_COLLECTOR && b == OPEN_EMITTER) || (a == OPEN_EMITTER && b == OPEN_COLLECTOR) {
+        return severity(p, PIN_CONFLICT)
+    }
+    IGNORE
+}
+
+pub fn same_settings(a: &Policy, b: &Policy) -> bool {
+    for i in 0..RULES { if a.levels[i] != b.levels[i] { return false } }
+    for i in 0..PAIRS { if a.pairs[i] != b.pairs[i] { return false } }
+    true
+}
+
+pub fn exclusion(s: &Sheet, i: usize) -> &Exclusion {
+    &s.library.exclusions[s.policy.start as usize + i]
+}
+
+fn same_key(a: &Exclusion, b: &Exclusion) -> bool {
+    a.uid == b.uid && a.code == b.code && a.endpoint == b.endpoint && str.eq(&a.pin, &b.pin)
+}
+
+pub fn same_policy(a: &Sheet, b: &Sheet) -> bool {
+    if !same_settings(&a.policy, &b.policy) || a.policy.count != b.policy.count { return false }
+    for i in 0..a.policy.count as usize {
+        let v = exclusion(a, i)
+        let w = exclusion(b, i)
+        if !same_key(v, w) || !str.eq(&v.reason, &w.reason) { return false }
+    }
+    true
+}
+
+fn valid_exclusion(v: &Exclusion) -> bool {
+    v.uid > 0 && v.code > 0 && v.code as usize <= RULES && v.endpoint <= 2 &&
+        (v.endpoint == 0 || v.pin.len() == 0) && single_line(&v.pin) &&
+        str.trim(&v.reason).len() != 0 && single_line(&v.reason)
+}
+
+pub fn valid_policy(s: &Sheet) -> bool {
+    for v in s.policy.levels { if v > ERROR { return false } }
+    for v in s.policy.pairs { if v > ERROR { return false } }
+    if s.policy.count as usize > EXCLUSION_LIMIT ||
+        s.policy.start as usize + s.policy.count as usize > s.library.exclusions.len() { return false }
+    for i in 0..s.policy.count as usize {
+        let x = exclusion(s, i)
+        if !valid_exclusion(x) || (i > 0 && exclusion(s, i - 1).uid > x.uid) { return false }
+        var j = i
+        while j > 0 && exclusion(s, j - 1).uid == x.uid {
+            j -= 1
+            if same_key(x, exclusion(s, j)) { return false }
+        }
+    }
+    true
+}
+
+fn exclusion_slot(s: &Sheet, key: &Exclusion) -> usize {
+    var a: usize = 0
+    var b = s.policy.count as usize
+    while a < b {
+        let m = a + (b - a) / 2
+        if exclusion(s, m).uid < key.uid { a = m + 1 } else { b = m }
+    }
+    while a < s.policy.count as usize && exclusion(s, a).uid == key.uid {
+        if same_key(exclusion(s, a), key) { break }
+        a += 1
+    }
+    a
+}
+
+// Use pad numbers, never pin array indices. An exclusion follows its owner
+// through renumbering, moves and a reordered library revision. The two
+// ends of a dangling wire can be reviewed and waived independently.
+fn exclusion_key(s: &Sheet, v: &Issue) -> Option<Exclusion> {
+    var k = Exclusion { uid: v.uid, code: v.code, pin: [], endpoint: 0, reason: [] }
+    if v.id < PARTS {
+        if v.id >= s.parts.len() || s.parts[v.id].uid != v.uid { return None }
+        if v.pin_index != NONE {
+            let p = &s.parts[v.id]
+            if v.pin_index >= count(p) { return None }
+            k.pin.extend(terminal_number(s, p, v.pin_index))
+        }
+    } else {
+        let i = v.id - PARTS
+        if i >= s.wires.len() || s.wires[i].uid != v.uid { return None }
+        k.endpoint = if same(s.wires[i].a, v.at) { 1 } else { 2 }
+    }
+    Some(k)
+}
+
+pub fn excluded(s: &Sheet, v: &Issue) -> bool {
+    if s.policy.count == 0 { return false }
+    let key = match exclusion_key(s, v) { Some(k) => k, None => return false }
+    let i = exclusion_slot(s, &key)
+    i < s.policy.count as usize && same_key(exclusion(s, i), &key)
+}
+
+fn replace_exception(s: &mut Sheet, pos: usize, remove: bool, insert: Option<Exclusion>) -> bool {
+    let n = s.policy.count as usize
+    let size = n + if insert.is_some() && !remove { 1 } else { 0 }
+    let start = s.library.exclusions.len()
+    if size > EXCLUSION_LIMIT || start + size > 4294967295 || !s.library.exclusions.try_reserve(size) { return false }
+    for i in 0..n + 1 {
+        if i == pos {
+            if let Some(v) = insert { s.library.exclusions.push(v) }
+            if remove { continue }
+        }
+        if i < n {
+            let prior = s.library.exclusions[s.policy.start as usize + i]
+            s.library.exclusions.push(prior)
+        }
+    }
+    s.policy.start = start as u32
+    s.policy.count = (s.library.exclusions.len() - start) as u32
+    new_content(&mut s.library)
+    true
+}
+
+pub fn waive(s: &mut Sheet, v: &Issue, reason: &[u8]) -> bool {
+    if reason.len() > 256 { return false }
+    var key = match exclusion_key(s, v) { Some(k) => k, None => return false }
+    key.reason.extend(reason)
+    if !valid_exclusion(&key) { return false }
+    let i = exclusion_slot(s, &key)
+    let existing = i < s.policy.count as usize && same_key(exclusion(s, i), &key)
+    if existing && str.eq(reason, &exclusion(s, i).reason) { return false }
+    replace_exception(s, i, existing, Some(key))
+}
+
+pub fn restore_issue(s: &mut Sheet, index: usize) -> bool {
+    index < s.policy.count as usize && replace_exception(s, index, true, None)
+}
+
+pub fn load_policy(s: &mut Sheet, settings: Policy, exceptions: &[Exclusion]) -> bool {
+    if exceptions.len() > EXCLUSION_LIMIT || !s.library.exclusions.try_reserve(exceptions.len()) { return false }
+    let before = s.policy
+    let start = s.library.exclusions.len()
+    s.policy = Policy { start: start as u32, count: exceptions.len() as u32, ..settings }
+    for item in exceptions { s.library.exclusions.push(item) }
+    if !valid_policy(s) {
+        s.policy = before
+        while s.library.exclusions.len() > start { let _ = s.library.exclusions.pop() }
+        return false
+    }
+    if exceptions.len() != 0 { new_content(&mut s.library) }
+    true
+}
+
+pub fn rule_key(code: u8) -> &[u8] {
+    match code {
+        DUP_REF => "duplicate_reference", DUP_PIN => "duplicate_pin", SHORT => "conflicting_labels",
+        NC_USED => "no_connect_used", DRIVERS => "multiple_drivers", MISSING => "missing_footprint",
+        UNKNOWN => "unresolved_symbol", DANGLING => "dangling_wire", OPEN_PIN => "open_pin",
+        UNPOWERED => "no_power_source", NO_VALUE => "missing_value", UNIT_CONFLICT => "unit_conflict",
+        MISSING_UNIT => "missing_unit", INPUT_FLOATING => "undriven_input", PIN_CONFLICT => "pin_conflict",
+        OFF_GRID => "off_grid", UNATTACHED => "unattached_label", UNDEFINED_TYPE => "unspecified_pin",
+        UNCONNECTED_FLAG => "unattached_power_flag", _ => "",
+    }
+}
+
+pub fn parse_rule(key: &[u8]) -> u8 {
+    for i in 1..RULES + 1 {
+        if str.eq_ignore_case(rule_key(i as u8), key) { return i as u8 }
+    }
+    0
+}
+
+pub fn parse_level(name: &[u8]) -> u8 {
+    for i in [INHERIT, IGNORE, WARNING, ERROR] {
+        if str.eq_ignore_case(level_name(i), name) { return i }
+    }
+    255
+}

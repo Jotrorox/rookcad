@@ -33,6 +33,10 @@ pub fn rule(k: u8) -> &[u8] {
         MISSING_UNIT => "Missing symbol unit",
         INPUT_FLOATING => "Undriven input",
         PIN_CONFLICT => "Incompatible pin types",
+        OFF_GRID => "Off-grid symbol origin",
+        UNATTACHED => "Unattached label or port",
+        UNDEFINED_TYPE => "Unspecified pin type",
+        UNCONNECTED_FLAG => "Unattached power flag",
         _ => "Missing value",
     }
 }
@@ -44,7 +48,7 @@ pub struct Report { pub errors: usize, pub warnings: usize }
 // array. Changing the pin count of U1 must not invalidate every later IC.
 struct PinCheck {
     slot: usize, net: usize, role: u8, nc: bool,
-    used: bool, driver: bool, warning: u8, duplicate: bool,
+    used: bool, conflict: u8, level: u8, warning: u8, duplicate: bool,
 }
 
 struct PartCheck {
@@ -67,20 +71,21 @@ const NEW_PART: PartCheck = PartCheck {
 struct AnchorCheck {
     degree: u32, net: u32, open: bool,
     // These fields are meaningful at roots only.
-    pass: u32, seen: bool, driven: bool, powered: bool, supporting: bool,
+    pass: u32, seen: bool, roles: u16, powered: bool, supporting: bool,
 }
 const NEW_ANCHOR: AnchorCheck = AnchorCheck {
-    degree: 0, net: 0, open: false, pass: 0, seen: false, driven: false, powered: false, supporting: false,
+    degree: 0, net: 0, open: false, pass: 0, seen: false, roles: 0, powered: false, supporting: false,
 }
 
 struct Checks {
     issues: [Issue; >..<], count: usize, failures: usize, checked: usize, checked_parts: usize,
     pins: [PinCheck; >..<], parts: [PartCheck; >..<], anchors: [AnchorCheck; >..<],
     pass: u32, project: u64, generation: u32,
+    policy: Policy, deferred: [Issue; >..<],
 }
 
 fn checks() -> Checks {
-    Checks { issues: [], count: 0, failures: 0, checked: 0, checked_parts: 0, pins: [], parts: [], anchors: [], pass: 0, project: 0, generation: 0 }
+    Checks { policy: DEFAULT_POLICY, deferred: [], issues: [], count: 0, failures: 0, checked: 0, checked_parts: 0, pins: [], parts: [], anchors: [], pass: 0, project: 0, generation: 0 }
 }
 
 pub fn checked_nets(g: &Graph) -> usize { g.erc.checked }
@@ -97,7 +102,7 @@ fn touch(c: &mut Checks, r: usize) {
     let n = &mut c.anchors[r]
     n.pass = c.pass
     n.seen = false
-    n.driven = false
+    n.roles = 0
     n.powered = false
     n.supporting = false
 }
@@ -294,7 +299,7 @@ fn changed_parts(g: &mut Graph, s: &Sheet) {
                 duplicate = x.duplicate
             }
             touch(c, r)
-            let x = PinCheck { slot: k, net: r, role: t, nc: nc, used: false, driver: false, warning: 0, duplicate: duplicate }
+            let x = PinCheck { slot: k, net: r, role: t, nc: nc, used: false, conflict: 0, level: IGNORE, warning: 0, duplicate: duplicate }
             if resize { c.pins.push(x) } else { c.pins[start + j] = x }
         }
         if (check || resize) && physical(p.kind) && (p.kind == IC || p.symbol != 0) { repeated_pins(c, s, p, start) }
@@ -302,20 +307,51 @@ fn changed_parts(g: &mut Graph, s: &Sheet) {
     if update_refs { check_references(c, s) }
 }
 
-fn add_issue(g: &mut Graph, s: &Sheet, code: u8, id: usize, at: Point, j: usize) {
-    let uid = if id < PARTS { s.parts[id].uid } else { s.wires[id - PARTS].uid }
-    // Keep the last change stamp internally. A reply can be superseded
-    // after it was queued, so the next one may span multiple generations.
-    let c = &mut g.erc
+fn store_issue(c: &mut Checks, next: Issue) {
+    // A reply may be superseded after it was queued. Keep the last change
+    // stamp internally so an incremental reply can span several generations.
     let i = c.count
     c.count += 1
-    let next = Issue { uid: uid, generation: g.generation, code: code, id: id, at: at, pin_index: j }
     if i == c.issues.len() { c.issues.push(next)
         return }
     let old = &c.issues[i]
-    if old.code != code || old.id != id || old.uid != uid || old.pin_index != j || !same(old.at, at) {
-        c.issues[i] = next
+    if old.code != next.code || old.id != next.id || old.uid != next.uid ||
+        old.pin_index != next.pin_index || !same(old.at, next.at) { c.issues[i] = next }
+}
+
+fn report_level(g: &mut Graph, s: &Sheet, code: u8, id: usize, at: Point, j: usize, level: u8) {
+    if level == IGNORE { return }
+    let uid = if id < PARTS { s.parts[id].uid } else { s.wires[id - PARTS].uid }
+    let next = Issue { uid: uid, generation: g.generation, code: code, id: id, at: at, pin_index: j }
+    if excluded(s, &next) { return }
+    if level == WARNING { g.erc.deferred.push(next) }
+    else { store_issue(&mut g.erc, next) }
+}
+
+fn add_issue(g: &mut Graph, s: &Sheet, code: u8, id: usize, at: Point, j: usize) {
+    report_level(g, s, code, id, at, j, severity(&s.policy, code))
+}
+
+// One mask per net avoids comparing every pair of pins on a long power
+// rail. Report the most severe incompatible pair once per incoming pin.
+fn conflict(rules: &Policy, seen: u16, role: u8) -> (u8, u8) {
+    var code: u8 = 0
+    var level = IGNORE
+    var mask = seen
+    var other: u8 = 0
+    while mask > 0 {
+        if mask & 1 != 0 {
+            let v = pair_level(rules, role, other)
+            if v > level {
+                code = pair_rule(role, other)
+                level = v
+                if level == ERROR { break }
+            }
+        }
+        mask >>= 1
+        other += 1
     }
+    (code, level)
 }
 
 // Flatten cached results in sheet order, errors before warnings. Resolve
@@ -329,7 +365,11 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
             add_issue(g, s, UNKNOWN, i, p.at, NONE)
             continue
         }
+        if p.kind != ART && p.kind != NOTE && s.grid > 0 && (p.at.x % s.grid != 0 || p.at.y % s.grid != 0) {
+            add_issue(g, s, OFF_GRID, i, p.at, NONE)
+        }
         if named(p.kind) {
+            if c.anchors[c.pins[v.start].slot].degree == 1 { add_issue(g, s, UNATTACHED, i, p.at, NONE) }
             let r = c.pins[v.start].net
             if affected(c, r) {
                 let label = g.table[r].label
@@ -340,7 +380,16 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
         }
         if p.kind == POWER_FLAG {
             let r = c.pins[v.start].net
-            if affected(c, r) { c.anchors[r].powered = true }
+            let x = &mut c.pins[v.start]
+            if affected(c, r) {
+                let (code, level) = conflict(&s.policy, c.anchors[r].roles, SOURCE)
+                x.conflict = code
+                x.level = level
+                c.anchors[r].roles |= 1 << SOURCE
+                c.anchors[r].powered = true
+            }
+            if x.conflict != 0 { report_level(g, s, x.conflict, i, p.at, NONE, x.level) }
+            if c.anchors[x.slot].degree == 1 { add_issue(g, s, UNCONNECTED_FLAG, i, p.at, NONE) }
             continue
         }
         if !physical(p.kind) { continue }
@@ -352,18 +401,18 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
             if affected(c, x.net) {
                 x.used = x.nc && c.anchors[x.slot].degree != 1
                 let n = &mut c.anchors[x.net]
-                let drives = x.role == SOURCE || x.role == OUTPUT
-                x.driver = drives && n.driven
-                if drives { n.driven = true }
+                let (code, level) = conflict(&s.policy, n.roles, x.role)
+                x.conflict = code
+                x.level = level
+                n.roles |= 1 << x.role
                 if x.role == SOURCE { n.powered = true }
                 if x.role != INPUT && x.role != SUPPLY && x.role != UNCONNECTED && x.role != FREE { n.supporting = true }
             }
             if x.duplicate { add_issue(g, s, DUP_PIN, i, pin_at(s, p, j), j) }
             if x.used { add_issue(g, s, NC_USED, i, pin_at(s, p, j), j) }
-            if x.driver { add_issue(g, s, DRIVERS, i, pin_at(s, p, j), j) }
+            if x.conflict != 0 { report_level(g, s, x.conflict, i, pin_at(s, p, j), j, x.level) }
         }
     }
-    c.failures = c.count
 }
 
 fn collect_warnings(g: &mut Graph, s: &Sheet) {
@@ -378,8 +427,11 @@ fn collect_warnings(g: &mut Graph, s: &Sheet) {
             let x = &mut c.pins[v.start + j]
             if x.nc || x.role == FREE { continue }
             if c.anchors[x.net].pass == c.pass {
-                x.warning = if c.anchors[x.slot].degree == 1 { OPEN_PIN } else if x.role == SUPPLY && !c.anchors[x.net].powered { UNPOWERED } else if x.role == INPUT && !c.anchors[x.net].supporting { INPUT_FLOATING } else { 0 }
+                x.warning = if x.role == SUPPLY && !c.anchors[x.net].powered { UNPOWERED }
+                    else if x.role == INPUT && !c.anchors[x.net].supporting { INPUT_FLOATING } else { 0 }
             }
+            if c.anchors[x.slot].degree == 1 { add_issue(g, s, OPEN_PIN, i, pin_at(s, p, j), j) }
+            if x.role == UNSPECIFIED { add_issue(g, s, UNDEFINED_TYPE, i, pin_at(s, p, j), j) }
             if x.warning != 0 { add_issue(g, s, x.warning, i, pin_at(s, p, j), j) }
         }
     }
@@ -401,10 +453,12 @@ fn run_checks(g: &mut Graph, s: &Sheet, full: bool) -> Report {
     c.checked = 0
     c.checked_parts = 0
     c.count = 0
-    if full || c.project != s.project || c.pass == 0 || c.pins.len() > 2 * g.pins_now.len() + 1024 {
+    c.deferred.clear()
+    if full || !same_settings(&c.policy, &s.policy) || c.project != s.project || c.pass == 0 || c.pins.len() > 2 * g.pins_now.len() + 1024 {
         c.issues.clear()
         c.pass = 1
         c.project = s.project
+        c.policy = s.policy
         c.pins.clear()
         c.parts.clear()
         c.anchors.clear()
@@ -415,6 +469,11 @@ fn run_checks(g: &mut Graph, s: &Sheet, full: bool) -> Report {
     changed_parts(g, s)
     collect_errors(g, s)
     collect_warnings(g, s)
+    c.failures = c.count
+    for i in 0..c.deferred.len() {
+        let next = c.deferred[i]
+        store_issue(c, next)
+    }
     while c.issues.len() > c.count { let _ = c.issues.pop() }
     Report { errors: c.failures, warnings: c.issues.len() - c.failures }
 }
