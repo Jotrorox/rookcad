@@ -1150,3 +1150,70 @@ fn hierarchy_rotated_interfaces_and_safe_wiring_fallback() {
     assert(!str.contains(&fallback, "(pin \"INPUT\" input (at 212.090000 114.300000 90)"))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn hierarchy_bus_editor_undo_and_protection_for_attached_wires() {
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    ed.reset(&mut e)
+    assert(h.start_form(&mut e, ed.H_BUS, ""))
+    ed.hierarchy_text(&mut e, "D[0..1]")
+    assert(h.submit_form(&mut e) && h.place_interface(&mut e, c.pt(-10, -5)))
+    let marker = e.sheet.parts[0]
+    let terminal = e.sheet.parts[4]
+    assert(c.append(&mut e.sheet, terminal.at, c.pt(11, -3)))
+    ed.reset(&mut e)
+    ed.motion(&mut e, ed.screen_x(&e, marker.at.x), ed.screen_y(&e, marker.at.y))
+    var r = project.recovery()
+    assert(h.follow_block(&mut e, &mut r))
+    assert(e.hierarchy.form == ed.H_BUS && str.eq(&e.hierarchy.values[0], "D[0..1]"))
+    ed.hierarchy_text(&mut e, "D[0..3]")
+    assert(h.submit_form(&mut e))
+    assert(e.sheet.parts.len() == 14 && e.sheet.parts[0].uid == marker.uid && e.sheet.parts[4].uid == terminal.uid)
+    assert(e.sheet.parts[0].group == marker.group && c.same(terminal.at, e.sheet.parts[4].at))
+    assert(e.menu == 0 && e.tool == ed.SELECT && e.grouped == 14 && ed.dirty(&e))
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 8 && e.sheet.wires.len() == 1 && !ed.dirty(&e))
+    ed.undo(&mut e, true)
+    assert(e.sheet.parts.len() == 14 && e.sheet.wires.len() == 1)
+    assert(h.edit_interface(&mut e, 4))
+    ed.hierarchy_text(&mut e, "D[1..4]")
+    assert(!h.submit_form(&mut e) && str.contains(&e.hierarchy.status, "wired contacts"))
+    assert(e.sheet.parts.len() == 14 && str.eq(&e.sheet.parts[4].value, "D0"))
+    ed.hierarchy_input(&mut e, 0)
+    ed.hierarchy_text(&mut e, "D[0..2]")
+    ed.hierarchy_input(&mut e, 1)
+    ed.hierarchy_text(&mut e, "left")
+    assert(!h.submit_form(&mut e) && c.same(e.sheet.parts[4].at, terminal.at))
+    ed.hierarchy_input(&mut e, 1)
+    ed.hierarchy_text(&mut e, "right")
+    assert(h.submit_form(&mut e) && e.sheet.parts.len() == 11)
+}
+
+#[test]
+fn hierarchy_repair_changed_sheet_layout_from_manifest() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-repair-", &mut root).unwrap()
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    let manifest = hierarch_location(&root, "changed.rookpro")
+    assert(h.set_port(&mut p, 1, "INPUT", "IN2", "in"))
+    assert(h.write(&p, &manifest) && h.load(&mut p, &manifest))
+    assert(h.compile(&mut p) && hierarch_mentions(&p, "Sheet pins changed"))
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    assert(project.load(&mut e.sheet, &p.sheets[0].file))
+    ed.reset(&mut e)
+    e.path = p.sheets[0].file
+    e.hierarchy.manifest = p.manifest
+    e.hierarchy.active = p.sheets[0].id
+    var i: usize = 0
+    while i < e.sheet.parts.len() && !str.contains(&e.sheet.parts[i].value, ":filter1") { i += 1 }
+    assert(h.edit_interface(&mut e, i) && e.hierarchy.form == ed.H_SHEET)
+    assert(str.eq(&e.hierarchy.values[0], "headers/filter1"))
+    assert(h.submit_form(&mut e))
+    assert(h.compile_active(&mut p, 0, &e.sheet) && p.errors == 0)
+    ed.undo(&mut e, false)
+    assert(h.compile_active(&mut p, 0, &e.sheet) && hierarch_mentions(&p, "Sheet pins changed"))
+    dir.remove_all(&root).unwrap()
+}

@@ -3,6 +3,7 @@ use str
 
 pub const H_BUS: u8 = 11
 pub const H_SHEET: u8 = 12
+pub const H_EDIT_INTERFACE: u8 = 13
 
 // A pending placement has no electrical effect until the user clicks.
 // Both the preview and the committed native objects use these offsets.
@@ -63,5 +64,76 @@ pub fn hierarchy_commit(e: &mut Editor, data: &c.Sheet) -> bool {
     for i in start..e.sheet.parts.len() { include(e, i) }
     e.selected = start
     note(e, "Group placed. Wire to the named contacts.")
+    true
+}
+
+use collections.map
+
+fn unchanged_terminal(old: &c.Sheet, draft: &c.Sheet, former: &[map.Slot<c.Point, usize>; >..],
+    after: &[map.Slot<c.Point, usize>; >..], at: c.Point) -> bool {
+    let a = map.get(former, at).unwrap_or(c.NONE)
+    let b = map.get(after, at).unwrap_or(c.NONE)
+    if a == c.NONE || b == c.NONE { return a == b }
+    old.parts[a].kind == draft.parts[b].kind && str.eq(&old.parts[a].value, &draft.parts[b].value)
+}
+
+// Keep all existing wired anchors intact and reject any new anchor that
+// would graft this edit onto an unrelated wire. The entire edit is one
+// history entry and does not change the document on validation failure.
+pub fn hierarchy_replace(e: &mut Editor, group: u64, draft: &c.Sheet) -> bool {
+    if e.blocked || e.verifying || group == 0 || draft.parts.len() == 0 || !c.valid(draft) { return false }
+    var former: [map.Slot<c.Point, usize>; >..] = []
+    var after: [map.Slot<c.Point, usize>; >..] = []
+    var count: usize = 0
+    for i in 0..e.sheet.parts.len() {
+        let v = &e.sheet.parts[i]
+        if v.group != group { continue }
+        if v.locked || (v.kind != c.ART && !c.named(v.kind)) { return false }
+        if c.named(v.kind) && map.insert(&mut former, v.at, i).is_some() { return false }
+        count += 1
+    }
+    if count == 0 || draft.parts.len() > c.PARTS - e.sheet.parts.len() + count { return false }
+    for i in 0..draft.parts.len() {
+        let v = &draft.parts[i]
+        if v.group != group || (v.kind != c.ART && !c.named(v.kind)) { return false }
+        if c.named(v.kind) && map.insert(&mut after, v.at, i).is_some() { return false }
+    }
+    for w in &e.sheet.wires {
+        if !unchanged_terminal(&e.sheet, draft, &former, &after, w.a) ||
+            !unchanged_terminal(&e.sheet, draft, &former, &after, w.b) { return false }
+    }
+    var staged = c.empty()
+    c.copy(&mut staged, &e.sheet)
+    staged.parts.clear()
+    for i in 0..e.sheet.parts.len() {
+        let v = &e.sheet.parts[i]
+        if v.group == group { continue }
+        for j in 0..c.count(v) {
+            if !unchanged_terminal(&e.sheet, draft, &former, &after, c.pin_at(&e.sheet, v, j)) { return false }
+        }
+        staged.parts.push(e.sheet.parts[i])
+    }
+    let first = staged.parts.len()
+    for v in &draft.parts {
+        var item = c.copy_part(&mut staged, draft, &v)
+        if item.kind == c.ART && item.symbol == 0 { return false }
+        if c.named(v.kind) {
+            if let Some(k) = map.get(&former, v.at) {
+                if unchanged_terminal(&e.sheet, draft, &former, &after, v.at) { item.uid = e.sheet.parts[k].uid }
+            }
+        }
+        staged.parts.push(item)
+    }
+    if !c.valid(&staged) { return false }
+    cancel(e)
+    c.copy(&mut e.sheet, &staged)
+    commit(e, true)
+    e.hierarchy.plan.clear()
+    e.hierarchy.form = 0
+    e.hierarchy.edit_group = 0
+    clear_group(e)
+    for i in first..e.sheet.parts.len() { include(e, i) }
+    e.selected = first
+    note(e, "Updated interface. Existing wired contacts are unchanged.")
     true
 }

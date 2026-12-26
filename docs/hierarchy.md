@@ -149,8 +149,14 @@ Wire to the snaps at the named contacts. The spine, diagonals and pin
 strokes are grouped graphics. Touching a stroke with a wire does not make
 a connection. The contacts are ordinary electrical labels, so each bus
 member remains a separate net. Move the whole group to keep these together.
+Double-click a bus to edit its expression, side, spacing or label scope.
+To update either kind of group, select it on the canvas and choose
+**Project navigator → Sheets → Actions → Edit selected bus or block**.
 If an alias or binding has changed, **Checks** identifies a stale group.
-Delete the old group and place it again with the new definition.
+Apply the form again to refresh it from the current definition. Existing
+wired contacts must keep their name, location and label scope. Disconnect
+any that need to move before applying the change. Undo restores the whole
+previous layout in one step.
 
 ## Manifest example
 

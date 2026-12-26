@@ -1,0 +1,178 @@
+use circuit as c
+use drawing as dr
+use editor as ed
+use collections.map
+use str
+
+fn group_point(anchor: &c.Part, offset: c.Point, sheet: bool) -> c.Point {
+    let y: i32 = (offset.y / c.GRID) as i32
+    c.world(anchor, (offset.x / c.GRID) as i32, if sheet { y } else { y + 1 })
+}
+
+fn group_pitch(s: &c.Sheet, marker: &c.Part, m: &Marker, n: usize) -> Option<i32> {
+    let drawing = match dr.read(s, marker) { Some(v) => v, None => return None }
+    let h = drawing.delta.y / c.GRID
+    if h < 0 || h > 65536 || drawing.delta.y != h * c.GRID { return None }
+    if m.sheet && drawing.kind != dr.RECT { return None }
+    if !m.sheet && (drawing.kind != dr.LINE || n == 0) { return None }
+    if !m.sheet && n == 1 { return Some(5) }
+    if m.sheet && n == 0 { return Some(5) }
+    let pitch = if m.sheet { (h - 9) / n as i64 } else { (h - 2) / (n as i64 - 1) }
+    if pitch < 4 || pitch > 40 { return None }
+    Some(pitch as i32)
+}
+
+fn piece_matches(s: &c.Sheet, v: &c.Part, item: &ed.HierarchyPiece, b: c.Point) -> bool {
+    if item.kind == ed.H_CONTACT {
+        return (v.kind == c.LABEL || v.kind == c.GLOBAL_LABEL || v.kind == c.PORT) && str.eq(&v.value, &item.text)
+    }
+    let spec = match dr.read(s, v) { Some(q) => q, None => return false }
+    if item.kind == ed.H_TEXT { return spec.kind == dr.TEXT && str.eq(&spec.text, &item.text) }
+    if spec.kind != (if item.kind == ed.H_LINE { dr.LINE } else { dr.RECT }) { return false }
+    if spec.delta.x % c.GRID != 0 || spec.delta.y % c.GRID != 0 { return false }
+    c.same(c.world(v, (spec.delta.x / c.GRID) as i32, (spec.delta.y / c.GRID) as i32), b)
+}
+
+fn group_matches(s: &c.Sheet, v: &c.Part, m: &Marker, plan: &ed.Hierarchy,
+    positions: &[map.Slot<(i64, i64), usize>; >..], size: usize) -> bool {
+    if plan.plan.len() != size { return false }
+    for item in &plan.plan {
+        let q = group_point(v, item.a, m.sheet)
+        let k = match map.get(positions, (q.x, q.y)) { Some(k) => k, None => return false }
+        let b = group_point(v, item.b, m.sheet)
+        if !piece_matches(s, &s.parts[k], &item, b) { return false }
+    }
+    true
+}
+
+// Orthogonal transformations preserve distances along the group's local
+// vertical axis. This lookup survives both rotation and reflection, and is
+// independent of the order in which the source drawing stores its objects.
+fn vertical_offset(anchor: &c.Part, q: c.Point) -> i64 {
+    match anchor.turn {
+        1 => anchor.at.x - q.x, 2 => anchor.at.y - q.y, 3 => q.x - anchor.at.x,
+        _ => q.y - anchor.at.y,
+    }
+}
+
+struct GroupLayout {
+    marker: usize, side: i32, pitch: i32, label: u8, size: usize,
+}
+
+// Recover the original members from the group itself. The project may
+// already contain a revised alias or a different child port definition.
+fn group_layout(s: &c.Sheet, group: u64) -> Option<GroupLayout> {
+    if group == 0 { return None }
+    var marker = NONE
+    var contacts: [usize; >..] = []
+    var positions: [map.Slot<(i64, i64), usize>; >..] = []
+    var size: usize = 0
+    var label: u8 = 0
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if v.group != group { continue }
+        if v.locked || map.insert(&mut positions, (v.at.x, v.at.y), i).is_some() { return None }
+        if decode_marker(v).is_some() {
+            if marker != NONE { return None }
+            marker = i
+        }
+        if c.named(v.kind) {
+            if label != 0 && v.kind != label { return None }
+            label = v.kind
+            contacts.push(i)
+        }
+        size += 1
+    }
+    if marker == NONE { return None }
+    let anchor = &s.parts[marker]
+    let m = decode_marker(anchor).unwrap()
+    let pitch = match group_pitch(s, anchor, &m, contacts.len()) { Some(k) => k, None => return None }
+    let drawing = dr.read(s, anchor).unwrap()
+    var members: [Contact; >..] = []
+    for _i in 0..contacts.len() { members.push(Contact { pin: [], signal: [], role: PASSIVE }) }
+    for i in &contacts {
+        let item = &s.parts[i]
+        let step = pitch as i64 * c.GRID
+        let offset = vertical_offset(anchor, item.at) - (if m.sheet { 9 } else { 3 }) * c.GRID
+        if offset < 0 || offset % step != 0 || offset / step >= contacts.len() as i64 { return None }
+        let k = (offset / step) as usize
+        if members[k].signal.len() != 0 { return None }
+        members[k].signal = item.value
+        if m.sheet {
+            let at = c.world(anchor, (drawing.delta.x / c.GRID / 2) as i32, 9 + k as i32 * pitch)
+            let id = match map.get(&positions, (at.x, at.y)) { Some(n) => n, None => return None }
+            let t = match dr.read(s, &s.parts[id]) { Some(v) => v, None => return None }
+            let cut = match str.find_str(&t.text, "    ") { Some(n) => n, None => return None }
+            members[k].role = match direction_code(&t.text[0..cut]) { Some(kind) => kind, None => return None }
+            if !assign(&mut members[k].pin, &t.text[cut + 4..t.text.len()]) { return None }
+        }
+    }
+    if member_stamp(&members) != m.signature { return None }
+    var layout = ed.hierarchy()
+    let sides: [i32; 2] = [-1, 1]
+    for sign in sides {
+        layout.plan.clear()
+        if m.sheet { sheet_geometry(&mut layout, &m, [], &members, sign, pitch) }
+        else { bus_geometry(&mut layout, &m, [], &members, sign, pitch, label) }
+        if group_matches(s, anchor, &m, &layout, &positions, size) {
+            return Some(GroupLayout { marker: marker, side: sign, pitch: pitch, label: label, size: size })
+        }
+    }
+    None
+}
+
+pub fn edit_interface(e: &mut ed.Editor, index: usize) -> bool {
+    if index >= e.sheet.parts.len() { return show_status(e, "Select a bus or sheet block on the canvas.") }
+    let group = e.sheet.parts[index].group
+    let shape = match group_layout(&e.sheet, group) {
+        Some(q) => q,
+        None => return show_status(e, "Unlock the group or restore its generated artwork before editing."),
+    }
+    let m = decode_marker(&e.sheet.parts[shape.marker]).unwrap()
+    var key: Expression = []
+    if m.sheet {
+        var p = empty()
+        if !load(&mut p, &e.hierarchy.manifest) { return show_status(e, &p.error) }
+        let active = active_page(&p, &e.path, &e.hierarchy.active)
+        if active == NONE { return show_status(e, "Open the parent sheet in its project first.") }
+        key.extend(&p.sheets[active].id)
+        key.push(47).unwrap()
+    }
+    key.extend(&m.key)
+    if !start_form(e, if m.sheet { ed.H_SHEET } else { ed.H_BUS }, "") { return false }
+    let h = &mut e.hierarchy
+    h.edit_group = group
+    h.edit_revision = e.revision
+    h.values[0] = key
+    let _ = assign(&mut h.values[1], if shape.side < 0 { "left" } else { "right" })
+    h.values[2] = form_number(shape.pitch as u32)
+    let _ = assign(&mut h.values[3], if shape.label == c.PORT { "port" } else if shape.label == c.GLOBAL_LABEL { "global" } else { "local" })
+    ed.hierarchy_input(e, 0)
+    true
+}
+
+fn update_interface(e: &mut ed.Editor, m: &Marker) -> bool {
+    let v = &e.hierarchy
+    let layout = match group_layout(&e.sheet, v.edit_group) {
+        Some(g) => g, None => return show_status(e, "The selected group changed. Reopen its form."),
+    }
+    let anchor = &e.sheet.parts[layout.marker]
+    if e.revision != v.edit_revision || decode_marker(anchor).unwrap().sheet != m.sheet {
+        return show_status(e, "The drawing changed. Reopen this form.")
+    }
+    var geometry = c.empty()
+    if !build_group(v, c.nm(0, 0), &mut geometry) { return show_status(e, "Invalid group geometry.") }
+    for i in 0..geometry.parts.len() {
+        let part = &mut geometry.parts[i]
+        part.at = group_point(anchor, part.at, m.sheet)
+        if !c.inside(part.at) { return show_status(e, "The group would extend beyond the sheet limits.") }
+        part.group = anchor.group
+        part.turn = anchor.turn
+        part.mirror = anchor.mirror
+        if i == 0 { part.uid = anchor.uid }
+    }
+    if !ed.hierarchy_replace(e, v.edit_group, &geometry) {
+        return show_status(e, "Keep wired contacts in place with their current names and scope, or disconnect them first.")
+    }
+    true
+}
