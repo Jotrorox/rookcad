@@ -123,6 +123,7 @@ fn component(p: &mut Project, sheet: usize, s: &c.Sheet, i: usize, local: Refere
         source_index: i, field_count: c.field_count(s, part), units: part.units, package: p.components.len(),
         number: part.number, unit: part.unit, value: part.value, footprint: part.footprint, mpn: [],
         first_pin: p.pins.len(), end_pin: p.pins.len() + c.count(part), dnp: part.dnp,
+        area_rules: 0, missing_footprint: c.IGNORE,
         exclude_bom: part.exclude_bom, exclude_board: part.exclude_board, exclude_sim: part.exclude_sim, locked: part.locked }
     if !assign(&mut x.mpn, &part.mpn) { return false }
     p.components.push(x)
@@ -143,10 +144,17 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
     check_interfaces(p, sheet, s)
     var reported: [map.Slot<usize, bool>; >..] = []
     var incomplete: [map.Slot<usize, u8>; >..] = []
+    var footprints: [map.Slot<usize, u8>; >..] = []
+    var masks: [u8; >..] = []
+    c.area_effects(s, &mut masks)
     for i in 0..report.errors + report.warnings {
         let v = c.graph_issue(&graph, i)
         // These rules must see the complete net after inter-sheet merges.
         if c.name_rule(v.code) || v.code == c.UNPOWERED || v.code == c.DRIVERS || v.code == c.INPUT_FLOATING || v.code == c.PIN_CONFLICT { continue }
+        if v.code == c.MISSING {
+            let _ = map.insert(&mut footprints, v.id, if i < report.errors { c.ERROR } else { c.WARNING })
+            continue
+        }
         if v.code == c.MISSING_UNIT {
             let _ = map.insert(&mut incomplete, v.id, if i < report.errors { c.ERROR } else { c.WARNING })
             continue
@@ -190,6 +198,13 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
         if !c.physical(part.kind) { continue }
         let owner = p.components.len()
         if !component(p, sheet, s, i, local[i]) || !p.pins.try_reserve(c.count(part)) { return false }
+        p.components[owner].area_rules = c.area_mask(&masks, i)
+        p.components[owner].missing_footprint = map.get(&footprints, i).unwrap_or(c.IGNORE)
+        if masks.len() > 0 {
+            let bounds = c.envelope(s, part)
+            extend_bounds(inst, bounds.low)
+            extend_bounds(inst, bounds.high)
+        }
         for j in 0..c.count(part) {
             let q = c.pin_at(s, part, j)
             extend_bounds(inst, q)
@@ -446,6 +461,7 @@ fn build(p: &mut Project, active: usize, overlay: Option<&c.Sheet>) -> bool {
     if !connect_ports(p, &mut g) || !compact(p, &mut g) { return false }
     dr.order_classes(&mut p.component_classes)
     check_packages(p, &mut g)
+    resolve_package_areas(p)
     validate_nets(p)
     constraints(p, &g)
     identify_issues(p)

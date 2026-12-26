@@ -141,3 +141,42 @@ pub fn set_package_ref(p: &mut Project, sheet: usize, local: &[u8], value: &[u8]
 pub fn set_package_field(p: &mut Project, sheet: usize, local: &[u8], field: &[u8], value: &[u8]) -> bool {
     change_package(p, sheet, local, false, field, value)
 }
+
+// Apply only after all pages have registered their packages. A gate on
+// another page can exclude the assembled part from the PCB. The original
+// sheet and its editable fields remain independent of these derived flags.
+fn resolve_package_areas(p: &mut Project) {
+    for i in 0..p.components.len() {
+        let owner = p.components[i].package
+        let mask = p.components[i].area_rules
+        p.components[owner].area_rules |= mask
+    }
+    for i in 0..p.components.len() {
+        let mask = p.components[p.components[i].package].area_rules
+        let item = &mut p.components[i]
+        item.area_rules = mask
+        item.dnp = item.dnp || (mask & c.AREA_DNP) != 0
+        item.exclude_bom = item.exclude_bom || (mask & c.AREA_BOM) != 0
+        item.exclude_board = item.exclude_board || (mask & c.AREA_BOARD) != 0
+        item.exclude_sim = item.exclude_sim || (mask & c.AREA_SIM) != 0
+        if !item.exclude_board && item.missing_footprint != c.IGNORE {
+            diagnostic(p, item.sheet, item.uid, item.at, item.missing_footprint == c.ERROR, c.MISSING, "", 0, c.rule(c.MISSING), "")
+        }
+    }
+}
+
+// Call only on a temporary variant page for printing. The source copy
+// used for handoff must retain its per-symbol and per-area flags separately.
+pub fn apply_page_areas(p: &Project, sheet: usize, page: &mut c.Sheet) -> bool {
+    if !p.compiled || sheet >= p.sheets.len() { return false }
+    let instance = &p.sheets[sheet]
+    for i in instance.first..instance.end {
+        let item = &p.components[i]
+        if item.source_index >= page.parts.len() || page.parts[item.source_index].uid != item.uid { return false }
+    }
+    for i in instance.first..instance.end {
+        let item = &p.components[i]
+        if item.area_rules != 0 { c.apply_area(&mut page.parts[item.source_index], item.area_rules) }
+    }
+    true
+}

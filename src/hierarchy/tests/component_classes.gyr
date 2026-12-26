@@ -103,3 +103,46 @@ fn rule_areas_include_pin_contact_circles_on_a_rotated_resistor() {
         assert(box.high.x >= q.x + 381000 && box.high.y >= q.y + 381000)
     }
 }
+
+#[test]
+fn rule_area_exclusions_join_packages_across_pages_without_overwriting_sources() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-areas-", &mut root).unwrap()
+    var p = h.empty()
+    make_split_project(&mut p, &root, false)
+    var s = c.empty()
+    for i in 0..2 {
+        assert(project.load(&mut s, &p.sheets[i].file))
+        s.parts[0].footprint.clear()
+        assert(c.configure(&mut s.policy, c.MISSING, c.ERROR))
+        var v = dr.rectangle_area(c.pt(12, 12))
+        v.rules = if i == 0 { c.AREA_DNP } else { c.AREA_BOARD | c.AREA_BOM | c.AREA_SIM }
+        let area = dr.make(&mut s, &v, 322, c.pt(-6, -6)).unwrap()
+        assert(c.place(&mut s, area))
+        assert(project.write(&s, &p.sheets[i].file))
+    }
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0)
+    for item in &p.components {
+        assert(item.area_rules == c.AREA_ALL && item.dnp && item.exclude_board && item.exclude_bom && item.exclude_sim)
+    }
+    for i in 0..2 {
+        assert(h.checked_instance(&mut p, i, &mut s))
+        assert(!s.parts[0].dnp && !s.parts[0].exclude_board && !s.parts[0].exclude_sim)
+        assert(h.apply_page_areas(&p, i, &mut s))
+        assert(s.parts[0].dnp && s.parts[0].exclude_board && s.parts[0].exclude_bom && s.parts[0].exclude_sim)
+    }
+    var flat = c.empty()
+    assert(h.flatten(&mut p, &mut flat))
+    var masks: [u8; >..] = []
+    c.area_effects(&flat, &mut masks)
+    for i in 0..flat.parts.len() {
+        if c.physical(flat.parts[i].kind) { assert(masks[i] == c.AREA_ALL && !flat.parts[i].dnp) }
+    }
+    assert(project.load(&mut s, &p.sheets[1].file))
+    for j in 0..s.parts.len() {
+        if dr.rule_area(&s.parts[j]) { s.parts[j].at = c.pt(40, 0) }
+    }
+    assert(project.write(&s, &p.sheets[1].file) && h.compile(&mut p))
+    assert(p.errors == 2 && p.components[0].area_rules == c.AREA_DNP && !p.components[1].exclude_board)
+    dir.remove_all(&root).unwrap()
+}
