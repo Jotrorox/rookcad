@@ -18,6 +18,26 @@ class TestNetlists(unittest.TestCase):
         self.pads = [("J1", "A1"), ("R1", "2")]
         self.network = check.partition([(self.pads, "/Port/EN", "Power,Default")])
 
+    def test_source_update_checks_linked_files_and_settings_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / "updated"
+            names = [Path("root.kicad_sch"), Path("sub/x.kicad_sch"), Path("root.kicad_pro")]
+            source = root / names[0]
+            for base in (out, root):
+                (base / "sub").mkdir(parents=True)
+                for name in names:
+                    (base / name).write_bytes(b"before\\r\\n")
+            (root / "unused.kicad_sch").write_bytes(b"ignored")
+            self.assertEqual(check.exact_source_files(source, out, 2), names[:2])
+            with self.assertRaisesRegex(ValueError, "Expected 3"):
+                check.exact_source_files(source, out, 3)
+            for name in names:
+                (out / name).write_bytes(b"after!\\r\\n")
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    check.exact_source_files(source, out, 2)
+                (out / name).write_bytes(b"before\\r\\n")
+
     def test_stack_order_and_default_class(self):
         with tempfile.TemporaryDirectory() as folder:
             xml = Path(folder) / "nets.xml"

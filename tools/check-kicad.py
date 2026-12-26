@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter, namedtuple
 import contextlib
+import filecmp
 import json
 from pathlib import Path
 import shutil
@@ -190,6 +191,50 @@ def reference_copy(sch, folder):
     return dest / sch.name
 
 
+def exact_source_files(sch, folder, count):
+    """Match only linked drawings, including sheets shared by several channels."""
+    files = sorted(path.relative_to(folder) for path in folder.rglob("*.kicad_sch"))
+    if Path(sch.name) not in files or len(files) != count:
+        raise ValueError(f"Expected {count} drawings including {sch.name}, got {len(files)}")
+    expected = list(files)
+    project = sch.with_suffix(".kicad_pro")
+    if project.is_file() and not project.is_symlink():
+        expected.append(Path(project.name))
+    for name in expected:
+        source, copy = sch.parent / name, folder / name
+        if not source.is_file() or not copy.is_file() or not filecmp.cmp(source, copy, shallow=False):
+            raise ValueError(f"Unedited source file differs: {name}")
+    return files
+
+
+def update_copy(sch, manifest, folder, run, args):
+    """Check a byte-preserving no-op first. Then edit every distinct drawing."""
+    original = folder / "unchanged"
+    run(args.rookcad, "--update-kicad-project", manifest, sch, original)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    pages = {row["file"] for row in data["sheets"]}
+    copied = exact_source_files(sch, original, len(pages))
+    marker = "RookCAD source update check"
+    drawing = folder / "marker.json"
+    drawing.write_text(json.dumps([{"kind": "text", "at": [0, 0], "size": 1.5, "text": marker}]), encoding="utf-8")
+    replacements = {}
+    for number, name in enumerate(sorted(pages)):
+        target = manifest.parent / f"edited-{number}.rooksch"
+        run(args.rookcad, "--draw", manifest.parent / name, target, drawing)
+        replacements[name] = target.name
+    for row in data["sheets"]:
+        row["file"] = replacements[row["file"]]
+    edited = manifest.parent / "edited.rookpro"
+    edited.write_text(json.dumps(data), encoding="utf-8")
+    output = folder / "updated"
+    run(args.rookcad, "--update-kicad-project", edited, sch, output)
+    for name in copied:
+        before = (original / name).read_bytes().count(marker.encode())
+        if (output / name).read_bytes().count(marker.encode()) != before + 1:
+            raise ValueError(f"Expected one added note on {name}")
+    return output / sch.name, len(copied)
+
+
 def check_one(sch, folder, args):
     folder.mkdir()
     manifest = folder / "native" / "project.rookpro"
@@ -219,10 +264,14 @@ def check_one(sch, folder, args):
     report = json.loads(review.read_text(encoding="utf-8"))
     imported = native_nodes(report)
     nets = compare(expected, imported, "Imported schematic", args, native=True)
-    if args.round_trip or args.review_copy:
-        bundle = folder / "bundle"
-        run(args.rookcad, "--project-schematic" if args.review_copy else "--project-bundle", manifest, bundle)
-        generated = bundle / "RookCAD.kicad_sch"
+    updated = 0
+    if args.round_trip or args.review_copy or args.source_update:
+        if args.source_update:
+            generated, updated = update_copy(sch, manifest, folder, run, args)
+        else:
+            bundle = folder / "bundle"
+            run(args.rookcad, "--project-schematic" if args.review_copy else "--project-bundle", manifest, bundle)
+            generated = bundle / "RookCAD.kicad_sch"
         compare(expected, export(generated, "round-trip.xml"), "Exported schematic", args)
         if args.reimport:
             reopened = folder / "reopened"
@@ -240,7 +289,8 @@ def check_one(sch, folder, args):
         "packages": len(expected.assembly), "units": len(report.get("components", [])),
         "checked_attributes": args.attributes,
         "checked_names": args.names, "checked_classes": args.classes,
-        "checked_export": args.round_trip or args.review_copy, "checked_reimport": args.reimport,
+        "checked_export": args.round_trip or args.review_copy or args.source_update,
+        "checked_reimport": args.reimport, "updated_drawings": updated,
         "errors": report["errors"], "warnings": report["warnings"],
     }
 
@@ -254,14 +304,15 @@ def main():
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--review-copy", action="store_true", help="Compare the exported schematic even with ERC errors or missing footprints")
     checks.add_argument("--round-trip", action="store_true", help="Also require a checked KiCad bundle and compare its pins")
+    checks.add_argument("--source-update", action="store_true", help="Require unchanged files to match byte for byte, add a note to each drawing and check the updated KiCad project")
     parser.add_argument("--names", action="store_true", help="Check all named nets and KiCad's generated names on export")
     parser.add_argument("--classes", action="store_true", help="Compare ordered net classes and component class assignments per package")
     parser.add_argument("--attributes", action="store_true", help="Compare package DNP, BOM and board flags. With --reimport, check each unit's simulation and area settings too")
     parser.add_argument("--reimport", action="store_true", help="Import the exported project into a second native directory and check it again")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for each command")
     args = parser.parse_args()
-    if args.reimport and not (args.round_trip or args.review_copy):
-        parser.error("--reimport requires --round-trip or --review-copy")
+    if args.reimport and not (args.round_trip or args.review_copy or args.source_update):
+        parser.error("--reimport requires --round-trip, --review-copy or --source-update")
     args.rookcad = args.rookcad.resolve()
     kicad = shutil.which(args.kicad_cli)
     if not kicad or not args.rookcad.is_file() or args.timeout < 1:
@@ -300,6 +351,9 @@ def main():
             (root / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     pins, nets, named = (sum(row.get(key, 0) for row in results) for key in ("pins", "nets", "named"))
     suffix = f", {named} named" if args.names else ""
+    if args.source_update:
+        updated = sum(row.get("updated_drawings", 0) for row in results)
+        suffix += f", {updated} drawings preserved and edited"
     if args.classes:
         classified = sum(row.get("classified_packages", 0) for row in results)
         suffix += f", {classified} classified packages"
