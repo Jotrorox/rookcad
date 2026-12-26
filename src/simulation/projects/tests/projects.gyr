@@ -1,0 +1,98 @@
+use simulation as sim
+use hierarchy as h
+use circuit as c
+use project
+use os.file
+use os.temp
+use os.dir
+use str
+use fmt
+
+fn location(root: &[u8], name: &[u8]) -> h.Path {
+    var path: h.Path = []
+    path.extend(root)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+fn assert_response(root: &[u8], s: &c.Sheet, config: &[u8]) {
+    let output = location(root, "sweep")
+    let status = sim.run(s, config, &output)
+    if !status.ok { fmt.eprintln("{}", &status.message) }
+    assert(status.ok)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&location(&output, "run-1.csv"), &mut data).unwrap()
+    var lines = str.lines(&data)
+    assert(str.contains(lines.next().unwrap(), "V(headers:OUT2) magnitude"))
+    var count: usize = 0
+    while let Some(line) = lines.next() {
+        var row: [f64; ..17] = []
+        var fields = str.split(str.trim(line), b',')
+        while let Some(value) = fields.next() { row.push(str.parse_f64(value).unwrap()).unwrap() }
+        assert(row.len() == 17)
+        // H(jω) = 1 / (1 + jωRC). The shared drawing has a different R in each instance.
+        for channel in 0..2 {
+            let r = 1000.0 * (channel + 1) as f64
+            let x = 6.283185307179586 * row[0] * r * 0.0000001
+            let index = 1 + channel * 4
+            assert((row[index] - 1.0 / (1.0 + x * x)).abs() < 0.00000001)
+            assert((row[index + 1] + x / (1.0 + x * x)).abs() < 0.00000001)
+            assert((row[index + 2] * row[index + 2] - 1.0 / (1.0 + x * x)).abs() < 0.00000001)
+            assert((row[index + 8] * r + row[index] - 1.0).abs() < 0.00000001)
+            assert((row[index + 9] * r + row[index + 1]).abs() < 0.00000001)
+        }
+        count += 1
+    }
+    assert(count == 401)
+}
+
+#[test]
+fn simulate_repeated_channels_with_instance_values_and_parent_probes() {
+    var p = h.empty()
+    var s = c.empty()
+    let config = "examples/hierarchy/filters-ac.json"
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.simulation_sheet(&mut p, &mut s))
+    var settings: [u8; >..] = []
+    let _ = file.read_to(config, &mut settings).unwrap()
+    var out: [u8; >..] = []
+    assert(sim.deck(&s, &settings, &mut out).ok)
+    assert(str.contains(&out, "R101 sense0 ") && str.contains(&out, " 1e3\n"))
+    assert(str.contains(&out, "R201 sense2 ") && str.contains(&out, " 2e3\n"))
+    assert(str.contains(&out, ".save i(V__sense2)"))
+    if !sim.available() { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-rc-", &mut root).unwrap()
+    assert_response(&root, &s, config)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn simulation_only_project_leaves_production_and_topology_checks_intact() {
+    var p = h.empty()
+    var src = c.empty()
+    var out = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-bench-", &mut root).unwrap()
+    let drawing = location(&root, "bench.rooksch")
+    assert(project.load(&mut src, "examples/simulation/rc.rooksch"))
+    src.parts[0].footprint.clear()
+    assert(project.write(&src, &drawing))
+    assert(h.add_sheet(&mut p, "bench", &drawing, 0))
+    assert(!h.flatten(&mut p, &mut out) && p.errors > 0 && out.parts.len() == 0)
+    assert(h.simulation_sheet(&mut p, &mut out))
+    assert(sim.export_deck(&out, "--auto", &location(&root, "bench.cir")).ok)
+    let id = out.project
+    let size = out.parts.len()
+    assert(!h.flatten(&mut p, &mut out))
+    // Duplicate component IDs would alias distinct model terminals.
+    assert(h.add_sheet(&mut p, "copy", &drawing, 0))
+    assert(!h.simulation_sheet(&mut p, &mut out))
+    assert(out.project == id && out.parts.len() == size)
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.connect(&mut p, 1, "MISSING", "IN1", "in"))
+    assert(!h.simulation_sheet(&mut p, &mut out))
+    assert(out.project == id && out.parts.len() == size)
+    dir.remove_all(&root).unwrap()
+}

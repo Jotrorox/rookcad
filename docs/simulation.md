@@ -119,15 +119,27 @@ rookcad --sim-template blank.json
 rookcad --spice examples/simulation/rc.rooksch --auto filter.cir
 rookcad --simulate examples/simulation/rc.rooksch examples/simulation/rc-tran.json transient-results
 rookcad --simulate examples/simulation/rc.rooksch examples/simulation/rc-ac.json ac-results
+rookcad --simulate examples/hierarchy/filters.rookpro examples/hierarchy/filters-ac.json channel-results
 rookcad --simulate --demo examples/simulation/supply-op.json op-results
 rookcad --simulate --demo examples/simulation/led-dc.json dc-results
 rookcad --simulate --demo examples/simulation/supply-op.json alternate-results examples/publishing/supply.json "Alternate indicator"
 ```
 
 Both `--spice` and `--simulate` accept a publishing settings path and a
-variant name after the destination. The input is one native sheet or
-`--demo`. For a hierarchical project, export a flattened sheet first and
-use its resolved references and net labels.
+variant name after the destination. These commands and `--sim-template`
+take a native sheet, a saved project or `--demo`. Project input resolves
+each instance in memory, checks its connectivity against the project graph
+and uses the resolved package references, property overrides and net names.
+No intermediate drawing is required. The combined design must fit the
+single-sheet limits. A missing footprint can be appropriate for a simulation
+source. It still blocks production export under the default electrical rules.
+Resolve duplicate references, broken port bindings and other ambiguous
+connections before simulation.
+
+The two-channel example applies a 1 V AC source to each input. Both instances
+use the same 100 nF capacitor. The manifest assigns 1 kΩ to `R101` and 2 kΩ to
+`R201`. At 1 kHz the probe magnitudes at `headers:OUT1` and `headers:OUT2`
+should be about 0.847 V and 0.623 V, respectively.
 
 Each successful run writes `index.html`, the input `setup.json` and
 `run-N.cir`, `run-N.log` and `run-N.csv` for every case. Open `index.html` in a
