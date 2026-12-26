@@ -80,7 +80,7 @@ fn package_click(e: &mut Editor) {
 fn package_button(d: &mut Draw, e: &Editor, b: Button) {
     let browse = e.menu == ed.FP_BROWSE
     let primary = b.code == PK_PRIMARY
-    let disabled = primary && (ed.package_rows(e) == 0 || (browse && e.packages.issue.code != fp.OK))
+    let disabled = primary && (e.blocked || e.verifying || ed.package_rows(e) == 0 || (browse && e.packages.issue.code != fp.OK))
     let selected = (b.code == PK_MATCH && fp.matching(&e.packages.catalog)) ||
         (b.code == PK_FILTER && if browse { e.packages.filtered } else { e.packages.all })
     let hot = contains(b, e)
@@ -156,7 +156,7 @@ fn package_row(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, row: usize) {
         let id = fp.choice(&e.packages.catalog, row)
         let split = str.find(id, b':').unwrap_or(0)
         let target = e.packages.target
-        let current = target < e.sheet.parts.len() && str.eq(&e.sheet.parts[target].footprint, id)
+        let current = e.packages.common && target < e.sheet.parts.len() && str.eq(&e.sheet.parts[target].footprint, id)
         package_text(d, x + 12.0, y + 17.0, w - 24.0, 13.5, &id[split + 1..id.len()], ink)
         package_text(d, x + 12.0, y + 34.0, w - if current { 95.0 } else { 24.0 }, 12.0, &id[0..split], MUTED)
         if current { text(d, x + w - 64.0, y + 34.0, 11.5, "Current", MINT) }
@@ -190,12 +190,13 @@ fn package_list(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
         let label: &[u8] = if !browse {
             if e.packages.report.checked == 0 { "No board components on this sheet" } else { "All assigned pin numbers match" }
         } else if !fp.ready(&e.packages.roots) { "No footprint libraries found" }
+        else if fp.count(&e.packages.catalog) == 0 { "No .kicad_mod files found" }
         else if e.packages.filter_problem != fp.OK { fp.message(e.packages.filter_problem) }
         else if fp.pending(&e.packages.catalog) { "Checking pad numbers…" }
         else if fp.matching(&e.packages.catalog) { "No matching pad numbers" }
         else if e.packages.filtered { "No matches with the symbol filters" } else { "No matching footprints" }
         package_text(d, x, y + 30.0, w, 14.0, label, FG)
-        if browse && !fp.ready(&e.packages.roots) { text(d, x, y + 57.0, 12.0, "Set ROOKCAD_FOOTPRINT_PATH and reopen.", WARM) }
+        if browse && fp.count(&e.packages.catalog) == 0 { text(d, x, y + 57.0, 12.0, "Set ROOKCAD_FOOTPRINT_PATH and reopen.", WARM) }
     }
     let m = if browse && fp.pending(&e.packages.catalog) {
         fmt.write(&mut b, "{}  •  {}%", n, fp.progress(&e.packages.catalog)).unwrap_or(0)
@@ -205,6 +206,20 @@ fn package_list(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
         text(d, x + if e.packages.selected == 0 { 0.0 } else { 114.0 }, f.y + f.h - 27.0, 12.5,
             if e.packages.complete { "↑ ↓   Select     Ctrl+C   Copy" } else { "Partial scan" }, if e.packages.complete { MUTED } else { WARM })
     }
+}
+
+fn pad_caption(e: &Editor, p: &fp.Pad, out: &mut [u8]) -> usize {
+    if p.electrical {
+        if let Some((id, j)) = ed.package_terminal(e, &p.number) {
+            let part = &e.sheet.parts[id]
+            let name = c.terminal_name(&e.sheet, part, j)
+            let label: &[u8] = if str.eq(name, "~") { "" } else { name }
+            return fmt.write(out, "Pad {}    {}{} {}    {:.2} × {:.2} mm    at {:.2}, {:.2}",
+                &p.number, c.ref_prefix(part), part.number, label, p.width, p.height, p.x, p.y).unwrap_or(0)
+        }
+    }
+    let kind: &[u8] = if p.kind == fp.NPTH { "Hole" } else { "Pad" }
+    fmt.write(out, "{} {}   {:.2} × {:.2} mm    at {:.2}, {:.2}", kind, &p.number, p.width, p.height, p.x, p.y).unwrap_or(0)
 }
 
 fn package_details(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
@@ -224,7 +239,7 @@ fn package_details(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
         package_text(d, x, bottom - 132.0, w, 13.0, &b[0..n], FG)
         if hit < m.pads.len() {
             let p = &m.pads[hit]
-            let n2 = fmt.write(&mut b, "{} {}   {:.2} × {:.2} mm    at  {:.2}, {:.2}", if p.kind == fp.NPTH { "Hole" } else { "Pad" }, &p.number, p.width, p.height, p.x, p.y).unwrap_or(0)
+            let n2 = pad_caption(e, p, &mut b)
             package_text(d, x, bottom - 111.0, w, 12.0, &b[0..n2], MINT)
         } else {
             let label: &[u8] = if m.description.len() == 0 { "Scroll to zoom. Hover over a pad for dimensions." } else { &m.description }

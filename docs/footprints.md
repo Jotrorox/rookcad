@@ -14,9 +14,11 @@ copy a footprint ID for later use.
    package. You can select an early result or refine the search while the
    remaining candidates load. **Rescan** refreshes the directory index and
    cached matches after a library changes.
-3. Inspect the preview. Scroll over it to zoom around the pointer, use **Fit**
-   to reset, and hover over a pad for its dimensions and position in mm.
-   The reported outer dimensions include drawing strokes and courtyard lines.
+3. Scroll over the preview to zoom around the pointer and use **Fit** to reset.
+   Hover over a pad to see the corresponding pin, dimensions and position in
+   mm. All pads sharing that electrical number light up together. Red marks
+   a pad with no corresponding symbol pin. The reported outer dimensions
+   include drawing strokes and courtyard lines.
 4. Choose **Assign footprint**. RookCAD reopens the file and checks the entire
    selection before editing. A locked unit or incompatible package prevents
    all changes. Undo restores all affected units together.

@@ -16,7 +16,7 @@ pub struct Packages {
     pub roots: fp.Roots, pub catalog: fp.Catalog, pub model: fp.Model, pub report: fp.Report,
     pub issue: fp.Issue, pub query: [u8; ..256], pub filters: [u8; ..512],
     pub filter_problem: u8, last_draw: u64,
-    pub filtered: bool, pub all: bool, pub marked: bool, pub complete: bool,
+    pub common: bool, pub filtered: bool, pub all: bool, pub marked: bool, pub complete: bool,
     pub failures: usize, pub target: usize, pub selected: usize,
     pub zoom: f32, pub dx: f32, pub dy: f32,
     scanned: bool, repair: bool, previous: usize, first: usize,
@@ -28,7 +28,7 @@ fn packages() -> Packages {
         roots: fp.EMPTY_ROOTS, catalog: fp.catalog(), model: fp.model(), report: fp.report(),
         issue: fp.Issue { id: c.NONE, code: fp.NOT_ASSIGNABLE, number: [] },
         filter_problem: fp.OK, last_draw: 0,
-        query: [], filters: [], filtered: false, all: false, marked: false, complete: false,
+        query: [], filters: [], common: false, filtered: false, all: false, marked: false, complete: false,
         failures: 0, target: c.NONE, selected: 0, zoom: 1.0, dx: 0.0, dy: 0.0,
         scanned: false, repair: false, previous: 0, first: 0, session: 0, revision: 0,
     }
@@ -70,6 +70,31 @@ pub fn package_id(e: &Editor) -> &[u8] {
         return ""
     }
     fp.choice(&e.packages.catalog, e.row)
+}
+
+fn terminal_by_number(e: &Editor, id: usize, number: &[u8]) -> Option<(usize, usize)> {
+    let p = &e.sheet.parts[id]
+    for j in 0..c.count(p) {
+        if str.eq(c.terminal_number(&e.sheet, p, j), number) { return Some((id, j)) }
+    }
+    None
+}
+
+// Resolve a hovered pad against the same physical package as the checker,
+// including terminals that belong to a sibling schematic unit.
+pub fn package_terminal(e: &Editor, number: &[u8]) -> Option<(usize, usize)> {
+    if !package_valid(e) || number.len() == 0 { return None }
+    let id = if e.menu == FP_CHECK { e.packages.issue.id } else { e.packages.target }
+    if id >= e.sheet.parts.len() { return None }
+    if let Some(pin) = terminal_by_number(e, id, number) { return Some(pin) }
+    let p = &e.sheet.parts[id]
+    if p.package != 0 {
+        for i in 0..e.sheet.parts.len() {
+            if i == id || e.sheet.parts[i].exclude_board || !c.same_package(p, &e.sheet.parts[i]) { continue }
+            if let Some(pin) = terminal_by_number(e, i, number) { return Some(pin) }
+        }
+    }
+    None
 }
 
 fn package_targets(ids: &mut [usize; >..<], e: &Editor) {
@@ -177,7 +202,7 @@ pub fn refresh_packages(e: &mut Editor) {
 }
 
 fn open_packages(e: &mut Editor, code: u8) {
-    if e.verifying { return }
+    if e.blocked || e.verifying { return }
     finish_field(e)
     cancel(e)
     e.menu = code
@@ -202,6 +227,7 @@ fn open_packages(e: &mut Editor, code: u8) {
     var ids: [usize; >..<] = []
     package_targets(&mut ids, e)
     e.packages.selected = ids.len()
+    e.packages.common = ids.len() > 0
     if ids.len() != 0 {
         e.packages.target = ids[0]
         let p = &e.sheet.parts[ids[0]]
@@ -209,6 +235,9 @@ fn open_packages(e: &mut Editor, code: u8) {
             e.packages.filters = c.entry(&e.sheet, p).meta.filters
         }
         let preferred = &p.footprint
+        for id in &ids {
+            if !str.eq(preferred, &e.sheet.parts[id].footprint) { e.packages.common = false }
+        }
         e.packages.filtered = e.packages.filters.len() > 0 &&
             (preferred.len() == 0 || fp.filter_matches(preferred, &e.packages.filters))
     } else { e.packages.filtered = false }
@@ -269,6 +298,7 @@ pub fn package_locate(e: &mut Editor) {
 }
 
 pub fn package_primary(e: &mut Editor) {
+    if e.blocked || e.verifying { return }
     if !package_valid(e) {
         cancel(e)
         note(e, "Sheet changed. Open the footprint browser again.")
@@ -290,8 +320,14 @@ pub fn package_primary(e: &mut Editor) {
     var ids: [usize; >..<] = []
     package_targets(&mut ids, e)
     let name = fp.choice(&e.packages.catalog, e.row)
-    e.packages.issue = fp.assign(&mut e.sheet, &e.packages.roots, &ids, name)
-    if e.packages.issue.code != fp.OK { return }
+    let result = fp.assign(&mut e.sheet, &e.packages.roots, &ids, name)
+    if result.code != fp.OK {
+        // A library may have changed since the user chose this candidate.
+        // Refresh the drawing as well as the reason assignment was refused.
+        preview_package(e)
+        e.packages.issue = result
+        return
+    }
     // Include sibling units that were updated outside of the selection.
     ids.clear()
     for i in 0..e.sheet.parts.len() {
@@ -311,12 +347,12 @@ pub fn package_primary(e: &mut Editor) {
 
 fn package_text(e: &mut Editor, text: &[u8]) {
     if e.menu != FP_BROWSE { return }
+    let keep = if e.packages.marked { 0 } else { e.packages.query.len() }
+    if text.len() > 256 - keep { return }
     if e.packages.marked { e.packages.query.clear() }
     e.packages.marked = false
-    if e.packages.query.len() + text.len() <= 256 {
-        e.packages.query.extend(text)
-        search_packages(e, false)
-    }
+    e.packages.query.extend(text)
+    search_packages(e, false)
 }
 
 pub fn clear_package_query(e: &mut Editor) {

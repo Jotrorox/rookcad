@@ -1,3 +1,5 @@
+use symbols as sy
+use fmt
 use editor as ed
 use win
 use footprints as fp
@@ -422,9 +424,70 @@ fn footprint_editor_compatible_and_recheck() {
     file.remove(&fp_child(&root, "Lab.pretty/Pair.kicad_mod")).unwrap()
     ed.package_primary(&mut e)
     assert(e.menu == ed.FP_BROWSE && e.packages.issue.code == fp.NOT_FOUND && !ed.dirty(&e))
+    assert(!e.packages.model.loaded && e.packages.model.pads.len() == 0)
     ed.refresh_packages(&mut e)
     ed.type_text(&mut e, "Lab:Pair")
     assert(ed.rows(&e) == 0 && !e.packages.model.loaded)
+    env.unset("ROOKCAD_FOOTPRINT_PATH").unwrap()
+    dir.remove_all(&root).unwrap()
+}
+
+fn fp_grid_device(sheet: &mut c.Sheet, root: &[u8]) {
+    var symbol = sy.empty()
+    symbol.name.extend("Test connector")
+    symbol.value.extend("Ten lanes")
+    symbol.prefix.extend("J")
+    symbol.filters.extend("Lab:Grid_*")
+    var data: [u8; >..] = []
+    data.extend("(footprint Grid_10")
+    for i in 0..10 {
+        var b: [u8; 128] = undefined
+        let n = fmt.write(&mut b, "A{}", i + 1).unwrap()
+        var pin = sy.Pin { at: sy.Point { x: 0, y: i as i64 * c.GRID }, number: [], name: [],
+            length: c.GRID, angle: 0, role: sy.PASSIVE, shape: 0, hidden: false }
+        pin.number.extend(&b[0..n])
+        pin.name.extend("Lane_")
+        pin.name.extend(&b[0..n])
+        symbol.pins.push(pin)
+        let m = fmt.write(&mut b, "(pad A{} smd circle (at {} 0)(size 1 1)(layers F.Cu))", i + 1, i).unwrap()
+        data.extend(&b[0..m])
+    }
+    data.extend("(pad A1 smd circle (at 0 2)(size 1 1)(layers F.Cu))(pad 99 np_thru_hole circle (at 0 3)(size 1 1)(drill 1)(layers *.Cu)))")
+    file.write_all(&fp_child(root, "Lab.pretty/Grid_10.kicad_mod"), &data).unwrap()
+    assert(sy.redraw_pins(&mut symbol))
+    let a = c.from_symbol(sheet, &symbol, "Lab:Test", 12, 1, c.pt(0, 0)).unwrap()
+    let b = c.from_symbol(sheet, &symbol, "Lab:Test", 13, 2, c.pt(12, 0)).unwrap()
+    sheet.parts.push(a)
+    sheet.parts.push(b)
+}
+
+#[test]
+fn footprint_symbol_pin_names_filters_and_bulk_review() {
+    var root: [u8; >..] = []
+    let _ = fp_fixture(&mut root)
+    env.set("ROOKCAD_FOOTPRINT_PATH", &root).unwrap()
+    var e = ed.init()
+    ed.resize(&mut e, 960.0, 680.0, 1.0)
+    fp_grid_device(&mut e.sheet, &root)
+    ed.reset(&mut e)
+    e.selected = 0
+    e.group[1] = true
+    e.grouped = 1
+    ed.action(&mut e, ed.FP_BROWSE)
+    assert(e.packages.selected == 2)
+    assert(e.packages.filtered && ed.rows(&e) == 1 && e.packages.issue.code == fp.OK)
+    assert(fp.contacts(&e.packages.model) == 10 && e.packages.model.pads.len() == 12)
+    assert(ed.package_terminal(&e, "A10") == Some((0, 9)))
+    assert(ed.package_terminal(&e, "a10").is_none() && ed.package_terminal(&e, "99").is_none())
+    ed.package_filter(&mut e)
+    ed.type_text(&mut e, "Lab:")
+    ed.package_compatible(&mut e)
+    var deadline: u64 = 0
+    while fp.pending(&e.packages.catalog) { let _ = ed.poll_packages(&mut e, 0, &mut deadline) }
+    assert(ed.rows(&e) == 1 && str.eq(ed.package_id(&e), "Lab:Grid_10"))
+    ed.package_primary(&mut e)
+    assert(str.eq(&e.sheet.parts[0].footprint, "Lab:Grid_10"))
+    assert(str.eq(&e.sheet.parts[1].footprint, "Lab:Grid_10"))
     env.unset("ROOKCAD_FOOTPRINT_PATH").unwrap()
     dir.remove_all(&root).unwrap()
 }
