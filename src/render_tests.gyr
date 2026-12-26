@@ -1,0 +1,156 @@
+use gpu
+use scene
+use circuit as c
+use editor as ed
+use str
+use os.clock
+
+// Use identical camera-local geometry and a matching five-grid phase. A
+// single f32 world coordinate loses the fractional step at the far views.
+fn distant_cell_alignment() {
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 256, 256, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var drawing = scene.open(&mut dev).unwrap()
+    var e = ed.init()
+    ed.resize(&mut e, 256.0, 256.0, 1.0)
+    e.hidden = true
+    var reference: [u8; 256 * 256 * 4] = undefined
+    var pixels: [u8; 256 * 256 * 4] = undefined
+    let centers: [i64; 3] = [0, -32000, 32000]
+    for center in centers {
+        c.clear(&mut e.sheet)
+        let x = center * c.GRID - 1234567
+        let y = center * c.GRID + 333333
+        assert(c.append(&mut e.sheet, c.nm(-c.LIMIT, y), c.nm(c.LIMIT, y)))
+        assert(c.append(&mut e.sheet, c.nm(x, -c.LIMIT), c.nm(x, c.LIMIT)))
+        e.sheet.parts.push(c.part(c.RES, 1, c.nm(x + c.GRID, y)))
+        ed.reset(&mut e)
+        e.zoom = 72.0
+        e.ox = 128.0 - center as f64 * e.zoom
+        e.oy = e.ox
+        drawing = scene.update(drawing, &mut dev, &e)
+        scene.draw(&mut drawing, &e)
+        scene.verify(&drawing, &e)
+        assert(!drawing.failed && drawing.visible > 0)
+        gpu.finish(&mut dev)
+        gpu.read_texture(&target, &mut dev, &mut pixels)
+        // Sample both green wires away from the crossing and the symbol.
+        assert(pixels[(146 * 256 + 200) * 4 + 1] > 128)
+        assert(pixels[(200 * 256 + 58) * 4 + 1] > 128)
+        if center == 0 { reference = pixels } else { assert(str.eq(&reference, &pixels)) }
+    }
+    scene.close(&mut dev, drawing)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
+}
+
+// Toggling a no-connect must touch one stroke. Adding a custom pin then
+// grows that full page. Check both frame slots across undo and redo.
+fn retained_page_growth() {
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 512, 512, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var drawing = scene.open(&mut dev).unwrap()
+    var e = ed.init()
+    e.hidden = true
+    ed.resize(&mut e, 512.0, 512.0, 1.0)
+    for i in 0..192 {
+        e.sheet.parts.push(c.part(c.RES, i as u32 + 1, c.pt(4 * i as i32, 0)))
+    }
+    var ic = c.part(c.IC, 1, c.pt(-12, 0))
+    while ic.table.len() > 2 { let _ = ic.table.pop() }
+    e.sheet.parts[1] = ic
+    assert(c.append(&mut e.sheet, c.pt(-10, 5), c.pt(800, 5)))
+    ed.reset(&mut e)
+    e.zoom = 16.0
+    e.ox = 256.0
+    e.oy = 256.0
+    var graph = c.graph()
+    for i in 0..10 {
+        if i == 2 {
+            ed.action(&mut e, ed.NC)
+            ed.motion(&mut e, 256.0, 208.0)
+            ed.press(&mut e, 1, false)
+            assert(e.sheet.parts[0].nc == 1)
+        }
+        if i == 4 {
+            e.selected = 1
+            ed.action(&mut e, ed.MORE)
+            assert(e.sheet.parts[1].table.len() == 3)
+        }
+        if i == 6 { ed.undo(&mut e, false) }
+        if i == 7 { ed.undo(&mut e, true) }
+        if i == 0 || i == 2 || i == 4 || i == 6 || i == 7 {
+            c.update_graph(&mut graph, &e.sheet)
+            let _ = c.check_updated(&mut graph, &e.sheet)
+            scene.stage(&mut drawing, &e)
+        }
+        drawing = scene.update(drawing, &mut dev, &e)
+        scene.draw(&mut drawing, &e)
+        scene.verify(&drawing, &e)
+        gpu.finish(&mut dev)
+        assert(!drawing.failed)
+        if i == 2 || i == 3 { assert(drawing.uploaded == 1) }
+        if i >= 4 { assert(drawing.uploaded <= 9 * 64) }
+        if i == 9 { assert(drawing.uploaded == 0) }
+    }
+    // A worker publishes a second image at the same document revision.
+    // Check masking before publication and the actual markers afterwards.
+    var worker = c.analysis()
+    if c.start_analysis(&mut worker) {
+        for step in 0..2 {
+            if step == 1 {
+                e.selected = 1
+                ed.action(&mut e, ed.LESS)
+                assert(e.sheet.parts[1].table.len() == 2)
+            }
+            let changes = ed.changed_slots(&e, worker.revision)
+            assert(c.poll_analysis(&mut worker, &e.sheet, e.session, e.revision, changes))
+            for phase in 0..2 {
+                if phase == 1 {
+                    let deadline = clock.monotonic_us() + 5000000
+                    while c.poll_analysis(&mut worker, &e.sheet, e.session, e.revision, None) {
+                        assert(clock.monotonic_us() < deadline)
+                        clock.sleep(1.ms())
+                    }
+                }
+                assert(c.pending() == (phase == 0))
+                drawing = scene.update(drawing, &mut dev, &e)
+                scene.draw(&mut drawing, &e)
+                scene.verify(&drawing, &e)
+                gpu.finish(&mut dev)
+            }
+        }
+        // The worker settles only after a gesture longer than the
+        // journal. Restore the markers for the two edited records.
+        for i in 0..ed.DEPTH * 2 {
+            let id: usize = if i < ed.DEPTH { 2 } else { 128 }
+            e.sheet.parts[id].at.y += c.GRID
+            ed.publish_records(&mut e, &[id], &[])
+            assert(ed.poll_nets(&mut e, &mut worker))
+            drawing = scene.update(drawing, &mut dev, &e)
+            scene.draw(&mut drawing, &e)
+            gpu.finish(&mut dev)
+        }
+        await_nets(&mut e, &mut worker)
+        for _i in 0..2 {
+            drawing = scene.update(drawing, &mut dev, &e)
+            scene.draw(&mut drawing, &e)
+            scene.verify(&drawing, &e)
+            assert(drawing.uploaded <= 64)
+            gpu.finish(&mut dev)
+        }
+        c.stop_analysis(&mut worker)
+    }
+    scene.close(&mut dev, drawing)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
+}
+
+fn verify_rendering() {
+    distant_cell_alignment()
+    retained_page_growth()
+}

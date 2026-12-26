@@ -1,0 +1,219 @@
+use circuit as c
+use str
+use win.Key
+
+// Search state belongs to the left panel, independent of the command
+// palette, inspector and selected object. SEARCH means keyboard focus.
+pub struct Library {
+    pub open: bool, pub query: [u8; ..48], pub row: usize, first: usize,
+}
+
+fn library() -> Library { Library { open: false, query: [], row: 0, first: 0 } }
+
+pub const LIBRARY_TOP: f32 = TOP + 84.0
+pub const LIBRARY_ROW: f32 = 43.0
+
+pub fn over_library(e: &Editor) -> bool {
+    e.library.open && e.mx >= 0.0 && e.mx < left(e) && e.my >= TOP && e.my < e.h - FOOT
+}
+
+pub fn open_library(e: &mut Editor) {
+    if !e.library.open { e.ox += SIDE as f64 * 0.5 }
+    found_project = 0
+    e.library.open = true
+    e.library.query.clear()
+    e.library.row = 0
+    e.library.first = 0
+    e.menu = SEARCH
+}
+
+fn library_text(e: &mut Editor, text: &[u8]) {
+    if e.library.query.len() + text.len() <= 48 {
+        e.library.query.extend(text)
+        e.library.row = 0
+        e.library.first = 0
+    }
+}
+
+fn builtin(kind: u8) -> c.Part { c.make_part(1, kind, 1, c.pt(0, 0)) }
+
+fn symbol_match(kind: u8, query: &[u8]) -> bool {
+    if matches(c.name(kind), query) || matches(alias(kind), query) { return true }
+    // The label tool generates the next free name. A query for an exact
+    // existing name must instead select that instance's electrical value.
+    kind != c.LABEL && matches(&builtin(kind).value, query)
+}
+
+// Entries below PARTS are templates from the committed sheet. References,
+// pose, no-connects and supply flags belong to an instance, not a template.
+pub fn library_item(e: &Editor, id: usize) -> c.Part {
+    if id < c.PARTS { committed(e).parts[id] } else { builtin((id - c.PARTS) as u8) }
+}
+
+fn template(p: c.Part) -> c.Part {
+    var v = p
+    v.uid = 1
+    v.number = 1
+    v.at = c.pt(0, 0)
+    v.turn = 0
+    v.mirror = false
+    v.nc = 0
+    v.external = false
+    v
+}
+
+fn hash_bytes(hash: usize, bytes: &[u8]) -> usize {
+    var h = hash
+    for b in bytes { h = (h ^ b as usize) *% 16777619 }
+    h
+}
+
+fn template_hash(p: &c.Part) -> usize {
+    var h = hash_bytes(p.kind as usize, &p.value)
+    h = hash_bytes(hash_bytes(h, &p.footprint), &p.mpn)
+    for t in &p.table {
+        h = hash_bytes(hash_bytes(h, &t.name), &t.number) *% 31 +% t.role as usize
+        if t.right { h = h ^ 1 }
+    }
+    for f in &p.fields { h = hash_bytes(hash_bytes(h, &f.name), &f.value) }
+    h
+}
+
+// As with the spatial index there is one active sheet. Avoid a full scan
+// per frame or pointer motion while the user leaves a search open.
+static var results: [usize; ..c.PARTS + 10] = []
+static var distinct: [usize; c.PARTS * 2] = [0; c.PARTS * 2]
+static var found_query: [u8; ..48] = []
+static var found_project: u64 = 0
+static var found_state: u64 = 0
+static var found_revision: u64 = 0
+
+fn reuse_results(e: &Editor) -> bool {
+    if found_project != committed(e).project || !str.eq(&found_query, &e.library.query) { return false }
+    if found_state == state(e) || found_query.len() == 0 { return true }
+    if let Some(changes) = changed_slots(e, found_revision) {
+        for id in changes { if id < c.PARTS { return false } }
+        return true
+    }
+    false
+}
+
+pub fn library_results(e: &Editor) -> &[usize] {
+    let q = &e.library.query
+    let s = committed(e)
+    let reuse = reuse_results(e)
+    found_state = state(e)
+    found_revision = e.revision
+    if reuse { return &results }
+    found_project = s.project
+    found_query = e.library.query
+    results.clear()
+    for k in KINDS {
+        if symbol_match(k, q) { results.push(c.PARTS + k as usize).unwrap() }
+    }
+    if q.len() == 0 { return &results }
+    var buckets: usize = 32
+    while buckets < 2 * s.parts.len() { buckets *= 2 }
+    for i in 0..buckets { distinct[i] = c.NONE }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !matches(&p.value, q) { continue }
+        let v = template(s.parts[i])
+        if p.kind != c.LABEL && same_part(&v, &builtin(p.kind)) { continue }
+        var k = template_hash(p) & (buckets - 1)
+        while distinct[k] != c.NONE && !same_part(&v, &template(s.parts[distinct[k]])) {
+            k = (k + 1) & (buckets - 1)
+        }
+        if distinct[k] != c.NONE { continue }
+        distinct[k] = i
+        results.push(i).unwrap()
+    }
+    &results
+}
+
+pub fn library_capacity(e: &Editor) -> usize {
+    ((e.h - FOOT - LIBRARY_TOP - 6.0) / LIBRARY_ROW).max(1.0) as usize
+}
+
+pub fn library_first(e: &Editor, n: usize) -> usize {
+    let rows = library_capacity(e)
+    let end = (e.library.row + 1).min(n)
+    e.library.first.min(n.max(rows) - rows).max(end.max(rows) - rows)
+}
+
+pub fn scroll_library(e: &mut Editor, down: bool) {
+    let n = library_results(e).len()
+    let rows = library_capacity(e)
+    let first = library_first(e, n)
+    e.library.first = if down { (first + 1).min(n.max(rows) - rows) } else { first.max(1) - 1 }
+    e.library.row = e.library.row.max(e.library.first).min(e.library.first + rows - 1).min(n.max(1) - 1)
+}
+
+fn navigate_library(e: &mut Editor, key: Key) {
+    let last = library_results(e).len().max(1) - 1
+    let row = e.library.row.min(last)
+    e.library.row = match key {
+        Key.Home => 0, Key.End => last,
+        Key.Down => (row + 1).min(last),
+        _ => row.max(1) - 1,
+    }
+    e.library.first = library_first(e, last + 1).min(e.library.row)
+}
+
+fn choose_library(e: &mut Editor, row: usize) -> u8 {
+    let list = library_results(e)
+    if row >= list.len() || e.blocked { return 0 }
+    let id = list[row]
+    e.library.row = row
+    e.menu = 0
+    if id >= c.PARTS { return (id - c.PARTS) as u8 }
+    let v = template(committed(e).parts[id])
+    placing(e, v.kind)
+    e.ghost.definition = v.definition
+    e.ghost.value = v.value
+    e.ghost.footprint = v.footprint
+    e.ghost.mpn = v.mpn
+    e.ghost.fields = v.fields
+    e.ghost.table = v.table
+    0
+}
+
+pub fn library_press(e: &mut Editor) {
+    if !over_library(e) { return }
+    if e.my < TOP + 39.0 && e.mx >= SIDE - 40.0 {
+        e.library.open = false
+        e.ox -= SIDE as f64 * 0.5
+        e.menu = 0
+    } else if e.my >= TOP + 39.0 && e.my < LIBRARY_TOP {
+        cancel(e)
+        e.menu = SEARCH
+        if e.mx >= SIDE - 42.0 {
+            e.library.query.clear()
+            e.library.row = 0
+            e.library.first = 0
+        }
+    } else if e.my >= LIBRARY_TOP {
+        let row = ((e.my - LIBRARY_TOP) / LIBRARY_ROW) as usize
+        if row >= library_capacity(e) { return }
+        let first = library_first(e, library_results(e).len())
+        let code = choose_library(e, first + row)
+        if code != 0 { action(e, code) }
+    }
+}
+
+fn library_key(e: &mut Editor, k: Key) -> u8 {
+    match k {
+        Key.Escape => { e.menu = 0 }
+        Key.Return | Key.PadEnter => return choose_library(e, e.library.row),
+        Key.Up | Key.Down | Key.Home | Key.End => navigate_library(e, k),
+        Key.Backspace | Key.Delete => {
+            while let Some(ch) = e.library.query.pop() {
+                if ch & 0xC0 != 0x80 { break }
+            }
+            e.library.row = 0
+            e.library.first = 0
+        }
+        _ => {}
+    }
+    0
+}

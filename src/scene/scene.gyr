@@ -11,13 +11,14 @@ const CAPACITY: usize = WIRES * 3 + (PARTS + 1) * 32
 const WORDS: usize = (NONE + 32) / 32
 
 struct Stroke gpu {
-    x: f32, y: f32, dx: f32, dy: f32,
-    style: u32, owner: u32, net: u32, pad: u32,
+    x: f32, y: f32, u: f32, v: f32,
+    style: u32, owner: u32, net: u32, cell: u32,
 }
 
 struct View gpu {
     width: f32, height: f32, ox: f32, oy: f32,
-    zoom: f32, step: f32, scale: f32, pad: f32,
+    zoom: f32, step: f32, scale: f32, pending: u32,
+    cell_x: f32, cell_y: f32, grid_x: f32, grid_y: f32,
     selected: u32, hover: u32, net: u32, group_offset: u32,
 }
 
@@ -35,7 +36,7 @@ shader copper {
     }
 
     fragment grid(pixel: simd<f32, 4>) -> simd<f32, 4> {
-        let p = (simd(pixel.x, pixel.y) - simd(cam.ox, cam.oy)) / cam.step
+        let p = (simd(pixel.x, pixel.y) - simd(cam.grid_x, cam.grid_y)) / cam.step
         let cell = floor(p + 0.5)
         let d = length((p - cell) * cam.step)
         let major = length(cell - floor(cell / 5.0 + 0.5) * 5.0) < 0.1
@@ -51,19 +52,34 @@ shader copper {
 
     vertex corner(id: u32, v: u32) -> Position {
         let s = strokes[visible_blocks[id / 64] + id % 64]
-        let delta = simd(s.dx, s.dy) * cam.zoom
+        let style = s.style & 255
+        let end = s.style >> 8
+        let origin = simd(cam.ox, cam.oy)
+        let base = simd(cam.cell_x, cam.cell_y)
+        let ac = simd((s.cell & 4095) as f32, (s.cell >> 12) as f32) - base
+        let bc = simd((end & 4095) as f32, (end >> 12) as f32) - base
+        var a = origin + (ac * 64.0 + simd(s.x, s.y)) * cam.zoom
+        var b = origin + (bc * 64.0 + simd(s.u, s.v)) * cam.zoom
+        if style == 0 {
+            // Clip long orthogonal wires before computing a midpoint.
+            // End caps remain outside the viewport, with no internal seams.
+            let margin = cam.zoom + 8.0 * cam.scale
+            a = simd(clamp(a.x, -margin, cam.width + margin), clamp(a.y, -margin, cam.height + margin))
+            b = simd(clamp(b.x, -margin, cam.width + margin), clamp(b.y, -margin, cam.height + margin))
+        }
+        let delta = b - a
         let len = length(delta)
         var dir = simd(1.0, 0.0)
         if len > 0.0 { dir = delta / len }
-        let center = simd(cam.ox, cam.oy) + simd(s.x, s.y) * cam.zoom + delta * 0.5
+        let center = a + delta * 0.5
         var color = simd(0.093, 0.745, 0.495)
         var radius = max(0.058 * cam.zoom, 0.68 * cam.scale)
-        if s.style == 1 {
+        if style == 1 || style >= 6 {
             color = simd(0.365, 0.59, 1.0)
             radius = max(0.073 * cam.zoom, 0.75 * cam.scale)
         }
-        if s.style == 2 { radius = max(0.224 * cam.zoom, 1.8 * cam.scale) }
-        if s.style == 3 {
+        if style == 2 { radius = max(0.224 * cam.zoom, 1.8 * cam.scale) }
+        if style == 3 {
             color = simd(1.0, 0.38, 0.15)
             radius = max(0.171 * cam.zoom, 1.45 * cam.scale)
         }
@@ -80,20 +96,35 @@ shader copper {
             if (word >> (s.owner % 32)) % 2 == 1 { color = simd(1.0, 0.68, 0.2) }
         }
         if s.owner == cam.selected { color = simd(1.0, 0.68, 0.2) }
-        if s.style == 4 { color = simd(0.2, 0.96, 0.69) }
-        var x = len * 0.5 + radius + 1.0
+        if style == 4 { color = simd(0.2, 0.96, 0.69) }
+        var extent = len * 0.5
+        var x = extent + radius + 1.0
         var y = radius + 1.0
+        // A no-connect occupies the same record as a pin marker. Negative
+        // extent encodes the two diagonal half-lengths for the fragment.
+        if style == 7 {
+            let arm = max(0.31 * cam.zoom, 1.65 * cam.scale)
+            extent = -arm * 1.41421356
+            x += arm
+            y += arm
+        }
         if v % 2 == 0 { x = -x }
         if v < 2 { y = -y }
         let p = center + dir * x + simd(-dir.y, dir.x) * y
         var cx = p.x / cam.width * 2.0 - 1.0
-        if s.style == 5 { cx = -4.0 }
+        if style == 5 || (style == 6 && cam.zoom < 4.0 * cam.scale) { cx = -4.0 }
+        if cam.pending != 0 && (style == 2 || style == 3) { cx = -4.0 }
         let cy = 1.0 - p.y / cam.height * 2.0
-        Position { clip: simd(cx, cy, 0.0, 1.0), @data: simd(x, y, len * 0.5, radius), @ink: color }
+        Position { clip: simd(cx, cy, 0.0, 1.0), @data: simd(x, y, extent, radius), @ink: color }
     }
 
     fragment paint(data: simd<f32, 4>, ink: simd<f32, 3>) -> simd<f32, 4> {
-        let d = length(simd(max(abs(data.x) - data.z, 0.0), data.y))
+        var d = length(simd(max(abs(data.x) - data.z, 0.0), data.y))
+        if data.z < 0.0 {
+            let along = (abs(data.x) + abs(data.y)) * 0.70710678
+            let across = (abs(data.x) - abs(data.y)) * 0.70710678
+            d = length(simd(max(along + data.z, 0.0), across))
+        }
         simd(ink.x, ink.y, ink.z, clamp(data.w + 0.5 - d, 0.0, 1.0))
     }
 }
@@ -111,8 +142,7 @@ pub affine struct Scene {
     a: Slot, b: Slot, second: bool,
     sh: Shader<copper, Loaded>,
     view: View,
-    generation: u64,
-    last: u64, older: u64,
+    serial: u64, revision: u64, epoch: u32, pending: bool,
     pub uploaded: usize,
     pub packed: usize, pub visible: usize, pub range_bytes: usize,
     pub allocated: usize, pub growths: usize, pub failed: bool,
@@ -137,7 +167,7 @@ pub fn open(dev: &mut gpu.Gpu) -> Result<Scene, gpu.Error> {
         }
     }
     let sh = copper.load(dev)
-    Ok(Scene { a: a, b: b, second: false, sh: sh, view: undefined, generation: 0, last: 0, older: 0, uploaded: 0, packed: 0, visible: 0, range_bytes: 0, allocated: 2 * (4096 * 32 + (64 + WORDS) * 4), growths: 0, failed: false })
+    Ok(Scene { a: a, b: b, second: false, sh: sh, view: undefined, serial: 0, revision: 0, epoch: 0, pending: false, uploaded: 0, packed: 0, visible: 0, range_bytes: 0, allocated: 2 * (4096 * 32 + (64 + WORDS) * 4), growths: 0, failed: false })
 }
 
 fn drop_slot(dev: &mut gpu.Gpu, slot: Slot) {
@@ -155,13 +185,14 @@ pub fn close(dev: &mut gpu.Gpu, scene: Scene) {
 // Keep CPU mirrors of the two in-flight images. Never read a mapped GPU
 // buffer to diff a revision. The temporary placement ghost is outside the
 // retained prefix and is overwritten as soon as the sheet grows.
-const ZERO: Stroke = Stroke { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, style: 0, owner: 0, net: 0, pad: 0 }
+const ZERO: Stroke = Stroke { x: 0.0, y: 0.0, u: 0.0, v: 0.0, style: 0, owner: 0, net: 0, cell: 0 }
+const HIDDEN: Stroke = Stroke { x: 0.0, y: 0.0, u: 0.0, v: 0.0, style: 5, owner: 0, net: 0, cell: 0 }
 static var scratch: [Stroke; CAPACITY] = [ZERO; CAPACITY]
 static var prior_a: [Stroke; CAPACITY] = [ZERO; CAPACITY]
 static var prior_b: [Stroke; CAPACITY] = [ZERO; CAPACITY]
 
 fn equal(a: Stroke, b: Stroke) -> bool {
-    a.x == b.x && a.y == b.y && a.dx == b.dx && a.dy == b.dy &&
+    a.x == b.x && a.y == b.y && a.u == b.u && a.v == b.v && a.cell == b.cell &&
         a.style == b.style && a.owner == b.owner && a.net == b.net
 }
 
@@ -184,25 +215,25 @@ fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], e: &Editor)
     for i in &slot.restore { mutbuf[i] = prior[i] }
     let restored = slot.restore.len()
     slot.restore = []
-    if slot.revision != e.revision {
-        if slot.revision == 0 || (slot.revision != scene.last && slot.revision != scene.older) {
+    if slot.revision != scene.serial {
+        if slot.revision == 0 || scene.serial - slot.revision > 2 {
             scene.uploaded = sync_range(mutbuf, prior, slot.count, 0, scene.packed)
         } else {
             // Each slot can be one or two revisions behind. Compare both
             // sets of dirty ranges against the latest retained image.
-            for span in &changed {
-                scene.uploaded += sync_range(mutbuf, prior, slot.count, span.start, span.end)
+            for k in &changed {
+                scene.uploaded += sync_range(mutbuf, prior, slot.count, k * BLOCK, (k + 1) * BLOCK)
             }
-            if slot.revision == scene.older {
-                for span in &previous {
-                    if span.start < scene.packed {
-                        scene.uploaded += sync_range(mutbuf, prior, slot.count, span.start, span.end.min(scene.packed))
+            if scene.serial - slot.revision == 2 {
+                for k in &previous {
+                    if k * BLOCK < scene.packed && !marked[k] {
+                        scene.uploaded += sync_range(mutbuf, prior, slot.count, k * BLOCK, (k + 1) * BLOCK)
                     }
                 }
             }
         }
         slot.count = scene.packed
-        slot.revision = e.revision
+        slot.revision = scene.serial
     }
     var n = slot.count
     scene.uploaded += restored
@@ -248,11 +279,12 @@ fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], e: &Editor)
 }
 
 pub fn stage(scene: &mut Scene, e: &Editor) {
-    scene.older = scene.last
-    scene.last = scene.generation
-    scene.packed = pack(&mut scratch, ed.drawing(e))
-    update_bounds(scene.packed)
-    scene.generation = e.revision
+    scene.packed = pack(e, scene.revision, scene.epoch, scene.packed)
+    update_bounds()
+    scene.revision = e.revision
+    scene.pending = c.pending()
+    if !scene.pending { scene.epoch = c.epoch() }
+    scene.serial += 1
 }
 
 fn ensure(slot: Slot, dev: &mut gpu.Gpu, n: usize) -> Slot {
@@ -267,20 +299,22 @@ fn ensure(slot: Slot, dev: &mut gpu.Gpu, n: usize) -> Slot {
 }
 
 fn resize(input: Scene, dev: &mut gpu.Gpu) -> Scene {
-    let Scene { a, b, second, sh, view, generation, last, older, packed, growths, allocated, .. } = input
+    let Scene { a, b, second, sh, view, serial, revision, epoch, pending, packed, growths, allocated, .. } = input
     let n = packed + 32
     let left = if second { a } else { ensure(a, dev, n) }
     let right = if second { ensure(b, dev, n) } else { b }
     let bytes = (gpu.len(&left.buf) + gpu.len(&right.buf)) * 32 + (gpu.len(&left.directory) + gpu.len(&right.directory)) * 4
     let failed = (if second { gpu.len(&right.buf) } else { gpu.len(&left.buf) }) < n
-    Scene { a: left, b: right, second: second, sh: sh, view: view, generation: generation, last: last, older: older,
+    Scene { a: left, b: right, second: second, sh: sh, view: view, serial: serial, revision: revision, epoch: epoch, pending: pending,
         packed: packed, visible: 0, range_bytes: 0, uploaded: 0, allocated: bytes, growths: growths + if bytes > allocated { 1 } else { 0 }, failed: failed }
 }
 
 pub fn update(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
     var staged = input
-    if staged.generation != e.revision {
+    if !c.background() && staged.revision != e.revision {
         let _ = c.check(ed.drawing(e))
+    }
+    if staged.revision != e.revision || staged.pending != c.pending() || (!c.pending() && staged.epoch != c.epoch()) {
         stage(&mut staged, e)
     }
     resize(staged, dev)
@@ -288,16 +322,25 @@ pub fn update(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
 
 pub fn draw(scene: &mut Scene, e: &Editor) {
     if scene.failed { return }
-    let z = e.zoom * e.scale
-    var spacing = z
-    while spacing < 9.0 * e.scale { spacing *= 5.0 }
+    let z = e.zoom * e.scale as f64
+    var spacing = z * c.units(e.sheet.grid)
+    while spacing < 9.0 * e.scale as f64 { spacing *= 5.0 }
+    let ox = e.ox * e.scale as f64
+    let oy = e.oy * e.scale as f64
+    let x = (-ox / (CELL * z)).floor()
+    let y = (-oy / (CELL * z)).floor()
+    let major = spacing * 5.0
     var net: u32 = 0
     if let Some(q) = e.highlight { net = c.net(q) } else if e.selected >= PARTS && e.selected < PARTS + e.sheet.wires.len() {
         net = c.net(e.sheet.wires[e.selected - PARTS].a)
     }
     scene.view = View {
-        width: e.w * e.scale, height: e.h * e.scale, ox: e.ox * e.scale, oy: e.oy * e.scale,
-        zoom: z, step: spacing, scale: e.scale, pad: 0.0, selected: e.selected as u32,
+        width: e.w * e.scale, height: e.h * e.scale,
+        ox: (ox + x * CELL * z) as f32, oy: (oy + y * CELL * z) as f32,
+        cell_x: (x + BIAS) as f32, cell_y: (y + BIAS) as f32,
+        grid_x: (ox - (ox / major).round() * major) as f32, grid_y: (oy - (oy / major).round() * major) as f32,
+        zoom: z as f32, step: spacing as f32, scale: e.scale, pending: if c.pending() { 1 } else { 0 },
+        selected: e.selected as u32,
         hover: e.hover as u32, net: net, group_offset: 0,
     }
     scene.uploaded = 0
@@ -305,26 +348,40 @@ pub fn draw(scene: &mut Scene, e: &Editor) {
     scene.second = !scene.second
 }
 
+// During a worker run, unchanged records retain their old electrical
+// metadata, which the shader masks until publication.
+fn displayed(s: Stroke, pending: bool) -> Stroke {
+    var v = s
+    if pending {
+        v.net = 0
+        let style = v.style & 255
+        if style == 2 || style == 3 { v.style = (v.style & 0xFFFFFF00) | 5 }
+    }
+    v
+}
+
 // Smoke replay verifies the slot actually presented against a fresh full
 // pack, including when undo and redo reuse one of the frame buffers.
-static var reference: [Stroke; CAPACITY] = [ZERO; CAPACITY]
 pub fn verify(scene: &Scene, e: &Editor) {
-    let save_epoch = built_epoch
-    var save_previous: [Range; >..] = []
-    var save_changed: [Range; >..] = []
-    for r in &previous { save_previous.push(r) }
-    for r in &changed { save_changed.push(r) }
-    built_epoch = 0
-    let n = pack(&mut reference, ed.drawing(e))
-    assert(n == scene.packed)
-    verify_coverage(e, n, scene)
-    for i in 0..n {
-        assert(equal(scratch[i], reference[i]))
-        if scene.second { assert(equal(prior_a[i], reference[i])) } else { assert(equal(prior_b[i], reference[i])) }
+    let s = ed.drawing(e)
+    for k in 0..PAGES {
+        let page = pages[k]
+        var n: usize = 0
+        for id in k * OWNERS..(k + 1) * OWNERS {
+            let start = n
+            generate(&mut work, &mut n, s, id)
+            if n > start {
+                assert(offsets[id] == page.start + start)
+                assert(lengths[id] == n - start)
+            }
+        }
+        assert((n + BLOCK - 1) / BLOCK * BLOCK == page.size)
+        for j in 0..page.size {
+            let i = page.start + j
+            let reference = if j < n { work[j] } else { HIDDEN }
+            assert(equal(displayed(scratch[i], scene.pending), reference))
+            if scene.second { assert(equal(prior_a[i], scratch[i])) } else { assert(equal(prior_b[i], scratch[i])) }
+        }
     }
-    built_epoch = save_epoch
-    previous.clear()
-    changed.clear()
-    for r in &save_previous { previous.push(r).unwrap() }
-    for r in &save_changed { changed.push(r).unwrap() }
+    verify_coverage(e, scene)
 }

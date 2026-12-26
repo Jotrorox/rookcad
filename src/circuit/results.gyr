@@ -1,0 +1,136 @@
+// Only immutable answers cross the worker boundary. Keep open addressing
+// identical to the graph, including vacated slots in the probe chains.
+struct Answer { at: Point, degree: u32, net: u32, label: u32, stamp: u32 }
+const BLANK: Answer = Answer { at: Point { x: 0, y: 0 }, degree: 0, net: 0, label: 0, stamp: 0 }
+static var answers: [Answer; SLOTS] = [BLANK; SLOTS]
+static var answer_mask: usize = 0
+static var stamp: u32 = 0
+static var generation: u32 = 0
+static var waiting: bool = false
+static var running: bool = false
+static var issues: [Issue; ..PARTS * 32 + WIRES * 2] = []
+static var failures: usize = 0
+static var affected_slots: [usize; ..NONE] = []
+
+pub fn background() -> bool { running }
+pub fn pending() -> bool { waiting }
+// A second event in the same input burst must never use obsolete issue IDs.
+pub fn invalidate_analysis() { if running { waiting = true } }
+pub fn epoch() -> u32 { generation }
+pub fn net_limit() -> usize { answer_mask + 2 }
+pub fn dirty_slots() -> &[usize] { &affected_slots }
+pub fn full_refresh() -> bool { affected_slots.len() > 0 && affected_slots[0] == NONE }
+
+fn lookup(q: Point) -> Answer {
+    if waiting || stamp == 0 { return BLANK }
+    var i = hash_point(q, answer_mask)
+    while answers[i].stamp == stamp {
+        if same(q, answers[i].at) { return answers[i] }
+        i = (i + 1) & answer_mask
+    }
+    BLANK
+}
+
+pub fn net(q: Point) -> u32 { lookup(q).net }
+pub fn degree(q: Point) -> u32 { lookup(q).degree }
+pub fn net_name(s: &Sheet, q: Point) -> &[u8] {
+    let n = net(q)
+    if n == 0 { return "" }
+    let i = answers[n as usize - 1].label as usize
+    if i < s.parts.len() { &s.parts[i].value } else { "" }
+}
+pub fn report() -> Report {
+    if waiting { return Report { errors: 0, warnings: 0 } }
+    Report { errors: failures, warnings: issues.len() - failures }
+}
+pub fn issue(i: usize) -> Issue {
+    var v = issues[i]
+    v.generation = generation
+    v
+}
+
+fn answer(g: &mut Graph, k: usize) -> Answer {
+    let n = if g.table[k].degree > 0 { root(g, k) as u32 + 1 } else { 0 }
+    let v = &mut g.table[k]
+    if v.published_label as usize != v.label { v.changed = g.generation }
+    v.published_label = v.label as u32
+    Answer { at: v.at, net: n, degree: v.degree, label: v.label as u32, stamp: k as u32 }
+}
+
+fn begin_result(mask: usize, full: bool, errors: usize) {
+    affected_slots.clear()
+    if full {
+        affected_slots.push(NONE).unwrap()
+        stamp +%= 1
+        if stamp == 0 {
+            for i in 0..SLOTS { answers[i].stamp = 0 }
+            stamp = 1
+        }
+    }
+    answer_mask = mask
+    generation +%= 1
+    if generation == 0 { generation = 1 }
+    failures = errors
+    if full { issues.clear() }
+    waiting = false
+}
+
+fn install(v: Answer) {
+    let k = v.stamp as usize
+    answers[k] = v
+    answers[k].stamp = stamp
+}
+
+fn changed_owner(g: &Graph, s: &Sheet, id: usize, since: u32) -> bool {
+    if id >= PARTS {
+        let i = id - PARTS
+        return g.table[g.wire_a[i]].changed > since || g.table[g.wire_b[i]].changed > since
+    }
+    for j in 0..count(&s.parts[id]) {
+        if g.table[g.pin_slots[g.pin_start[id] + j]].changed > since { return true }
+    }
+    false
+}
+
+fn different(g: &Graph, k: usize) -> bool {
+    let v = &g.table[k]
+    v.changed == g.generation || v.label != v.published_label as usize
+}
+
+// Synchronous API for command line, deterministic replay and the fallback
+// when a host cannot start the worker.
+fn present_graph(g: &mut Graph, s: &Sheet, full: bool) {
+    begin_result(g.mask, full, g.erc.failures)
+    for k in &g.active {
+        if full || different(g, k) { install(answer(g, k)) }
+    }
+    if !full {
+        for i in 0..s.parts.len() {
+            if changed_owner(g, s, i, g.generation - 1) { affected_slots.push(i).unwrap() }
+        }
+        for i in 0..s.wires.len() {
+            if changed_owner(g, s, PARTS + i, g.generation - 1) { affected_slots.push(PARTS + i).unwrap() }
+        }
+    }
+    issues.clear()
+    for v in &g.erc.issues { issues.push(v).unwrap() }
+}
+
+pub fn refresh(s: &Sheet) {
+    var g = graph()
+    update_graph(&mut g, s)
+    present_graph(&mut g, s, true)
+}
+pub fn rebuild(s: &Sheet) { refresh(s) }
+
+pub fn check_updated(g: &mut Graph, s: &Sheet) -> Report {
+    let r = run_checks(g, s, g.rebuilt)
+    present_graph(g, s, g.rebuilt)
+    r
+}
+
+pub fn check(s: &Sheet) -> Report {
+    var g = graph()
+    update_graph(&mut g, s)
+    check_updated(&mut g, s)
+}

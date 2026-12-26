@@ -1,0 +1,252 @@
+use circuit as c
+use editor as ed
+use os.clock
+use str
+
+fn poll(a: &mut c.Analysis, e: &ed.Editor) -> bool {
+    c.poll_analysis(a, ed.drawing(e), e.session, e.revision, ed.changed_slots(e, a.revision))
+}
+
+fn settle(a: &mut c.Analysis, e: &ed.Editor) {
+    let end = clock.monotonic_us() + 5000000
+    while poll(a, e) {
+        assert(c.pending() && clock.monotonic_us() < end)
+        clock.sleep(1.ms())
+    }
+    assert(!c.pending() && a.revision == e.revision && a.session == e.session)
+}
+
+#[test]
+fn revision_fenced_worker_and_incremental_results() {
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    assert(c.start_analysis(&mut a))
+    let source = c.pt(-14, 0)
+    assert(poll(&mut a, &e) && c.pending() && c.net(source) == 0)
+    settle(&mut a, &e)
+    assert(c.degree(source) == 4 && str.eq(c.net_name(&e.sheet, source), "+5V"))
+    assert(c.report().errors == 0 && c.report().warnings == 0 && c.full_refresh())
+    let epoch = c.epoch()
+    e.selected = 0
+    ed.action(&mut e, ed.FEED)
+    assert(poll(&mut a, &e) && c.pending() && c.net(source) == 0 && c.net_name(&e.sheet, source).len() == 0)
+    settle(&mut a, &e)
+    assert(c.epoch() == epoch + 1 && a.checked == 2 && !c.full_refresh())
+    assert(c.report().warnings == 2 && c.issue(0).code == c.UNPOWERED && c.issue(0).generation == c.epoch())
+    ed.undo(&mut e, false)
+    ed.action(&mut e, ed.CHECKS)
+    assert(c.pending() && ed.rows(&e) == 0 && c.net(source) == 0)
+    assert(poll(&mut a, &e))
+    ed.undo(&mut e, true)
+    settle(&mut a, &e)
+    assert(a.canceled == 1 && c.report().warnings == 2)
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    settle(&mut a, &e)
+    assert(c.report().warnings == 0 && c.degree(source) == 0)
+    c.stop_analysis(&mut a)
+    assert(!c.background() && !c.pending())
+}
+
+#[test]
+fn superseded_while_transferring_and_shutdown() {
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    for i in 0..5000 { e.sheet.parts.push(c.part(c.NOTE, i as u32 + 1, c.pt(i as i32, 0))) }
+    ed.reset(&mut e)
+    assert(c.start_analysis(&mut a))
+    assert(poll(&mut a, &e))
+    c.clear(&mut e.sheet)
+    e.sheet.parts.push(c.part(c.RES, 1, c.nm(1, -3)))
+    ed.reset(&mut e)
+    settle(&mut a, &e)
+    assert(a.canceled == 1 && c.report().warnings == 2 && c.degree(c.pt(0, 5)) == 0)
+    assert(c.degree(c.pin(&e.sheet.parts[0], 1)) == 1)
+    for i in 0..5000 { e.sheet.parts.push(c.part(c.NOTE, i as u32 + 1, c.pt(i as i32, 0))) }
+    ed.reset(&mut e)
+    assert(poll(&mut a, &e))
+    c.stop_analysis(&mut a)
+}
+
+fn settle_editor(a: &mut c.Analysis, e: &mut ed.Editor) {
+    let end = clock.monotonic_us() + 5000000
+    while ed.poll_nets(e, a) {
+        assert(clock.monotonic_us() < end)
+        clock.sleep(1.ms())
+    }
+    assert(!e.verifying && !c.pending() && a.revision == e.revision)
+}
+
+#[test]
+fn guarded_moves_commit_rollback_and_cancel_without_stale_results() {
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    assert(c.start_analysis(&mut a))
+    settle_editor(&mut a, &mut e)
+    e.selected = 4
+    ed.action(&mut e, ed.TURN)
+    assert(e.verifying && c.pending() && !ed.dirty(&e))
+    assert(e.sheet.parts[4].turn == 1 && ed.committed(&e).parts[4].turn == 0)
+    settle_editor(&mut a, &mut e)
+    assert(ed.dirty(&e) && ed.committed(&e).parts[4].turn == 1)
+    assert(c.report().errors == 0 && c.report().warnings == 0)
+    ed.undo(&mut e, false)
+    settle_editor(&mut a, &mut e)
+    assert(!ed.dirty(&e) && e.sheet.parts[4].turn == 0)
+    e.selected = 4
+    ed.action(&mut e, ed.TURN)
+    assert(ed.poll_nets(&mut e, &mut a))
+    ed.cancel(&mut e)
+    settle_editor(&mut a, &mut e)
+    assert(!ed.dirty(&e) && e.sheet.parts[4].turn == 0 && a.canceled == 1)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, c.pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.CAP, 1, c.pt(6, 0))))
+    ed.reset(&mut e)
+    ed.motion(&mut e, e.ox as f32, e.oy as f32)
+    ed.press(&mut e, 1, false)
+    ed.motion(&mut e, (e.ox + e.zoom * 6.0) as f32, e.oy as f32)
+    ed.release(&mut e)
+    assert(e.verifying && c.pending())
+    settle_editor(&mut a, &mut e)
+    assert(!ed.dirty(&e) && e.sheet.parts[0].at.x == 0 && c.report().warnings == 4)
+    assert(c.degree(c.pt(0, 3)) == 1 && c.degree(c.pt(6, 3)) == 1)
+    c.stop_analysis(&mut a)
+}
+
+#[test]
+fn superseded_topology_updates_keep_every_unpublished_change() {
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..10 {
+        let y = i as i32 * 2
+        assert(c.append(&mut e.sheet, c.pt(0, y), c.pt(4, y)))
+    }
+    ed.reset(&mut e)
+    assert(c.start_analysis(&mut a))
+    settle_editor(&mut a, &mut e)
+    let epoch = c.epoch()
+    for i in 0..3 {
+        e.sheet.wires[i].b.x += c.GRID
+        ed.publish_records(&mut e, &[], &[i])
+        assert(ed.poll_nets(&mut e, &mut a))
+        assert(c.pending() && c.epoch() == epoch)
+        // Give the worker a chance to queue a reply before supersession.
+        clock.sleep(2.ms())
+    }
+    settle_editor(&mut a, &mut e)
+    assert(a.canceled >= 1 && !c.full_refresh() && c.epoch() == epoch + 1)
+    assert(c.dirty_slots().len() == 3 && c.report().warnings == 20)
+    for i in 0..3 {
+        let y = i as i32 * 2
+        assert(c.degree(c.pt(4, y)) == 0 && c.degree(c.pt(5, y)) == 1)
+        assert(c.net(c.pt(0, y)) == c.net(c.pt(5, y)))
+    }
+    c.stop_analysis(&mut a)
+}
+
+#[test]
+fn superseded_mirrors_survive_a_whole_journal_of_edits() {
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..ed.DEPTH * 2 {
+        assert(c.append(&mut e.sheet, c.pt(0, i as i32), c.pt(4, i as i32)))
+    }
+    ed.reset(&mut e)
+    assert(c.start_analysis(&mut a))
+    settle_editor(&mut a, &mut e)
+    let published = a.revision
+    for i in 0..ed.DEPTH * 2 {
+        e.sheet.wires[i].b.x += c.GRID
+        ed.publish_records(&mut e, &[], &[i])
+        let end = clock.monotonic_us() + 5000000
+        // Supersede each fully queued transfer before its result can
+        // be accepted. The initial published revision will age out.
+        loop {
+            assert(ed.poll_nets(&mut e, &mut a))
+            let base = c.delta_base(&a, e.session, e.revision + 1).unwrap()
+            if base == e.revision { break }
+            assert(clock.monotonic_us() < end)
+            clock.sleep(1.ms())
+        }
+        assert(c.pending() && a.revision == published)
+    }
+    assert(ed.changed_slots(&e, published).is_none())
+    settle_editor(&mut a, &mut e)
+    for i in 0..ed.DEPTH * 2 {
+        let y = i as i32
+        assert(c.degree(c.pt(4, y)) == 0 && c.degree(c.pt(5, y)) == 1)
+        assert(c.net(c.pt(0, y)) == c.net(c.pt(5, y)))
+    }
+    c.stop_analysis(&mut a)
+}
+
+#[test]
+fn diagnostics_patch_only_the_changed_rows_and_truncate_on_undo() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..100 {
+        assert(c.append(&mut e.sheet, c.pt(0, i as i32), c.pt(4, i as i32)))
+    }
+    ed.reset(&mut e)
+    var a = c.analysis()
+    assert(c.start_analysis(&mut a))
+    settle_editor(&mut a, &mut e)
+    assert(a.issue_writes == 200)
+    e.sheet.wires[45].b.x += c.GRID
+    ed.publish_records(&mut e, &[], &[45])
+    settle_editor(&mut a, &mut e)
+    assert(a.issue_writes == 1 && c.same(c.issue(91).at, c.pt(5, 45)))
+    assert(c.issue(0).generation == c.epoch() && c.issue(199).generation == c.epoch())
+    assert(c.append(&mut e.sheet, c.pt(0, 100), c.pt(4, 100)))
+    ed.publish_records(&mut e, &[], &[100])
+    settle_editor(&mut a, &mut e)
+    assert(a.issue_writes == 2 && c.report().warnings == 202)
+    ed.undo(&mut e, false)
+    settle_editor(&mut a, &mut e)
+    assert(a.issue_writes == 0 && c.report().warnings == 200)
+    assert(c.same(c.issue(199).at, c.pt(4, 99)))
+    c.stop_analysis(&mut a)
+}
+
+#[test]
+fn edits_coalesce_until_the_next_quiet_poll_without_publishing_a_stale_reply() {
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    assert(c.append(&mut e.sheet, c.pt(0, 0), c.pt(4, 0)))
+    assert(c.append(&mut e.sheet, c.pt(0, 5), c.pt(4, 5)))
+    ed.reset(&mut e)
+    assert(c.start_analysis(&mut a))
+    settle_editor(&mut a, &mut e)
+    let epoch = c.epoch()
+    e.sheet.wires[0].b.x += c.GRID
+    ed.publish_records(&mut e, &[], &[0])
+    let first = e.revision
+    assert(ed.poll_nets(&mut e, &mut a))
+    e.sheet.wires[1].b.x += c.GRID
+    ed.publish_records(&mut e, &[], &[1])
+    let end = clock.monotonic_us() + 5000000
+    while a.canceled == 0 {
+        assert(ed.poll_nets(&mut e, &mut a))
+        assert(clock.monotonic_us() < end)
+        clock.sleep(1.ms())
+    }
+    assert(c.pending() && c.epoch() == epoch)
+    assert(c.delta_base(&a, e.session, e.revision + 1).unwrap() == first)
+    assert(ed.poll_nets(&mut e, &mut a))
+    assert(c.delta_base(&a, e.session, e.revision + 1).unwrap() == e.revision)
+    settle_editor(&mut a, &mut e)
+    assert(c.epoch() == epoch + 1 && c.degree(c.pt(5, 0)) == 1 && c.degree(c.pt(5, 5)) == 1)
+    c.stop_analysis(&mut a)
+}

@@ -23,6 +23,7 @@ pub const COPY: u8 = 41
 pub const PASTE: u8 = 42
 pub const REPEAT: u8 = 43
 pub const BUNDLE: u8 = 44
+pub const GRID_STEP: u8 = 45
 pub const TABLE: u8 = 60
 pub const MORE: u8 = 68
 pub const LESS: u8 = 69
@@ -35,6 +36,8 @@ pub fn title(k: u8) -> &[u8] {
         BUNDLE => "Export KiCad project and BOM",
         CSV => "Export bill of materials (CSV)",
         PANEL => "Toggle inspector",
+        GRID_STEP => "Change snap grid",
+        FIELDS => "Component fields",
         REPEAT => "Toggle repeat placement",
         MIRROR => "Mirror",
         NC => "No-connect",
@@ -81,37 +84,40 @@ fn matches(s: &[u8], q: &[u8]) -> bool {
     false
 }
 
+const KINDS: [u8; 10] = [c.RES, c.CAP, c.LED, c.JACK, c.REG, c.GND, c.POWER, c.LABEL, c.IC, c.NOTE]
+
 fn alias(k: u8) -> &[u8] {
     match k {
-        c.RES => "R ohm 1k",
-        c.CAP => "C 10uF",
-        c.JACK => "J pin header power PWR IN",
-        c.REG => "U AMS1117-3.3 LDO",
-        c.LED => "D diode Green",
+        c.RES => "R ohm",
+        c.CAP => "C farad",
+        c.JACK => "J pin header power",
+        c.REG => "U LDO",
+        c.LED => "D diode",
         c.GND => "GND",
-        c.POWER => "+3V3",
-        c.IC => "U DIP-8 pin table chip",
+        c.POWER => "VCC supply",
+        c.IC => "U pin table chip",
         _ => "",
     }
 }
 
 pub fn choices(e: &Editor) -> [u8; ..48] {
     var list: [u8; ..48] = []
-    let cmds = [BUNDLE, KICAD, CSV, CHECKS, SEARCH, PANEL, REPEAT, NC, LIGHT, DRAW, DOT, PICK, MOVE, DETACH, MIRROR, TURN, FRAME, FIT, VALUE, COPY, PASTE, REMOVE, BACK, FORWARD, SAVE, AS, OPEN, NEW]
+    let cmds = [BUNDLE, KICAD, CSV, CHECKS, SEARCH, PANEL, GRID_STEP, REPEAT, NC, LIGHT, DRAW, DOT, PICK, MOVE, DETACH, MIRROR, TURN, FRAME, FIT, VALUE, FIELDS, COPY, PASTE, REMOVE, BACK, FORWARD, SAVE, AS, OPEN, NEW]
     if e.menu == COMMANDS {
         for k in cmds {
             if matches(title(k), &e.query) { list.push(k).unwrap() }
         }
     }
-    let kinds = [c.RES, c.CAP, c.LED, c.JACK, c.REG, c.GND, c.POWER, c.LABEL, c.IC, c.NOTE]
-    for k in kinds {
-        if matches(c.name(k), &e.query) || matches(alias(k), &e.query) { list.push(k).unwrap() }
+    for k in KINDS {
+        if symbol_match(k, &e.query) { list.push(k).unwrap() }
     }
     list
 }
 
 pub fn rows(e: &Editor) -> usize {
+    if e.menu == SEARCH { return library_results(e).len() }
     if e.menu == CHECKS {
+        if c.pending() { return 0 }
         let r = c.report()
         return r.errors + r.warnings
     }
@@ -120,16 +126,17 @@ pub fn rows(e: &Editor) -> usize {
 
 pub fn focus(e: &mut Editor, q: Point) {
     e.zoom = e.zoom.max(18.0).min(36.0)
-    e.ox = width(e) * 0.5 - e.zoom * q.x as f32
-    e.oy = (e.h + TOP - FOOT) * 0.5 - e.zoom * q.y as f32
+    e.ox = (width(e) + left(e)) as f64 * 0.5 - e.zoom * c.units(q.x)
+    e.oy = (e.h + TOP - FOOT) as f64 * 0.5 - e.zoom * c.units(q.y)
 }
 
 pub fn choose(e: &mut Editor, i: usize) -> u8 {
+    if e.menu == SEARCH { return choose_library(e, i) }
     if i >= rows(e) { return 0 }
     if e.menu == CHECKS {
         let v = c.issue(i)
         if v.generation != c.epoch() {
-            let _ = c.check(&e.sheet)
+            if !c.background() { let _ = c.check(&e.sheet) }
             e.row = 0
             return 0
         }
@@ -147,12 +154,17 @@ pub fn choose(e: &mut Editor, i: usize) -> u8 {
 }
 
 pub fn scroll_menu(e: &mut Editor, down: bool) {
+    if e.menu == SEARCH {
+        scroll_library(e, down)
+        return
+    }
     if down {
         if e.row + 1 < rows(e) { e.row += 1 }
     } else if e.row > 0 { e.row -= 1 }
 }
 
 fn menu_key(e: &mut Editor, k: Key) -> u8 {
+    if e.menu == SEARCH { return library_key(e, k) }
     match k {
         Key.Escape => { e.menu = 0 }
         Key.Return | Key.PadEnter => return choose(e, e.row),

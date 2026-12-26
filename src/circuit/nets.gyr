@@ -1,213 +1,205 @@
 use str
 
-// At most 2 * WIRES + 8 * PARTS distinct anchors. Reuse slots by generation.
-// The single open sheet owns one derived connectivity index.
+// A worker, an export and an edit validator each own their graph. No graph
+// storage is shared across threads. Slot zero is valid, net IDs start at one.
 const SLOTS: usize = 2 * (WIRES * 2 + PARTS * 8)
-static var mask: usize = 127
 fn bucket_mask(n: usize) -> usize {
     var size: usize = 128
     while size < 2 * n { size *= 2 }
     size - 1
 }
-struct Node { at: Point, parent: usize, alias: usize, prior: usize, names: u32, next: usize, broken: u32, checked: u32, weight: u32, degree: u32, first_pin: u32, label: usize, driver: usize, powered: bool, moving: bool, stamp: u32 }
-static var table: [Node; SLOTS] = [Node { at: Point { x: 0, y: 0 }, parent: 0, alias: 0, prior: 0, names: 0, next: 0, broken: 0, checked: 0, weight: 0, degree: 0, first_pin: 0, label: 0, driver: 0, powered: false, moving: false, stamp: 0 }; SLOTS]
-static var stamp: u32 = 0
 
-fn slot(p: Point) -> usize {
-    var k = (((p.x as u32 *% 73856093) ^ (p.y as u32 *% 19349663)) as usize) & mask
-    while table[k].stamp == stamp && !same(table[k].at, p) { k = (k + 1) & mask }
-    return k
+// Mix the high bits too. Nanometres on a common grid share many low bits.
+fn hash_point(q: Point, mask: usize) -> usize {
+    let h = (q.x as u64 *% 0x9E3779B97F4A7C15) ^ (q.y as u64 *% 0xD6E8FEB86659FD93)
+    ((h ^ (h >> 32)) as usize) & mask
 }
 
-fn add_node(p: Point) -> usize {
-    let k = slot(p)
-    if table[k].stamp != stamp {
-        used += 1
-        table[k] = Node { at: p, parent: k, alias: k, prior: k, names: 1, next: k, broken: 0, checked: 0, weight: 1, degree: 0, first_pin: 0, label: NONE, driver: NONE, powered: false, moving: false, stamp: stamp }
-    }
-    changed_at[k] = generation
-    table[k].degree += 1
+struct Node {
+    at: Point, parent: usize, alias: usize, next: usize, label: usize,
+    prior: u32, published_label: u32,
+    names: u32, weight: u32, degree: u32, first_pin: u32,
+    broken: u32, changed: u32,
+}
+const EMPTY_NODE: Node = Node {
+    at: Point { x: 0, y: 0 }, parent: 0, alias: 0, prior: 0, next: 0, label: NONE,
+    names: 1, weight: 0, degree: 0, first_pin: 0, broken: 0, changed: 0, published_label: NONE as u32,
+}
+
+pub struct Graph {
+    table: [Node; >..<], mask: usize, active: [usize; >..<],
+    named_roots: [usize; >..<], previous_roots: [usize; >..<], names: [usize; >..<],
+    wire_a: [usize; >..<], wire_b: [usize; >..<], pin_slots: [usize; >..<], pin_start: [usize; >..<],
+    old_wires: [Wire; >..<], old_pins: [Point; >..<], pins_now: [Point; >..<],
+    generation: u32, last_reset: u32, rebuilt: bool, erc: Checks,
+}
+pub fn graph() -> Graph {
+    Graph { table: [], mask: 0, active: [], named_roots: [], previous_roots: [], names: [],
+        wire_a: [], wire_b: [], pin_slots: [], pin_start: [], old_wires: [], old_pins: [], pins_now: [],
+        generation: 0, last_reset: 0, rebuilt: true, erc: checks() }
+}
+
+fn slot(g: &Graph, p: Point) -> usize {
+    var k = hash_point(p, g.mask)
+    while g.table[k].weight != 0 && !same(g.table[k].at, p) { k = (k + 1) & g.mask }
     k
 }
 
-fn conductor(k: usize) -> usize {
+fn add_node(g: &mut Graph, p: Point) -> usize {
+    let k = slot(g, p)
+    if g.table[k].weight == 0 {
+        g.active.push(k)
+        var v = EMPTY_NODE
+        v.weight = 1
+        v.at = p
+        v.parent = k
+        v.alias = k
+        v.prior = k as u32
+        v.next = k
+        g.table[k] = v
+    }
+    g.table[k].changed = g.generation
+    g.table[k].degree += 1
+    k
+}
+
+fn conductor(g: &mut Graph, k: usize) -> usize {
     var i = k
-    while table[i].parent != i {
-        table[i].parent = table[table[i].parent].parent
-        i = table[i].parent
+    while g.table[i].parent != i {
+        g.table[i].parent = g.table[g.table[i].parent].parent
+        i = g.table[i].parent
     }
     i
 }
 
-fn link(a: usize, b: usize) {
-    var x = conductor(a)
-    var y = conductor(b)
+fn link(g: &mut Graph, a: usize, b: usize) {
+    var x = conductor(g, a)
+    var y = conductor(g, b)
     if x == y { return }
-    if table[x].weight < table[y].weight {
+    if g.table[x].weight < g.table[y].weight {
         let t = x
         x = y
         y = t
     }
-    if cached { mark_conductor(y) }
-    let tail = table[x].next
-    table[x].next = table[y].next
-    table[y].next = tail
-    table[y].parent = x
-    table[x].weight += table[y].weight
+    if !g.rebuilt { mark_conductor(g, y) }
+    let tail = g.table[x].next
+    g.table[x].next = g.table[y].next
+    g.table[y].next = tail
+    g.table[y].parent = x
+    g.table[x].weight += g.table[y].weight
 }
 
-// Keep physical conductors separate from virtual name connections.
-// Moving a VCC branch only breaks the local conductor. Re-link names
-// independently and repaint other conductors only if their net ID changed.
-static var named_roots: [usize; ..PARTS] = []
-static var previous_roots: [usize; ..PARTS] = []
-
-fn mark_conductor(k: usize) {
+// A name joins physical conductors without splicing their circular lists.
+// Renaming a label therefore leaves the physical graph intact.
+fn mark_conductor(g: &mut Graph, k: usize) {
     var i = k
     loop {
-        changed_at[i] = generation
-        i = table[i].next
+        g.table[i].changed = g.generation
+        i = g.table[i].next
         if i == k { break }
     }
 }
 
-fn logical(k: usize) -> usize {
+fn logical(g: &mut Graph, k: usize) -> usize {
     var i = k
-    while table[i].alias != i {
-        table[i].alias = table[table[i].alias].alias
-        i = table[i].alias
+    while g.table[i].alias != i {
+        g.table[i].alias = g.table[g.table[i].alias].alias
+        i = g.table[i].alias
     }
     i
 }
 
-fn root(k: usize) -> usize { logical(conductor(k)) }
+fn root(g: &mut Graph, k: usize) -> usize { logical(g, conductor(g, k)) }
 
-fn unlink_names() {
-    previous_roots.clear()
-    previous_roots.extend(&named_roots)
-    for k in &named_roots {
-        table[k].alias = k
-        table[k].names = 1
-        table[k].label = NONE
+fn unlink_names(g: &mut Graph) {
+    g.previous_roots.clear()
+    for k in &g.named_roots {
+        g.previous_roots.push(k)
+        g.table[k].alias = k
+        g.table[k].names = 1
+        g.table[k].label = NONE
     }
-    named_roots.clear()
+    g.named_roots.clear()
 }
 
-fn merge_names(a: usize, b: usize) {
-    var x = logical(a)
-    var y = logical(b)
+fn merge_names(g: &mut Graph, a: usize, b: usize) {
+    var x = logical(g, a)
+    var y = logical(g, b)
     if x == y { return }
-    if table[x].names < table[y].names {
+    if g.table[x].names < g.table[y].names {
         let t = x
         x = y
         y = t
     }
-    table[y].alias = x
-    table[x].names += table[y].names
+    g.table[y].alias = x
+    g.table[x].names += g.table[y].names
 }
 
-pub fn net_limit() -> usize { mask + 2 }
-
-pub fn net(p: Point) -> u32 {
-    if stamp == 0 { return 0 }
-    let k = slot(p)
-    if table[k].stamp != stamp || table[k].degree == 0 { return 0 }
-    root(k) as u32 + 1
-}
-
-pub fn degree(p: Point) -> u32 {
-    if stamp == 0 { return 0 }
-    let k = slot(p)
-    if table[k].stamp != stamp { 0 } else { table[k].degree }
-}
-
-static var names: [usize; PARTS * 2] = [0; PARTS * 2]
-
-pub fn net_name(s: &Sheet, q: Point) -> &[u8] {
-    let n = net(q)
-    if n == 0 { return "" }
-    let i = table[n as usize - 1].label
-    if i < s.parts.len() { &s.parts[i].value } else { "" }
-}
-
-pub fn rebuild(s: &Sheet) {
-    cached = false
-    named_roots.clear()
-    previous_roots.clear()
-    used = 0
-    mask = bucket_mask(2 * s.wires.len() + 8 * s.parts.len())
-    stamp +%= 1
-    if stamp == 0 {
-        for k in 0..SLOTS { table[k].stamp = 0 }
-        stamp = 1
-    }
-    for w in &s.wires {
-        let a = add_node(w.a)
-        let b = add_node(w.b)
-        link(a, b)
-    }
-    for i in 0..s.parts.len() {
-        let p = s.parts[i]
-        for j in 0..count(&p) { let _ = add_node(pin(&p, j)) }
-    }
-    join_labels(s)
-}
-
-fn join_labels(s: &Sheet) {
+fn join_labels(g: &mut Graph, s: &Sheet) {
     let key_mask = bucket_mask(s.parts.len())
-    for i in 0..key_mask + 1 { names[i] = NONE }
+    g.names.clear()
+    for _i in 0..key_mask + 1 { g.names.push(NONE) }
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
         if !named(p.kind) { continue }
-        let k = conductor(slot(p.at))
-        if table[k].label == NONE {
-            named_roots.push(k).unwrap()
-            table[k].label = i
+        let k = conductor(g, slot(g, p.at))
+        if g.table[k].label == NONE {
+            g.named_roots.push(k)
+            g.table[k].label = i
         }
         var key: usize = 0
         for b in &p.value { key = (key * 31 + b as usize) & key_mask }
-        while names[key] != NONE && !str.eq(&s.parts[names[key]].value, &p.value) { key = (key + 1) & key_mask }
-        if names[key] == NONE { names[key] = i } else { merge_names(conductor(slot(s.parts[names[key]].at)), k) }
-    }
-    for k in &named_roots {
-        let r = logical(k)
-        table[r].label = table[r].label.min(table[k].label)
-        if cached && table[k].prior != r { mark_conductor(k) }
-        table[k].prior = r
-    }
-    for k in &previous_roots {
-        if table[k].label == NONE && table[k].prior != k {
-            mark_conductor(k)
-            table[k].prior = k
+        while g.names[key] != NONE && !str.eq(&s.parts[g.names[key]].value, &p.value) { key = (key + 1) & key_mask }
+        if g.names[key] == NONE { g.names[key] = i } else {
+            let other = conductor(g, slot(g, s.parts[g.names[key]].at))
+            merge_names(g, other, k)
         }
     }
-}
-// The first pin in sheet order is a canonical representative even if the
-// union-find root changes. Compare all pins before accepting a connected drag.
-fn pin_groups(s: &Sheet, groups: &mut [u32], compare: bool) -> bool {
-    rebuild(s)
-    var i: usize = 0
-    for p in &s.parts {
-        for j in 0..count(&p) {
-            let k = root(slot(pin(&p, j)))
-            if table[k].first_pin == 0 { table[k].first_pin = i as u32 + 1 }
-            if compare && groups[i] != table[k].first_pin { return false }
-            groups[i] = table[k].first_pin
-            i += 1
+    for k in &g.named_roots {
+        let r = logical(g, k)
+        g.table[r].label = g.table[r].label.min(g.table[k].label)
+        if g.table[k].prior as usize != r { mark_conductor(g, k) }
+        g.table[k].prior = r as u32
+    }
+    for k in &g.previous_roots {
+        if g.table[k].label == NONE && g.table[k].prior as usize != k {
+            mark_conductor(g, k)
+            g.table[k].prior = k as u32
         }
     }
-    true
 }
 
-static var groups: [u32; PARTS * 8] = [0; PARTS * 8]
+// A partition is independent of root numbering. Use the first pin in
+// sheet order as the canonical identifier of each equivalence class.
+fn pin_groups(g: &mut Graph, groups: &mut [u32; >..], compare: bool) -> bool {
+    if compare && groups.len() != g.pins_now.len() { return false }
+    var matches = true
+    for i in 0..g.pins_now.len() {
+        let k = root(g, g.pin_slots[i])
+        if g.table[k].first_pin == 0 { g.table[k].first_pin = i as u32 + 1 }
+        if compare {
+            if groups[i] != g.table[k].first_pin { matches = false }
+        } else { groups.push(g.table[k].first_pin) }
+    }
+    for i in 0..g.pins_now.len() {
+        let k = root(g, g.pin_slots[i])
+        g.table[k].first_pin = 0
+    }
+    matches
+}
+
 pub fn preserves_pins(before: &Sheet, after: &Sheet) -> bool {
-    pin_groups(before, &mut groups, false) && pin_groups(after, &mut groups, true)
+    var g = graph()
+    var groups: [u32; >..] = []
+    update_graph(&mut g, before)
+    let _ = pin_groups(&mut g, &mut groups, false)
+    update_graph(&mut g, after)
+    pin_groups(&mut g, &mut groups, true)
 }
 
-// The exporter visits both ends of each wire after a fresh check.
-pub fn first_junction(p: Point) -> bool {
-    let k = slot(p)
-    if table[k].degree < 3 || table[k].first_pin == generation { return false }
-    table[k].first_pin = generation
+pub fn junction(g: &mut Graph, p: Point) -> bool {
+    let k = slot(g, p)
+    if g.table[k].degree < 3 || g.table[k].first_pin == g.generation { return false }
+    g.table[k].first_pin = g.generation
     true
 }

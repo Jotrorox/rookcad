@@ -1,0 +1,141 @@
+use circuit as c
+use circuit.pt
+use editor as ed
+use win
+use str
+use project
+use handoff
+use os.temp
+use os.file
+use os.dir
+
+#[test]
+fn custom_fields_round_trip_and_history() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 0
+    ed.action(&mut e, ed.FIELDS)
+    assert(e.fields_for == e.sheet.parts[0].uid)
+    ed.action(&mut e, ed.CUSTOM)
+    ed.type_text(&mut e, "Lot = B=17")
+    ed.finish_field(&mut e)
+    assert(e.sheet.parts[0].fields.len() == 1 && ed.patch_size(&e) == 1)
+    assert(str.eq(&e.sheet.parts[0].fields[0].value, "B=17"))
+    ed.action(&mut e, ed.CUSTOM + 1)
+    ed.type_text(&mut e, "lot = duplicate")
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(e.edit && e.sheet.parts[0].fields.len() == 1 && e.current == 1)
+    let _ = ed.key(&mut e, win.Key.Escape, win.NO_MODS)
+    ed.action(&mut e, ed.CUSTOM + 1)
+    ed.type_text(&mut e, "Value = reserved")
+    ed.finish_field(&mut e)
+    assert(e.sheet.parts[0].fields.len() == 1 && e.current == 1)
+    ed.action(&mut e, ed.CUSTOM + 1)
+    ed.type_text(&mut e, "Maker = Sam \"A\"")
+    ed.finish_field(&mut e)
+    ed.action(&mut e, ed.DELETE_FIELD)
+    assert(e.sheet.parts[0].fields.len() == 1 && str.eq(&e.sheet.parts[0].fields[0].name, "Maker"))
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[0].fields.len() == 2)
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-fields-", &mut root).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&root)
+    path.extend("/test.rooksch")
+    assert(project.write(&e.sheet, &path))
+    var s = c.empty()
+    assert(project.load(&mut s, &path))
+    assert(s.parts[0].fields.len() == 2 && c.same_fields(&s.parts[0], &e.sheet.parts[0]))
+    path.extend(".kicad_sch")
+    assert(handoff.export_file(&s, &path, false))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path, &mut bytes).unwrap()
+    assert(str.find_str(&bytes, "(property \"Maker\" \"Sam \\\"A\\\"\"").is_some())
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn text_selection_preedit_and_graphemes() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 1
+    ed.action(&mut e, ed.VALUE)
+    ed.type_text(&mut e, "AµéZ")
+    var shift = win.NO_MODS
+    shift.shift = true
+    let _ = ed.key(&mut e, win.Key.Left, win.NO_MODS)
+    let _ = ed.key(&mut e, win.Key.Left, shift)
+    let (a, b) = ed.field_range(&e)
+    assert(str.eq(&e.field[a..b], "é"))
+    ed.type_text(&mut e, "F")
+    assert(str.eq(&e.field, "AµFZ"))
+    var ctrl = win.NO_MODS
+    ctrl.ctrl = true
+    let _ = ed.key(&mut e, win.Key.Z, ctrl)
+    assert(str.eq(&e.field, "AµéZ") && e.anchor == b && e.caret == a)
+    e.marked.extend("u")
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(e.edit && !ed.dirty(&e))
+    ed.type_text(&mut e, "✨")
+    assert(str.eq(&e.field, "Aµ✨Z") && e.marked.len() == 0)
+    let _ = ed.key(&mut e, win.Key.Escape, win.NO_MODS)
+    assert(!e.edit && !ed.dirty(&e))
+}
+
+#[test]
+fn tab_commits_and_advances_through_fields() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.selected = 1
+    ed.action(&mut e, ed.VALUE)
+    ed.type_text(&mut e, "470nF")
+    let _ = ed.key(&mut e, win.Key.Tab, win.NO_MODS)
+    assert(e.edit && e.property == ed.REF && str.eq(&e.sheet.parts[1].value, "470nF"))
+    var shift = win.NO_MODS
+    shift.shift = true
+    let _ = ed.key(&mut e, win.Key.Tab, shift)
+    assert(e.edit && e.property == ed.VALUE && e.current == 1)
+    ed.action(&mut e, ed.CUSTOM)
+    ed.type_text(&mut e, "Variant = 2")
+    let _ = ed.key(&mut e, win.Key.Tab, win.NO_MODS)
+    assert(e.edit && e.property == ed.CUSTOM + 1 && e.field.len() == 0)
+    assert(e.sheet.parts[1].fields.len() == 1)
+}
+
+fn move_to(e: &mut ed.Editor, x: i32, y: i32) {
+    let q = pt(x, y)
+    ed.motion(e, ed.screen_x(e, q.x), ed.screen_y(e, q.y))
+}
+
+#[test]
+fn detach_marks_only_broken_contacts() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, pt(10, 0))))
+    assert(c.append(&mut e.sheet, pt(0, -3), pt(10, -3)))
+    ed.reset(&mut e)
+    move_to(&mut e, 0, 0)
+    ed.press(&mut e, 1, true)
+    assert(ed.contact_count(&e) == 1 && ed.disconnect(&e, 0).is_none())
+    move_to(&mut e, 2, 0)
+    assert(ed.disconnect(&e, 0).is_none())
+    move_to(&mut e, 2, 1)
+    let (old, moved) = ed.disconnect(&e, 0).unwrap()
+    assert(c.same(old, pt(0, -3)) && c.same(moved, pt(2, -2)))
+    ed.cancel(&mut e)
+    assert(!ed.dirty(&e) && ed.contact_count(&e) == 0)
+    // Detach R1 together with the wire. The other end at R2 breaks.
+    e.selected = 0
+    e.group[0] = true
+    e.group[c.PARTS] = true
+    e.grouped = 2
+    move_to(&mut e, 0, 0)
+    ed.action(&mut e, ed.DETACH)
+    move_to(&mut e, 0, 2)
+    assert(ed.contact_count(&e) == 1)
+    let (before, after) = ed.disconnect(&e, 0).unwrap()
+    assert(c.same(before, pt(10, -3)) && c.same(after, pt(10, -1)))
+}

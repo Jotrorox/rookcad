@@ -1,0 +1,184 @@
+use circuit as c
+use circuit.pt
+
+// Compare the complete public diagnostic stream, including dense slots and
+// zoom targets. Counts alone miss a warning retained on the wrong owner.
+fn compare_checks(g: &mut c.Graph, oracle: &mut c.Graph, s: &c.Sheet) -> c.Report {
+    let r = c.recheck(g, s)
+    let expected = c.analyze(oracle, s)
+    assert(r.errors == expected.errors && r.warnings == expected.warnings)
+    for i in 0..r.errors + r.warnings {
+        let v = c.graph_issue(g, i)
+        let w = c.graph_issue(oracle, i)
+        assert(v.code == w.code && v.uid == w.uid && v.id == w.id && v.pin_index == w.pin_index)
+        assert(c.same(v.at, w.at) && v.generation == w.generation)
+    }
+    r
+}
+
+#[test]
+fn erc_only_checks_dirty_nets_and_parts() {
+    var g = c.graph()
+    var oracle = c.graph()
+    var s = c.empty()
+    c.demo(&mut s)
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 0)
+    assert(c.checked_nets(&g) == 4 && c.checked_parts(&g) == 9)
+    let _ = compare_checks(&mut g, &mut oracle, &s)
+    assert(c.checked_nets(&g) == 0 && c.checked_parts(&g) == 0)
+    s.parts[4].nc = 1
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 1)
+    assert(c.checked_nets(&g) == 1 && c.graph_issue(&g, 0).code == c.NC_USED)
+    s.parts[4].nc = 0
+    s.parts[0].external = false
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 2)
+    assert(c.checked_nets(&g) == 3)
+    s.parts[1].number = 2
+    s.parts[2].footprint.clear()
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 2)
+    assert(c.checked_nets(&g) == 0 && c.checked_parts(&g) == 2)
+    assert(c.graph_issue(&g, 1).code == c.DUP_REF && c.graph_issue(&g, 1).id == 3)
+    // Removing the first duplicate must clear the verdict on the later part.
+    s.parts[1].number = 1
+    s.parts[2].uid = c.fresh()
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 1)
+    assert(c.checked_nets(&g) == 0 && c.checked_parts(&g) == 1)
+    assert(c.graph_issue(&g, 0).uid == s.parts[2].uid)
+}
+
+#[test]
+fn erc_follows_label_splits_and_driver_changes() {
+    var s = c.empty()
+    var g = c.graph()
+    var oracle = c.graph()
+    for i in 0..2 {
+        var p = c.part(c.IC, i as u32 + 1, pt(20 * i as i32, 0))
+        while p.table.len() > 1 { let _ = p.table.pop() }
+        p.table[0].role = if i == 0 { c.SOURCE } else { c.SUPPLY }
+        s.parts.push(p)
+        s.parts.push(c.part(c.LABEL, 1, c.pin(&p, 0)))
+    }
+    s.parts.push(c.part(c.RES, 1, pt(100, 0)))
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 2)
+    assert(c.checked_nets(&g) == 3)
+    s.parts[3].value = [b'B']
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 3)
+    assert(c.checked_nets(&g) == 2 && c.graph_issue(&g, 0).code == c.UNPOWERED)
+    s.parts[3].value = s.parts[1].value
+    s.parts[2].table[0].role = c.OUTPUT
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 1)
+    assert(c.checked_nets(&g) == 1 && c.graph_issue(&g, 0).code == c.DRIVERS)
+    s.parts[2].table[0].role = c.SUPPLY
+    s.parts.push(c.part(c.POWER, 1, s.parts[1].at))
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 1)
+    assert(c.checked_nets(&g) == 1 && c.graph_issue(&g, 0).code == c.SHORT)
+    let _ = s.parts.pop()
+    assert(compare_checks(&mut g, &mut oracle, &s).errors == 0)
+    assert(c.checked_nets(&g) == 1)
+}
+
+#[test]
+fn erc_matches_fresh_checks_across_edits() {
+    var g = c.graph()
+    var oracle = c.graph()
+    var s = c.empty()
+    for i in 0..8 {
+        s.parts.push(c.part(c.IC, i as u32 + 1, pt(i as i32 * 15, 0)))
+        s.parts.push(c.part(c.LABEL, 1, c.pin(&s.parts[i * 2], 0)))
+    }
+    var seed: u32 = 31337
+    for _step in 0..1000 {
+        seed = seed *% 1664525 +% 1013904223
+        let i = (seed as usize >> 12) % 8 * 2
+        let j = (seed as usize >> 15) % 8
+        let q = c.pin(&s.parts[i], 0)
+        match (seed >> 24) % 10 {
+            0 => { s.parts[i].number = j as u32 + 1 }
+            1 => { s.parts[i].nc ^= 1 << j }
+            2 => { s.parts[i + 1].value = [b'A' + j as u8] }
+            3 => { s.parts[i].table[0].role = (j % 6) as u8 }
+            4 => { s.parts[i].at.y = j as i64 * c.GRID }
+            5 => { s.parts[i].table[0].number = [b'1' + j as u8] }
+            6 => { s.parts[i + 1].at = q }
+            7 => {
+                let t = s.parts[i].table
+                if t.len() == 8 { let _ = s.parts[i].table.pop() } else {
+                    let p = c.part(c.IC, 1, pt(0, 0))
+                    s.parts[i].table.push(p.table[7]).unwrap()
+                }
+            }
+            8 => { assert(c.append(&mut s, q, c.nm(q.x - c.GRID, q.y))) }
+            _ => { if s.wires.len() > 0 { c.erase(&mut s, c.PARTS + j % s.wires.len()) } }
+        }
+        let _ = compare_checks(&mut g, &mut oracle, &s)
+    }
+}
+
+#[test]
+fn erc_bridge_deletion_ignores_swapped_unrelated_wire() {
+    var g = c.graph()
+    var oracle = c.graph()
+    var s = c.empty()
+    for i in 0..3 {
+        assert(c.append(&mut s, pt(i as i32, 0), pt(i as i32 + 1, 0)))
+    }
+    assert(c.append(&mut s, pt(0, 10), pt(1, 10)))
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 4)
+    assert(c.checked_nets(&g) == 2)
+    c.erase(&mut s, c.PARTS + 1)
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 6)
+    assert(c.checked_nets(&g) == 2)
+    assert(c.append(&mut s, pt(1, 0), pt(2, 0)))
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 4)
+    assert(c.checked_nets(&g) == 1)
+}
+
+#[test]
+fn erc_replaces_sources_and_names_on_the_same_conductor() {
+    var g = c.graph()
+    var oracle = c.graph()
+    var s = c.empty()
+    let at = pt(-5, -3)
+    for i in 0..3 {
+        var p = c.part(c.IC, i as u32 + 1, pt(0, 0))
+        while p.table.len() > 1 { let _ = p.table.pop() }
+        p.table[0].role = if i == 0 { c.SOURCE } else if i == 1 { c.OUTPUT } else { c.SUPPLY }
+        s.parts.push(p)
+    }
+    s.parts.push(c.part(c.GND, 1, at))
+    s.parts.push(c.part(c.POWER, 1, at))
+    s.parts.push(c.part(c.RES, 1, pt(40, 0)))
+    let initial = compare_checks(&mut g, &mut oracle, &s)
+    assert(initial.errors == 2 && initial.warnings == 2)
+    assert(c.graph_issue(&g, 0).code == c.DRIVERS && c.graph_issue(&g, 1).code == c.SHORT)
+    // Both names and drivers can change without altering degree or root.
+    s.parts[3].value = s.parts[4].value
+    s.parts[0].table[0].role = c.OUTPUT
+    s.parts[1].table[0].role = c.SOURCE
+    let swapped = compare_checks(&mut g, &mut oracle, &s)
+    assert(c.checked_nets(&g) == 1 && swapped.errors == 1 && swapped.warnings == 2)
+    assert(c.graph_issue(&g, 0).id == 1)
+    s.parts[1].table[0].role = c.PASSIVE
+    let unpowered = compare_checks(&mut g, &mut oracle, &s)
+    assert(c.checked_nets(&g) == 1 && unpowered.errors == 0 && unpowered.warnings == 3)
+    assert(c.graph_issue(&g, 0).code == c.UNPOWERED)
+    s.parts[0].table[0].role = c.SOURCE
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 2 && c.checked_nets(&g) == 1)
+}
+
+#[test]
+fn erc_recovers_after_a_skipped_generation() {
+    var g = c.graph()
+    var oracle = c.graph()
+    var s = c.empty()
+    s.parts.push(c.part(c.RES, 1, pt(0, 0)))
+    s.parts.push(c.part(c.RES, 2, pt(10, 0)))
+    assert(compare_checks(&mut g, &mut oracle, &s).warnings == 4)
+    assert(c.append(&mut s, pt(0, 3), pt(10, 3)))
+    // Simulate cancellation after the graph update, before rule checking.
+    c.update_graph(&mut g, &s)
+    c.update_graph(&mut oracle, &s)
+    s.parts[0].footprint.clear()
+    let r = compare_checks(&mut g, &mut oracle, &s)
+    assert(c.checked_nets(&g) == 1 && r.warnings == 2 && r.errors == 1)
+}

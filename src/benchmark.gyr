@@ -30,9 +30,9 @@ fn large_sheet(e: &mut ed.Editor, stress: bool) {
         e.sheet.parts.push(p)
         for j in 0..8 {
             let at = c.pin(&p, j)
-            let end = pt(x + if j < 4 { -8 } else { 8 }, at.y)
+            let end = c.nm((x + if j < 4 { -8 } else { 8 }) as i64 * c.GRID, at.y)
             if j == 0 {
-                let branch = pt(x - 7, at.y)
+                let branch = c.nm((x - 7) as i64 * c.GRID, at.y)
                 assert(c.append(&mut e.sheet, at, branch))
                 assert(c.append(&mut e.sheet, branch, end))
                 assert(c.append(&mut e.sheet, branch, pt(x - 7, y - 5)))
@@ -43,11 +43,11 @@ fn large_sheet(e: &mut ed.Editor, stress: bool) {
     }
     for i in 0..blocks {
         let q = e.sheet.parts[i].at
-        var power = c.part(c.LABEL, 2 * i as u32 + 1, pt(q.x - 8, q.y - 3))
+        var power = c.part(c.LABEL, 2 * i as u32 + 1, c.nm(q.x - 8 * c.GRID, q.y - 3 * c.GRID))
         power.value.clear()
         power.value.extend("VCC")
         e.sheet.parts.push(power)
-        e.sheet.parts.push(c.part(c.LABEL, 2 * i as u32 + 2, pt(q.x + 8, q.y + 3)))
+        e.sheet.parts.push(c.part(c.LABEL, 2 * i as u32 + 2, c.nm(q.x + 8 * c.GRID, q.y + 3 * c.GRID)))
     }
     if stress {
         // One bridge connects a long trunk and 32 closely spaced branches
@@ -75,10 +75,10 @@ fn earlier(a: u64, b: u64) -> bool { a < b }
 fn report(label: &[u8], samples: &mut [u64]) {
     let n = samples.len()
     vec.sort(samples, earlier)
-    fmt.println("{} p50 {:.3} ms  p95 {:.3} ms  p99 {:.3} ms  worst {:.3} ms", label, samples[n / 2 - 1] as f32 / 1000000.0, samples[n * 95 / 100 - 1] as f32 / 1000000.0, samples[n * 99 / 100] as f32 / 1000000.0, samples[n - 1] as f32 / 1000000.0)
+    fmt.println("{} p50 {:.3} ms  p95 {:.3} ms  p99 {:.3} ms  worst {:.3} ms", label, samples[(n + 1) / 2 - 1] as f32 / 1000000.0, samples[(n * 95 + 99) / 100 - 1] as f32 / 1000000.0, samples[(n * 99 + 99) / 100 - 1] as f32 / 1000000.0, samples[n - 1] as f32 / 1000000.0)
 }
 
-fn benchmark(stress: bool, trace: bool) {
+fn benchmark(stress: bool, trace: bool, short: bool) {
     var dev = gpu.open_compute().unwrap()
     let target = gpu.texture(&dev, 2560, 1440, gpu.Format.U8x4).unwrap()
     assert(gpu.target(&mut dev, &target))
@@ -99,14 +99,18 @@ fn benchmark(stress: bool, trace: bool) {
     let origin = e.sheet.parts[focus].at
     fmt.println("{} parts, {} wires, 2560 x 1440", e.sheet.parts.len(), e.sheet.wires.len())
     if trace {
+        var worker = c.analysis()
+        assert(c.start_analysis(&mut worker))
         var peak: u64 = 0
-        for pass in 0..6 {
+        let trials: usize = if short { 1 } else { 5 }
+        var total_missed: usize = 0
+        var total_frames: usize = 0
+        for pass in 0..trials + 1 {
             fmt.println("pass {}  120 Hz offscreen  2560 x 1440  1x", pass)
             let phases: usize = if pass == 0 { 1 } else { 6 }
-            let ticks: usize = if pass == 0 { 600 } else { TICKS }
+            let ticks: usize = if short { 300 } else if pass == 0 { 600 } else { TICKS }
             for phase in 0..phases {
-                var cpu: [u64; TICKS] = undefined
-                var elapsed: [u64; TICKS] = undefined
+                var times: FrameTimes = undefined
                 var missed: usize = 0
                 var misses: usize = 0
                 var draws: usize = 0
@@ -116,10 +120,13 @@ fn benchmark(stress: bool, trace: bool) {
                     let deadline = pace(t, i)
                     let start = clock.monotonic_ns()
                     replay_input(&mut e, phase, i, focus)
+                    if e.revision != worker.revision { let _ = ed.poll_nets(&mut e, &mut worker) }
+                    let input_end = clock.monotonic_ns()
                     gfx.begin(&mut r)
                     gfx.target_size(&mut r, e.w, e.h)
                     drawing = scene.update(drawing, &mut dev, &e)
                     scene.draw(&mut drawing, &e)
+                    let scene_end = clock.monotonic_ns()
                     assert(ui.draw(&mut r, &face, &mono, &e))
                     gfx.end(&mut r)
                     let ready = clock.monotonic_ns()
@@ -128,16 +135,36 @@ fn benchmark(stress: bool, trace: bool) {
                     let stats = gfx.stats(&r)
                     assert(!drawing.failed && stats.dropped == 0)
                     if pass > 0 { assert(drawing.growths == 2) }
-                    cpu[i] = ready - start
-                    elapsed[i] = done - start
+                    let due = deadline - 1000000000 / HZ
+                    times.wake[i] = start.max(due) - due
+                    times.input[i] = input_end - start
+                    times.scene[i] = scene_end - input_end
+                    times.ui[i] = ready - scene_end
+                    times.cpu[i] = ready - start
+                    times.finish[i] = done - ready
+                    times.elapsed[i] = done - start
+                    times.latency[i] = done - due
                     if done > deadline { missed += 1 }
                     misses += stats.cache_misses as usize
                     draws += 2 + stats.draws as usize
                     mapped += drawing.uploaded * 32 + drawing.range_bytes
                     if i % 60 == 0 { peak = peak.max(process.resident_kb()) }
                 }
-                trace_report(phase, &mut cpu[0..ticks], &mut elapsed[0..ticks], missed, misses, draws, mapped)
+                trace_report(phase, &mut times, ticks, missed, misses, draws, mapped)
+                if pass > 0 {
+                    total_missed += missed
+                    total_frames += ticks
+                }
             }
+            // Fence only at the pass boundary, outside the timed samples.
+            // Verify the settled GPU image as well as the final pin partition.
+            await_nets(&mut e, &mut worker)
+            gfx.begin(&mut r)
+            gfx.target_size(&mut r, e.w, e.h)
+            drawing = scene.update(drawing, &mut dev, &e)
+            scene.draw(&mut drawing, &e)
+            gfx.end(&mut r)
+            gpu.finish(&mut dev)
             scene.verify(&drawing, &e)
             verify_trace(&e)
             gpu.inspect_begin(&mut dev)
@@ -146,6 +173,8 @@ fn benchmark(stress: bool, trace: bool) {
             assert(idle.draws == 0)
             fmt.println("partition OK, idle draws {}, sampled resident high {} KiB", idle.draws, peak)
         }
+        fmt.println("{} of {} measured deadlines missed", total_missed, total_frames)
+        c.stop_analysis(&mut worker)
         scene.close(&mut dev, drawing)
         gfx.close(r)
         gpu.target_window(&mut dev)
@@ -157,8 +186,8 @@ fn benchmark(stress: bool, trace: bool) {
         ed.fit(&mut e)
         if pass == 1 {
             e.zoom = 12.0
-            e.ox = ed.width(&e) * 0.5 - origin.x as f32 * e.zoom
-            e.oy = e.h * 0.5 - origin.y as f32 * e.zoom
+            e.ox = ed.width(&e) as f64 * 0.5 - c.units(origin.x) * e.zoom
+            e.oy = e.h as f64 * 0.5 - c.units(origin.y) * e.zoom
         }
         var directory_bytes: usize = 0
         var picks: [u64; SAMPLES] = [0; SAMPLES]
@@ -199,8 +228,8 @@ fn benchmark(stress: bool, trace: bool) {
     }
     // Replay a connected drag through the same press/motion/release
     // functions used by the window. Keep CPU history timing separate.
-    let x = e.ox + origin.x as f32 * e.zoom
-    let y = e.oy + origin.y as f32 * e.zoom
+    let x = ed.screen_x(&e, origin.x)
+    let y = ed.screen_y(&e, origin.y)
     ed.motion(&mut e, x, y)
     ed.press(&mut e, 1, false)
     assert(e.preview && e.selected == focus && e.leads.len() == 8)
@@ -210,7 +239,7 @@ fn benchmark(stress: bool, trace: bool) {
     var mapped: usize = 0
     for i in 0..WARM + SAMPLES {
         let start = clock.monotonic_ns()
-        ed.motion(&mut e, x + e.zoom, y + (i % 5) as f32 * e.zoom)
+        ed.motion(&mut e, x + e.zoom as f32, y + (i % 5) as f32 * e.zoom as f32)
         gfx.begin(&mut r)
         gfx.target_size(&mut r, e.w, e.h)
         drawing = scene.update(drawing, &mut dev, &e)
@@ -230,11 +259,11 @@ fn benchmark(stress: bool, trace: bool) {
     fmt.println("connected drag, {} bytes mapped per frame, {} pick candidates", mapped * 32 / SAMPLES, ed.candidates())
     report("drag CPU", &mut drag_cpu)
     report("drag through completion", &mut drag)
-    ed.motion(&mut e, x + e.zoom, y)
+    ed.motion(&mut e, x + e.zoom as f32, y)
     let down = clock.monotonic_ns()
     ed.release(&mut e)
     let up = clock.monotonic_ns()
-    assert(ed.dirty(&e) && e.sheet.parts[focus].at.x == origin.x + 1)
+    assert(ed.dirty(&e) && e.sheet.parts[focus].at.x == origin.x + c.GRID)
     fmt.println("release {:.3} ms, {} changed records", (up - down) as f32 / 1000000.0, ed.patch_size(&e))
     var history: [u64; SAMPLES] = undefined
     for i in 0..SAMPLES {
@@ -248,6 +277,7 @@ fn benchmark(stress: bool, trace: bool) {
     assert(c.same(e.sheet.parts[focus].at, origin) && !ed.dirty(&e))
     // Translate one block and its ten wires. Changing the block once per
     // frame exercises both frame slots without changing the circuit.
+    var analysis = c.graph()
     var index_times: [u64; SAMPLES] = undefined
     var graph_times: [u64; SAMPLES] = undefined
     var check_times: [u64; SAMPLES] = undefined
@@ -258,19 +288,22 @@ fn benchmark(stress: bool, trace: bool) {
     var total: usize = 0
     for i in 0..WARM + SAMPLES {
         let start = clock.monotonic_ns()
-        let dy: i32 = if i % 4 < 2 { 1 } else { -1 }
+        let dy = if i % 4 < 2 { c.GRID } else { -c.GRID }
         e.sheet.parts[focus].at.y += dy
         for k in 0..2 { e.sheet.parts[blocks + focus * 2 + k].at.y += dy }
         for j in focus * 10..focus * 10 + 10 {
             e.sheet.wires[j].a.y += dy
             e.sheet.wires[j].b.y += dy
         }
-        e.revision += 1
+        let parts = [focus, blocks + focus * 2, blocks + focus * 2 + 1]
+        var wires: [usize; 10] = undefined
+        for k in 0..10 { wires[k] = focus * 10 + k }
+        ed.publish_records(&mut e, &parts, &wires)
         e.hover = ed.pick(&e)
         let index_end = clock.monotonic_ns()
-        c.refresh(&e.sheet)
+        c.update_graph(&mut analysis, &e.sheet)
         let graph_end = clock.monotonic_ns()
-        let _ = c.check_current(&e.sheet)
+        let _ = c.check_updated(&mut analysis, &e.sheet)
         let check_end = clock.monotonic_ns()
         scene.stage(&mut drawing, &e)
         let pack_end = clock.monotonic_ns()
@@ -338,30 +371,49 @@ fn benchmark(stress: bool, trace: bool) {
     gpu.release_texture(target)
     gpu.close(dev)
 }
+
+fn await_nets(e: &mut ed.Editor, worker: &mut c.Analysis) {
+    let deadline = clock.monotonic_us() + 30000000
+    while ed.poll_nets(e, worker) {
+        assert(clock.monotonic_us() < deadline)
+        clock.sleep(1.ms())
+    }
+    assert(!c.pending() && worker.revision == e.revision)
+}
+
 fn stress_changes(e: &mut ed.Editor, blocks: usize) {
     ed.reset(e)
+    var worker = c.analysis()
+    assert(c.start_analysis(&mut worker))
+    await_nets(e, &mut worker)
+    let initial = worker.checked
     let branch = pt(0, 310)
     let vcc = e.sheet.parts[blocks].at
     assert(c.net(branch) == c.net(vcc))
     let start = clock.monotonic_ns()
     e.selected = c.PARTS + blocks * 10
     ed.action(e, ed.REMOVE)
-    c.refresh(&e.sheet)
+    await_nets(e, &mut worker)
     assert(c.net(branch) != 0 && c.net(branch) != c.net(vcc))
+    let split = worker.checked
     let removed = clock.monotonic_ns()
     ed.undo(e, false)
-    c.refresh(&e.sheet)
+    await_nets(e, &mut worker)
     assert(c.net(branch) == c.net(vcc))
     e.selected = blocks * 3
     let edit = clock.monotonic_ns()
     ed.action(e, ed.VALUE)
     ed.type_text(e, "LOCAL")
     ed.finish_field(e)
-    c.refresh(&e.sheet)
+    await_nets(e, &mut worker)
     assert(c.net(branch) != c.net(vcc) && ed.patch_size(e) == 1)
+    let rename = worker.checked
     let renamed = clock.monotonic_ns()
     ed.undo(e, false)
-    c.refresh(&e.sheet)
+    await_nets(e, &mut worker)
     assert(c.net(branch) == c.net(vcc) && !ed.dirty(e))
+    assert(split > 0 && split < initial && rename > 0 && rename < initial)
+    c.stop_analysis(&mut worker)
+    fmt.println("worker checked {} initial nets, {} after bridge removal, {} after label rename", initial, split, rename)
     fmt.println("bridge removal {:.2} ms, label rename {:.2} ms with connectivity", (removed - start) as f32 / 1000000.0, (renamed - edit) as f32 / 1000000.0)
 }

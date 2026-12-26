@@ -1,0 +1,137 @@
+# RookCAD editor guide
+
+See the [quick start](../README.md) to open the example sheet or build the editor.
+For large sheets, use `gyr build --locked --release -o rookcad` and launch
+`./rookcad` on a display running at 120 Hz or faster. The editor keeps
+display sync enabled and sleeps between events when no work is pending.
+
+## Editing
+
+| Action | Input |
+| --- | --- |
+| Find a command | Cmd/Ctrl + K or **Commands**. Type a search, use the arrows and press Enter. B toggles the right inspector. |
+| Navigate | Two-finger scroll or middle drag pans. The wheel or Cmd/Ctrl + two-finger scroll zooms at the pointer. Home fits the sheet. F frames the selection. |
+| Library | A opens the left sidebar. Search by name, alias or value, including values from this sheet. Click a result or use the arrows and Enter. Escape returns focus to the canvas. |
+| Place | Keys 1–8 pick parts directly. R rotates, X mirrors and P toggles repeated placement. Click to place. |
+| Select | V or Escape, then click. Shift-click toggles membership. Drag right to enclose or left to intersect. Tab cycles overlapping objects. Cmd/Ctrl + A selects all. |
+| Move | Drag a component or group, or use G and click to drop. M or Alt/Option-drag detaches. Red rings mark both sides of each broken physical contact. Escape cancels a pending move. |
+| Copy | Cmd/Ctrl + C and V copy and paste within RookCAD. Paste places at the pointer with fresh IDs and references. Equal label names join nets, including pasted ones. |
+| Properties | Select a part to edit reference, value, footprint and manufacturer part number. Double-click or E edits its value. Click or drag in the text to select. Tab and Shift + Tab commit and move between fields. Enter commits. Escape cancels. |
+| Custom fields | Choose **Fields** on a physical component. Enter a unique pair such as `Tolerance = 1%`. Use **−** to remove a field. |
+| Grid | Click **Grid** in the status bar or find **Change snap grid** to cycle spacing. Existing geometry stays in place. Undo restores the previous spacing. |
+| Wire | W over a pin starts a wire. Otherwise click the start. Click for corners, Space flips the elbow, Backspace retracts. Finish on a target, double-click or press Enter. Escape cancels the draft. A route is one undo step. |
+| Connect | J toggles a junction at a crossing. Insulated crossings stay separate. A pin or wire end on one conductor splits it. Q toggles a no-connect on a pin. |
+| Annotate | L places a net label. T places a non-electrical text note. Edit a power symbol's value to name its net. Names are case-sensitive. |
+| Inspect | H over a pin or wire highlights its net. Orange dots mark open ends. I or the bottom check count opens electrical checks. Click an issue to center its target. |
+| Files | Cmd/Ctrl + N, O and S create, open and save. Shift + Cmd/Ctrl + S saves a copy. You can also drop a sheet on the window. |
+| History | Cmd/Ctrl + Z undoes. Shift + Cmd/Ctrl + Z redoes. Text fields have their own undo and clipboard operations. |
+
+For wiring and electrical labels, the closest eligible pin within six logical
+screen pixels takes priority. Next come wire endpoints, junctions and the
+nearest point on a wire, in that order. The grid is the fallback. The status
+bar identifies the target. J also finds the exact intersection of two
+unjoined wires.
+
+A worker updates connectivity and rechecks affected nets. **Nets pending**
+hides old markers, highlights and check results until the latest revision
+is ready. Ordinary edits can continue. For a complex connected move, the
+editor waits for the worker to confirm that the same pins remain connected
+before adding the move to history. You can pan, zoom or cancel during that
+check.
+
+### Custom ICs and power
+
+Place **Custom IC** and select it. Use **+** and **−** above its table to
+add or remove the last pin. Click a row and enter four space-separated
+fields such as `1 VIN L power_in`. Use a dash for an empty name. Pin numbers
+are strings of up to four bytes. Pin names hold nine bytes. Each side
+(`L` or `R`) holds four pins. Left rows run downwards and right rows upwards.
+Types are `passive`, `input`, `output`, `bidirectional`, `power_in` and
+`power_out`. Detach wired pins before changing their positions. The pin
+table is stored in the sheet.
+
+Power symbols name nets. On a connector, **External supply** marks both
+pins as power sources for ERC. It is enabled for the demo input. Check
+the actual component, polarity, pin numbering and package before layout.
+Built-in footprint assignments are editable starting points.
+
+## Checks and KiCad handoff
+
+Choose **Export KiCad project** and give the new directory a name.
+Open `RookCAD.kicad_pro` in KiCad 10. Keep the schematic, project library,
+`sym-lib-table` and CSV together. Existing destinations are refused.
+**Commands** also offers separate schematic and BOM exports. A standalone
+schematic embeds the symbols. KiCad can warn about a missing RookCAD
+library when the project-local table is absent.
+
+Duplicate references or pin numbers, conflicting net names, connected
+no-connects, conflicting output drivers and missing footprint assignments
+block schematic export. Warnings cover dangling wires, open pins, undriven
+power inputs and empty component values. Native saves allow diagnostics.
+The CSV groups by value, footprint and MPN and sorts references naturally.
+Only physical parts are included.
+
+These commands run without opening a window. Substitute `--demo` for the
+input filename to use the built-in circuit. A successful command exits with
+status 0. Check or export failures exit with 1. Unreadable native input exits with 2.
+
+```sh
+./rookcad --check examples/supply.rooksch
+./rookcad --bundle examples/supply.rooksch new-project
+./rookcad --kicad examples/supply.rooksch new-sheet.kicad_sch
+./rookcad --bom examples/supply.rooksch new-bom.csv
+```
+
+## Persistence and limits
+
+- Version 2 JSON stores decimal string IDs, integer nanometre coordinates,
+  the sheet's snap spacing and a versioned definition for each symbol kind
+  in use. The loader accepts exact matches to known revisions. Custom IC pin
+  tables and field overrides stay on the instance. Versions 0 and 1 still
+  load. Version 0 leaves footprints unassigned for review.
+- The default grid is 1.27 mm. The other presets are 0.635, 0.3175, 0.254,
+  0.1, 0.5 and 1 mm. The model accepts integer spacings from 1 nm to
+  41,615,360,000 nm. Camera and zoom calculations use double precision.
+- A file worker opens, saves, exports and writes recovery snapshots. It keeps
+  a committed copy and receives changed records after the initial transfer.
+  An edit during open keeps your current sheet. An edit during save leaves
+  the unsaved indicator on. Wait for one file operation to finish before
+  starting another. Closing waits for pending writes. If a worker cannot
+  start, its operations run synchronously.
+- Native saves use atomic replacement. New files use private permissions.
+  An existing file keeps its permission bits. Before replacement, the writer
+  rechecks the size, timestamp and mode and refuses to replace a changed file.
+- Recovery writes to `~/.rookcad` after two idle seconds or 30 seconds of
+  continuous edits. Recovery opens an untitled copy after an interruption.
+  Keep a separate backup of important designs.
+- Sheets grow as needed up to 65,536 symbols and annotations and 262,144 wire
+  segments. Each wire gesture supports 256 sections. The native file limit
+  is 128 MiB. Each export file can use up to 240 MiB. Component values and
+  notes hold 32 UTF-8 bytes. Physical components support eight additional
+  fields with names up to 24 bytes and values up to 64 bytes. KiCad receives
+  these as hidden properties.
+- History keeps up to 31 undo steps. It stores changed records and evicts
+  whole oldest steps when either record budget fills. A single-part drag
+  previews the symbol and stretched leads until you drop it. The editor
+  checks the connections before accepting the move.
+- Routing, geometry normalization and the initial snapshot copy still use
+  the input thread. Board layout, KiCad import, hierarchy and simulation
+  are outside this editor's scope.
+
+## Testing large sheets
+
+Open the generated working sheet with `./rookcad --dense`. It includes 2,000
+eight-pin ICs, 4,000 labels and 20,000 wire segments. Use `./rookcad --stress`
+for a sheet ten times as large with a branched supply trunk.
+
+For frame pacing, `--trace-short` runs all six gestures in about 20 seconds.
+`--trace` replays five minutes of input at 120 Hz on an offscreen 2560 × 1440
+target. Both count late frames against the original schedule, including
+wake-up delays. `--trace-window` measures one minute of the same gestures
+in a synced native window after five seconds of warmup. Add `--fastest` on
+macOS to use the display with the highest advertised refresh rate.
+Add `--fullscreen` to test at the full display resolution. Escape stops
+the window test.
+
+See the [performance tests](performance.md) for measurements and reproduction
+commands.

@@ -50,19 +50,23 @@ fn hash(seed: u32, text: &[u8]) -> u32 {
 
 // Insert references in natural order. The first member of each group
 // fixes its output row. Chains avoid a second scan per distinct part.
-static var heads: [usize; c.PARTS * 2] = [0; c.PARTS * 2]
-static var tails: [usize; c.PARTS * 2] = [0; c.PARTS * 2]
-static var next: [usize; c.PARTS] = [0; c.PARTS]
 fn bom(w: &mut Writer, s: &Sheet) {
     var ids: [usize; >..] = []
+    var next: [usize; >..] = []
     for i in 0..s.parts.len() {
+        next.push(c.NONE)
         if c.physical(s.parts[i].kind) { ids.push(i) }
     }
     vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { before(&s.parts[a], &s.parts[b]) })
     var rows: [usize; >..] = []
     var cap: usize = 16
     while cap < ids.len() * 2 { cap *= 2 }
-    for i in 0..cap { heads[i] = c.NONE }
+    var heads: [usize; >..] = []
+    var tails: [usize; >..] = []
+    for _i in 0..cap {
+        heads.push(c.NONE)
+        tails.push(c.NONE)
+    }
     for i in &ids {
         let p = &s.parts[i]
         let h = hash(hash(hash(2166136261, &p.value), &p.footprint), &p.mpn)
@@ -73,7 +77,6 @@ fn bom(w: &mut Writer, s: &Sheet) {
             heads[k] = i
         } else { next[tails[k]] = i }
         tails[k] = i
-        next[i] = c.NONE
     }
     add_str(w, "References,Quantity,Value,Footprint,MPN\r\n")
     for first in &rows {
@@ -98,11 +101,12 @@ fn bom(w: &mut Writer, s: &Sheet) {
 }
 
 pub fn export_file(s: &Sheet, path: &[u8], csv: bool) -> bool {
-    if !c.valid(s) || (!csv && c.check(s).errors != 0) { return false }
-    output(s, path, if csv { 4 } else { 0 })
+    var graph = c.graph()
+    if !c.valid(s) || (!csv && c.analyze(&mut graph, s).errors != 0) { return false }
+    output(s, path, if csv { 4 } else { 0 }, &mut graph)
 }
 
-fn output(s: &Sheet, path: &[u8], kind: usize) -> bool {
+fn output(s: &Sheet, path: &[u8], kind: usize, graph: &mut c.Graph) -> bool {
     var buffer: [u8; >..] = []
     var size: usize = 512
     if kind <= 1 {
@@ -111,12 +115,12 @@ fn output(s: &Sheet, path: &[u8], kind: usize) -> bool {
     } else if kind == 4 { size += 48 * s.parts.len() }
     loop {
         if !storage.grow(&mut buffer, size.min(SIZE)) { return false }
-        let n = generate(s, kind, &mut buffer)
+        let n = generate(s, kind, &mut buffer, graph)
         if n <= buffer.len() { return create(path, &buffer[0..n]) }
         if n > SIZE { return false }
         size = n
         // The first pass consumed the per-junction emission stamps.
-        if kind == 0 { let _ = c.check(s) }
+        if kind == 0 { let _ = c.analyze(graph, s) }
     }
 }
 
@@ -132,12 +136,13 @@ fn create(path: &[u8], bytes: &[u8]) -> bool {
 }
 // The project-local table points only at the library in this new directory.
 pub fn bundle(s: &Sheet, path: &[u8]) -> bool {
-    if !c.valid(s) || c.check(s).errors != 0 || path.len() > 2048 || dir.create(path).is_err() { return false }
+    var graph = c.graph()
+    if !c.valid(s) || c.analyze(&mut graph, s).errors != 0 || path.len() > 2048 || dir.create(path).is_err() { return false }
     var buf: [u8; 2100] = undefined
     for i in 0..5 as usize {
         let name = bundle_name(i)
         let n = fmt.write(&mut buf, "{}/{}", path, name).unwrap()
-        if !output(s, &buf[0..n], i) {
+        if !output(s, &buf[0..n], i, &mut graph) {
             // Only remove files this invocation successfully created.
             for j in 0..i {
                 let m = fmt.write(&mut buf, "{}/{}", path, bundle_name(j)).unwrap()
@@ -160,10 +165,10 @@ fn bundle_name(i: usize) -> &[u8] {
     }
 }
 
-fn generate(s: &Sheet, kind: usize, buffer: &mut [u8]) -> usize {
+fn generate(s: &Sheet, kind: usize, buffer: &mut [u8], graph: &mut c.Graph) -> usize {
     var w = fmt.writer(buffer)
     match kind {
-        0 => schematic(&mut w, s),
+        0 => schematic(&mut w, s, graph),
         1 => {
             add_str(&mut w, "(kicad_symbol_lib (version 20241209) (generator \"rookcad\")")
             for p in &s.parts {

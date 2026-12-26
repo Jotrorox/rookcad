@@ -1,0 +1,45 @@
+use mem
+use thread
+
+// A connected move keeps every symbol in place in the parts array and
+// changes only its pose. The router can also replace, split or remove wires.
+// Send the baseline through the ordinary mirror and apply these records
+// between the two partition computations, without a second sheet or graph.
+struct MoveRecord { id: usize, line: Wire, turn: u8, mirror: u8 }
+
+fn add_move(records: &mut mem.Buffer<MoveRecord>, s: &Sheet, id: usize) {
+    if id < s.parts.len() {
+        let p = &s.parts[id]
+        let pose = Wire { uid: 0, a: p.at, b: p.at }
+        mem.try_push(records, MoveRecord { id: id, line: pose, turn: p.turn, mirror: if p.mirror { 1 } else { 0 } }).unwrap()
+    } else if id >= PARTS && id - PARTS < s.wires.len() {
+        mem.try_push(records, MoveRecord { id: id, line: s.wires[id - PARTS], turn: 0, mirror: 0 }).unwrap()
+    }
+}
+
+fn send_move(s: &Sheet, changes: Option<&[usize]>) {
+    var records = mem.empty<MoveRecord>()
+    if let Some(ids) = changes {
+        for id in ids { add_move(&mut records, s, id) }
+    } else {
+        mem.try_reserve(&mut records, s.parts.len() + s.wires.len()).unwrap()
+        for i in 0..s.parts.len() { add_move(&mut records, s, i) }
+        for i in 0..s.wires.len() { add_move(&mut records, s, PARTS + i) }
+    }
+    thread.qput(records)
+}
+
+fn apply_move(s: &mut Sheet, wires: usize) {
+    let records = thread.qget<mem.Buffer<MoveRecord>>()
+    while s.wires.len() > wires { let _ = s.wires.pop() }
+    while s.wires.len() < wires { s.wires.push(Wire { uid: 0, a: nm(0, 0), b: nm(0, 0) }) }
+    for v in mem.values(&records) {
+        if v.id < PARTS {
+            let p = &mut s.parts[v.id]
+            p.at = v.line.a
+            p.turn = v.turn
+            p.mirror = v.mirror != 0
+        } else { s.wires[v.id - PARTS] = v.line }
+    }
+    let _ = mem.release(records)
+}

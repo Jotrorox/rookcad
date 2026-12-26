@@ -1,0 +1,85 @@
+use circuit as c
+use encoding.json
+use encoding.json.write.Writer
+use str
+
+// Local coordinates are nanometres. Origin, graphics and default pins are
+// independent of any placement, transformation or current snap grid.
+struct Line { a: c.Point, b: c.Point }
+struct Pad {
+    number: [u8; ..4], name: [u8; ..9], role: u8, at: c.Point,
+}
+struct Definition {
+    kind: u8, revision: u16, origin: c.Point, prefix: [u8; ..4],
+    value: [u8; ..32], footprint: [u8; ..96],
+    pins: [Pad; ..8], lines: [Line; ..24],
+}
+
+fn local_point(x: f64, y: f64) -> c.Point {
+    c.nm((x * c.GRID as f64).round() as i64, (y * c.GRID as f64).round() as i64)
+}
+
+fn definition_v1(kind: u8) -> Definition {
+    let origin = c.nm(0, 0)
+    let p = c.make_part_v1(1, kind, 1, origin)
+    var d = Definition { kind: kind, revision: 1, origin: origin, prefix: [], value: p.value,
+        footprint: p.footprint, pins: [], lines: [] }
+    d.prefix.extend(c.prefix(kind))
+    for j in 0..c.count(&p) {
+        var t = Pad { number: [], name: [], role: c.role(&p, j), at: c.pin(&p, j) }
+        t.number.extend(c.pin_number(&p, j))
+        t.name.extend(c.pin_name(&p, j))
+        d.pins.push(t).unwrap()
+    }
+    let lines = c.shape(&p)
+    for l in &lines {
+        d.lines.push(Line { a: local_point(l.x, l.y), b: local_point(l.u, l.v) }).unwrap()
+    }
+    d
+}
+
+// One copy per used revision, sorted by kind, even on a large sheet.
+fn write_definitions(w: &mut Writer, s: &c.Sheet) {
+    var used: [bool; 256] = [false; 256]
+    for p in &s.parts { used[p.kind as usize] = true }
+    w.key("definitions").begin_array()
+    for i in 0..256 {
+        if used[i] { json.encode(w, &definition_v1(i as u8)) }
+    }
+    w.end()
+}
+
+// Intern only exact matches. A missing, unsupported or redefined revision
+// must fail the load before anything can move a pin on the active sheet.
+fn same_definition(a: &Definition, b: &Definition) -> bool {
+    if !c.same(a.origin, b.origin) || !str.eq(&a.prefix, &b.prefix) ||
+        !str.eq(&a.value, &b.value) || !str.eq(&a.footprint, &b.footprint) ||
+        a.pins.len() != b.pins.len() || a.lines.len() != b.lines.len() { return false }
+    for i in 0..a.pins.len() {
+        let p = &a.pins[i]
+        let q = &b.pins[i]
+        if !c.same(p.at, q.at) || p.role != q.role || !str.eq(&p.number, &q.number) || !str.eq(&p.name, &q.name) { return false }
+    }
+    for i in 0..a.lines.len() {
+        if !c.same(a.lines[i].a, b.lines[i].a) || !c.same(a.lines[i].b, b.lines[i].b) { return false }
+    }
+    true
+}
+
+fn valid_definitions(root: json.Value, s: &c.Sheet) -> bool {
+    let defs = json.get(root, "definitions")
+    if !json.is_array(defs) { return false }
+    var revisions: [u16; 256] = [0; 256]
+    var it = json.iter(defs)
+    while let Some(item) = json.next(&mut it) {
+        let d = match json.decode<Definition>(item) { Ok(v) => v, Err(_) => return false }
+        let k = d.kind as usize
+        if revisions[k] != 0 || d.revision != 1 || d.kind < c.RES ||
+            (d.kind > c.IC && d.kind != c.NOTE) || !same_definition(&d, &definition_v1(d.kind)) { return false }
+        revisions[k] = d.revision
+    }
+    for p in &s.parts {
+        if p.definition == 0 || p.definition != revisions[p.kind as usize] { return false }
+    }
+    true
+}

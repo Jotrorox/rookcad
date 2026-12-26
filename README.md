@@ -20,7 +20,7 @@ Choose **Export KiCad project** and enter a new directory name. To check
 and export the example without opening the editor, run
 
 ```sh
-gyr build --locked -o rookcad
+gyr build --locked --release -o rookcad
 ./rookcad --check examples/supply.rooksch
 ./rookcad --bundle examples/supply.rooksch supply
 ```
@@ -28,4 +28,4 @@ gyr build --locked -o rookcad
 Open `supply/RookCAD.kicad_pro` in KiCad 10. Check the footprints and pin
 numbers before board layout. The parts list is in `supply/BOM.csv`.
 
-[Editor specification](docs/schematic-editor.md) · [Performance tests](docs/performance.md) · [MIT license](LICENSE)
+[Editor guide](docs/editor-guide.md) · [Editor specification](docs/schematic-editor.md) · [Performance tests](docs/performance.md) · [MIT license](LICENSE)

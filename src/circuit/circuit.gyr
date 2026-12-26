@@ -1,7 +1,11 @@
 use fmt
 use os.clock
 
-// Positions count exact 50 mil (1,270,000 nm) grid steps. Only the view uses floats.
+// The snap grid is a preference for new gestures. Changing it never rescales
+// the drawing or a symbol's fixed 50 mil local units.
+pub const GRID: i64 = 1270000
+pub const LIMIT: i64 = 32768 * GRID
+pub const VERSION: u8 = 2
 
 pub const RES: u8 = 1
 pub const CAP: u8 = 2
@@ -16,9 +20,8 @@ pub const NOTE: u8 = 50
 pub const PARTS: usize = 65536
 pub const WIRES: usize = 262144
 pub const NONE: usize = PARTS + WIRES
-pub const LIMIT: i32 = 32768
 
-pub struct Point { pub x: i32, pub y: i32 }
+pub struct Point { pub x: i64, pub y: i64 }
 pub struct Wire { pub uid: u64, pub a: Point, pub b: Point }
 pub struct Terminal {
     pub number: [u8; ..4],
@@ -28,11 +31,13 @@ pub struct Terminal {
 }
 pub struct Part {
     pub uid: u64,
+    pub definition: u16,
     pub mirror: bool,
     pub external: bool,
     pub nc: u8,
     pub footprint: [u8; ..96],
     pub mpn: [u8; ..48],
+    pub fields: [Field; ..8],
     pub table: [Terminal; ..8],
     pub kind: u8,
     pub number: u32,
@@ -43,12 +48,16 @@ pub struct Part {
 
 pub struct Sheet {
     pub version: u8,
+    pub grid: i64,
     pub project: u64,
     pub parts: [Part; >..<],
     pub wires: [Wire; >..<],
 }
 
-pub fn pt(x: i32, y: i32) -> Point { Point { x: x, y: y } }
+pub fn valid_grid(grid: i64) -> bool { grid > 0 && grid <= LIMIT }
+pub fn nm(x: i64, y: i64) -> Point { Point { x: x, y: y } }
+pub fn pt(x: i32, y: i32) -> Point { nm(x as i64 * GRID, y as i64 * GRID) }
+pub fn units(n: i64) -> f64 { n as f64 / GRID as f64 }
 pub fn same(a: Point, b: Point) -> bool { a.x == b.x && a.y == b.y }
 pub fn inside(p: Point) -> bool {
     p.x >= -LIMIT && p.y >= -LIMIT && p.x <= LIMIT && p.y <= LIMIT
@@ -88,6 +97,16 @@ pub fn fresh() -> u64 {
 }
 
 pub fn part(kind: u8, number: u32, at: Point) -> Part {
+    make_part(fresh(), kind, number, at)
+}
+
+// Workers loading older files and inspecting immutable definitions provide
+// their own IDs, without accessing the editor's ID generator.
+pub fn make_part(uid: u64, kind: u8, number: u32, at: Point) -> Part {
+    make_part_v1(uid, kind, number, at)
+}
+
+pub fn make_part_v1(uid: u64, kind: u8, number: u32, at: Point) -> Part {
     let value: &[u8] = match kind {
         RES => "1k",
         CAP => "10uF",
@@ -100,7 +119,7 @@ pub fn part(kind: u8, number: u32, at: Point) -> Part {
         NOTE => "Note",
         _ => "NET",
     }
-    var p = Part { uid: fresh(), external: false, mirror: false, nc: 0, footprint: [], mpn: [], table: [], kind: kind, number: number, at: at, turn: 0, value: [] }
+    var p = Part { uid: uid, definition: 1, external: false, mirror: false, nc: 0, footprint: [], mpn: [], fields: [], table: [], kind: kind, number: number, at: at, turn: 0, value: [] }
     let footprint: &[u8] = match kind {
         RES => "Resistor_SMD:R_0805_2012Metric",
         CAP => "Capacitor_SMD:C_0805_2012Metric",
@@ -157,11 +176,11 @@ pub fn world(p: &Part, local_x: i32, y: i32) -> Point {
         3 => pt(y, -x),
         _ => pt(x, y),
     }
-    pt(p.at.x + q.x, p.at.y + q.y)
+    nm(p.at.x + q.x, p.at.y + q.y)
 }
 
 // Zero-based index in pin-number order. LED pin 1 is the cathode.
-pub fn pin(p: &Part, i: usize) -> Point {
+fn pin_v1(p: &Part, i: usize) -> Point {
     match p.kind {
         IC => {
             let right = p.table[i].right
@@ -197,7 +216,8 @@ pub fn append(s: &mut Sheet, a: Point, b: Point) -> bool {
 }
 
 pub fn clear(s: &mut Sheet) {
-    s.version = 1
+    s.version = VERSION
+    s.grid = GRID
     s.project = fresh()
     s.parts.clear()
     s.wires.clear()
@@ -240,10 +260,11 @@ pub fn demo(s: &mut Sheet) {
     for i in 0..s.wires.len() { s.wires[i].uid = i as u64 + 101 }
 }
 
-pub fn empty() -> Sheet { Sheet { version: 1, project: 1, parts: [], wires: [] } }
+pub fn empty() -> Sheet { Sheet { version: VERSION, grid: GRID, project: 1, parts: [], wires: [] } }
 
 pub fn copy(dest: &mut Sheet, s: &Sheet) {
     dest.version = s.version
+    dest.grid = s.grid
     dest.project = s.project
     dest.parts.clear()
     dest.wires.clear()

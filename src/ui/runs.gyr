@@ -1,0 +1,80 @@
+use gfx
+use gfx.font.Font
+use gfx.layout
+use gfx.shape
+use str
+
+// Keep the shaped positions in ems. Pan and zoom reuse the same run, and
+// gfx.glyph resolves each glyph in the live atlas at the requested pixel
+// size. No cached entry refers to an atlas location that could be evicted.
+const SETS: usize = 1024
+const WAYS: usize = 4
+struct PenGlyph { id: u32, x: f32 }
+struct Run {
+    face: u32, text: [u8; ..64], glyphs: [PenGlyph; ..64],
+    width: f32, used: u64,
+}
+const EMPTY_RUN: Run = Run { face: 0, text: [], glyphs: [], width: 0.0, used: 0 }
+static var runs: [Run; SETS * WAYS] = [EMPTY_RUN; SETS * WAYS]
+static var access: u64 = 0
+
+fn shaped(face: &Font, bytes: &[u8]) -> Option<usize> {
+    if bytes.len() > 64 { return None }
+    var key = face.id
+    for ch in bytes { key = (key ^ ch as u32) *% 16777619 }
+    let base = (key as usize % SETS) * WAYS
+    var slot = base
+    access += 1
+    for i in base..base + WAYS {
+        if runs[i].face == face.id && str.eq(&runs[i].text, bytes) {
+            runs[i].used = access
+            return Some(i)
+        }
+        if runs[i].used < runs[slot].used { slot = i }
+    }
+    var glyphs: [shape.Glyph; >..] = []
+    let width = shape.line(face, face, 1.0, bytes, shape.Dir.Auto, &mut glyphs)
+    if glyphs.len() > 64 { return None }
+    let run = &mut runs[slot]
+    run.used = access
+    run.face = face.id
+    run.text.clear()
+    run.text.extend(bytes)
+    run.width = width
+    run.glyphs.clear()
+    for g in &glyphs { run.glyphs.push(PenGlyph { id: g.id, x: g.x }).unwrap() }
+    Some(slot)
+}
+
+fn run_width(face: &Font, px: f32, bytes: &[u8]) -> f32 {
+    if let Some(i) = shaped(face, bytes) { return runs[i].width * px }
+    layout.measure_text(face, px, bytes)
+}
+
+// Linearising an sRGB triplet is much costlier than a palette lookup.
+// A collision just replaces a colour, never changes its value.
+struct Ink { key: u32, color: gfx.Color }
+const EMPTY_INK: Ink = Ink { key: 0, color: gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+static var palette_cache: [Ink; 64] = [EMPTY_INK; 64]
+fn tint(hex: u32) -> gfx.Color {
+    let i = (hex & 63) as usize
+    if palette_cache[i].key != hex { palette_cache[i] = Ink { key: hex, color: gfx.rgb(hex) } }
+    palette_cache[i].color
+}
+
+fn draw_run(r: &mut gfx.Renderer, face: &Font, size: f32, x: f32, y: f32, bytes: &[u8], color: u32, center: bool) {
+    if bytes.len() == 0 { return }
+    let px = size.round().max(1.0)
+    if let Some(i) = shaped(face, bytes) {
+        let run = &runs[i]
+        let origin = if center { (x - run.width * px * 0.5).round() } else { x.round() }
+        let ink = tint(color)
+        let baseline = y.round()
+        for g in &run.glyphs {
+            gfx.glyph(r, face, px, g.id, origin + g.x * px, baseline, ink)
+        }
+    } else {
+        let half = if center { layout.measure_text(face, px, bytes) * 0.5 } else { 0.0 }
+        let _ = gfx.text(r, face, px, (x - half).round(), y.round(), bytes, gfx.rgb(color))
+    }
+}

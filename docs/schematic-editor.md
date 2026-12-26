@@ -7,11 +7,12 @@ across the page and drop it. The pins and
 attached wires should follow every displayed frame. One undo should restore
 the exact drawing and netlist.
 
-The [current build](../README.md) implements single-sheet editing, electrical
-checks, patch-based undo and redo, background native saves, recovery, BOM
-and KiCad export. The GPU canvas culls retained geometry in blocks and
-previews single-part drags without rebuilding the net graph on every
-motion event. The working and stress fixtures are available through
+The [current build](../README.md) includes a searchable symbol sidebar,
+nanometre coordinates, configurable snapping, custom fields and inline text
+editing. A worker updates connectivity and electrical checks, and another
+handles opening, saving, recovery and export. The editor uses changed
+records for undo, spatial indexing, retained GPU geometry and file snapshots.
+The working and stress fixtures are available through
 `--dense` and `--stress`. See the [verification report](performance.md)
 for measurements, implementation limits and open acceptance work.
 

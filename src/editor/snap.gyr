@@ -1,0 +1,105 @@
+use circuit as c
+use circuit.{NONE, PARTS, Point}
+
+pub const SNAP_GRID: u8 = 0
+pub const SNAP_PIN: u8 = 1
+pub const SNAP_END: u8 = 2
+pub const SNAP_JUNCTION: u8 = 3
+pub const SNAP_WIRE: u8 = 4
+const RADIUS: f64 = 6.0
+
+pub struct Snap { pub at: Point, pub kind: u8, pub id: usize, pub pin: usize, distance: f64 }
+
+// Camera coordinates and input are already in logical pixels at every
+// backing scale. Keep a circular aperture, including its boundary.
+fn squared(e: &Editor, q: Point) -> f64 {
+    let dx = e.ox + c.units(q.x) * e.zoom - e.mx as f64
+    let dy = e.oy + c.units(q.y) * e.zoom - e.my as f64
+    dx * dx + dy * dy
+}
+
+fn consider(best: &mut Snap, at: Point, d: f64, kind: u8, id: usize, pin: usize) {
+    if d > RADIUS * RADIUS || (best.kind != SNAP_GRID && kind > best.kind) { return }
+    // A frontmost object wins a distance tie, independent of bucket order.
+    if kind == best.kind && (d > best.distance || (d == best.distance && id <= best.id)) { return }
+    best = Snap { at: at, kind: kind, id: id, pin: pin, distance: d }
+}
+
+// JOIN can target an insulated crossing. Only this tool looks for such
+// intersections. Nearby wires stay independent during ordinary wiring.
+fn crossing(e: &Editor, best: &mut Snap, line: c.Wire, key: usize) {
+    var entry = heads[key]
+    while entry != 0 {
+        let id = owner(entry)
+        entry = links[entry - 1].next
+        if id < PARTS { continue }
+        let v = drawing(e).wires[id - PARTS]
+        if v.a.x != v.b.x { continue }
+        let q = c.nm(v.a.x, line.a.y)
+        if c.interior(v, q) && c.interior(line, q) {
+            consider(best, q, squared(e, q), SNAP_JUNCTION, id, NONE)
+        }
+    }
+}
+
+fn grid_target(e: &Editor) -> Snap {
+    Snap { at: grid_snap(e), kind: SNAP_GRID, id: NONE, pin: NONE, distance: RADIUS * RADIUS }
+}
+
+pub fn target(e: &Editor) -> Snap {
+    if canvas(e) && (e.tool == WIRE || e.tool == JOIN || e.tool == NC || (e.tool == PLACE && c.named(e.ghost.kind))) {
+        return smart_snap(e)
+    }
+    grid_target(e)
+}
+
+pub fn smart_snap(e: &Editor) -> Snap {
+    var best = grid_target(e)
+    let x = (e.mx as f64 - e.ox) / e.zoom
+    let y = (e.my as f64 - e.oy) / e.zoom
+    let r = RADIUS / e.zoom
+    let m = r + 7.0
+    let s = drawing(e)
+    let ids = nearby(e, x - m, y - m, x + m, y + m)
+    if e.tool != JOIN {
+        for id in ids {
+            if id >= PARTS { continue }
+            let p = &s.parts[id]
+            for j in 0..c.count(p) {
+                let q = c.pin(p, j)
+                consider(&mut best, q, squared(e, q), SNAP_PIN, id, j)
+            }
+        }
+        if best.kind == SNAP_PIN { return best }
+    }
+    // Project the unrounded pointer, retaining the wire's exact fixed
+    // coordinate and rounding only its free coordinate to a nanometre.
+    let edge = c.units(c.LIMIT)
+    let px = (x.max(-edge).min(edge) * c.GRID as f64).round() as i64
+    let py = (y.max(-edge).min(edge) * c.GRID as f64).round() as i64
+    for id in ids {
+        if id < PARTS { continue }
+        let w = s.wires[id - PARTS]
+        for q in [w.a, w.b] {
+            let d = squared(e, q)
+            if d > RADIUS * RADIUS || (best.kind == SNAP_END && d > best.distance) { continue }
+            let (arms, _) = wire_arms(s, q)
+            if e.tool == JOIN && arms != 4 { continue }
+            consider(&mut best, q, d, if arms >= 3 { SNAP_JUNCTION } else { SNAP_END }, id, NONE)
+        }
+        if e.tool == JOIN {
+            if w.a.y != w.b.y { continue }
+            let dy = e.oy + c.units(w.a.y) * e.zoom - e.my as f64
+            if dy * dy > best.distance { continue }
+            let left = cell(x - r).max(cell_nm(w.a.x.min(w.b.x)))
+            let right = cell(x + r).min(cell_nm(w.a.x.max(w.b.x)))
+            for col in left..right + 1 { crossing(e, &mut best, w, bucket(col, cell_nm(w.a.y))) }
+            crossing(e, &mut best, w, BUCKETS)
+        } else if best.kind == SNAP_GRID || best.kind == SNAP_WIRE {
+            let q = c.nm(px.max(w.a.x.min(w.b.x)).min(w.a.x.max(w.b.x)),
+                py.max(w.a.y.min(w.b.y)).min(w.a.y.max(w.b.y)))
+            consider(&mut best, q, squared(e, q), SNAP_WIRE, id, NONE)
+        }
+    }
+    best
+}

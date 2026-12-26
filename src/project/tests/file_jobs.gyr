@@ -1,0 +1,185 @@
+use circuit as c
+use editor as ed
+use project
+use thread
+use os.temp
+use os.file
+use os.dir
+use os.clock
+use str
+
+fn file_target(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var path: [u8; ..2048] = []
+    path.extend(root)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+fn settle_file_job(r: &mut project.Recovery, e: &mut ed.Editor) {
+    for _i in 0..3000 {
+        if !r.writing { return }
+        let _ = project.tick(r, e, clock.monotonic_us())
+        if r.writing { clock.sleep(1.ms()) }
+    }
+    assert(!r.writing)
+}
+
+fn set_part_value(e: &mut ed.Editor, id: usize, value: &[u8]) {
+    e.selected = id
+    ed.action(e, ed.VALUE)
+    ed.type_text(e, value)
+    ed.finish_field(e)
+}
+
+#[test]
+fn file_worker_keeps_sparse_snapshot_across_saves_and_exports() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-files-", &mut root).unwrap()
+    let path = file_target(&root, "sheet.rooksch")
+    let bom = file_target(&root, "parts.csv")
+    let bundle = file_target(&root, "bundle")
+    let schematic = file_target(&root, "sheet.kicad_sch")
+    var r = project.recovery()
+    var e = ed.init()
+    ed.start(&mut e)
+    project.save_async(&mut r, &mut e, &path)
+    assert(r.writing && project.snapshot_records(&r) == 29)
+    settle_file_job(&mut r, &mut e)
+
+    set_part_value(&mut e, 4, "22k")
+    project.export_async(&mut r, &mut e, &bom, ed.CSV)
+    assert(r.writing && project.snapshot_records(&r) == 1)
+    set_part_value(&mut e, 4, "33k")
+    project.flush(&mut r, &mut e)
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&bom, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "22k") && !str.contains(&bytes, "33k"))
+    assert(ed.dirty(&e) && str.eq(&e.path, &path))
+    project.export_async(&mut r, &mut e, &bundle, ed.BUNDLE)
+    assert(r.writing && project.snapshot_records(&r) == 1)
+    settle_file_job(&mut r, &mut e)
+    assert(file.exists(&file_target(&bundle, "RookCAD.kicad_sch")))
+    ed.set_grid(&mut e, 250000)
+    project.save_async(&mut r, &mut e, &path)
+    assert(project.snapshot_records(&r) == 0)
+    settle_file_job(&mut r, &mut e)
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, &path) && loaded.grid == 250000)
+    assert(str.eq(&loaded.parts[4].value, "33k") && !ed.dirty(&e))
+
+    e.selected = c.PARTS + e.sheet.wires.len() - 1
+    ed.action(&mut e, ed.REMOVE)
+    project.save_async(&mut r, &mut e, &path)
+    project.flush(&mut r, &mut e)
+    assert(project.load(&mut loaded, &path) && loaded.wires.len() < 20)
+    ed.undo(&mut e, false)
+    project.save_async(&mut r, &mut e, &path)
+    assert(project.snapshot_records(&r) < 20)
+    project.flush(&mut r, &mut e)
+    assert(project.load(&mut loaded, &path) && loaded.wires.len() == 20)
+    e.sheet.parts[4].footprint.clear()
+    ed.reset(&mut e)
+    project.export_async(&mut r, &mut e, &schematic, ed.KICAD)
+    assert(r.writing)
+    project.flush(&mut r, &mut e)
+    assert(!file.exists(&schematic))
+    project.release(&mut r, None)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn async_open_is_atomic_and_ignores_stale_replies() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-open-", &mut root).unwrap()
+    let path = file_target(&root, "many.rooksch")
+    let bad = file_target(&root, "broken.rooksch")
+    var r = project.recovery()
+    var e = ed.init()
+    ed.start(&mut e)
+    let session = e.session
+    var next = c.empty()
+    next.grid = 317500
+    for i in 0..2500 {
+        next.parts.push(c.part(c.NOTE, i as u32 + 1, c.nm(i as i64, 42)))
+    }
+    assert(c.append(&mut next, c.nm(0, 0), c.nm(0, 200)))
+    assert(project.write(&next, &path))
+    file.write_all(&bad, "{").unwrap()
+    project.open_async(&mut r, &mut e, &bad)
+    assert(r.writing)
+    settle_file_job(&mut r, &mut e)
+    assert(e.session == session && e.path.len() == 0 && e.sheet.parts.len() == 9)
+    project.open_async(&mut r, &mut e, &path)
+    assert(r.writing && e.sheet.parts.len() == 9)
+    set_part_value(&mut e, 4, "Keep this")
+    settle_file_job(&mut r, &mut e)
+    assert(e.session == session && ed.dirty(&e) && str.eq(&e.sheet.parts[4].value, "Keep this"))
+    ed.undo(&mut e, false)
+    project.open_async(&mut r, &mut e, &path)
+    settle_file_job(&mut r, &mut e)
+    assert(!ed.dirty(&e) && e.session != session && str.eq(&e.path, &path))
+    assert(e.sheet.parts.len() == 2500 && e.sheet.parts[2499].at.x == 2499)
+    assert(e.sheet.grid == 317500 && e.sheet.wires.len() == 1)
+    set_part_value(&mut e, 2499, "Last")
+    project.save_async(&mut r, &mut e, &path)
+    assert(project.snapshot_records(&r) == 1)
+    project.flush(&mut r, &mut e)
+    assert(project.load(&mut next, &path) && str.eq(&next.parts[2499].value, "Last"))
+
+    // Exceed the delta journal. Even a page still waiting for queue space
+    // must contain the requested revision when the user keeps editing.
+    for i in 0..ed.DEPTH + 1 {
+        set_part_value(&mut e, 2499, if i % 2 == 0 { "Frozen" } else { "Earlier" })
+    }
+    project.save_async(&mut r, &mut e, &path)
+    assert(project.snapshot_records(&r) == 2501)
+    set_part_value(&mut e, 2499, "Newer")
+    settle_file_job(&mut r, &mut e)
+    assert(project.load(&mut next, &path) && str.eq(&next.parts[2499].value, "Frozen"))
+    assert(ed.dirty(&e))
+    ed.undo(&mut e, false)
+    // Even an open with more pages than the queue can hold is drained on close.
+    project.open_async(&mut r, &mut e, &path)
+    project.release(&mut r, None)
+    dir.remove_all(&root).unwrap()
+}
+
+// A window reserves one thread for the graphics fence waiter.
+struct ReleaseFence { done: bool }
+#[thread]
+fn parked_fence() {
+    assert(thread.qget<ReleaseFence>().done)
+}
+
+#[test]
+fn export_and_live_analysis_have_independent_graphs() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-concurrent-", &mut root).unwrap()
+    let path = file_target(&root, "sheet.kicad_sch")
+    var r = project.recovery()
+    var a = c.analysis()
+    var e = ed.init()
+    ed.start(&mut e)
+    let fence = thread.spawn(parked_fence).unwrap()
+    assert(c.start_analysis(&mut a))
+    project.export_async(&mut r, &mut e, &path, ed.KICAD)
+    assert(r.writing)
+    // The exported snapshot is valid. The newer UI revision is not.
+    e.sheet.parts[4].footprint.clear()
+    ed.reset(&mut e)
+    let deadline = clock.monotonic_us() + 5000000
+    loop {
+        let pending = c.poll_analysis(&mut a, ed.drawing(&e), e.session, e.revision, ed.changed_slots(&e, a.revision))
+        let _ = project.tick(&mut r, &mut e, clock.monotonic_us())
+        if !pending && !r.writing { break }
+        assert(clock.monotonic_us() < deadline)
+        clock.sleep(1.ms())
+    }
+    assert(file.exists(&path) && c.report().errors == 1 && c.issue(0).code == c.MISSING)
+    c.stop_analysis(&mut a)
+    thread.qput(ReleaseFence { done: true })
+    thread.join(fence)
+    project.release(&mut r, None)
+    dir.remove_all(&root).unwrap()
+}

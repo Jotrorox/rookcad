@@ -1,0 +1,119 @@
+use circuit as c
+use circuit.nm
+use project
+use handoff
+use os.temp
+use os.dir
+use os.file
+use str
+
+#[test]
+fn nanometre_routes_split_and_reuse_intervals_at_full_extent() {
+    var s = c.empty()
+    let x = c.LIMIT - 4
+    let a = nm(-c.LIMIT, 13)
+    let b = nm(c.LIMIT, 13)
+    let u = nm(x, 13)
+    let v = nm(x + 1, 13)
+    assert(c.route(&mut s, v, u, false))
+    assert(c.route(&mut s, b, a, false))
+    assert(s.wires.len() == 3 && c.valid(&s))
+    assert(c.route(&mut s, a, b, false) && s.wires.len() == 3)
+    assert(!c.route(&mut s, b, nm(c.LIMIT + 1, 13), false))
+    assert(c.route(&mut s, nm(x, 12), nm(x, 11), true))
+    c.rebuild(&s)
+    assert(c.net(a) == c.net(b) && c.net(a) != c.net(nm(x, 12)))
+    assert(c.route(&mut s, nm(x, 12), u, true))
+    c.rebuild(&s)
+    assert(c.degree(u) == 3 && c.net(a) == c.net(nm(x, 11)) && c.valid(&s))
+}
+
+#[test]
+fn changing_grid_preserves_pin_pitch_and_exact_coordinates() {
+    var s = c.empty()
+    assert(s.grid == c.GRID)
+    let at = nm(1, -2)
+    var p = c.part(c.REG, 1, at)
+    p.mirror = true
+    p.turn = 1
+    assert(c.place(&mut s, p))
+    let pin = nm(1, -2 + 7 * c.GRID)
+    assert(c.same(c.pin(&p, 2), pin))
+    s.grid = 254000
+    assert(c.route(&mut s, pin, nm(-146050001, pin.y), false))
+    assert(c.same(c.pin(&s.parts[0], 2), pin))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-precision-", &mut root).unwrap()
+    var path: [u8; ..2048] = []
+    path.extend(&root)
+    path.extend("/off-grid.rooksch")
+    assert(project.write(&s, &path))
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, &path))
+    assert(loaded.version == c.VERSION && loaded.grid == 254000)
+    assert(c.same(loaded.parts[0].at, at) && c.same(c.pin(&loaded.parts[0], 2), pin))
+    assert(c.same(loaded.wires[0].a, nm(-146050001, pin.y)))
+    path.extend(".kicad_sch")
+    assert(handoff.export_file(&loaded, &path, false))
+    var out: [u8; >..] = []
+    let _ = file.read_to(&path, &mut out).unwrap()
+    assert(str.contains(&out, "(at 146.050001 101.599998 0)"))
+    assert(str.contains(&out, "(xy -0.000001 110.489998)"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn reject_invalid_grid_and_out_of_bounds_wire_without_replacing_sheet() {
+    var s = c.empty()
+    c.demo(&mut s)
+    assert(c.valid_grid(1) && c.valid_grid(c.LIMIT) && !c.valid_grid(c.LIMIT + 1))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-grid-", &mut root).unwrap()
+    var path: [u8; ..2048] = []
+    path.extend(&root)
+    path.extend("/invalid.rooksch")
+    file.write_all(&path, "{\"version\":2,\"project\":\"1\",\"grid_nm\":0,\"definitions\":[],\"parts\":[],\"wires\":[]}").unwrap()
+    assert(!project.load(&mut s, &path) && s.grid == c.GRID && s.parts.len() == 9)
+    file.write_all(&path, "{\"version\":2,\"project\":\"1\",\"grid_nm\":1,\"definitions\":[],\"parts\":[],\"wires\":[{\"id\":\"1\",\"a\":{\"x\":0,\"y\":0},\"b\":{\"x\":9223372036854775807,\"y\":0}}]}").unwrap()
+    assert(!project.load(&mut s, &path) && s.grid == c.GRID && s.parts.len() == 9)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn legacy_supply_coordinates_migrate_without_scaling_twice() {
+    var s = c.empty()
+    assert(project.load(&mut s, "examples/supply.rooksch"))
+    assert(s.version == c.VERSION && s.grid == c.GRID)
+    assert(s.project == 100 && s.parts.len() == 9 && s.wires.len() == 20)
+    let input = &s.parts[0]
+    assert(input.definition == 1 && input.fields.len() == 0)
+    assert(c.same(input.at, c.pt(-23, 1)) && c.same(c.pin(input, 0), s.wires[0].a))
+    assert(c.check(&s).errors == 0)
+}
+
+#[test]
+fn distant_subgrid_junctions_have_distinct_kicad_ids() {
+    var s = c.empty()
+    let positions: [i64; 2] = [1, 4294967297]
+    for x in positions {
+        let q = nm(x, 1)
+        assert(c.append(&mut s, nm(x - c.GRID, 1), q))
+        assert(c.append(&mut s, q, nm(x + c.GRID, 1)))
+        assert(c.append(&mut s, q, nm(x, c.GRID + 1)))
+    }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-junction-", &mut root).unwrap()
+    var path: [u8; ..2048] = []
+    path.extend(&root)
+    path.extend("/junctions.kicad_sch")
+    assert(handoff.export_file(&s, &path, false))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path, &mut bytes).unwrap()
+    let prefix = "(diameter 0) (color 0 0 0 0) (uuid \""
+    var ids = str.split_str(&bytes, prefix)
+    let _ = ids.next()
+    let a = ids.next().unwrap()
+    let b = ids.next().unwrap()
+    assert(!str.eq(&a[0..36], &b[0..36]) && ids.next().is_none())
+    dir.remove_all(&root).unwrap()
+}

@@ -1,0 +1,311 @@
+use scheduling
+use os.clock
+use thread
+use mem
+
+// One job in flight, one persistent sheet on the worker. Superseding a job
+// either terminates its page stream early or cancels the calculation. A
+// stale reply is always drained, never made visible, even if it won the race.
+const PAGE_SIZE: usize = 96
+struct SymbolChange { index: usize, part: Part }
+struct SymbolPage { rows: [SymbolChange; ..PAGE_SIZE], abort: bool }
+struct LineChange { index: usize, wire: Wire }
+struct OwnerChange { id: usize }
+struct Work {
+    session: u64, revision: u64, project: u64, parts: usize, wires: usize,
+    rows: usize, since: u32, reset: bool, proposed_wires: usize,
+}
+const STOP: Work = Work { session: 0, revision: 0, project: 0, parts: 0, wires: 0, rows: 0, since: 0, reset: true, proposed_wires: NONE }
+struct Cancel { revision: u64 }
+struct Done { ready: bool, rejected: bool, generation: u32, mask: usize, full: bool, errors: usize, checked: usize, first: usize, count: usize }
+const CANCELED: Done = Done { ready: false, rejected: false, generation: 0, mask: 0, full: true, errors: 0, checked: 0, first: 0, count: 0 }
+
+pub struct Analysis {
+    worker: Option<thread.Thread>, job: Work, busy: bool, cancel_sent: bool,
+    held: u64, until: u64,
+    rows: [usize; >..<], sent: usize, generation: u32, pub rejected: bool,
+    pub session: u64, pub revision: u64, pub canceled: usize, pub checked: usize, pub issue_writes: usize,
+}
+pub fn analysis() -> Analysis {
+    Analysis { worker: None, job: STOP, busy: false, cancel_sent: false, held: 0, until: 0, rows: [],
+        sent: 0, generation: 0, rejected: false, session: 0, revision: 0, canceled: 0, checked: 0, issue_writes: 0 }
+}
+
+pub fn start_analysis(a: &mut Analysis) -> bool {
+    if a.worker.is_some() { return true }
+    let t = match thread.spawn(analyzer) { Ok(t) => t, Err(_) => return false }
+    a.worker = Some(t)
+    running = true
+    waiting = true
+    true
+}
+
+fn canceled(revision: u64) -> bool {
+    var msg: Cancel = undefined
+    while thread.qpoll(&mut msg) { if msg.revision == revision { return true } }
+    false
+}
+
+fn receive(s: &mut Sheet, job: Work) -> bool {
+    s.project = job.project
+    let lines = thread.qget<mem.Buffer<LineChange>>()
+    while s.wires.len() > job.wires { let _ = s.wires.pop() }
+    while s.wires.len() < job.wires { s.wires.push(Wire { uid: 0, a: nm(0, 0), b: nm(0, 0) }) }
+    for v in mem.values(&lines) { s.wires[v.index] = v.wire }
+    let _ = mem.release(lines)
+    while s.parts.len() > job.parts { let _ = s.parts.pop() }
+    var n: usize = 0
+    while n < job.rows {
+        let page = thread.qget<SymbolPage>()
+        if page.abort { return false }
+        for item in &page.rows {
+            while s.parts.len() <= item.index { s.parts.push(item.part) }
+            s.parts[item.index] = item.part
+        }
+        n += page.rows.len()
+    }
+    true
+}
+
+fn send_results(g: &mut Graph, s: &Sheet, job: Work) {
+    // Include every change since the last accepted reply, even when a
+    // superseded job finished computing or already queued its result.
+    let full = job.since < g.last_reset || job.since >= g.generation
+    var nodes = mem.empty<Answer>()
+    var owners = mem.empty<OwnerChange>()
+    var diagnostics = mem.empty<Issue>()
+    if full { mem.try_reserve(&mut nodes, g.active.len()).unwrap() }
+    for k in &g.active {
+        if full || g.table[k].changed > job.since || different(g, k) { mem.try_push(&mut nodes, answer(g, k)).unwrap() }
+    }
+    if !full {
+        for i in 0..s.parts.len() {
+            if changed_owner(g, s, i, job.since) { mem.try_push(&mut owners, OwnerChange { id: i }).unwrap() }
+        }
+        for i in 0..s.wires.len() {
+            if changed_owner(g, s, PARTS + i, job.since) { mem.try_push(&mut owners, OwnerChange { id: PARTS + i }).unwrap() }
+        }
+    }
+    // Trim unchanged rows from both ends of the ordered report. A
+    // common one-wire edit only changes a couple of dangling warnings.
+    let count = g.erc.issues.len()
+    var first: usize = 0
+    var end = count
+    if !full {
+        while first < end && g.erc.issues[first].generation <= job.since { first += 1 }
+        while first < end && g.erc.issues[end - 1].generation <= job.since { end -= 1 }
+    }
+    mem.try_reserve(&mut diagnostics, end - first).unwrap()
+    for i in first..end { mem.try_push(&mut diagnostics, g.erc.issues[i]).unwrap() }
+    // Announce only after all three dedicated owner queues are populated.
+    thread.qput(nodes)
+    thread.qput(owners)
+    thread.qput(diagnostics)
+    thread.qput(Done { ready: true, rejected: false, generation: g.generation, mask: g.mask, full: full, errors: g.erc.failures, checked: g.erc.checked, first: first, count: count })
+}
+
+#[thread]
+fn analyzer() {
+    scheduling.worker_priority()
+    var s = empty()
+    var g = graph()
+    var session: u64 = 0
+    loop {
+        let job = thread.qget<Work>()
+        if job.revision == 0 { break }
+        let received = receive(&mut s, job)
+        let guarding = job.proposed_wires != NONE
+        if !received || canceled(job.revision) {
+            if guarding { let _ = mem.release(thread.qget<mem.Buffer<MoveRecord>>()) }
+            thread.qput(CANCELED)
+            continue
+        }
+        // Resending a snapshot does not discard the per-net rule cache.
+        if job.session != session {
+            g.mask = 0
+            session = job.session
+        }
+        update_graph(&mut g, &s)
+        if guarding {
+            var groups: [u32; >..] = []
+            let _ = pin_groups(&mut g, &mut groups, false)
+            apply_move(&mut s, job.proposed_wires)
+            if canceled(job.revision) { thread.qput(CANCELED)
+                continue }
+            update_graph(&mut g, &s)
+            if !pin_groups(&mut g, &mut groups, true) {
+                thread.qput(Done { rejected: true, ..CANCELED })
+                continue
+            }
+        }
+        if canceled(job.revision) { thread.qput(CANCELED)
+            continue }
+        let _ = run_checks(&mut g, &s, g.erc.generation < g.last_reset || g.erc.generation >= g.generation)
+        if canceled(job.revision) { thread.qput(CANCELED) } else { send_results(&mut g, &s, job) }
+    }
+}
+
+fn accept(a: &mut Analysis, result: Done, current: bool) {
+    if result.ready {
+        let nodes = thread.qget<mem.Buffer<Answer>>()
+        let owners = thread.qget<mem.Buffer<OwnerChange>>()
+        let diagnostics = thread.qget<mem.Buffer<Issue>>()
+        if current {
+            begin_result(result.mask, result.full, result.errors)
+            for v in mem.values(&nodes) { install(v) }
+            for v in mem.values(&owners) { affected_slots.push(v.id).unwrap() }
+            while issues.len() > result.count { let _ = issues.pop() }
+            var i = result.first
+            for v in mem.values(&diagnostics) {
+                if i == issues.len() { issues.push(v).unwrap() } else { issues[i] = v }
+                i += 1
+            }
+            assert(issues.len() == result.count)
+            a.issue_writes = i - result.first
+            a.session = a.job.session
+            a.revision = a.job.revision
+            a.checked = result.checked
+            a.generation = result.generation
+        }
+        let _ = mem.release(nodes)
+        let _ = mem.release(owners)
+        let _ = mem.release(diagnostics)
+    }
+    a.busy = false
+    a.rejected = current && result.rejected
+    if !current || (!result.ready && !result.rejected) { a.canceled += 1 }
+}
+
+fn supersede(a: &mut Analysis, block: bool) {
+    if a.cancel_sent { return }
+    if a.sent < a.job.rows {
+        let abort = SymbolPage { rows: [], abort: true }
+        if block { thread.qput(abort) } else if !thread.qoffer(abort) { return }
+    } else { let _ = thread.qoffer(Cancel { revision: a.job.revision }) }
+    a.cancel_sent = true
+}
+
+fn feed(a: &mut Analysis, s: &Sheet) {
+    for _i in 0..16 {
+        if a.sent == a.job.rows { break }
+        var page = SymbolPage { rows: [], abort: false }
+        let end = (a.sent + PAGE_SIZE).min(a.job.rows)
+        for j in a.sent..end {
+            let i = if a.job.reset { j } else { a.rows[j] }
+            page.rows.push(SymbolChange { index: i, part: s.parts[i] }).unwrap()
+        }
+        if !thread.qoffer(page) { break }
+        a.sent = end
+    }
+}
+
+fn dispatch(a: &mut Analysis, s: &Sheet, proposal: Option<&Sheet>, session: u64, revision: u64, changes: Option<&[usize]>) {
+    var lines = mem.empty<LineChange>()
+    a.rows.clear()
+    // An interrupted stream must include every slot since the preceding
+    // complete transfer, including slots restored by later edits.
+    let reset = changes.is_none() || (a.session != session && a.job.session != session)
+    if reset {
+        mem.try_reserve(&mut lines, s.wires.len()).unwrap()
+        for i in 0..s.wires.len() { mem.try_push(&mut lines, LineChange { index: i, wire: s.wires[i] }).unwrap() }
+    } else if let Some(ids) = changes {
+        for id in ids {
+            if id < s.parts.len() { a.rows.push(id) }
+            if id >= PARTS && id - PARTS < s.wires.len() {
+                let i = id - PARTS
+                mem.try_push(&mut lines, LineChange { index: i, wire: s.wires[i] }).unwrap()
+            }
+        }
+    }
+    a.sent = 0
+    a.cancel_sent = false
+    a.busy = true
+    var proposed_wires = NONE
+    if let Some(after) = proposal {
+        proposed_wires = after.wires.len()
+        send_move(after, changes)
+    }
+    a.job = Work { session: session, revision: revision, project: s.project, parts: s.parts.len(),
+        wires: s.wires.len(), rows: if reset { s.parts.len() } else { a.rows.len() },
+        since: if a.session == session { a.generation } else { 0 }, reset: reset, proposed_wires: proposed_wires }
+    thread.qput(lines)
+    thread.qput(a.job)
+}
+
+// Transfer progress and publication are independent. If the last page
+// was queued the worker consumes the whole sheet before acknowledging
+// cancellation. Even during a long burst we can therefore patch that
+// mirror. A partial transfer or a move proposal has no such guarantee.
+// Results still use the last *published* generation in Work.since.
+pub fn delta_base(a: &Analysis, session: u64, revision: u64) -> Option<u64> {
+    if (a.busy || a.held != 0) && a.job.session == session {
+        if a.job.revision == revision { return None }
+        if a.sent == a.job.rows && a.job.proposed_wires == NONE { return Some(a.job.revision) }
+    }
+    if a.session == session && a.revision != revision { return Some(a.revision) }
+    None
+}
+
+// Called from the event loop, including a bounded wake-up when input stops.
+pub fn poll_analysis(a: &mut Analysis, s: &Sheet, session: u64, revision: u64, changes: Option<&[usize]>) -> bool {
+    poll_request(a, s, None, session, revision, changes)
+}
+
+pub fn poll_request(a: &mut Analysis, s: &Sheet, proposal: Option<&Sheet>, session: u64, revision: u64, changes: Option<&[usize]>) -> bool {
+    if !running { return false }
+    if a.session == session && a.revision == revision && !a.busy { return false }
+    waiting = true
+    if a.busy {
+        let current = a.job.session == session && a.job.revision == revision
+        if !current { supersede(a, false) } else if a.sent < a.job.rows { feed(a, s) }
+        var reply: Done = undefined
+        if !thread.qpoll(&mut reply) { return true }
+        accept(a, reply, current)
+        if current && (reply.ready || reply.rejected) { return false }
+        // If a fully transferred edit was already obsolete, give a burst
+        // of undo/redo one polling turn to settle. Never delay a guarded
+        // move, a new document or the initial analysis. Keep the mirror
+        // fixed so the next patch spans all the coalesced edits.
+        if !current && a.session == session && a.job.session == session &&
+            a.sent == a.job.rows && a.job.proposed_wires == NONE && proposal.is_none() && changes.is_some() {
+            a.held = revision
+            a.until = clock.monotonic_us() + 20000
+            return true
+        }
+    }
+    if a.held != 0 {
+        if a.held != revision && a.job.session == session && proposal.is_none() && changes.is_some() &&
+            clock.monotonic_us() < a.until {
+            a.held = revision
+            return true
+        }
+        a.held = 0
+    }
+    dispatch(a, s, proposal, session, revision, changes)
+    feed(a, s)
+    true
+}
+
+pub fn stop_analysis(a: &mut Analysis) {
+    if let Some(t) = a.worker {
+        if a.busy {
+            supersede(a, true)
+            accept(a, thread.qget<Done>(), false)
+        }
+        thread.qput(STOP)
+        thread.join(t)
+        // The last cancellation can arrive after the worker queued its reply.
+        let _ = canceled(0)
+        if waiting {
+            begin_result(0, true, 0)
+        }
+        a.worker = None
+        a.job = STOP
+        a.held = 0
+        a.revision = 0
+        a.session = 0
+        a.generation = 0
+        running = false
+        waiting = false
+    }
+}

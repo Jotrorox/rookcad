@@ -7,25 +7,53 @@ use os.file
 use editor as ed
 use editor.Editor
 use win
-use handoff
 
 const BYTES: usize = 128 * 1024 * 1024
-// Demand-paged parser tape. The largest v1 record needs 101 nodes per
-// symbol and 15 per wire, plus the outer object and metadata.
-const NODES: usize = 11000000
-static var nodes: [json.Node; NODES] = [json.NODE; NODES]
+// Allow for a filled pin table and eight custom fields on each part.
+const NODES: usize = 16000000
 static var modified: DiskState = MISSING
 
+// Keep the input, parse tape and staged model on independent data stacks.
+// All three are live during validation of a large file.
+struct Load { data: [u8; >..], tape: [json.Node; >..<], sheet: Sheet }
+fn scratch() -> Load { Load { data: [], tape: [], sheet: circuit.empty() } }
+
 pub fn load(s: &mut Sheet, path: &[u8]) -> bool {
+    var tmp = scratch()
+    if !read_sheet(&mut tmp, path) { return false }
+    circuit.copy(s, &tmp.sheet)
+    true
+}
+
+fn read_sheet(tmp: &mut Load, path: &[u8]) -> bool {
     let f = match file.open(path) {
         Ok(f) => f,
         Err(_) => return false,
     }
     let size = file.size(&f).unwrap_or(0)
-    var data: [u8; >..] = []
-    let ok = size > 0 && size <= BYTES as u64 && storage.grow(&mut data, size as usize) && file.read_exact_at(&f, &mut data[0..size as usize], 0).is_ok()
+    let data = &mut tmp.data
+    let ok = size > 0 && size <= BYTES as u64 && storage.grow(data, size as usize) && file.read_exact_at(&f, &mut data[0..size as usize], 0).is_ok()
     let _ = file.close(f)
-    ok && decode(&data[0..size as usize], s)
+    if !ok { return false }
+
+    // Parser scratch belongs to this invocation, including on the worker.
+    // Typical native files need about one tape entry per six bytes.
+    let tape = &mut tmp.tape
+    var count = (data.len() / 6 + 512).min(NODES)
+    loop {
+        if !tape.try_reserve(count - tape.len()) { return false }
+        while tape.len() < count { tape.push(json.NODE) }
+        match json.parse(data, tape) {
+            Ok(v) => return decode(v, &mut tmp.sheet),
+            Err(err) => match err.fault {
+                json.Fault.Full => {
+                    if count == NODES { return false }
+                    count = (count * 2).min(NODES)
+                }
+                _ => return false,
+            }
+        }
+    }
 }
 
 pub fn write(s: &Sheet, path: &[u8]) -> bool {
@@ -40,7 +68,7 @@ pub fn write_if_current(s: &Sheet, path: &[u8], expected: DiskState) -> bool {
 fn save_copy(s: &Sheet, name: &[u8], private: bool, expected: DiskState) -> bool {
     var data: [u8; >..] = []
     var size: usize = 256 + s.wires.len() * 128
-    for p in &s.parts { size += 336 + p.table.len() * 60 }
+    for p in &s.parts { size += 368 + p.table.len() * 60 + p.fields.len() * 96 }
     loop {
         if !storage.grow(&mut data, size.min(BYTES)) { return false }
         if let Ok(n) = encode(s, &mut data) {
@@ -60,36 +88,18 @@ fn remember(e: &mut Editor, path: &[u8], state: u64, stamp: DiskState) {
 }
 
 pub fn discard(e: &Editor) -> bool {
-    !ed.dirty(e) || win.confirm("Discard unsaved changes?", "The current sheet has unsaved edits.", "Discard", "Keep editing")
-}
-
-pub fn open(e: &mut Editor, path: &[u8]) {
-    if path.len() == 0 || !discard(e) { return }
-    let stamp = disk_state(path)
-    if load(&mut e.sheet, path) {
-        ed.reset(e)
-        remember(e, path, ed.state(e), stamp)
-        ed.note(e, "Opened sheet")
-    } else {
-        ed.note(e, "Cannot read this sheet or unsupported file version")
-    }
+    (!e.verifying && !ed.dirty(e)) || win.confirm("Discard unsaved changes?", "The current sheet has unsaved edits.", "Discard", "Keep editing")
 }
 
 pub fn command(e: &mut Editor, r: &mut Recovery, code: u8) {
-    flush(r, e)
+    if busy(r, e) { return }
     ed.cancel(e)
     var path: [u8; 2048] = undefined
     if code == ed.KICAD || code == ed.BUNDLE || code == ed.CSV {
-        if code != ed.CSV && circuit.check(&e.sheet).errors > 0 {
-            ed.action(e, ed.CHECKS)
-            ed.note(e, "Resolve errors before exporting to KiCad")
-            return
-        }
         let name: &[u8] = if code == ed.CSV { "BOM.csv" } else if code == ed.BUNDLE { "RookCAD" } else { "Sheet.kicad_sch" }
         let n = win.save_file_dialog(ed.title(code), name, &mut path)
         if n == 0 { return }
-        let ok = if code == ed.BUNDLE { handoff.bundle(&e.sheet, &path[0..n]) } else { handoff.export_file(&e.sheet, &path[0..n], code == ed.CSV) }
-        ed.note(e, if ok { "Export complete" } else { "Export failed. Choose a new name in a writable folder." })
+        export_async(r, e, &path[0..n], code)
     } else if code == ed.NEW {
         if discard(e) {
             circuit.clear(&mut e.sheet)
@@ -97,7 +107,7 @@ pub fn command(e: &mut Editor, r: &mut Recovery, code: u8) {
         }
     } else if code == ed.OPEN {
         let n = win.open_file_dialog("Open RookCAD sheet", &mut path)
-        open(e, &path[0..n])
+        open_async(r, e, &path[0..n])
     } else {
         var n: usize = 0
         if code == ed.AS || e.path.len() == 0 {

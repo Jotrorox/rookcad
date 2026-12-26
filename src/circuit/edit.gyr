@@ -15,6 +15,7 @@ pub fn split(s: &mut Sheet, at: Point, junction: bool) -> bool {
     for w in &s.wires {
         if interior(w, at) { count += 1 }
     }
+    if count == 0 { return true }
     if (!junction && count > 1) || count + s.wires.len() > WIRES { return false }
     let n = s.wires.len()
     for i in 0..n {
@@ -28,63 +29,54 @@ pub fn split(s: &mut Sheet, at: Point, junction: bool) -> bool {
 }
 
 pub fn elbow(a: Point, b: Point, vertical: bool) -> Point {
-    if vertical { pt(a.x, b.y) } else { pt(b.x, a.y) }
+    if vertical { nm(a.x, b.y) } else { nm(b.x, a.y) }
 }
 
-// Route endpoints have already split any conductor they landed on. Sort
-// anchors once, then emit only the uncovered intervals of this leg.
-static var cuts: [i32; ..65537] = []
-static var occupied: [bool; 65537] = [false; 65537]
-static var cut_seen: [bool; 65537] = [false; 65537]
-fn coordinate(q: Point, v: bool) -> i32 { if v { q.y } else { q.x } }
-fn along(q: Point, v: bool, t: i32) -> Point { if v { pt(q.x, t) } else { pt(t, q.y) } }
-fn less(x: i32, y: i32) -> bool { x < y }
-fn cut(x: i32) {
-    let k = (x + LIMIT) as usize
-    if !cut_seen[k] {
-        cut_seen[k] = true
-        cuts.push(x).unwrap()
-    }
-}
+// Work in sparse intervals, since two adjacent anchors can be a nanometre
+// or many metres apart. The route endpoints have already split any conductor
+// they landed on, so each collinear overlap fits entirely inside this leg.
+struct Cut { at: i64, end: i64 }
+fn coordinate(q: Point, v: bool) -> i64 { if v { q.y } else { q.x } }
+fn along(q: Point, v: bool, t: i64) -> Point { if v { nm(q.x, t) } else { nm(t, q.y) } }
+fn less(x: Cut, y: Cut) -> bool { x.at < y.at }
+
 fn leg(s: &mut Sheet, a: Point, b: Point) -> bool {
     if same(a, b) { return true }
     let v = a.x == b.x
     let line = Wire { uid: 0, a: a, b: b }
-    cuts.clear()
-    cut(coordinate(a, v))
-    cut(coordinate(b, v))
+    let lo = coordinate(a, v).min(coordinate(b, v))
+    let hi = coordinate(a, v).max(coordinate(b, v))
+    var cuts: [Cut; >..] = []
     for w in &s.wires {
         let start = on(line, w.a)
         let end = on(line, w.b)
-        if start { cut(coordinate(w.a, v)) }
-        if end { cut(coordinate(w.b, v)) }
-        if start && end {
-            let lo = coordinate(w.a, v).min(coordinate(w.b, v))
-            occupied[(lo + LIMIT) as usize] = true
-        }
+        if !start && !end { continue }
+        let x = coordinate(if start { w.a } else { w.b }, v)
+        let y = if start && end { coordinate(w.b, v) } else { x }
+        if !vec.try_push(&mut cuts, Cut { at: x.min(y), end: x.max(y) }) { return false }
     }
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
         for j in 0..count(p) {
             let q = pin(p, j)
-            if interior(line, q) { cut(coordinate(q, v)) }
+            if !interior(line, q) { continue }
+            let t = coordinate(q, v)
+            if !vec.try_push(&mut cuts, Cut { at: t, end: t }) { return false }
         }
     }
     vec.sort(&mut cuts, less)
-    var ok = true
-    for i in 0..cuts.len() {
-        let k = (cuts[i] + LIMIT) as usize
-        if !occupied[k] && i + 1 < cuts.len() && !append(s, along(a, v, cuts[i]), along(a, v, cuts[i + 1])) { ok = false }
-        occupied[k] = false
-        cut_seen[k] = false
+    var next = lo
+    for cut in &cuts {
+        if next < cut.at && !append(s, along(a, v, next), along(a, v, cut.at)) { return false }
+        next = next.max(cut.end)
     }
-    ok
+    next >= hi || append(s, along(a, v, next), along(a, v, hi))
 }
 
 pub fn route(s: &mut Sheet, a: Point, b: Point, vertical: bool) -> bool {
     if same(a, b) || !inside(a) || !inside(b) { return false }
     let m = elbow(a, b, vertical)
-    if !split(s, a, false) || !split(s, m, false) || !split(s, b, false) { return false }
+    if !split(s, a, false) || (!same(a, m) && !same(m, b) && !split(s, m, false)) || !split(s, b, false) { return false }
     leg(s, a, m) && leg(s, m, b)
 }
 
@@ -173,7 +165,7 @@ fn single_line(text: &[u8]) -> bool {
 }
 
 pub fn valid(s: &Sheet) -> bool {
-    if s.version != 1 || s.project == 0 { return false }
+    if s.version != VERSION || !valid_grid(s.grid) || s.project == 0 { return false }
     if s.parts.len() > PARTS || s.wires.len() > WIRES { return false }
     let id_mask = bucket_mask(s.parts.len() + s.wires.len())
     var ids: [u64; >..] = []
@@ -191,7 +183,7 @@ pub fn valid(s: &Sheet) -> bool {
     }
     for i in 0..s.parts.len() {
         let p = s.parts[i]
-        if p.kind < RES || (p.kind > IC && p.kind != NOTE) || p.number == 0 || p.number > 999999 ||
+        if !known_definition(&p) || !valid_fields(&p) || p.number == 0 || p.number > 999999 ||
             p.turn > 3 || !inside(p.at) || p.uid == 0 || !valid_table(&p) || (named(p.kind) && p.value.len() == 0) { return false }
         if !single_line(&p.value) || !single_line(&p.mpn) || !single_line(&p.footprint) { return false }
         for t in &p.table {

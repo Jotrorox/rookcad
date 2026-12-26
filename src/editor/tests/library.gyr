@@ -1,0 +1,156 @@
+use circuit as c
+use editor as ed
+use os.dir
+use os.file
+use os.temp
+use project
+use str
+use win
+
+#[test]
+fn library_preserves_inspector_and_reuses_values() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    ed.fit(&mut e)
+    e.selected = 4
+    ed.action(&mut e, ed.VALUE)
+    ed.type_text(&mut e, "47kΩ")
+    ed.finish_field(&mut e)
+    let original = e.sheet.parts[4].uid
+    let before = e.ox
+    ed.action(&mut e, ed.SEARCH)
+    assert(e.library.open && !e.hidden && e.selected == 4 && ed.left(&e) == ed.SIDE)
+    ed.type_text(&mut e, "47KΩ")
+    assert(ed.rows(&e) == 1)
+    let _ = ed.key(&mut e, win.Key.Backspace, win.NO_MODS)
+    assert(str.eq(&e.library.query, "47K") && ed.rows(&e) == 1)
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(e.menu == 0 && e.tool == ed.PLACE && e.ghost.kind == c.RES)
+    assert(e.ghost.uid != original && e.ghost.number == 2 && str.eq(&e.ghost.value, "47kΩ"))
+    ed.cancel(&mut e)
+    ed.action(&mut e, ed.PANEL)
+    assert(e.library.open && e.hidden)
+    ed.action(&mut e, ed.PANEL)
+    ed.action(&mut e, ed.COMMANDS)
+    ed.type_text(&mut e, "grid")
+    assert(ed.rows(&e) == 1 && ed.choose(&mut e, 0) == ed.GRID_STEP)
+    assert(str.eq(&e.library.query, "47K"))
+    ed.undo(&mut e, false)
+    assert(ed.library_results(&e).len() == 0)
+    ed.undo(&mut e, true)
+    assert(ed.library_results(&e).len() == 1)
+    ed.motion(&mut e, 32.0, ed.LIBRARY_TOP + 10.0)
+    assert(ed.over_library(&e) && !ed.canvas(&e))
+    ed.library_press(&mut e)
+    assert(e.tool == ed.PLACE && str.eq(&e.ghost.value, "47kΩ"))
+    ed.motion(&mut e, ed.SIDE - 20.0, ed.TOP + 18.0)
+    ed.library_press(&mut e)
+    assert(!e.library.open && !e.hidden && (e.ox - before).abs() < 0.000001)
+}
+
+#[test]
+fn library_keeps_distinct_pin_tables() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..3 {
+        var p = c.part(c.IC, i as u32 + 1, c.pt(i as i32 * 15, 0))
+        p.value.clear()
+        p.value.extend("Mux")
+        p.table[0].role = if i == 2 { c.OUTPUT } else { c.INPUT }
+        p.mirror = i == 1
+        p.nc = 1
+        e.sheet.parts.push(p)
+    }
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.SEARCH)
+    ed.type_text(&mut e, "mux")
+    assert(ed.rows(&e) == 2)
+    let _ = ed.key(&mut e, win.Key.Down, win.NO_MODS)
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(e.tool == ed.PLACE && e.ghost.number == 4 && e.ghost.table[0].role == c.OUTPUT)
+    assert(!e.ghost.mirror && e.ghost.nc == 0)
+}
+
+#[test]
+fn embedded_definitions_are_pinned() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-definitions-", &mut root).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&root)
+    path.extend("/resistors.rooksch")
+    var s = c.empty()
+    s.parts.push(c.part(c.RES, 1, c.pt(4, 8)))
+    s.parts.push(c.part(c.RES, 2, c.pt(6, 8)))
+    assert(project.write(&s, &path))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "\"definitions\":[{") && str.contains(&bytes, "\"definition\":1"))
+    let version = str.find_str(&bytes, "\"revision\":1").unwrap() + 11
+    assert(!str.contains(&bytes[version..bytes.len()], "\"revision\""))
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, &path))
+    assert(loaded.parts.len() == 2 && loaded.parts[1].definition == 1)
+    assert(c.same(c.pin(&loaded.parts[0], 0), c.pt(4, 5)))
+    let id = loaded.parts[0].uid
+    bytes[version] = b'2'
+    file.write_all(&path, &bytes).unwrap()
+    assert(!project.load(&mut loaded, &path) && loaded.parts[0].uid == id)
+    bytes[version] = b'1'
+    let y = str.find_str(&bytes, "-3810000").unwrap()
+    bytes[y + 1] = b'2'
+    file.write_all(&path, &bytes).unwrap()
+    assert(!project.load(&mut loaded, &path) && loaded.parts[0].uid == id)
+    s.parts[0].definition = 99
+    assert(!c.valid(&s))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn library_scroll_and_existing_label_values() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    c.clear(&mut e.sheet)
+    for i in 0..20 { e.sheet.parts.push(c.part(c.LABEL, i as u32 + 1, c.pt(i as i32, 0))) }
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.SEARCH)
+    ed.type_text(&mut e, "net")
+    let n = ed.rows(&e)
+    assert(n == 21 && ed.library_first(&e, n) == 0)
+    ed.scroll_library(&mut e, true)
+    assert(ed.library_first(&e, n) == 1)
+    let _ = ed.key(&mut e, win.Key.End, win.NO_MODS)
+    assert(ed.library_first(&e, n) + ed.library_capacity(&e) == n)
+    let _ = ed.key(&mut e, win.Key.Home, win.NO_MODS)
+    assert(ed.library_first(&e, n) == 0)
+    ed.type_text(&mut e, "1")
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(e.tool == ed.PLACE && e.ghost.number == 21 && str.eq(&e.ghost.value, "NET1"))
+}
+
+#[test]
+fn library_reopens_a_transformed_custom_symbol() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-custom-", &mut root).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&root)
+    path.extend("/custom.rooksch")
+    var s = c.empty()
+    var p = c.part(c.IC, 7, c.nm(500001, -1234))
+    p.mirror = true
+    p.turn = 3
+    let _ = p.table.pop()
+    p.table[4].name.extend("SHIFT")
+    p.table[4].role = c.OUTPUT
+    s.parts.push(p)
+    assert(project.write(&s, &path))
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, &path))
+    let copy = &loaded.parts[0]
+    assert(c.count(copy) == 7 && c.role(copy, 4) == c.OUTPUT)
+    assert(str.eq(c.pin_name(copy, 4), "SHIFT") && c.shape(copy).len() == 11)
+    for i in 0..7 { assert(c.same(c.pin(copy, i), c.pin(&p, i))) }
+    dir.remove_all(&root).unwrap()
+}

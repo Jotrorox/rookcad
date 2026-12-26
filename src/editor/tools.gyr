@@ -21,8 +21,8 @@ pub const AS: u8 = 24
 
 pub fn motion(e: &mut Editor, x: f32, y: f32) {
     if e.pan {
-        e.ox += x - e.mx
-        e.oy += y - e.my
+        e.ox += (x - e.mx) as f64
+        e.oy += (y - e.my) as f64
     }
     e.mx = x
     e.my = y
@@ -34,22 +34,26 @@ pub fn motion(e: &mut Editor, x: f32, y: f32) {
             preview_move(e)
             return
         }
-        rollback(e)
+        c.copy(&mut e.sheet, &e.base)
         e.valid = c.translate(&mut e.sheet, &e.group, delta(e), e.detach)
-        if !e.valid { rollback(e) }
+        if !e.valid { rollback(e) } else { publish_draft(e, true) }
     }
 }
 
-fn pin_at(e: &Editor) -> Option<(usize, usize)> { pin_on(e, snap(e), NONE) }
+fn pin_at(e: &Editor) -> Option<(usize, usize)> {
+    let v = smart_snap(e)
+    if v.kind == SNAP_PIN { Some((v.id, v.pin)) } else { None }
+}
 
 fn replay(e: &mut Editor) {
-    rollback(e)
+    c.copy(&mut e.sheet, &e.base)
     for v in &e.bends {
         if !c.route(&mut e.sheet, v.a, v.b, v.vertical) {
             cancel(e)
             return
         }
     }
+    publish_draft(e, false)
 }
 
 // One new straight segment with no collinear neighbors needs no
@@ -78,8 +82,32 @@ fn finish_wire(e: &mut Editor) {
     e.bends.clear()
 }
 
-fn wire(e: &mut Editor, clicks: u8) {
-    let at = snap(e)
+// Short straight routes can use the existing cell index. A leg that
+// needs a cut, an overlap or a merge goes through the full router.
+// Perpendicular crossings between two interiors remain insulated.
+fn clear_leg(e: &Editor, a: c.Point, b: c.Point) -> bool {
+    if (a.x != b.x && a.y != b.y) || !c.inside(a) || !c.inside(b) ||
+        (a.x - b.x).abs() + (a.y - b.y).abs() > 64 * c.GRID { return false }
+    let line = c.Wire { uid: 0, a: a, b: b }
+    let x = c.units(a.x.min(b.x)) - 7.0
+    let y = c.units(a.y.min(b.y)) - 7.0
+    for id in nearby(e, x, y, c.units(a.x.max(b.x)) + 7.0, c.units(a.y.max(b.y)) + 7.0) {
+        if id < c.PARTS {
+            let p = &e.sheet.parts[id]
+            for j in 0..c.count(p) {
+                if c.interior(line, c.pin(p, j)) { return false }
+            }
+        } else {
+            let w = e.sheet.wires[id - c.PARTS]
+            if c.interior(w, a) || c.interior(w, b) || c.interior(line, w.a) || c.interior(line, w.b) { return false }
+            if (w.a.x == w.b.x) == (a.x == b.x) && (c.on(line, w.a) || c.on(line, w.b)) { return false }
+        }
+    }
+    true
+}
+
+fn wire(e: &mut Editor, v: Snap, clicks: u8) {
+    let at = v.at
     let a = match e.start {
         Some(q) => q,
         None => {
@@ -91,11 +119,24 @@ fn wire(e: &mut Editor, clicks: u8) {
         finish_wire(e)
         return
     }
-    var end = clicks > 1 || pin_at(e).is_some()
-    for w in &e.sheet.wires {
-        if c.on(w, at) {
-            end = true
-            break
+    var end = clicks > 1 || v.kind != SNAP_GRID
+    if !end {
+        // A grid point may lie on a wire outside the magnetic aperture.
+        let x = c.units(at.x)
+        let y = c.units(at.y)
+        for id in nearby(e, x, y, x, y) {
+            if id >= c.PARTS && c.on(e.sheet.wires[id - c.PARTS], at) {
+                end = true
+                break
+            }
+        }
+    }
+    if end && e.bends.len() == 0 && clear_leg(e, a, at) {
+        let forward = a.x < at.x || a.y < at.y
+        if c.append(&mut e.sheet, if forward { a } else { at }, if forward { at } else { a }) {
+            publish(e, Changes.AppendWire)
+            e.start = None
+            return
         }
     }
     if e.bends.len() == 256 || !c.route(&mut e.sheet, a, at, e.vertical) {
@@ -104,15 +145,15 @@ fn wire(e: &mut Editor, clicks: u8) {
         return
     }
     e.bends.push(Bend { a: a, b: at, vertical: e.vertical }).unwrap()
-    e.revision += 1
     e.start = Some(at)
-    if end { finish_wire(e) }
+    if end { finish_wire(e) } else { publish_draft(e, false) }
 }
 
 pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
     if e.blocked { return }
     e.note.clear()
-    let at = snap(e)
+    let v = target(e)
+    let at = v.at
     if e.floating {
         e.floating = false
         release(e)
@@ -134,7 +175,7 @@ pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
                 if e.ghost.kind == c.NOTE || e.ghost.kind == c.LABEL { action(e, VALUE) }
             }
         }
-    } else if e.tool == WIRE { wire(e, clicks) } else if e.tool == JOIN {
+    } else if e.tool == WIRE { wire(e, v, clicks) } else if e.tool == JOIN {
         if c.toggle_junction(&mut e.sheet, at) { commit(e, true) } else { note(e, "Choose a crossing without an attached pin") }
     } else if e.tool == NC {
         if let Some((id, j)) = pin_at(e) {
@@ -159,7 +200,7 @@ pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
         if id == NONE {
             if !e.shift && pin_at(e).is_some() {
                 e.tool = WIRE
-                e.start = Some(at)
+                e.start = Some(smart_snap(e).at)
             } else { e.box_start = Some(at) }
         } else if clicks > 1 && id < c.PARTS { e.selected = id
             action(e, VALUE)
@@ -199,6 +240,8 @@ pub fn action(e: &mut Editor, code: u8) {
         if code == MIRROR { e.ghost.mirror = !e.ghost.mirror } else { e.ghost.turn = (e.ghost.turn + 1) % 4 }
         return
     }
+    if code == GRID_STEP { cycle_grid(e)
+        return }
     if code == FIT {
         fit(e)
         return
@@ -208,7 +251,7 @@ pub fn action(e: &mut Editor, code: u8) {
         return
     }
     if code == PANEL {
-        e.ox += if e.hidden { -SIDE * 0.5 } else { SIDE * 0.5 }
+        e.ox += if e.hidden { -SIDE as f64 * 0.5 } else { SIDE as f64 * 0.5 }
         e.hidden = !e.hidden
         return
     }
@@ -218,26 +261,24 @@ pub fn action(e: &mut Editor, code: u8) {
         return
     }
     if code == MINUS || code == PLUS {
-        zoom_at(e, width(e) * 0.5, (e.h + TOP - FOOT) * 0.5, if code == MINUS { 0.8 } else { 1.25 })
+        zoom_at(e, (width(e) + left(e)) * 0.5, (e.h + TOP - FOOT) * 0.5, if code == MINUS { 0.8 } else { 1.25 })
         return
     }
     cancel(e)
     let id = e.selected
-    if code == COMMANDS || code == SEARCH || code == CHECKS {
+    if code == SEARCH { open_library(e) } else if code == COMMANDS || code == CHECKS {
         e.menu = code
         e.query.clear()
         e.row = 0
-        if code == CHECKS { let _ = c.check(&e.sheet) }
+        if code == CHECKS && !c.background() { let _ = c.check(&e.sheet) }
     } else if (code >= c.RES && code <= c.IC) || code == c.NOTE { placing(e, code) } else if code == DRAW || code == DOT || code == PICK || code == NC {
         clear_group(e)
         e.selected = NONE
         e.tool = if code == DRAW { WIRE } else if code == DOT { JOIN } else if code == NC { NC } else { SELECT }
         if code == DRAW && canvas(e) && pin_at(e).is_some() { e.start = Some(snap(e)) }
     } else if code == BACK || code == FORWARD { undo(e, code == FORWARD) } else if code == REMOVE && id != NONE { delete_selection(e) } else if code == LIGHT {
-        let q = snap(e)
-        e.highlight = Some(q)
-        let hit = pick(e)
-        if hit >= c.PARTS && hit != NONE { e.highlight = Some(e.sheet.wires[hit - c.PARTS].a) }
+        let hit = smart_snap(e)
+        e.highlight = Some(if hit.kind == SNAP_WIRE { e.sheet.wires[hit.id - c.PARTS].a } else { hit.at })
     } else if code == COPY { copy_selection(e) } else if code == PASTE { paste(e) } else if code == MOVE || code == DETACH {
         if id == NONE { e.selected = pick(e) }
         if e.selected != NONE {
@@ -250,22 +291,10 @@ pub fn action(e: &mut Editor, code: u8) {
             if code == MIRROR { p.mirror = !p.mirror } else { p.turn = (p.turn + 1) % 4 }
             let ok = c.move_part(&mut e.sheet, id, p, false)
             finish_move(e, ok, false)
-        } else if code == VALUE || (code >= REF && code <= MPN) || (code >= TABLE && code < MORE) {
-            if e.hidden {
-                e.hidden = false
-                e.ox -= SIDE * 0.5
-            }
-            e.property = code
-            e.field = property(&p, code)
-            e.caret = e.field.len()
-            e.replace = true
-            e.edit = true
-            e.field_history.clear()
-            e.field_step = 0
-            remember_field(e)
+        } else if field_action(e, code) { return
         } else if code == FEED && p.kind == c.JACK {
             e.sheet.parts[id].external = !p.external
-            commit(e, true)
+            publish(e, Changes.Property(id))
         } else if code == MORE || code == LESS { change_table(e, code) }
     }
 }
@@ -273,29 +302,7 @@ pub fn action(e: &mut Editor, code: u8) {
 pub fn key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
     if e.menu != 0 { return menu_key(e, k) }
     if e.edit {
-        match k {
-            Key.Return | Key.PadEnter => finish_field(e),
-            Key.Escape => { e.edit = false }
-            Key.Left => { e.caret = if e.replace { 0 } else { previous_char(e) }
-                e.replace = false
-            }
-            Key.Right => { e.caret = if e.replace { e.field.len() } else { next_char(e) }
-                e.replace = false
-            }
-            Key.Home => {
-                e.caret = 0
-                e.replace = false
-            }
-            Key.End => {
-                e.caret = e.field.len()
-                e.replace = false
-            }
-            Key.Backspace => splice(e, previous_char(e), e.caret, ""),
-            Key.Delete => splice(e, e.caret, next_char(e), ""),
-            Key.A => { if mods.cmd || mods.ctrl { e.replace = true } }
-            Key.Z => { if mods.cmd || mods.ctrl { step_field(e, mods.shift) } }
-            _ => {}
-        }
+        field_key(e, k, mods)
         return 0
     }
     if mods.cmd || mods.ctrl {

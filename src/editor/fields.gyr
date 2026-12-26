@@ -3,6 +3,19 @@ use circuit.{Part, Terminal}
 use fmt
 use str
 use str.utf8
+use win
+use win.Key
+use gfx.grapheme
+
+pub const FIELDS: u8 = 80
+pub const CUSTOM: u8 = 81
+pub const DELETE_FIELD: u8 = 89
+
+pub fn custom(code: u8) -> bool { code >= CUSTOM && code < DELETE_FIELD }
+
+pub fn editable(code: u8) -> bool {
+    code == VALUE || (code >= REF && code <= MPN) || (code >= TABLE && code < MORE) || custom(code)
+}
 
 pub fn property(p: &Part, code: u8) -> [u8; ..96] {
     var field: [u8; ..96] = []
@@ -10,6 +23,14 @@ pub fn property(p: &Part, code: u8) -> [u8; ..96] {
     if code == VALUE { field.extend(&p.value) } else if code == FOOTPRINT { field.extend(&p.footprint) } else if code == MPN { field.extend(&p.mpn) } else if code == REF {
         let n = fmt.write(&mut b, "{}{}", c.prefix(p.kind), p.number).unwrap()
         field.extend(&b[0..n])
+    } else if custom(code) {
+        let i = (code - CUSTOM) as usize
+        if i < p.fields.len() {
+            let item = &p.fields[i]
+            field.extend(&item.name)
+            field.extend(" = ")
+            field.extend(&item.value)
+        }
     } else if code >= TABLE && code < MORE {
         let t = &p.table[(code - TABLE) as usize]
         let label: &[u8] = if t.name.len() == 0 { "-" } else { &t.name }
@@ -56,6 +77,17 @@ fn apply_field(p: &mut Part, code: u8, text: &[u8]) -> bool {
         if text.len() > 32 || (text.len() == 0 && !c.physical(p.kind)) { return false }
         p.value.clear()
         p.value.extend(text)
+    } else if custom(code) {
+        let sep = match str.find(text, b'=') { Some(k) => k, None => return false }
+        let name = str.trim(&text[0..sep])
+        let value = str.trim(&text[sep + 1..text.len()])
+        if name.len() > 24 || value.len() > 64 { return false }
+        var item = c.Field { name: [], value: [] }
+        item.name.extend(name)
+        item.value.extend(value)
+        let i = (code - CUSTOM) as usize
+        if i == p.fields.len() { p.fields.push(item).unwrap() } else { p.fields[i] = item }
+        return c.valid_fields(p)
     } else {
         let i = (code - TABLE) as usize
         p.table[i] = match read_terminal(text) { Some(t) => t, None => return false }
@@ -64,19 +96,21 @@ fn apply_field(p: &mut Part, code: u8, text: &[u8]) -> bool {
     true
 }
 
-fn update_pin_table(e: &mut Editor, p: Part) {
+fn update_pin_table(e: &mut Editor, p: Part) -> bool {
     let old = &e.sheet.parts[e.selected]
-    c.rebuild(&e.sheet)
     for j in 0..c.count(old) {
         let a = c.pin(old, j)
-        if (j >= c.count(&p) || !c.same(a, c.pin(&p, j))) && c.degree(a) > 1 {
+        if j < c.count(&p) && c.same(a, c.pin(&p, j)) { continue }
+        let (degree, _) = incident(e, a, e.selected)
+        if degree > 0 {
             note(e, "Detach wired pins before changing their positions")
-            return
+            return false
         }
     }
     e.sheet.parts[e.selected] = p
     let ok = c.attach(&mut e.sheet, &p)
     commit(e, ok)
+    ok
 }
 
 fn change_table(e: &mut Editor, code: u8) {
@@ -91,37 +125,88 @@ fn change_table(e: &mut Editor, code: u8) {
         let _ = p.table.pop()
         p.nc &= (1 << (n - 1)) - 1
     } else { return }
-    update_pin_table(e, p)
+    let _ = update_pin_table(e, p)
+}
+
+fn field_action(e: &mut Editor, code: u8) -> bool {
+    let p = &e.sheet.parts[e.selected]
+    if code == FIELDS {
+        if !c.physical(p.kind) { return true }
+        e.fields_for = if e.fields_for == p.uid { 0 } else { p.uid }
+    } else if code >= DELETE_FIELD && code < DELETE_FIELD + 8 {
+        let i = (code - DELETE_FIELD) as usize
+        let n = p.fields.len()
+        if i >= n { return true }
+        let items = &mut e.sheet.parts[e.selected].fields
+        for j in i + 1..n { items[j - 1] = items[j] }
+        let _ = items.pop()
+        publish(e, Changes.Property(e.selected))
+        return true
+    } else if editable(code) {
+        if code != VALUE && !c.physical(p.kind) { return true }
+        if custom(code) && (code - CUSTOM) as usize > p.fields.len() { return true }
+        if code >= TABLE && code < MORE && (code - TABLE) as usize >= p.table.len() { return true }
+        e.fields_for = if custom(code) { p.uid } else { 0 }
+        e.property = code
+        e.field = property(p, code)
+        e.caret = e.field.len()
+        e.anchor = 0
+        e.marked.clear()
+        e.edit = true
+        e.field_history.clear()
+        e.field_step = 0
+        remember_field(e)
+    } else { return false }
+    if e.hidden && code != VALUE {
+        e.hidden = false
+        e.ox -= SIDE as f64 * 0.5
+    }
+    true
 }
 
 pub fn finish_field(e: &mut Editor) {
-    if !e.edit { return }
+    if e.edit { let _ = commit_field(e) }
+}
+
+fn commit_field(e: &mut Editor) -> bool {
     e.edit = false
+    e.selecting_text = false
+    e.marked.clear()
     var p = e.sheet.parts[e.selected]
     let original = property(&p, e.property)
-    if str.eq(&original, &e.field) { return }
+    if str.eq(&original, &e.field) { return true }
     if !apply_field(&mut p, e.property, str.trim(&e.field)) {
-        note(e, if e.property >= TABLE { "Use 1 IN L input. Up to four pins per side." } else { "Invalid field or value too long" })
-        return
+        note(e, if custom(e.property) { "Use a unique Name = Value (24 / 64 bytes)" } else if e.property >= TABLE { "Use 1 IN L input. Up to four pins per side." } else { "Invalid field or value too long" })
+        return false
     }
-    if e.property >= TABLE { update_pin_table(e, p) } else {
-        e.sheet.parts[e.selected] = p
-        publish(e, Changes.Property(e.selected))
-    }
+    if e.property >= TABLE && e.property < MORE { return update_pin_table(e, p) }
+    e.sheet.parts[e.selected] = p
+    publish(e, Changes.Property(e.selected))
+    true
 }
 
 pub fn type_text(e: &mut Editor, text: &[u8]) {
     if text.len() == 0 || !utf8.valid(text) { return }
     for ch in text { if ch < 32 || ch == 127 { return } }
+    if e.menu == SEARCH {
+        library_text(e, text)
+        return
+    }
     if e.menu != 0 && e.menu != CHECKS {
         if e.query.len() + text.len() <= 48 { e.query.extend(text) }
         e.row = 0
         return
     }
     if !e.edit { return }
-    splice(e, e.caret, e.caret, text)
+    e.marked.clear()
+    splice(e, text)
 }
-struct FieldState { text: [u8; ..96], caret: usize }
+
+struct FieldState { text: [u8; ..96], caret: usize, anchor: usize }
+
+fn field_state(e: &Editor) -> FieldState {
+    FieldState { text: e.field, caret: e.caret, anchor: e.anchor }
+}
 
 fn remember_field(e: &mut Editor) {
     while e.field_history.len() > e.field_step + 1 { let _ = e.field_history.pop() }
@@ -130,7 +215,8 @@ fn remember_field(e: &mut Editor) {
         let _ = e.field_history.pop()
     }
     e.field_step = e.field_history.len()
-    e.field_history.push(FieldState { text: e.field, caret: e.caret }).unwrap()
+    let state = field_state(e)
+    e.field_history.push(state).unwrap()
 }
 
 fn step_field(e: &mut Editor, forward: bool) {
@@ -141,39 +227,111 @@ fn step_field(e: &mut Editor, forward: bool) {
         if e.field_step == 0 { return }
         e.field_step -= 1
     }
-    e.field = e.field_history[e.field_step].text
-    e.caret = e.field_history[e.field_step].caret
-    e.replace = false
+    let state = e.field_history[e.field_step]
+    e.field = state.text
+    e.caret = state.caret
+    e.anchor = state.anchor
+    e.note.clear()
 }
 
-fn next_char(e: &Editor) -> usize {
-    var i = e.caret
-    if i < e.field.len() { i += 1 }
-    while i < e.field.len() && e.field[i] & 0xC0 == 0x80 { i += 1 }
-    i
+pub fn field_range(e: &Editor) -> (usize, usize) {
+    (e.anchor.min(e.caret), e.anchor.max(e.caret))
 }
 
-fn previous_char(e: &Editor) -> usize {
-    var i = e.caret
-    if i > 0 { i -= 1 }
-    while i > 0 && e.field[i] & 0xC0 == 0x80 { i -= 1 }
-    i
+pub fn copy_text(e: &mut Editor, cut: bool) {
+    let (a, b) = field_range(e)
+    if a == b { return }
+    win.clipboard_set(&e.field[a..b])
+    if cut { splice(e, "") }
 }
 
-fn splice(e: &mut Editor, lo: usize, hi: usize, text: &[u8]) {
-    let a = if e.replace { 0 } else { lo }
-    let b = if e.replace { e.field.len() } else { hi }
+fn splice(e: &mut Editor, text: &[u8]) {
+    let (a, b) = field_range(e)
+    if a == b && text.len() == 0 { return }
     let limit: usize = if e.property == VALUE { 32 } else if e.property == MPN { 48 } else { 96 }
     if a + text.len() + e.field.len() - b > limit {
         note(e, "Field too long")
         return
     }
+    let state = field_state(e)
+    e.field_history[e.field_step] = state
     var out: [u8; ..96] = []
     out.extend(&e.field[0..a])
     out.extend(text)
     out.extend(&e.field[b..e.field.len()])
-    e.caret = a + text.len()
-    e.replace = false
     e.field = out
+    e.caret = a + text.len()
+    e.anchor = e.caret
+    e.note.clear()
     remember_field(e)
+}
+
+// Keep Tab traversal inside the active inspector page. A new custom field
+// joins the traversal order only after its name and value are accepted.
+fn next_field(e: &mut Editor, reverse: bool) {
+    if !commit_field(e) {
+        e.edit = true
+        return
+    }
+    let p = &e.sheet.parts[e.selected]
+    if !c.physical(p.kind) { return }
+    var order: [u8; ..12] = []
+    if custom(e.property) {
+        for j in 0..(p.fields.len() + 1).min(8) { order.push(CUSTOM + j as u8).unwrap() }
+    } else {
+        order.extend(&[VALUE, REF, FOOTPRINT, MPN])
+        for j in 0..p.table.len() { order.push(TABLE + j as u8).unwrap() }
+    }
+    let n = order.len()
+    for i in 0..n {
+        if e.property == order[i] {
+            let code = order[(i + if reverse { n - 1 } else { 1 }) % n]
+            let _ = field_action(e, code)
+            return
+        }
+    }
+}
+
+fn field_key(e: &mut Editor, k: Key, mods: win.Mods) {
+    // Composing input owns cursor keys, Enter and Escape until Preedit
+    // ends. Only committed Text events change the draft or its undo log.
+    if e.marked.len() > 0 { return }
+    let ctrl = mods.cmd || mods.ctrl
+    let (a, b) = field_range(e)
+    match k {
+        Key.Tab => next_field(e, mods.shift),
+        Key.Return | Key.PadEnter => {
+            if !commit_field(e) { e.edit = true }
+        }
+        Key.Escape => {
+            e.edit = false
+            e.selecting_text = false
+            e.note.clear()
+        }
+        Key.Left | Key.Right | Key.Home | Key.End => {
+            e.caret = match k {
+                Key.Home => 0,
+                Key.End => e.field.len(),
+                Key.Left => if ctrl { 0 } else if !mods.shift && a < b { a } else { grapheme.prev(&e.field, e.caret) },
+                _ => if ctrl { e.field.len() } else if !mods.shift && a < b { b } else { grapheme.next(&e.field, e.caret) },
+            }
+            if !mods.shift { e.anchor = e.caret }
+        }
+        Key.Backspace | Key.Delete => {
+            if a == b {
+                e.anchor = match k {
+                    Key.Backspace => grapheme.prev(&e.field, a),
+                    _ => grapheme.next(&e.field, b),
+                }
+            }
+            splice(e, "")
+        }
+        Key.A => if ctrl {
+            e.anchor = 0
+            e.caret = e.field.len()
+        },
+        Key.Z => if ctrl { step_field(e, mods.shift) },
+        Key.Y => if ctrl { step_field(e, true) },
+        _ => {}
+    }
 }

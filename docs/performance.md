@@ -1,9 +1,15 @@
 # RookCAD verification
 
-Measured on Apple M5, macOS arm64, 25 December 2026. All editor code,
+Measured on Apple M5, macOS arm64, 26 December 2026. All editor code,
 shaders, tests and benchmark drivers are Gyr. The
-[specification](schematic-editor.md) sets a 120 Hz goal. The sustained
-run still misses its frame budget.
+[specification](schematic-editor.md) sets a 120 Hz goal. Window presentation,
+offscreen completion and GPU execution are timed separately.
+
+The [fullscreen replay](#native-presentation) averaged **120.00 presents/s**
+at 2560 × 1440. Of 7,200 intervals, 47 (0.65%) exceeded 12.5 ms. Long
+pauses remain possible. The [release replay](#sustained-replay) missed
+2.55% of strict offscreen deadlines and the [profiling run](#gpu-timestamps)
+missed 0.84%.
 
 ## Offscreen measurements
 
@@ -13,6 +19,7 @@ The stress sheet repeats this ten times, then adds a supply label, a long
 bridge and 32 branches for a total of 60,001 symbols and labels and 200,065
 segments. The generators assign deterministic identities.
 
+The original camera measurements below used the default development build.
 Each camera pass warms 20 frames and measures 120 on a 2560 × 1440 texture.
 The overview starts at fit-to-sheet. Detail uses 12 pixels per grid interval
 with labels and pin legends. The table shows p95 milliseconds from the
@@ -21,29 +28,34 @@ and [Metal stress](measurements/stress.txt) logs.
 
 | Work measured | Metal | MoltenVK | Stress |
 | --- | ---: | ---: | ---: |
-| Pick, overview | 0.003 | 0.003 | 0.010 |
-| Pan and CPU encoding, overview | 0.470 | 0.458 | 1.189 |
-| Pan through completion, overview | 1.390 | 2.345 | 7.525 |
-| Pick, detail | 0.002 | 0.003 | 0.002 |
-| Pan and CPU encoding, detail | 0.722 | 0.693 | 0.756 |
-| Pan through completion, detail | 2.542 | 2.146 | 1.313 |
-| Connected drag, CPU | 0.686 | 0.697 | 0.757 |
-| Connected drag through completion | 1.418 | 2.189 | 1.336 |
+| Pick, overview | 0.003 | 0.008 | 0.029 |
+| Pan and CPU encoding, overview | 0.123 | 0.273 | 0.324 |
+| Pan through completion, overview | 1.575 | 2.776 | 11.492 |
+| Pick, detail | 0.010 | 0.012 | 0.003 |
+| Pan and CPU encoding, detail | 1.010 | 0.998 | 0.443 |
+| Pan through completion, detail | 2.164 | 2.790 | 1.225 |
+| Connected drag, CPU | 1.051 | 1.364 | 0.438 |
+| Connected drag through completion | 1.992 | 3.633 | 1.215 |
 | Undo/redo application | 0.001 | 0.001 | 0.001 |
-| Edit, spatial index | 0.189 | 0.193 | 1.590 |
-| Edit, connectivity | 0.655 | 0.733 | 9.928 |
-| Edit, electrical checks | 0.601 | 0.681 | 10.932 |
-| Edit, geometry preparation | 0.144 | 0.163 | 2.723 |
-| Edit through CPU encoding | 2.201 | 2.458 | 26.065 |
-| Edit through completion | 3.443 | 4.217 | 28.308 |
+| Edit, spatial index | 0.008 | 0.015 | 0.017 |
+| Edit, connectivity | 1.216 | 2.890 | 15.800 |
+| Edit, electrical checks | 1.611 | 3.366 | 18.451 |
+| Edit, geometry preparation | 0.011 | 0.015 | 0.012 |
+| Edit through CPU encoding | 3.167 | 7.006 | 34.775 |
+| Edit through completion | 5.126 | 12.040 | 36.892 |
 
-At the final detail position the stress view submitted 8,448 of
-1,120,198 retained records. Its two GPU geometry slots used 128.3 MiB.
-The stress process peaked at 821.9 MiB resident across all phases,
-including serialization and the 108.0 MiB schematic export. One native
-save took 235.57 ms, including 3.22 ms to hand off the snapshot. One
-load took 307.96 ms. These include startup and shutdown of the writer
-for the save and exclude first display for the load.
+At the final detail position the stress view submitted 8,192 of
+1,120,320 retained records. Its two GPU geometry slots used 128.3 MiB.
+The stress process peaked at 1,316.9 MiB resident across all phases,
+including serialization, live worker checks and the 115.6 MiB schematic
+export. One native save took 298.42 ms, including 6.08 ms to hand off the
+initial snapshot. One load took 473.33 ms. The save includes worker startup
+and shutdown. The load excludes first display.
+
+The background worker initially checked 140,001 nets. Removing a bridge and
+renaming a label each required checks on two nets. Wall times through
+publication were 74.48 ms and 36.43 ms respectively, including the edit,
+model transfer, polling, graph maintenance and diagnostic collection.
 
 Camera motion rewrites the camera and a directory of visible 64-record
 blocks. The benchmark asserts zero stroke rewrites and zero dropped quads
@@ -58,45 +70,201 @@ stretch. The commit changes nine records. The release time is one sample.
 The following undo/redo test measures applying the journal to the current
 and committed sheets. The separate edit pass moves an IC, both labels and
 ten wires directly to isolate spatial indexing, connectivity, rule checks,
-packing, encoding and completion.
+packing, encoding and completion. That pass runs graph and rule work
+synchronously to measure each cost. Its checks column includes publishing
+the results. The window and the sustained replay use a worker.
 
 Completion includes a blocking GPU finish. CPU and GPU execution overlap.
 The tests exclude window creation, physical input and presentation. Mapped
 bytes count application writes. Bus traffic depends on the driver.
 Percentiles for different phases are independent.
 
+## Native presentation
+
+The [native replay](../src/trace.gyr) runs the working sheet through the
+window's event pump, scene, UI and GPU fence waiter. It generates five
+seconds of warmup and 7,200 timed inputs over a minute. It keeps display
+sync enabled. The intervals measure successive returns from
+`await dev.present()`, which waits for a preceding frame. An interval over
+12.5 ms exceeds 1.5 times the nominal 120 Hz interval. A delayed frame can
+be followed by a short catch-up interval. Always read the tail as well as
+the average.
+
+The [fullscreen release run](measurements/window-full.txt) used the
+144 Hz external display. The Metal drawable and window both measured
+2560 × 1440 at 1×. Display sync was enabled. No queued input events or
+UI quads were dropped. The settled net partition matched the fixture.
+
+| Gesture | Intervals over 12.5 ms | Median, ms | p95, ms | p99, ms | Worst, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pan | 0 | 8.327 | 8.579 | 8.651 | 9.144 |
+| Zoom | 0 | 8.331 | 8.552 | 8.662 | 8.820 |
+| Pick | 10 | 8.324 | 8.636 | 11.879 | 16.185 |
+| Drag | 16 | 8.312 | 9.123 | 13.759 | 56.793 |
+| Wire | 21 | 8.323 | 9.485 | 14.819 | 32.105 |
+| Undo and redo | 0 | 8.332 | 8.523 | 8.630 | 8.785 |
+| All | 47 | 8.325 | 8.612 | 10.739 | 56.793 |
+
+Across all gestures the host interval count fell below 1%. Drag and
+wire exceeded 1% individually. The longest drag interval spent 49.16 ms
+inside present. The longest wire interval spent 23.85 ms acquiring and
+drawing the scene. The test preserves the full input sequence even after
+long waits.
+
+The built-in display delivered 59.87 presents/s in a short probe. The
+macOS `--fastest` option selected the 144 Hz Odyssey G5. Its usable
+window area was 2560 × 1382, 1×. This option moves the replay window
+without changing display settings. Actual scanout on a 120 Hz panel and physical
+input-to-pixel response still require hardware measurement.
+
+The [intermediate trials](measurements/window-trials.txt) recorded
+117, 124, 8 and 80 intervals above 12.5 ms out of 7,200 each. One trial
+had a 540 ms pause during window drawing. Another put 77 long intervals
+in the first ten seconds of panning. In that run the longest pan interval
+spent 12.67 ms acquiring and drawing the scene, 0.25 ms encoding UI and
+8.01 ms in present. The editor now requests display-only Metal drawables
+after the sRGB swapchain is set up. PNG capture keeps readback enabled.
+
+A [subsequent window trial](measurements/window-display.txt) had five
+intervals over 12.5 ms, with 118.92 presents/s. The longest interval
+was 546.38 ms. It spent 538.29 ms acquiring and drawing the scene,
+0.56 ms encoding UI and 0.18 ms in present. The timing cannot isolate
+acquisition from the first draw. These intermediate trials logged window
+dimensions. The final replay also records the Metal drawable size after
+the first presentation.
+
 ## Sustained replay
 
 [Trace source](../src/trace.gyr) · [Raw replay](measurements/trace.txt)
 
-After five seconds of warmup, five passes each schedule 7,200 input samples
+The paced measurements use an optimized release build. After five seconds
+of warmup, five passes each schedule 7,200 input samples
 at 120 Hz. Each phase has ten seconds of input. The driver preserves every
 sample, including when a frame is late. A miss means completion exceeded
 the sample's scheduled start by more than 8.33 ms. This includes scheduling
 delay and can count consecutive misses after one expensive frame. Actual
-display refreshes and input queue drops require a windowed run.
+display timing requires separate measurement.
 
-| Phase | Misses / 6,000 | CPU p95 range, ms | Completion p95 range, ms | Worst completion, ms |
-| --- | ---: | ---: | ---: | ---: |
-| Pan | 45 | 0.823–4.064 | 3.997–6.435 | 23.672 |
-| Zoom | 42 | 1.940–4.161 | 4.431–6.593 | 13.063 |
-| Pick | 26 | 3.508–4.223 | 5.706–6.533 | 18.797 |
-| Drag | 415 | 3.928–4.371 | 6.363–8.698 | 87.355 |
-| Wire | 827 | 5.467–10.248 | 7.880–12.670 | 22.262 |
-| History | 148 | 3.364–3.928 | 5.707–8.131 | 18.332 |
+The replay clock sleeps in shorter intervals near the next target on macOS
+to reduce timer coalescing. It never advances an input early or skips a late
+sample. The interactive editor remains event-driven. The timing breakdown
+includes wake-up delay, input and worker polling, scene preparation, UI and
+the blocking submit. Scheduled-to-complete time includes late starts.
+Percentiles use the nearest rank.
 
-Across all five trials, 1,503 of 36,000 samples (4.17%) finished late.
+| Phase | Misses / 6,000 | CPU p95, ms | Completion p95, ms | Scheduled to complete p95, ms | Worst completion, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pan | 19 | 0.549–0.806 | 2.727–3.380 | 2.745–3.451 | 21.160 |
+| Zoom | 30 | 0.458–1.229 | 2.689–3.580 | 2.705–4.235 | 35.319 |
+| Pick | 4 | 0.327–1.240 | 2.606–3.969 | 2.615–4.014 | 17.239 |
+| Drag | 349 | 0.744–2.327 | 3.194–16.543 | 3.238–804.842 | 130.872 |
+| Wire | 83 | 0.337–1.214 | 2.508–5.990 | 2.519–10.124 | 22.220 |
+| History | 434 | 0.460–1.321 | 2.725–14.064 | 2.739–1041.745 | 168.871 |
+
+The five passes missed 34, 40, 110, 724 and 11 deadlines respectively.
+In total **919 of 36,000 frames (2.55%)** finished late. During pass four
+the submit and wait step peaked at 125.94 ms in drag and 133.70 ms in
+history. The backlog reached 1.63 seconds. These two ten-second phases
+accounted for 715 late frames. The measurement includes time waiting for
+the host to resume after GPU completion. It cannot attribute the stalls
+to a specific driver or process.
+
 The ranges summarize five independent p95 values per phase. Timings
-include the release frames during dragging and repeated commits and undo
+include release frames during dragging and repeated commits and undo
 during wiring. The short unpaced benchmark times preview motion separately.
 
-Each pass checks the sheet, compares the retained drawing to a full pack
+The replay polls the connectivity worker once per input sample and waits
+for the latest revision at the end of each pass, outside the measured frames.
+An on-time frame can still show pending nets. Each pass checks the sheet,
+compares the settled retained drawing to a full pack
 and verifies the partition of all 16,000 IC pins. It checks every supply
 pin against a common net and every other pin against its wire endpoint and
 all other nets. The idle probe uses GPU inspection around one second with
 no input. It measures the replay driver only. A 30-second window idle test
-is still needed. The replay ran alongside development work and is useful for
-identifying slow phases. Use a quiet dedicated machine for acceptance.
+is still needed.
+
+The [previous development build](measurements/trace-before.txt) missed 1,241
+of 36,000 deadlines (3.45%). A separate [contention run](measurements/trace-loaded.txt)
+of the release build during concurrent compilations, before coalescing
+obsolete requests, missed 2,459 (6.83%). One picking phase and one wiring
+phase accounted for 1,231 of those misses. During the latter the replay
+fell 776 ms behind the original schedule. System load and build options
+differ between runs, so these numbers cannot isolate the effect of any
+single optimization.
+
+## GPU timestamps
+
+In a separate [five-minute GPU profile](measurements/gpu-sustained.txt)
+the GPU finished all 36,000 measured frames within 8.33 ms. The host
+missed **302 scheduled deadlines (0.84%)**, including 245 during undo
+and redo. The [short profile](measurements/gpu-profile.txt) missed 0 of
+1,800. Both use the Gyr profiling build. The profiler's overall fps
+includes warmup, verification and deliberate idle periods.
+
+| Measured GPU time, ms | p50 | p95 | p99 | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Pan | 1.704 | 1.786 | 2.465 | 5.678 |
+| Zoom | 1.663 | 1.935 | 2.713 | 6.557 |
+| Pick | 1.700 | 1.862 | 2.906 | 5.757 |
+| Drag | 1.760 | 1.861 | 2.516 | 4.627 |
+| Wire | 1.700 | 1.715 | 2.257 | 3.725 |
+| History | 1.686 | 1.726 | 2.003 | 3.740 |
+| All | 1.700 | 1.832 | 2.466 | 6.557 |
+
+To reproduce the table from the profiler's frame log, discard 600 warmup
+frames and one verification frame. Each of five passes contains six blocks
+of 1,200 samples in table order, followed by one verification frame. The
+GPU timestamps cover a render pass. The name of its final draw in the
+profile also covers earlier draws in that pass.
+
+The [87 longest host intervals](measurements/gpu-outliers.tsv) exceeded
+12.5 ms within a gesture. This calculation excludes the first interval of
+each block to avoid timing reporting and idle pauses. In 85 of these 87
+intervals the GPU ran for less than 4 ms. The longest interval between
+host completions was 101.69 ms and that frame used 1.69 ms of GPU time.
+The stricter deadline count includes wake-up delay and accumulated lateness.
+
+## Incremental work
+
+- The [connectivity worker](../src/circuit/worker.gyr) has its own sheet
+  and graph. Transfers resume from the last fully queued ordinary edit,
+  even when the editor has superseded its results. An interrupted page
+  stream or guarded move falls back to the last published revision.
+  Results carry a session and revision. Unpublished node changes and
+  changed diagnostic rows accumulate until the editor accepts a reply.
+  After supersession, the next quiet poll submits the latest revision.
+  Under uninterrupted editing a 20 ms limit bounds the coalescing window.
+  The initial request, new documents and guarded moves bypass this delay.
+  This keeps rapid undo and redo from repeatedly copying the full sheet.
+- [Electrical checks](../src/circuit/check.gyr) retain rule results per
+  part, pin and electrical node. Both old and new net memberships contribute
+  to invalidation. The worker still scans records to find changes and assemble
+  the diagnostic list in sheet order. The worker transfers the range from
+  the first changed diagnostic to the last and reports the new list length.
+  A new document or rebuilt hash table
+  requires fresh checks. Export independently checks the committed snapshot.
+- [Spatial records](../src/editor/spatial.gyr) have reverse links. Moving
+  inside the same cells requires no index writes. Each [geometry page](../src/scene/geometry.gyr)
+  holds 64 owners. A change in stroke count repacks that page. Gaps in the
+  edit log, a replacement document or exhausted page storage can require
+  a full pack. While nets are pending, the renderer remembers which owners
+  need new markers. They can be restored after a long gesture without
+  replaying an expired edit journal.
+- Short straight wires use the cell index to rule out pins, splits, overlaps
+  and collinear merges. The general router handles ambiguous connections.
+  The canvas and status bar share one snap calculation per frame.
+- Each endpoint uses coordinates relative to a 64-step cell. The camera
+  subtracts the cell origin in double precision before narrowing the
+  offset for the shader. At overview zoom, fine symbol details disappear
+  and the selected component gets a callout. A 4,096-entry [shaped text
+  cache](../src/ui/runs.gyr) reuses glyph positions across zoom levels.
+  The text renderer also caches the linear RGB palette.
+- The [event loop](../src/main.gyr) drains queued input even when a worker
+  poll is overdue. A timer that only advances a queue skips the drawable.
+  The editor updates the OS cursor only when its shape changes.
+  Three thread slots allow GPU fence waits, analysis and file operations
+  to overlap. On macOS, input and rendering request interactive priority,
+  while analysis and file work use user-initiated priority.
 
 ## Storage and handoff
 
@@ -107,6 +275,12 @@ save snapshots. Each circular journal holds twice the sheet limit for its
 record type. A transaction can always fit. Record pressure evicts complete
 oldest transactions before the normal 31-step limit.
 
+- [Worker tests](../src/circuit/tests/background.gyr) exercise obsolete
+  replies, interrupted transfers, canceled moves and guarded commits.
+  [Rule tests](../src/circuit/tests/erc.gyr) compare the ordered diagnostics
+  with a fresh analysis. [File tests](../src/project/tests/file_jobs.gyr)
+  cover edits during open, concurrent export and live analysis, and sparse
+  save snapshots after grid changes, removals and undo.
 - [Scale tests](../tests/scale.gyr) cover eviction with 45,000-item pastes,
   a paste requiring a split, private stretches and rejected shorts, straight
   wire normalization, negative cells and stale save results.
@@ -132,30 +306,41 @@ oldest transactions before the normal 31-step limit.
 From the repository root with the sibling Gyr toolchain, run
 
 ```sh
-../gyr/build/gyr build --locked -o build/rookcad
+../gyr/build/gyr build --locked --release -o build/rookcad
 ROOKCAD_TEST_BIN="$PWD/build/rookcad" ../gyr/build/gyr test
 ../gyr/build/gyr run --gpu-debug . -- --smoke
-build/rookcad --benchmark
-/usr/bin/time -l build/rookcad --stress-benchmark
+../gyr/build/gyr run --gpu-debug --shader-engine spirv . -- --gpu-test
+../gyr/build/gyr run . -- --benchmark
+../gyr/build/gyr build --locked -o build/rookcad-dev
+/usr/bin/time -l build/rookcad-dev --stress-benchmark
+build/rookcad --trace-short
 build/rookcad --trace
+build/rookcad --trace-window
+build/rookcad --trace-window --fastest
+build/rookcad --trace-window --fastest --fullscreen
+../gyr/build/gyr prof --gpu -o build/gpu-frames.txt . -- --trace-short
+../gyr/build/gyr prof --gpu -o build/gpu-frames-sustained.txt . -- --trace
 ../gyr/build/gyr run --shader-engine spirv . -- --benchmark
 ../gyr/build/gyr check --locked --host linux-x86_64
 ../gyr/build/gyr check --locked --host windows-x86_64
 ```
 
-All 35 tests passed with KiCad on PATH and the packaged executable set via
+All 74 tests passed with KiCad on PATH and the packaged executable set via
 `ROOKCAD_TEST_BIN`. The native smoke replay covers drag, undo, search,
-mirror, pin checks, no-connect, redo, group selection and zoom.
+mirror, pin checks, no-connect, redo, group selection, zoom, inline editing
+and custom fields. The macOS window backend exposes Metal. The offscreen
+tests run on Metal and MoltenVK and compare readback at the origin and
+near opposite sheet edges.
 
 ## Remaining acceptance work
 
-- Move expensive net checks and bulk routing off the input thread. The
-  spatial index and full rule list still rebuild on revision changes.
-  Opening and exporting are synchronous. Writer submission copies populated
-  records on the main thread and can wait for room in the batch queue.
+- Profile bulk routing, normalization and the first snapshot copy on the
+  input thread. Measure worker latency separately from GPU frame time.
+  The editor still copies a full snapshot on a journal gap. A file worker
+  accepts one operation at a time.
 - Verify display timing, physical input latency, idle window behavior,
   a readable 20 × 12 block view, first glyph costs, native Vulkan on Linux
-  and Windows, and an isolated GPU profile. MoltenVK ran on macOS.
+  and Windows. MoltenVK ran on macOS.
 - Update a blank PCB and repeat after reannotation to confirm physical
   footprint continuity. The KiCad project manager previously timed out
   during graphical automation.

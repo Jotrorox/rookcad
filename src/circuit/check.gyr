@@ -1,4 +1,5 @@
 use str
+use collections.map
 
 pub const DUP_REF: u8 = 1
 pub const DUP_PIN: u8 = 2
@@ -30,86 +31,294 @@ pub fn rule(k: u8) -> &[u8] {
 
 pub struct Issue { pub uid: u64, pub generation: u32, pub code: u8, pub id: usize, pub at: Point, pub pin_index: usize }
 pub struct Report { pub errors: usize, pub warnings: usize }
-static var issues: [Issue; ..PARTS * 32 + WIRES * 2] = []
-static var failures: usize = 0
 
-pub fn report() -> Report { Report { errors: failures, warnings: issues.len() - failures } }
-pub fn issue(i: usize) -> Issue { issues[i] }
-
-fn add_issue(s: &Sheet, code: u8, id: usize, at: Point, j: usize) {
-    if code < DANGLING { failures += 1 }
-    let uid = if id < PARTS { s.parts[id].uid } else { s.wires[id - PARTS].uid }
-    issues.push(Issue { uid: uid, generation: generation, code: code, id: id, at: at, pin_index: j }).unwrap()
+// Cache verdicts by owner and pin, not by position in the flattened pin
+// array. Changing the pin count of U1 must not invalidate every later IC.
+struct PinCheck {
+    slot: usize, net: usize, role: u8, nc: bool,
+    used: bool, driver: bool, warning: u8,
 }
 
-// As with the connectivity index, the issue list belongs to the active sheet.
-// Collect drivers first so power checks are independent of placement order.
-pub fn check(s: &Sheet) -> Report {
-    refresh(s)
-    check_current(s)
+struct PartCheck {
+    kind: u8, definition: u16, number: u32, nc: u8,
+    table: [Terminal; ..8], value: [u8; ..32], footprint: [u8; ..96],
+    pins: [PinCheck; ..8], reference: u64,
+    unknown: bool, shorted: bool, missing: bool, duplicate: bool, repeated: u8, empty: bool,
 }
 
-static var refs: [usize; PARTS * 2] = [0; PARTS * 2]
-pub fn check_current(s: &Sheet) -> Report {
-    failures = 0
-    issues.clear()
-    let key_mask = bucket_mask(s.parts.len())
-    for i in 0..key_mask + 1 { refs[i] = NONE }
-    for i in 0..s.parts.len() {
-        let p = &s.parts[i]
-        if named(p.kind) {
-            if !str.eq(&p.value, net_name(s, p.at)) { add_issue(s, SHORT, i, p.at, NONE) }
-            continue
-        }
-        if !physical(p.kind) { continue }
-        if p.kind > IC || p.kind == 0 || !valid_table(p) {
-            add_issue(s, UNKNOWN, i, p.at, NONE)
-            continue
-        }
-        let sep = str.find(&p.footprint, b':').unwrap_or(0)
-        if sep == 0 || sep + 1 >= p.footprint.len() { add_issue(s, MISSING, i, p.at, NONE) }
-        var k = (p.number as usize * 37 + prefix(p.kind)[0] as usize) & key_mask
-        while refs[k] != NONE {
-            let other = &s.parts[refs[k]]
-            if shares_ref(p.kind, other.kind) && p.number == other.number {
-                add_issue(s, DUP_REF, i, p.at, NONE)
+const NEW_PART: PartCheck = PartCheck {
+    kind: 0, definition: 0, number: 0, nc: 0, table: [], value: [], footprint: [],
+    pins: [], reference: 0, unknown: true, shorted: false, missing: false,
+    duplicate: false, repeated: 0, empty: false,
+}
+
+// Endpoints are keyed by graph slot. A swap removal may move another wire to
+// a different dense slot without changing either of its electrical nodes.
+struct AnchorCheck {
+    degree: u32, net: u32, open: bool,
+    // These fields are meaningful at roots only.
+    pass: u32, seen: bool, driven: bool, powered: bool,
+}
+const NEW_ANCHOR: AnchorCheck = AnchorCheck {
+    degree: 0, net: 0, open: false, pass: 0, seen: false, driven: false, powered: false,
+}
+
+struct Checks {
+    issues: [Issue; >..<], count: usize, failures: usize, checked: usize, checked_parts: usize,
+    parts: [PartCheck; >..<], anchors: [AnchorCheck; >..<],
+    pass: u32, project: u64, generation: u32,
+}
+
+fn checks() -> Checks {
+    Checks { issues: [], count: 0, failures: 0, checked: 0, checked_parts: 0, parts: [], anchors: [], pass: 0, project: 0, generation: 0 }
+}
+
+pub fn checked_nets(g: &Graph) -> usize { g.erc.checked }
+pub fn checked_parts(g: &Graph) -> usize { g.erc.checked_parts }
+pub fn graph_issue(g: &Graph, i: usize) -> Issue {
+    var v = g.erc.issues[i]
+    v.generation = g.erc.generation
+    v
+}
+
+// Always invalidate both sides. A split can leave one of its pieces on the
+// old root, and a merge can leave the destination root unchanged.
+fn touch(c: &mut Checks, r: usize) {
+    let n = &mut c.anchors[r]
+    n.pass = c.pass
+    n.seen = false
+    n.driven = false
+    n.powered = false
+}
+
+fn affected(c: &mut Checks, r: usize) -> bool {
+    let n = &mut c.anchors[r]
+    if n.pass != c.pass { return false }
+    if !n.seen {
+        n.seen = true
+        c.checked += 1
+    }
+    true
+}
+
+fn changed_anchors(g: &mut Graph) {
+    let c = &mut g.erc
+    // A canceled pass may have updated the graph without running checks.
+    // Trust its per-anchor stamps only for consecutive checked generations.
+    let consecutive = c.pass > 1 && c.generation +% 1 == g.generation
+    for k in &g.active {
+        if consecutive && g.table[k].changed != g.generation { continue }
+        let d = g.table[k].degree
+        let r = if d == 0 { 0 } else { root(g, k) }
+        let prior = c.anchors[k]
+        if d == prior.degree && r == prior.net as usize { continue }
+        if prior.degree > 0 { touch(c, prior.net as usize) }
+        if d > 0 { touch(c, r) }
+        c.anchors[k].degree = d
+        c.anchors[k].net = r as u32
+    }
+}
+
+fn fields_changed(v: &PartCheck, p: &Part) -> bool {
+    if v.kind != p.kind || v.definition != p.definition || v.number != p.number ||
+        v.nc != p.nc || v.table.len() != p.table.len() ||
+        !str.eq(&v.value, &p.value) || !str.eq(&v.footprint, &p.footprint) { return true }
+    for j in 0..p.table.len() {
+        let t = &p.table[j]
+        let u = &v.table[j]
+        if t.role != u.role || t.right != u.right || !str.eq(&t.number, &u.number) { return true }
+    }
+    false
+}
+
+fn check_fields(v: &mut PartCheck, p: &Part) {
+    v.kind = p.kind
+    v.definition = p.definition
+    v.number = p.number
+    v.nc = p.nc
+    v.table = p.table
+    v.value = p.value
+    v.footprint = p.footprint
+    v.unknown = !known_definition(p) || !valid_table(p)
+    v.reference = 0
+    if v.unknown || !physical(p.kind) { return }
+    v.reference = (p.number as u64 << 8) | prefix(p.kind)[0] as u64
+    let sep = str.find(&p.footprint, b':').unwrap_or(0)
+    v.missing = sep == 0 || sep + 1 >= p.footprint.len()
+    v.empty = str.trim(&p.value).len() == 0
+    v.repeated = 0
+    for j in 0..count(p) {
+        for l in 0..j {
+            if str.eq(pin_number(p, l), pin_number(p, j)) {
+                v.repeated |= 1 << j
                 break
-            }
-            k = (k + 1) & key_mask
-        }
-        refs[k] = i
-        for j in 0..count(p) {
-            let a = pin_point(i, j)
-            for l in 0..j {
-                if str.eq(pin_number(p, l), pin_number(p, j)) {
-                    add_issue(s, DUP_PIN, i, a, j)
-                    break
-                }
-            }
-            if marked(p, j) && pin_degree(i, j) != 1 { add_issue(s, NC_USED, i, a, j) }
-            let t = role(p, j)
-            if t == SOURCE || t == OUTPUT {
-                let r = checked_root(a)
-                if table[r].driver != NONE { add_issue(s, DRIVERS, i, a, j) }
-                table[r].driver = i
-                if t == SOURCE { table[r].powered = true }
             }
         }
     }
+}
+
+// Discover membership changes even when no physical edge changed (label
+// rename, source type, NC toggle). Only changed reference groups need
+// duplicate checks. The first valid instance in sheet order owns the name.
+fn changed_parts(g: &mut Graph, s: &Sheet) {
+    var refs: [map.Slot<u64, bool>; >..] = []
+    let c = &mut g.erc
+    while c.parts.len() > s.parts.len() {
+        let old = c.parts.pop().unwrap()
+        for x in &old.pins { touch(c, x.net) }
+        if old.reference != 0 { let _ = map.insert(&mut refs, old.reference, false) }
+    }
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
+        let fresh = i == c.parts.len()
+        if fresh { c.parts.push(NEW_PART) }
+        let v = &mut c.parts[i]
+        var changed = false
+        if fresh || fields_changed(v, p) {
+            let previous = v.reference
+            let unknown = v.unknown
+            changed = v.kind != p.kind || (named(p.kind) && !str.eq(&v.value, &p.value))
+            check_fields(v, p)
+            c.checked_parts += 1
+            if unknown != v.unknown { changed = true }
+            if previous != v.reference {
+                if previous != 0 { let _ = map.insert(&mut refs, previous, false) }
+                if v.reference != 0 { let _ = map.insert(&mut refs, v.reference, false) }
+            }
+        }
+        let n = count(p)
+        while c.parts[i].pins.len() > n { touch(c, c.parts[i].pins.pop().unwrap().net) }
+        let current = &mut c.parts[i].pins
+        for j in 0..n {
+            let k = g.pin_slots[g.pin_start[i] + j]
+            let r = c.anchors[k].net as usize
+            let t = role(p, j)
+            let nc = marked(p, j)
+            if j < current.len() {
+                let x = current[j]
+                if !changed && x.slot == k && x.net == r && x.role == t && x.nc == nc { continue }
+                touch(c, x.net)
+            }
+            touch(c, r)
+            let x = PinCheck { slot: k, net: r, role: t, nc: nc, used: false, driver: false, warning: 0 }
+            if j == current.len() { current.push(x).unwrap() } else { current[j] = x }
+        }
+    }
+    if !map.is_empty(&refs) {
+        for i in 0..c.parts.len() {
+            let v = &mut c.parts[i]
+            if let Some(k) = map.find(&refs, v.reference) {
+                v.duplicate = refs[k].val
+                refs[k].val = true
+            }
+        }
+    }
+}
+
+fn add_issue(g: &mut Graph, s: &Sheet, code: u8, id: usize, at: Point, j: usize) {
+    let uid = if id < PARTS { s.parts[id].uid } else { s.wires[id - PARTS].uid }
+    // Keep the last change stamp internally. A reply can be superseded
+    // after it was queued, so the next one may span multiple generations.
+    let c = &mut g.erc
+    let i = c.count
+    c.count += 1
+    let next = Issue { uid: uid, generation: g.generation, code: code, id: id, at: at, pin_index: j }
+    if i == c.issues.len() { c.issues.push(next)
+        return }
+    let old = &c.issues[i]
+    if old.code != code || old.id != id || old.uid != uid || old.pin_index != j || !same(old.at, at) {
+        c.issues[i] = next
+    }
+}
+
+// Flatten cached results in sheet order, errors before warnings. Resolve
+// IDs, anchors and generation against this snapshot even for reused checks.
+fn collect_errors(g: &mut Graph, s: &Sheet) {
+    let c = &mut g.erc
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        let v = &mut c.parts[i]
+        if v.unknown {
+            add_issue(g, s, UNKNOWN, i, p.at, NONE)
+            continue
+        }
+        if named(p.kind) {
+            let r = v.pins[0].net
+            if affected(c, r) {
+                let label = g.table[r].label
+                v.shorted = label >= s.parts.len() || !str.eq(&p.value, &s.parts[label].value)
+            }
+            if v.shorted { add_issue(g, s, SHORT, i, p.at, NONE) }
+            continue
+        }
         if !physical(p.kind) { continue }
-        if str.trim(&p.value).len() == 0 { add_issue(s, NO_VALUE, i, p.at, NONE) }
-        for j in 0..count(p) {
-            if marked(p, j) { continue }
-            let a = pin_point(i, j)
-            if pin_degree(i, j) == 1 { add_issue(s, OPEN_PIN, i, a, j) } else if role(p, j) == SUPPLY && !table[checked_root(a)].powered { add_issue(s, UNPOWERED, i, a, j) }
+        if v.missing { add_issue(g, s, MISSING, i, p.at, NONE) }
+        if v.duplicate { add_issue(g, s, DUP_REF, i, p.at, NONE) }
+        for j in 0..v.pins.len() {
+            let x = &mut v.pins[j]
+            if affected(c, x.net) {
+                x.used = x.nc && c.anchors[x.slot].degree != 1
+                let n = &mut c.anchors[x.net]
+                let drives = x.role == SOURCE || x.role == OUTPUT
+                x.driver = drives && n.driven
+                if drives { n.driven = true }
+                if x.role == SOURCE { n.powered = true }
+            }
+            if v.repeated & (1 << j) != 0 { add_issue(g, s, DUP_PIN, i, pin(p, j), j) }
+            if x.used { add_issue(g, s, NC_USED, i, pin(p, j), j) }
+            if x.driver { add_issue(g, s, DRIVERS, i, pin(p, j), j) }
+        }
+    }
+    c.failures = c.count
+}
+
+fn collect_warnings(g: &mut Graph, s: &Sheet) {
+    let c = &mut g.erc
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        let v = &mut c.parts[i]
+        if v.unknown || !physical(p.kind) { continue }
+        if v.empty { add_issue(g, s, NO_VALUE, i, p.at, NONE) }
+        for j in 0..v.pins.len() {
+            let x = &mut v.pins[j]
+            if x.nc { continue }
+            if c.anchors[x.net].pass == c.pass {
+                x.warning = if c.anchors[x.slot].degree == 1 { OPEN_PIN } else if x.role == SUPPLY && !c.anchors[x.net].powered { UNPOWERED } else { 0 }
+            }
+            if x.warning != 0 { add_issue(g, s, x.warning, i, pin(p, j), j) }
         }
     }
     for i in 0..s.wires.len() {
-        let w = s.wires[i]
-        if table[wire_a[i]].degree == 1 { add_issue(s, DANGLING, PARTS + i, w.a, NONE) }
-        if table[wire_b[i]].degree == 1 { add_issue(s, DANGLING, PARTS + i, w.b, NONE) }
+        let a = g.wire_a[i]
+        let b = g.wire_b[i]
+        if affected(c, c.anchors[a].net as usize) {
+            c.anchors[a].open = c.anchors[a].degree == 1
+            c.anchors[b].open = c.anchors[b].degree == 1
+        }
+        if c.anchors[a].open { add_issue(g, s, DANGLING, PARTS + i, s.wires[i].a, NONE) }
+        if c.anchors[b].open { add_issue(g, s, DANGLING, PARTS + i, s.wires[i].b, NONE) }
     }
-    report()
+}
+
+fn run_checks(g: &mut Graph, s: &Sheet, full: bool) -> Report {
+    let c = &mut g.erc
+    c.pass +%= 1
+    c.checked = 0
+    c.checked_parts = 0
+    c.count = 0
+    if full || c.project != s.project || c.pass == 0 {
+        c.issues.clear()
+        c.pass = 1
+        c.project = s.project
+        c.parts.clear()
+        c.anchors.clear()
+    }
+    while c.anchors.len() <= g.mask { c.anchors.push(NEW_ANCHOR) }
+    changed_anchors(g)
+    c.generation = g.generation
+    changed_parts(g, s)
+    collect_errors(g, s)
+    collect_warnings(g, s)
+    while c.issues.len() > c.count { let _ = c.issues.pop() }
+    Report { errors: c.failures, warnings: c.issues.len() - c.failures }
 }

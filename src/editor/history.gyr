@@ -9,20 +9,21 @@ const W_CAP: usize = c.WIRES * 2
 struct PartChange { index: usize, other: c.Part }
 struct WireChange { index: usize, other: c.Wire }
 struct Range { start: usize, end: usize, before: usize, after: usize }
-struct Patch { parts: Range, wires: Range }
+struct Patch { parts: Range, wires: Range, before_grid: i64, after_grid: i64 }
 const EMPTY_RANGE: Range = Range { start: 0, end: 0, before: 0, after: 0 }
-const EMPTY_PATCH: Patch = Patch { parts: EMPTY_RANGE, wires: EMPTY_RANGE }
+const EMPTY_PATCH: Patch = Patch { parts: EMPTY_RANGE, wires: EMPTY_RANGE, before_grid: c.GRID, after_grid: c.GRID }
 struct History {
     head_p: usize, head_w: usize,
+    slots: [usize; >..], cursor: usize, draft: usize, deltas: [Delta; DEPTH],
     patches: [Patch; DEPTH],
     parts: [PartChange; >..<], wires: [WireChange; >..<],
 }
 fn history() -> History {
-    History { head_p: 0, head_w: 0, patches: [EMPTY_PATCH; DEPTH], parts: [], wires: [] }
+    History { slots: [], cursor: 0, draft: 0, deltas: [Delta { revision: 0, start: 0, end: 0 }; DEPTH], head_p: 0, head_w: 0, patches: [EMPTY_PATCH; DEPTH], parts: [], wires: [] }
 }
 
 fn same_part(a: &c.Part, b: &c.Part) -> bool {
-    if a.uid != b.uid || !c.same(a.at, b.at) || a.turn != b.turn || a.kind != b.kind ||
+    if a.uid != b.uid || a.definition != b.definition || !c.same_fields(a, b) || !c.same(a.at, b.at) || a.turn != b.turn || a.kind != b.kind ||
         a.number != b.number || a.mirror != b.mirror || a.external != b.external ||
         a.nc != b.nc || !str.eq(&a.value, &b.value) || !str.eq(&a.mpn, &b.mpn) ||
         !str.eq(&a.footprint, &b.footprint) || a.table.len() != b.table.len() { return false }
@@ -39,14 +40,14 @@ fn trim(s: &mut c.Sheet, parts: usize, wires: usize) {
     while s.wires.len() > wires { let _ = s.wires.pop() }
 }
 
-enum Changes { All, Stretch, AppendWire, Property(usize) }
-fn record(e: &mut Editor, changes: Changes) {
+enum Changes { Records, Grid, All, Stretch, AppendWire, Property(usize) }
+fn record(e: &mut Editor, changes: Changes, parts: &[usize], wires: &[usize]) {
     let h = &mut e.history
     var p = Range { start: h.head_p, end: h.head_p, before: e.base.parts.len(), after: e.sheet.parts.len() }
     var w = Range { start: h.head_w, end: h.head_w, before: e.base.wires.len(), after: e.sheet.wires.len() }
-    let np = match changes { Changes.Property(_) => 1, Changes.Stretch => 1, Changes.AppendWire => 0, _ => p.before.max(p.after) }
+    let np = match changes { Changes.Records => parts.len(), Changes.Grid => 0, Changes.Property(_) => 1, Changes.Stretch => 1, Changes.AppendWire => 0, _ => p.before.max(p.after) }
     for j in 0..np {
-        let i = match changes { Changes.Property(id) => id, Changes.Stretch => e.selected, _ => j }
+        let i = match changes { Changes.Records => parts[j], Changes.Property(id) => id, Changes.Stretch => e.selected, _ => j }
         if i < p.before && i < p.after && same_part(&e.base.parts[i], &e.sheet.parts[i]) { continue }
         let other = if i < p.before { e.base.parts[i] } else { e.sheet.parts[i] }
         let change = PartChange { index: i, other: other }
@@ -55,9 +56,9 @@ fn record(e: &mut Editor, changes: Changes) {
         p.end += 1
         if i >= p.before { e.base.parts.push(other) } else if i < p.after { e.base.parts[i] = e.sheet.parts[i] }
     }
-    let nw = match changes { Changes.Property(_) => 0, Changes.Stretch => e.leads.len(), Changes.AppendWire => 1, _ => w.before.max(w.after) }
+    let nw = match changes { Changes.Records => wires.len(), Changes.Grid => 0, Changes.Property(_) => 0, Changes.Stretch => e.leads.len(), Changes.AppendWire => 1, _ => w.before.max(w.after) }
     for j in 0..nw {
-        let i = match changes { Changes.Stretch => e.leads[j].id - c.PARTS, Changes.AppendWire => w.before, _ => j }
+        let i = match changes { Changes.Records => wires[j], Changes.Stretch => e.leads[j].id - c.PARTS, Changes.AppendWire => w.before, _ => j }
         if i < w.before && i < w.after {
             let a = e.base.wires[i]
             let b = e.sheet.wires[i]
@@ -76,7 +77,9 @@ fn record(e: &mut Editor, changes: Changes) {
         if p.end - oldest.parts.start <= P_CAP && w.end - oldest.wires.start <= W_CAP { break }
         e.first += 1
     }
-    h.patches[(e.current + 1) % DEPTH] = Patch { parts: p, wires: w }
+    h.patches[(e.current + 1) % DEPTH] = Patch { parts: p, wires: w, before_grid: e.base.grid, after_grid: e.sheet.grid }
+    e.base.grid = e.sheet.grid
+    journal(h, p, w, e.revision + 1)
     h.head_p = p.end
     h.head_w = w.end
 }
@@ -84,6 +87,9 @@ fn record(e: &mut Editor, changes: Changes) {
 fn apply(e: &mut Editor, serial: usize, forward: bool) {
     let h = &mut e.history
     let patch = h.patches[serial % DEPTH]
+    e.sheet.grid = if forward { patch.after_grid } else { patch.before_grid }
+    e.base.grid = e.sheet.grid
+    journal(h, patch.parts, patch.wires, e.revision + 1)
     let p = patch.parts
     let w = patch.wires
     let np = if forward { p.after } else { p.before }
@@ -126,4 +132,80 @@ pub fn patch_size(e: &Editor) -> usize {
     if e.current == e.first { return 0 }
     let p = e.history.patches[e.current % DEPTH]
     (p.parts.end - p.parts.start) + (p.wires.end - p.wires.start)
+}
+
+// History entries can be swapped, evicted or overwritten by a branch before
+// a slow consumer catches up. Keep a separate bounded log of slot numbers
+// in publication order, including undo, redo and removed tail slots.
+const LOG_CAP: usize = c.NONE * 2
+struct Delta { revision: u64, start: usize, end: usize }
+fn append_slot(h: &mut History, id: usize) {
+    let i = h.cursor % LOG_CAP
+    if i == h.slots.len() { h.slots.push(id) } else { h.slots[i] = id }
+    h.cursor += 1
+}
+
+// Include the outgoing preview as well as its replacement. A simplification
+// can remove a draft-only tail or restore a split wire to its original shape.
+fn finish_delta(h: &mut History, rev: u64, draft: usize) {
+    h.deltas[rev as usize % DEPTH] = Delta { revision: rev, start: h.draft, end: h.cursor }
+    h.draft = draft
+}
+
+fn journal(h: &mut History, p: Range, w: Range, rev: u64) {
+    for j in p.start..p.end { append_slot(h, h.parts[j % P_CAP].index) }
+    for j in w.start..w.end { append_slot(h, c.PARTS + h.wires[j % W_CAP].index) }
+    finish_delta(h, rev, h.cursor)
+}
+
+fn publish_draft(e: &mut Editor, moved_parts: bool) {
+    let h = &mut e.history
+    let start = h.cursor
+    if moved_parts {
+        for i in 0..e.sheet.parts.len() {
+            let a = &e.base.parts[i]
+            let b = &e.sheet.parts[i]
+            if !c.same(a.at, b.at) || a.turn != b.turn || a.mirror != b.mirror { append_slot(h, i) }
+        }
+    }
+    for i in 0..e.sheet.wires.len().max(e.base.wires.len()) {
+        if i < e.sheet.wires.len() && i < e.base.wires.len() {
+            let a = e.base.wires[i]
+            let b = e.sheet.wires[i]
+            if a.uid == b.uid && c.same(a.a, b.a) && c.same(a.b, b.b) { continue }
+        }
+        append_slot(h, c.PARTS + i)
+    }
+    finish_delta(h, e.revision + 1, start)
+    revised(e)
+}
+
+// The returned view is scratch for one immediate consumer. A session
+// change or a gap in the bounded log requires a complete snapshot.
+static var slots_out: [usize; ..c.NONE] = []
+static var listed: [bool; c.NONE] = [false; c.NONE]
+pub fn changed_slots(e: &Editor, since: u64) -> Option<&[usize]> {
+    if since < e.session || since > e.revision || e.revision - since > DEPTH as u64 { return None }
+    let h = &e.history
+    for rev in since + 1..e.revision + 1 {
+        let d = h.deltas[rev as usize % DEPTH]
+        if d.revision != rev || h.cursor - d.start > LOG_CAP { return None }
+    }
+    slots_out.clear()
+    for rev in since + 1..e.revision + 1 {
+        let d = h.deltas[rev as usize % DEPTH]
+        for j in d.start..d.end {
+            let id = h.slots[j % LOG_CAP]
+            if !listed[id] {
+                listed[id] = true
+                slots_out.push(id).unwrap()
+            }
+        }
+    }
+    for i in &slots_out { listed[i] = false }
+    Some(&slots_out)
+}
+
+pub fn committed_changes(e: &Editor, since: u64) -> Option<&[usize]> {
+    changed_slots(e, since)
 }

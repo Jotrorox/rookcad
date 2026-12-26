@@ -3,7 +3,6 @@ use editor.{Editor, TOP, FOOT, SIDE}
 use circuit as c
 use fmt
 use gfx
-use gfx.layout
 
 // Hit testing and paint share the same bounds, in logical window points.
 struct Button { code: u8, x: f32, y: f32, w: f32, h: f32 }
@@ -28,14 +27,29 @@ fn buttons(e: &Editor) -> Buttons {
     add(&mut b, ed.PLUS, e.w - 88.0, 10.0, 32.0, 34.0)
     add(&mut b, ed.FIT, e.w - 48.0, 10.0, 32.0, 34.0)
     add(&mut b, ed.COMMANDS, e.w - 278.0, 10.0, 88.0, 34.0)
-    add(&mut b, ed.CHECKS, e.w - 460.0, e.h - 26.0, 136.0, 23.0)
+    add(&mut b, ed.CHECKS, e.w - 500.0, e.h - 26.0, 136.0, 23.0)
+    add(&mut b, ed.GRID_STEP, e.w - 149.0, e.h - 26.0, 137.0, 23.0)
     if e.hidden { return b }
     let side = e.w - SIDE
     let x = side + 16.0
     add(&mut b, ed.PANEL, e.w - 40.0, TOP + 8.0, 28.0, 28.0)
     if e.selected < e.sheet.parts.len() {
         let p = &e.sheet.parts[e.selected]
-        add(&mut b, ed.SEARCH, x, TOP + 8.0, 136.0, 28.0)
+        add(&mut b, ed.SEARCH, x, TOP + 8.0, 94.0, 28.0)
+        if c.physical(p.kind) {
+            add(&mut b, ed.FIELDS, x + 96.0, TOP + 8.0, 62.0, 28.0)
+            if e.fields_for == p.uid {
+                for i in 0..p.fields.len() {
+                    let y = TOP + 134.0 + i as f32 * 42.0
+                    add(&mut b, ed.CUSTOM + i as u8, x, y, 158.0, 32.0)
+                    add(&mut b, ed.DELETE_FIELD + i as u8, x + 164.0, y, 28.0, 32.0)
+                }
+                if p.fields.len() < 8 {
+                    add(&mut b, ed.CUSTOM + p.fields.len() as u8, x, TOP + 134.0 + p.fields.len() as f32 * 42.0, 192.0, 32.0)
+                }
+                return b
+            }
+        }
         add(&mut b, ed.VALUE, x, TOP + 103.0, 192.0, 30.0)
         if c.physical(p.kind) {
             add(&mut b, ed.REF, x, TOP + 156.0, 192.0, 30.0)
@@ -55,8 +69,10 @@ fn buttons(e: &Editor) -> Buttons {
         }
     } else {
         add(&mut b, ed.SEARCH, side + 11.0, TOP + 7.0, 156.0, 30.0)
-        for i in 0..9 { add(&mut b, i as u8 + 1, side + 10.0, TOP + 44.0 + 32.0 * i as f32, SIDE - 20.0, 31.0) }
-        if e.selected != c.NONE { add(&mut b, ed.REMOVE, x, TOP + 453.0, 78.0, 30.0) }
+        if !e.library.open {
+            for i in 0..9 { add(&mut b, i as u8 + 1, side + 10.0, TOP + 44.0 + 32.0 * i as f32, SIDE - 20.0, 31.0) }
+        }
+        if e.selected != c.NONE { add(&mut b, ed.REMOVE, x, TOP + if e.library.open { 153.0 } else { 453.0 }, 78.0, 30.0) }
         add(&mut b, ed.BUNDLE, x, e.h - FOOT - 48.0, 192.0, 34.0)
     }
     b
@@ -67,6 +83,7 @@ fn contains(b: Button, e: &Editor) -> bool {
 }
 
 pub fn hit(e: &Editor) -> u8 {
+    if e.edit && e.property == canvas_line.b.code && contains(canvas_line.b, e) { return e.property }
     let list = buttons(e)
     for b in &list {
         if contains(b, e) { return b.code }
@@ -89,6 +106,7 @@ fn tip(code: u8) -> &[u8] {
     match code {
         ed.COMMANDS => "Search commands    Cmd / Ctrl + K",
         ed.CHECKS => "Inspect electrical checks    I",
+        ed.GRID_STEP => "Cycle snap spacing for new gestures",
         ed.BUNDLE => "Create a new folder with schematic, library and BOM",
         ed.SEARCH => "Find a symbol    A",
         ed.PANEL => "Toggle inspector    B",
@@ -107,6 +125,7 @@ fn tip(code: u8) -> &[u8] {
         ed.TURN => "Rotate clockwise   R",
         ed.REMOVE => "Delete selection",
         ed.VALUE => "Change value   E",
+        ed.FIELDS => "Switch between properties and custom fields",
         _ => if code <= c.IC { "Click to place a symbol" } else { "Edit properties" },
     }
 }
@@ -127,32 +146,32 @@ fn paint_button(d: &mut Draw, e: &Editor, b: Button) {
         text(d, b.x + 41.0, y + 5.0, 14.0, c.name(k), col)
         let keys = "1234567L8"
         mono(d, b.x + b.w - 19.0, y + 4.0, 11.5, &keys[((k - 1) as usize)..(k as usize)], MUTED, true)
-    } else if k == ed.VALUE || (k >= ed.REF && k <= ed.MPN) || (k >= ed.TABLE && k < ed.MORE) {
-        let editing = e.edit && e.property == k
-        rect(d, b.x, b.y, b.w, b.h, 5.0, if editing { MINT } else if hot { MUTED } else { EDGE })
-        rect(d, b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0, 4.0, 0x111721)
-        let a = d.scale
-        gfx.push_clip(d.r, (b.x + 5.0) * a, b.y * a, (b.w - 10.0) * a, b.h * a)
-        let field = if editing { e.field } else { ed.property(&e.sheet.parts[e.selected], k) }
-        let fs: f32 = if k >= ed.TABLE { 11.0 } else { 12.5 }
-        var x = b.x + 8.0
-        let caret = if editing { layout.measure_text(d.mono, fs * a, &field[0..e.caret]) / a } else { 0.0 }
-        if editing && !e.replace { x -= (caret - b.w + 20.0).max(0.0) }
-        if editing && e.replace { rect(d, b.x + 5.0, b.y + 3.0, b.w - 10.0, b.h - 6.0, 2.0, ACTIVE) }
-        let _ = gfx.text(d.r, d.mono, fs * a, x * a, (y + 4.0) * a, &field, gfx.rgb(FG))
-        if editing && !e.replace { rect(d, x + caret + 1.0, y - 8.0, 1.0, 16.0, 0.0, MINT) }
-        gfx.pop_clip(d.r)
+    } else if k == ed.FIELDS || (k >= ed.DELETE_FIELD && k < ed.DELETE_FIELD + 8) {
+        let back = k == ed.FIELDS && e.fields_for == e.sheet.parts[e.selected].uid
+        let label: &[u8] = if k != ed.FIELDS { "−" } else if back { "‹  Back" } else { "Fields" }
+        rect(d, b.x, b.y, b.w, b.h, 5.0, if hot { HOVER } else { EDGE })
+        let center = b.x + (b.w - run_width(d.face, 12.5 * d.scale, label) / d.scale) * 0.5
+        text(d, center, y + 4.0, 12.5, label, if k == ed.FIELDS { FG } else { 0xFFABA0 })
+    } else if ed.editable(k) {
+        if ed.custom(k) && (k - ed.CUSTOM) as usize == e.sheet.parts[e.selected].fields.len() && !(e.edit && e.property == k) {
+            rect(d, b.x, b.y, b.w, b.h, 5.0, if hot { HOVER } else { ACTIVE })
+            text(d, b.x + 10.0, y + 4.0, 13.0, "+  Add field", MINT)
+        } else { paint_field(d, e, b, false) }
     } else if k == ed.CHECKS {
         let r = c.report()
         let count = r.errors + r.warnings
         var msg: [u8; 64] = undefined
-        let n = if count == 0 { fmt.write(&mut msg, "Checks passed").unwrap() } else { fmt.write(&mut msg, "{} err   {} warn", r.errors, r.warnings).unwrap() }
-        let tint = if r.errors > 0 { 0xFFABA0 } else if count > 0 { WARM } else { MINT }
+        let n = if c.pending() { fmt.write(&mut msg, "Nets pending…").unwrap() } else if count == 0 { fmt.write(&mut msg, "Checks passed").unwrap() } else { fmt.write(&mut msg, "{} err   {} warn", r.errors, r.warnings).unwrap() }
+        let tint = if c.pending() { WARM } else if r.errors > 0 { 0xFFABA0 } else if count > 0 { WARM } else { MINT }
         rect(d, b.x + 9.0, y - 3.0, 6.0, 6.0, 3.0, tint)
         text(d, b.x + 22.0, y + 4.0, 12.0, &msg[0..n], tint)
+    } else if k == ed.GRID_STEP {
+        var label: [u8; 48] = undefined
+        let n = fmt.write(&mut label, "Grid {} mm", &millimetres(e.sheet.grid)).unwrap()
+        mono(d, b.x + 8.0, y + 4.0, 11.5, &label[0..n], if hot { MINT } else { MUTED }, false)
     } else if k == ed.SEARCH {
-        text(d, b.x + 6.0, y + 5.0, 15.0, if e.selected < c.PARTS { "‹  Symbols" } else { "Symbols" }, FG)
-        mono(d, b.x + 108.0, y + 4.0, 11.0, "A", MUTED, true)
+        text(d, b.x + 6.0, y + 5.0, 15.0, if e.library.open { "Find symbol" } else { "Symbols" }, FG)
+        if b.w > 110.0 { mono(d, b.x + 108.0, y + 4.0, 11.0, "A", MUTED, true) }
     } else if k == ed.PANEL {
         rect(d, b.x + 7.0, y - 6.0, 14.0, 12.0, 2.0, MUTED)
         rect(d, b.x + 8.5, y - 4.5, 7.0, 9.0, 1.0, PANEL)
@@ -166,7 +185,7 @@ fn paint_button(d: &mut Draw, e: &Editor, b: Button) {
         }
         let accent = k == ed.BUNDLE
         rect(d, b.x, b.y, b.w, b.h, 5.0, if hot { HOVER } else if accent { ACTIVE } else { EDGE })
-        let center = b.x + (b.w - layout.measure_text(d.face, 12.5 * d.scale, label) / d.scale) * 0.5
+        let center = b.x + (b.w - run_width(d.face, 12.5 * d.scale, label) / d.scale) * 0.5
         text(d, center, y + 4.0, 12.5, label, if k == ed.REMOVE { 0xFFABA0 } else if accent { MINT } else { FG })
     } else if b.w > 40.0 {
         icon(d, b.x + 18.0, y, k, col)
@@ -185,13 +204,20 @@ fn filename(e: &Editor) -> &[u8] {
 
 fn inspector(d: &mut Draw, e: &Editor) {
     let x = e.w - SIDE + 18.0
-    let y = TOP + 344.0
+    let y = TOP + if e.library.open { 44.0 } else { 344.0 }
     if e.selected >= c.PARTS { rect(d, x - 18.0, y, SIDE, 1.0, 0.0, EDGE) }
     var buf: [u8; 128] = [0; 128]
     if e.selected < e.sheet.parts.len() {
         let p = e.sheet.parts[e.selected]
         let n = fmt.write(&mut buf, "{}   {}{}", c.name(p.kind), c.prefix(p.kind), p.number).unwrap_or(0)
         text(d, x, TOP + 66.0, 16.0, &buf[0..n], FG)
+        if c.physical(p.kind) && e.fields_for == p.uid {
+            text(d, x, TOP + 93.0, 13.0, "Custom fields", FG)
+            let count = fmt.write(&mut buf, "{} / 8", p.fields.len()).unwrap_or(0)
+            mono(d, x + 169.0, TOP + 93.0, 11.5, &buf[0..count], MUTED, true)
+            text(d, x, TOP + 114.0, 12.0, "Name = Value", MUTED)
+            return
+        }
         text(d, x, TOP + 96.0, 12.0, "Value", MUTED)
         if c.physical(p.kind) {
             text(d, x, TOP + 149.0, 12.0, "Reference", MUTED)
@@ -203,9 +229,9 @@ fn inspector(d: &mut Draw, e: &Editor) {
         let w = e.sheet.wires[e.selected - c.PARTS]
         text(d, x, y + 32.0, 16.0, "Wire", FG)
         let len = (w.b.x - w.a.x).abs() + (w.b.y - w.a.y).abs()
-        let n = fmt.write(&mut buf, "Length    {:.2} mm", len as f32 * 1.27).unwrap_or(0)
+        let n = fmt.write(&mut buf, "Length    {:.2} mm", len as f64 / 1000000.0).unwrap_or(0)
         text(d, x, y + 70.0, 14.0, &buf[0..n], FG)
-        text(d, x, y + 96.0, 13.0, "Connected net highlighted", WARM)
+        text(d, x, y + 96.0, 13.0, if c.pending() { "Updating net…" } else { "Connected net highlighted" }, WARM)
     } else {
         text(d, x, y + 32.0, 16.0, "Sheet", FG)
         let a = d.scale
@@ -237,6 +263,9 @@ fn mode_name(e: &Editor) -> &[u8] {
 fn hint(e: &Editor, code: u8) -> &[u8] {
     if !e.valid { return "Can't move here" }
     if e.note.len() > 0 { return &e.note }
+    if ed.contact_count(e) > 0 { return "Red marks show contacts that will break" }
+    if e.edit && ed.custom(e.property) { return "Name = Value    Enter to apply    Esc to cancel" }
+    if code >= ed.DELETE_FIELD && code < ed.DELETE_FIELD + 8 { return "Remove custom field" }
     if e.edit && e.property >= ed.TABLE { return "Number name L/R type    passive / input / output / power_in / power_out / bidirectional" }
     if e.edit { return "Enter to apply    Esc to cancel" }
     if code > 0 { return tip(code) }
@@ -249,26 +278,49 @@ fn hint(e: &Editor, code: u8) -> &[u8] {
     "A to add    W to wire    B for panel    Home to fit"
 }
 
+// Six decimal places retain a nanometre in mm. Trim insignificant zeros
+// so normal grid positions remain readable in the status bar.
+fn millimetres(nm: i64) -> [u8; ..24] {
+    var buf: [u8; 24] = undefined
+    var end = fmt.write(&mut buf, "{:.6}", nm as f64 / 1000000.0).unwrap()
+    while end > 0 && buf[end - 1] == b'0' { end -= 1 }
+    if end > 0 && buf[end - 1] == b'.' { end -= 1 }
+    var out: [u8; ..24] = []
+    out.extend(&buf[0..end])
+    out
+}
+
 fn status(d: &mut Draw, e: &Editor, code: u8) {
     let y = e.h - FOOT
     rect(d, 0.0, y, e.w, FOOT, 0.0, BAR)
     rect(d, 0.0, y, e.w, 1.0, 0.0, EDGE)
     text(d, 18.0, y + 20.0, 13.0, mode_name(e), MINT)
     let a = d.scale
-    gfx.push_clip(d.r, 90.0 * a, y * a, (e.w - 560.0) * a, FOOT * a)
-    let q = if let Some(at) = e.highlight { at } else if let Some(at) = e.start { at } else { ed.snap(e) }
+    gfx.push_clip(d.r, 90.0 * a, y * a, (e.w - 600.0) * a, FOOT * a)
+    var q = d.target.at
+    var x: f32 = 90.0
+    if ed.canvas(e) && e.note.len() == 0 && (e.tool == ed.WIRE || e.tool == ed.NC || e.tool == ed.JOIN || (e.tool == ed.PLACE && c.named(e.ghost.kind))) {
+        let v = d.target
+        let target: &[u8] = match v.kind {
+            ed.SNAP_PIN => "Pin", ed.SNAP_END => "Endpoint", ed.SNAP_JUNCTION => "Junction",
+            ed.SNAP_WIRE => "On wire", _ => "Grid",
+        }
+        text(d, x, y + 20.0, 12.5, target, BLUE)
+        x += 68.0
+        if v.kind == ed.SNAP_WIRE { q = e.sheet.wires[v.id - c.PARTS].a }
+        if v.kind == ed.SNAP_GRID { if let Some(start) = e.start { q = start } }
+    } else if let Some(at) = e.highlight { q = at }
     let name = c.net_name(&e.sheet, q)
     if name.len() > 0 && e.note.len() == 0 && (e.highlight.is_some() || e.start.is_some() || ed.canvas(e)) {
-        mono(d, 90.0, y + 20.0, 12.0, name, WARM, false)
-    } else { text(d, 90.0, y + 20.0, 12.5, hint(e, code), MUTED) }
+        mono(d, x, y + 20.0, 12.0, name, WARM, false)
+    } else { text(d, x, y + 20.0, 12.5, hint(e, code), MUTED) }
     gfx.pop_clip(d.r)
     var buf: [u8; 96] = [0; 96]
     if ed.canvas(e) {
-        let p = ed.snap(e)
-        let n = fmt.write(&mut buf, "X {:.2}   Y {:.2} mm", p.x as f32 * 1.27, p.y as f32 * 1.27).unwrap_or(0)
-        mono(d, e.w - 260.0, y + 19.0, 11.5, &buf[0..n], MUTED, true)
+        let p = d.target.at
+        let n = fmt.write(&mut buf, "X {}  Y {} mm", &millimetres(p.x), &millimetres(p.y)).unwrap_or(0)
+        mono(d, e.w - 253.0, y + 19.0, 10.5, &buf[0..n], MUTED, true)
     }
-    mono(d, e.w - 122.0, y + 19.0, 11.5, "Grid 1.27 mm", MUTED, false)
 }
 
 fn shell(d: &mut Draw, e: &Editor) {
@@ -287,7 +339,7 @@ fn shell(d: &mut Draw, e: &Editor) {
     let list = buttons(e)
     var hot: u8 = 0
     for b in &list {
-        if b.code != ed.CHECKS { paint_button(d, e, b) }
+        if b.code != ed.CHECKS && b.code != ed.GRID_STEP { paint_button(d, e, b) }
         if contains(b, e) { hot = b.code }
     }
     if ed.dirty(e) { rect(d, 224.0, 14.0, 6.0, 6.0, 3.0, WARM) }
@@ -295,12 +347,11 @@ fn shell(d: &mut Draw, e: &Editor) {
     let n = fmt.write(&mut buf, "{}%", (e.zoom / ed.BASE * 100.0).round() as u32).unwrap_or(0)
     mono(d, e.w - 120.0, 31.0, 12.0, &buf[0..n], FG, true)
     status(d, e, hot)
-    if e.menu == 0 && e.selected < e.sheet.parts.len() {
-        let field = if e.edit { e.property } else { hot }
-        if field == ed.FOOTPRINT || field == ed.MPN || field == ed.VALUE || (field >= ed.TABLE && field < ed.MORE) {
-            let val = if e.edit { e.field } else { ed.property(&e.sheet.parts[e.selected], field) }
-            let w = layout.measure_text(d.mono, 12.0 * d.scale, &val) / d.scale + 24.0
-            if w > 192.0 {
+    if e.menu == 0 && !e.edit && e.selected < e.sheet.parts.len() {
+        if ed.editable(hot) {
+            let val = ed.property(&e.sheet.parts[e.selected], hot)
+            let w = run_width(d.mono, 12.0 * d.scale, &val) / d.scale + 24.0
+            if w > (if ed.custom(hot) { 158.0 } else { 192.0 }) {
                 let x = e.w - w.min(e.w - 48.0) - 16.0
                 rect(d, x - 1.0, TOP + 5.0, e.w - x - 14.0, 32.0, 6.0, EDGE)
                 rect(d, x, TOP + 6.0, e.w - x - 16.0, 30.0, 5.0, 0x10161E)
@@ -308,5 +359,5 @@ fn shell(d: &mut Draw, e: &Editor) {
             }
         }
     }
-    for b in &list { if b.code == ed.CHECKS { paint_button(d, e, b) } }
+    for b in &list { if b.code == ed.CHECKS || b.code == ed.GRID_STEP { paint_button(d, e, b) } }
 }

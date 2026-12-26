@@ -1,0 +1,323 @@
+use scheduling
+use circuit as c
+use editor as ed
+use editor.Editor
+use handoff
+use mem
+use thread
+
+// A single request owns the worker and its queues until the reply and all
+// payloads have been consumed. The worker keeps its last committed sheet,
+// so subsequent saves, exports and recovery copies need only a sparse patch.
+const AUTOSAVE: u8 = 0
+const PAGE: usize = 128
+struct Row { index: usize, part: c.Part }
+struct Page { rows: [Row; ..PAGE] }
+struct WirePatch { index: usize, wire: c.Wire }
+struct Job {
+    kind: u8, path: [u8; ..2048], expected: DiskState,
+    state: u64, session: u64, revision: u64, project: u64, grid: i64,
+    parts: usize, wires: usize, rows: usize,
+}
+struct Reply { ok: bool, stamp: DiskState, parts: usize, project: u64, grid: i64 }
+const STOP: Job = Job { kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
+const FAILED: Reply = Reply { ok: false, stamp: MISSING, parts: 0, project: 0, grid: 0 }
+
+struct Files {
+    worker: Option<thread.Thread>,
+    job: Job, result: Reply,
+    // These identify the exact image available for the next incremental save.
+    session: u64, revision: u64, transferred: usize,
+    rows: [Row; >..<], sent: usize,
+    incoming: c.Sheet, received: bool,
+}
+fn files() -> Files {
+    Files { worker: None, job: STOP, result: FAILED, session: 0, revision: 0, transferred: 0,
+        rows: [], sent: 0, incoming: c.empty(), received: false }
+}
+
+// Count model records sent to the worker, independently of the size of the
+// encoded file. Removed tail slots are represented by the new lengths.
+pub fn snapshot_records(r: &Recovery) -> usize { r.files.transferred }
+
+fn read_job(sheet: &mut c.Sheet, path: &[u8]) {
+    let before = disk_state(path)
+    if !load(sheet, path) || !unchanged(before, disk_state(path)) {
+        thread.qput(FAILED)
+        return
+    }
+    var wires = mem.empty<WirePatch>()
+    if mem.try_reserve(&mut wires, sheet.wires.len()).is_err() {
+        let _ = mem.release(wires)
+        thread.qput(FAILED)
+        return
+    }
+    for i in 0..sheet.wires.len() { mem.try_push(&mut wires, WirePatch { index: i, wire: sheet.wires[i] }).unwrap() }
+    // Announce a successful open only after the mapping is queued. A poll
+    // of a flat reply then guarantees that receiving the owner cannot wait.
+    thread.qput(wires)
+    thread.qput(Reply { ok: true, stamp: before, parts: sheet.parts.len(), project: sheet.project, grid: sheet.grid })
+    var page = Page { rows: [] }
+    for i in 0..sheet.parts.len() {
+        page.rows.push(Row { index: i, part: sheet.parts[i] }).unwrap()
+        if page.rows.len() == PAGE {
+            thread.qput(page)
+            page.rows.clear()
+        }
+    }
+    if page.rows.len() != 0 { thread.qput(page) }
+}
+
+fn receive_patch(s: &mut c.Sheet, job: &Job) {
+    s.project = job.project
+    s.grid = job.grid
+    while s.parts.len() > job.parts { let _ = s.parts.pop() }
+    while s.wires.len() > job.wires { let _ = s.wires.pop() }
+    // Multiple edits may arrive out of slot order. Reserve placeholders for
+    // the appended suffix. Every new slot is in the incoming change list.
+    while s.parts.len() < job.parts { s.parts.push(c.make_part(0, c.NOTE, 1, c.pt(0, 0))) }
+    while s.wires.len() < job.wires { s.wires.push(c.Wire { uid: 0, a: c.pt(0, 0), b: c.pt(0, 0) }) }
+    let lines = thread.qget<mem.Buffer<WirePatch>>()
+    for item in mem.values(&lines) { s.wires[item.index] = item.wire }
+    let _ = mem.release(lines)
+    var count: usize = 0
+    while count < job.rows {
+        let page = thread.qget<Page>()
+        for item in &page.rows { s.parts[item.index] = item.part }
+        count += page.rows.len()
+    }
+}
+
+fn perform(s: &c.Sheet, kind: u8, path: &[u8], expected: DiskState) -> bool {
+    match kind {
+        ed.SAVE => write_if_current(s, path, expected),
+        ed.KICAD | ed.CSV => handoff.export_file(s, path, kind == ed.CSV),
+        ed.BUNDLE => handoff.bundle(s, path),
+        AUTOSAVE => save_copy(s, path, true, MISSING),
+        _ => false,
+    }
+}
+
+#[thread]
+fn worker() {
+    scheduling.worker_priority()
+    var sheet = c.empty()
+    loop {
+        let job = thread.qget<Job>()
+        if job.path.len() == 0 { break }
+        if job.kind == ed.OPEN {
+            read_job(&mut sheet, &job.path)
+        } else {
+            receive_patch(&mut sheet, &job)
+            let ok = perform(&sheet, job.kind, &job.path, job.expected)
+            thread.qput(Reply { ok: ok, stamp: disk_state(&job.path), ..FAILED })
+        }
+    }
+}
+
+fn shutdown(f: &mut Files) {
+    if let Some(t) = f.worker {
+        thread.qput(STOP)
+        thread.join(t)
+        f.worker = None
+        f.session = 0
+    }
+}
+
+// Freeze just the changed records before returning to the editor. Edits
+// during a long write cannot leak into even the last page of the request.
+fn freeze(f: &mut Files, s: &c.Sheet, ids: Option<&[usize]>, lines: &mut mem.Buffer<WirePatch>) -> bool {
+    f.rows.clear()
+    f.sent = 0
+    if let Some(changes) = ids {
+        for id in changes {
+            if id < s.parts.len() {
+                if !f.rows.try_reserve(1) { return false }
+                f.rows.push(Row { index: id, part: s.parts[id] })
+            } else if id >= c.PARTS && id - c.PARTS < s.wires.len() {
+                let i = id - c.PARTS
+                if mem.try_push(lines, WirePatch { index: i, wire: s.wires[i] }).is_err() { return false }
+            }
+        }
+    } else {
+        if !f.rows.try_reserve(s.parts.len()) || mem.try_reserve(lines, s.wires.len()).is_err() { return false }
+        for i in 0..s.parts.len() { f.rows.push(Row { index: i, part: s.parts[i] }) }
+        for i in 0..s.wires.len() { mem.try_push(lines, WirePatch { index: i, wire: s.wires[i] }).unwrap() }
+    }
+    f.transferred = f.rows.len() + mem.len(lines)
+    true
+}
+
+fn submit(r: &mut Recovery, e: &Editor, path: &[u8], kind: u8, expected: DiskState) -> bool {
+    let f = &mut r.files
+    if f.worker.is_none() {
+        if let Ok(t) = thread.spawn(worker) { f.worker = Some(t) } else { return false }
+    }
+    let s = ed.committed(e)
+    f.job = Job { kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
+        revision: e.revision, project: s.project, grid: s.grid, parts: s.parts.len(), wires: s.wires.len(), rows: 0 }
+    f.job.path.extend(path)
+    f.received = false
+    if kind == ed.OPEN {
+        f.incoming.parts.clear()
+        f.incoming.wires.clear()
+        // A failed read can still replace the worker's old staging sheet.
+        f.session = 0
+    } else {
+        let changes = if f.session == e.session && f.session != 0 { ed.committed_changes(e, f.revision) } else { None }
+        var lines = mem.empty<WirePatch>()
+        if !freeze(f, s, changes, &mut lines) {
+            let _ = mem.release(lines)
+            return false
+        }
+        f.job.rows = f.rows.len()
+        thread.qput(lines)
+        f.session = e.session
+        f.revision = e.revision
+    }
+    thread.qput(f.job)
+    r.writing = true
+    if kind != ed.OPEN { let _ = transmit(f, false) }
+    true
+}
+
+// Variable-length part fields are not plain mapped data. Transfer these
+// pages through typed queues without ever waiting on the worker in a frame.
+fn transmit(f: &mut Files, blocking: bool) -> bool {
+    var pages: usize = 0
+    while f.sent < f.rows.len() {
+        if !blocking && pages == 16 { return false }
+        var page = Page { rows: [] }
+        let end = (f.sent + PAGE).min(f.rows.len())
+        for i in f.sent..end { page.rows.push(f.rows[i]).unwrap() }
+        if blocking { thread.qput(page) } else if !thread.qoffer(page) { return false }
+        f.sent = end
+        pages += 1
+    }
+    true
+}
+
+fn advance(f: &mut Files, blocking: bool) -> bool {
+    if f.job.kind != ed.OPEN && !transmit(f, blocking) { return false }
+    if !f.received {
+        if blocking { f.result = thread.qget<Reply>() } else if !thread.qpoll(&mut f.result) { return false }
+        f.received = true
+        if f.job.kind != ed.OPEN || !f.result.ok { return true }
+        f.incoming.project = f.result.project
+        f.incoming.grid = f.result.grid
+        let lines = thread.qget<mem.Buffer<WirePatch>>()
+        for item in mem.values(&lines) { f.incoming.wires.push(item.wire) }
+        let _ = mem.release(lines)
+    }
+    var pages: usize = 0
+    while f.incoming.parts.len() < f.result.parts {
+        if !blocking && pages == 16 { return false }
+        var page: Page = undefined
+        if blocking { page = thread.qget<Page>() } else if !thread.qpoll(&mut page) { return false }
+        for item in &page.rows { f.incoming.parts.push(item.part) }
+        pages += 1
+    }
+    true
+}
+
+fn poll_delay(f: &Files) -> u64 {
+    if f.sent < f.rows.len() || f.received { 1000 } else { 16000 }
+}
+
+fn complete(r: &mut Recovery, e: &mut Editor) {
+    r.writing = false
+    let f = &mut r.files
+    let job = f.job
+    let result = f.result
+    if job.kind == AUTOSAVE {
+        if result.ok { r.exists = true } else if job.session == e.session && job.state == ed.state(e) {
+            ed.note(e, "Recovery write failed. Save changes manually.")
+        }
+        return
+    }
+    if job.session != e.session { return }
+    if job.kind == ed.OPEN {
+        if !result.ok {
+            ed.note(e, "Cannot read this sheet or unsupported file version")
+        } else if e.revision != job.revision || e.edit || e.dragging || e.start.is_some() {
+            ed.note(e, "Open cancelled. Kept edits made while loading.")
+        } else {
+            ed.cancel(e)
+            c.copy(&mut e.sheet, &f.incoming)
+            ed.reset(e)
+            remember(e, &job.path, ed.state(e), result.stamp)
+            f.session = e.session
+            f.revision = e.revision
+            ed.note(e, "Opened sheet")
+        }
+    } else if job.kind == ed.SAVE {
+        if result.ok {
+            remember(e, &job.path, job.state, result.stamp)
+            ed.note(e, if ed.dirty(e) { "Saved. Newer edits are unsaved." } else { "Saved" })
+        } else if !unchanged(result.stamp, job.expected) {
+            ed.note(e, "File changed during save. External changes kept.")
+        } else { ed.note(e, "Save failed. Try another location.") }
+    } else {
+        ed.note(e, if result.ok { "Export complete" } else { "Export failed. Check electrical errors and choose a new destination." })
+    }
+}
+
+// Only close and explicit headless fences wait for a request. Interactive
+// commands report a busy worker without blocking the event loop.
+pub fn flush(r: &mut Recovery, e: &mut Editor) {
+    if r.writing {
+        let _ = advance(&mut r.files, true)
+        complete(r, e)
+    }
+}
+
+fn busy(r: &mut Recovery, e: &mut Editor) -> bool {
+    if r.writing && advance(&mut r.files, false) { complete(r, e) }
+    if !r.writing { return false }
+    ed.note(e, "File operation in progress. Try again when it finishes.")
+    true
+}
+
+pub fn open_async(r: &mut Recovery, e: &mut Editor, path: &[u8]) {
+    if path.len() == 0 || path.len() > 2048 || busy(r, e) || !discard(e) { return }
+    ed.cancel(e)
+    if submit(r, e, path, ed.OPEN, MISSING) {
+        ed.note(e, "Opening…")
+        return
+    }
+    let stamp = disk_state(path)
+    if load(&mut e.sheet, path) {
+        ed.reset(e)
+        remember(e, path, ed.state(e), stamp)
+        ed.note(e, "Opened sheet")
+    } else { ed.note(e, "Cannot read this sheet or unsupported file version") }
+}
+
+pub fn export_async(r: &mut Recovery, e: &mut Editor, path: &[u8], code: u8) {
+    if path.len() == 0 || path.len() > 2048 || busy(r, e) { return }
+    if code != ed.CSV && code != ed.KICAD && code != ed.BUNDLE { return }
+    if submit(r, e, path, code, MISSING) {
+        ed.note(e, "Exporting…")
+    } else {
+        let ok = perform(ed.committed(e), code, path, MISSING)
+        ed.note(e, if ok { "Export complete" } else { "Export failed. Check electrical errors and choose a new destination." })
+    }
+}
+
+pub fn save_async(r: &mut Recovery, e: &mut Editor, path: &[u8]) {
+    if !busy(r, e) { start_save(r, e, path, disk_state(path)) }
+}
+
+fn start_save(r: &mut Recovery, e: &mut Editor, path: &[u8], expected: DiskState) {
+    if path.len() == 0 || path.len() > 2048 {
+        ed.note(e, "Save failed. Choose a valid path.")
+        return
+    }
+    if submit(r, e, path, ed.SAVE, expected) {
+        ed.note(e, "Saving…")
+    } else {
+        let ok = write_if_current(ed.committed(e), path, expected)
+        if ok { remember(e, path, ed.state(e), disk_state(path)) }
+        ed.note(e, if ok { "Saved" } else { "Save failed. Try another location." })
+    }
+}

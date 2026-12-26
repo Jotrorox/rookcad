@@ -1,106 +1,237 @@
 use circuit as c
-use circuit.{Point, Part, Sheet, PARTS}
+use circuit.{Point, Part, Sheet, PARTS, NONE}
+use editor as ed
 
-fn stroke(out: &mut [Stroke], n: &mut usize, a: Point, b: Point, owner: usize, style: u32, net: u32) {
-    out[n] = Stroke {
-        x: a.x as f32, y: a.y as f32, dx: (b.x - a.x) as f32, dy: (b.y - a.y) as f32,
-        owner: owner as u32, style: style, net: net, pad: 0,
-    }
-    n += 1
+// Each endpoint has its own 64-step cell, including the far end of a
+// sheet-spanning wire. Two biased 12-bit indices fit beside the style byte.
+// Compute local coordinates in f64 before narrowing them for the GPU.
+const CELL: f64 = 64.0
+const BIAS: f64 = 1024.0
+fn local(x: f64, y: f64) -> (f32, f32, u32) {
+    let cx = (x / CELL).floor()
+    let cy = (y / CELL).floor()
+    ((x - cx * CELL) as f32, (y - cy * CELL) as f32, (cx + BIAS) as u32 | ((cy + BIAS) as u32 << 12))
+}
+
+fn world_x(cell: u32, x: f32) -> f64 { ((cell & 4095) as f64 - BIAS) * CELL + x as f64 }
+fn world_y(cell: u32, y: f32) -> f64 { ((cell >> 12) as f64 - BIAS) * CELL + y as f64 }
+
+fn segment(x: f64, y: f64, u: f64, v: f64, owner: usize, style: u32, net: u32) -> Stroke {
+    let (a, b, first) = local(x, y)
+    let (m, n, last) = local(u, v)
+    Stroke { x: a, y: b, u: m, v: n, owner: owner as u32, style: style | (last << 8), net: net, cell: first }
+}
+
+fn line(a: Point, b: Point, owner: usize, net: u32) -> Stroke {
+    segment(c.units(a.x), c.units(a.y), c.units(b.x), c.units(b.y), owner, 0, net)
 }
 
 fn symbol(out: &mut [Stroke], n: &mut usize, part: &Part, owner: usize, style: u32) {
     let shape = c.shape(part)
-    for l in &shape {
-        out[n] = Stroke { x: l.x, y: l.y, dx: l.u - l.x, dy: l.v - l.y, owner: owner as u32, style: style, net: 0, pad: 0 }
+    for i in 0..shape.len() {
+        let l = shape[i]
+        // Keep the outline and leads at overview zoom. Fine embellishments
+        // reappear when there are enough pixels to distinguish the strokes.
+        let fine = (part.kind == c.LED && i >= 6) || (part.kind == c.JACK && (i == 5 || i >= 7)) ||
+            (part.kind == c.GND && i >= 2)
+        out[n] = segment(l.x, l.y, l.u, l.v, owner, if style == 1 && fine { 6 } else { style }, 0)
         n += 1
     }
 }
 
-fn marker(out: &mut [Stroke], n: &mut usize, id: usize, a: Point) {
+fn marker(a: Point, id: usize) -> Stroke {
     let d = c.degree(a)
-    // Give each endpoint a stable slot. When a dangling pin joins a
-    // wire, suppress only its marker instead of shifting the whole sheet.
-    if d == 2 { stroke(out, n, a, a, id, 5, 0) } else {
-        stroke(out, n, a, a, id, if d == 1 { 3 } else { 2 }, c.net(a))
+    let style: u32 = if d == 1 { 3 } else if d >= 3 { 2 } else { 5 }
+    let x = c.units(a.x)
+    let y = c.units(a.y)
+    segment(x, y, x, y, id, style, if style == 5 { 0 } else { c.net(a) })
+}
+
+fn generate(out: &mut [Stroke], n: &mut usize, s: &Sheet, id: usize) {
+    if id >= PARTS {
+        if id - PARTS >= s.wires.len() { return }
+        let w = s.wires[id - PARTS]
+        out[n] = line(w.a, w.b, id, c.net(w.a))
+        out[n + 1] = marker(w.a, id)
+        out[n + 2] = marker(w.b, id)
+        n += 3
+        return
+    }
+    if id >= s.parts.len() { return }
+    let p = &s.parts[id]
+    symbol(out, n, p, id, 1)
+    for j in 0..c.count(p) {
+        let q = c.pin(p, j)
+        if c.marked(p, j) {
+            let x = c.units(q.x)
+            let y = c.units(q.y)
+            out[n] = segment(x, y, x, y, id, 7, c.net(q))
+            n += 1
+        } else {
+            out[n] = marker(q, id)
+            n += 1
+        }
     }
 }
 
-// An unchanged owner can reuse its previous stroke range when all prior
-// owners still occupy the same space. Fall back to packing on epoch gaps.
-struct Range { start: usize, end: usize }
-type Ranges = [Range; ..c.NONE]
-static var changed: Ranges = []
-static var previous: Ranges = []
+// One page holds up to 64 consecutive owners. A change in the number of
+// strokes (e.g. adding a custom pin) moves only the tail of that page.
+// The draw directory preserves paint order even after a page relocates.
+const OWNERS: usize = 64
+const PAGES: usize = NONE / OWNERS
+struct Page { start: usize, size: usize, capacity: usize }
+const EMPTY_PAGE: Page = Page { start: 0, size: 0, capacity: 0 }
+static var pages: [Page; PAGES] = [EMPTY_PAGE; PAGES]
+static var offsets: [usize; NONE] = [0; NONE]
+static var lengths: [usize; NONE] = [0; NONE]
+static var work: [Stroke; OWNERS * 32] = [ZERO; OWNERS * 32]
+static var resizing: [bool; PAGES] = [false; PAGES]
+static var changed_pages: [usize; ..PAGES] = []
+static var dirty: [bool; NONE] = [false; NONE]
+static var owners: [usize; ..NONE] = []
+
+type Blocks = [usize; ..BLOCKS]
+static var changed: Blocks = []
+static var previous: Blocks = []
+static var marked: [bool; BLOCKS] = [false; BLOCKS]
+
 fn record(start: usize, end: usize) {
     if end == start { return }
-    let n = changed.len()
-    if n > 0 && changed[n - 1].end == start { changed[n - 1].end = end } else { changed.push(Range { start: start, end: end }).unwrap() }
+    for i in start / BLOCK..(end + BLOCK - 1) / BLOCK {
+        if !marked[i] {
+            marked[i] = true
+            changed.push(i).unwrap()
+        }
+    }
 }
 
-static var built_epoch: u32 = 0
-static var offsets: [usize; c.NONE] = [0; c.NONE]
-static var lengths: [usize; c.NONE] = [0; c.NONE]
-static var appearance: [u32; PARTS] = [0; PARTS]
-static var locations: [Point; PARTS] = [Point { x: 0, y: 0 }; PARTS]
-
-fn glyph(p: &Part) -> u32 {
-    var mask: u32 = 0
-    for t in &p.table { mask = mask * 2 + if t.right { 1 } else { 0 } }
-    mask |= p.table.len() as u32 << 8
-    mask |= p.turn as u32 << 12
-    if p.mirror { mask |= 16384 }
-    mask | (p.kind as u32 << 16) | (p.nc as u32 << 24)
+fn touch(id: usize) {
+    if !dirty[id] {
+        dirty[id] = true
+        owners.push(id).unwrap()
+    }
 }
 
-fn pack(out: &mut [Stroke], s: &Sheet) -> usize {
-    previous.clear()
-    for r in &changed { previous.push(r).unwrap() }
-    changed.clear()
-    let reuse = built_epoch != 0 && built_epoch +% 1 == c.epoch()
-    built_epoch = c.epoch()
+fn repack(s: &Sheet, k: usize, end: &mut usize, all: bool) -> bool {
     var n: usize = 0
-    for i in 0..s.parts.len() {
-        let p = &s.parts[i]
-        let stamp = glyph(p)
-        if reuse && n == offsets[i] && stamp == appearance[i] && c.same(p.at, locations[i]) {
-            var clean = true
-            for j in 0..c.count(p) { if c.pin_dirty(i, j) { clean = false } }
-            if clean {
-                n += lengths[i]
-                continue
+    for id in k * OWNERS..(k + 1) * OWNERS {
+        let start = n
+        if all || dirty[id] || pages[k].size == 0 {
+            generate(&mut work, &mut n, s, id)
+        } else {
+            for j in 0..lengths[id] {
+                work[n] = scratch[offsets[id] + j]
+                n += 1
             }
         }
-        appearance[i] = stamp
-        locations[i] = p.at
-        offsets[i] = n
-        symbol(out, &mut n, &s.parts[i], i, 1)
-        for j in 0..c.count(&s.parts[i]) {
-            let q = c.pin_point(i, j)
-            if c.marked(&s.parts[i], j) {
-                for k in 0..2 {
-                    let v: f32 = if k == 0 { 0.31 } else { -0.31 }
-                    out[n] = Stroke { x: q.x as f32 - 0.31, y: q.y as f32 - v, dx: 0.62, dy: v * 2.0, owner: i as u32, style: 1, net: c.net(q), pad: 0 }
-                    n += 1
-                }
-            } else { marker(out, &mut n, i, q) }
-        }
-        lengths[i] = n - offsets[i]
-        record(offsets[i], n)
+        lengths[id] = n - start
+        offsets[id] = start
     }
-    for i in 0..s.wires.len() {
-        let id = PARTS + i
-        if reuse && n == offsets[id] && !c.wire_dirty(i) {
-            n += lengths[id]
-            continue
-        }
-        offsets[id] = n
-        let w = s.wires[i]
-        stroke(out, &mut n, w.a, w.b, PARTS + i, 0, c.net(w.a))
-        marker(out, &mut n, PARTS + i, w.a)
-        marker(out, &mut n, PARTS + i, w.b)
-        lengths[id] = n - offsets[id]
-        record(offsets[id], n)
+    let size = (n + BLOCK - 1) / BLOCK * BLOCK
+    let page = &mut pages[k]
+    if page.capacity < size {
+        if page.start + page.capacity == end { end = page.start }
+        if end + size > CAPACITY - 32 { return false }
+        page.start = end
+        page.capacity = size
+        end += size
     }
+    page.size = size
+    for id in k * OWNERS..(k + 1) * OWNERS { offsets[id] += page.start }
+    for i in 0..n { scratch[page.start + i] = work[i] }
+    for i in n..size { scratch[page.start + i] = HIDDEN }
+    record(page.start, page.start + size)
+    true
+}
+
+fn full_pack(s: &Sheet) -> usize {
+    var n: usize = 0
+    for k in 0..PAGES {
+        pages[k] = EMPTY_PAGE
+        let first = k * OWNERS
+        let limit = if first < PARTS { s.parts.len() } else { PARTS + s.wires.len() }
+        if first < limit { assert(repack(s, k, &mut n, true)) }
+    }
+    n
+}
+
+fn patch(s: &Sheet, end: &mut usize) -> bool {
+    for id in &owners {
+        let k = id / OWNERS
+        if resizing[k] { continue }
+        var n: usize = 0
+        generate(&mut work, &mut n, s, id)
+        if pages[k].size == 0 || n != lengths[id] {
+            resizing[k] = true
+            changed_pages.push(k).unwrap()
+        } else {
+            let start = offsets[id]
+            for i in 0..n { scratch[start + i] = work[i] }
+            record(start, start + n)
+        }
+    }
+    for k in &changed_pages {
+        if !repack(s, k, end, false) { return false }
+    }
+    true
+}
+
+// Records rebuilt while analysis is pending have no marker information.
+// Remember those owners until publication, even if the gesture lasts
+// longer than the editor journal. Repeated edits to a slot cost one entry.
+static var deferred: [usize; ..NONE] = []
+static var needs_markers: [bool; NONE] = [false; NONE]
+static var refresh_all: bool = false
+
+fn pack(e: &ed.Editor, since: u64, epoch: u32, size: usize) -> usize {
+    previous.clear()
+    for i in &changed {
+        previous.push(i).unwrap()
+        marked[i] = false
+    }
+    changed.clear()
+    let s = ed.drawing(e)
+    var all = since == 0
+    if !all && since != e.revision {
+        if let Some(changes) = ed.changed_slots(e, since) {
+            for id in changes { touch(id) }
+        } else { all = true }
+    }
+    if !c.pending() || all {
+        if !c.pending() && refresh_all { all = true }
+        for id in &deferred {
+            needs_markers[id] = false
+            if !all { touch(id) }
+        }
+        deferred.clear()
+        refresh_all = false
+    }
+    if !all && epoch != c.epoch() && !c.pending() {
+        if epoch +% 1 != c.epoch() { all = true } else {
+            for id in c.dirty_slots() {
+                if id == NONE { all = true; break }
+                touch(id)
+            }
+        }
+    }
+    var n = size
+    if all || !patch(s, &mut n) {
+        // Compact if repeated growth exhausted the free tail.
+        for i in &changed { marked[i] = false }
+        changed.clear()
+        n = full_pack(s)
+        refresh_all = c.pending()
+    } else if c.pending() && !refresh_all {
+        for id in &owners {
+            if !needs_markers[id] {
+                needs_markers[id] = true
+                deferred.push(id).unwrap()
+            }
+        }
+    }
+    for k in &changed_pages { resizing[k] = false }
+    changed_pages.clear()
+    for id in &owners { dirty[id] = false }
+    owners.clear()
     n
 }

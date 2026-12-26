@@ -1,3 +1,5 @@
+use presentation
+use scheduling
 use handoff
 use circuit as c
 use project
@@ -28,17 +30,27 @@ async fn main() -> u8 {
         fmt.println("rookcad --kicad INPUT NEW_SCHEMATIC")
         fmt.println("rookcad --bom INPUT NEW_CSV")
         fmt.println("INPUT accepts a .rooksch file or --demo")
-        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --smoke | --capture PNG [inspector|checks|commands]")
+        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|checks|commands|library]")
         return 0
     }
     if str.eq(op, "--check") || str.eq(op, "--kicad") || str.eq(op, "--bom") || str.eq(op, "--bundle") || str.eq(op, "--save-demo") {
         host.end(batch(op) as i32)
     }
-    if str.eq(op, "--benchmark") || str.eq(op, "--stress-benchmark") || str.eq(op, "--trace") {
-        benchmark(str.eq(op, "--stress-benchmark"), str.eq(op, "--trace"))
+    scheduling.interactive_priority()
+    let short = str.eq(op, "--trace-short")
+    let trace = short || str.eq(op, "--trace")
+    if str.eq(op, "--benchmark") || str.eq(op, "--stress-benchmark") || trace {
+        benchmark(str.eq(op, "--stress-benchmark"), trace, short)
         return 0
     }
+    if str.eq(op, "--gpu-test") {
+        verify_rendering()
+        fmt.println("RookCAD: offscreen rendering checks passed")
+        return 0
+    }
+    let window_trace = str.eq(op, "--trace-window")
     let smoke = str.eq(&arg[0..n], "--smoke")
+    if smoke { verify_rendering() }
     let capture = str.eq(&arg[0..n], "--capture")
     let path_len = if capture { env.arg(2, &mut arg).unwrap_or(0) } else { 0 }
     if capture && path_len == 0 {
@@ -48,7 +60,7 @@ async fn main() -> u8 {
     var view: [u8; 32] = undefined
     let size_arg = if capture { env.arg(3, &mut view).unwrap_or(0) } else { 0 }
     let small = size_arg > 0
-    var (w, dev) = match await gfx.open_window("RookCAD", if small { 900 } else { 1240 }, if small { 640 } else { 800 }) {
+    var (w, dev) = match await gfx.open_window("RookCAD", if small { 900 } else if window_trace { 1280 } else { 1240 }, if small { 640 } else if window_trace { 720 } else { 800 }) {
         Ok(pair) => pair,
         Err(err) => {
             fmt.println("RookCAD: {}", gfx.describe(err))
@@ -68,6 +80,18 @@ async fn main() -> u8 {
             host.end(2)
         }
     }
+    if !capture { presentation.display_only(&w) }
+    // Move the benchmark window after gfx finishes configuring its sRGB
+    // swapchain, so the new screen determines the drawable dimensions.
+    if window_trace {
+        var fullscreen = false
+        for i in 2..4 {
+            let len = env.arg(i, &mut view).unwrap_or(0)
+            if str.eq(&view[0..len], "--fastest") { presentation.fastest(&w) }
+            if str.eq(&view[0..len], "--fullscreen") { fullscreen = true }
+        }
+        if fullscreen { win.set_borderless_fullscreen(&w, true) }
+    }
     var drawing = match scene.open(&mut dev) {
         Ok(d) => d,
         Err(_) => {
@@ -82,13 +106,14 @@ async fn main() -> u8 {
     let size = win.size(&w)
     ed.resize(&mut e, size.width as f32, size.height as f32, win.scale(&w))
     ed.fit(&mut e)
-    if str.eq(&arg[0..n], "--dense") || str.eq(&arg[0..n], "--stress") {
+    if window_trace || str.eq(&arg[0..n], "--dense") || str.eq(&arg[0..n], "--stress") {
         large_sheet(&mut e, str.eq(&arg[0..n], "--stress"))
-    } else if !smoke && !capture && n > 0 {
-        project.open(&mut e, &arg[0..n])
     }
     if small {
-        if str.eq(&view[0..size_arg], "commands") { ed.action(&mut e, ed.COMMANDS) } else if str.eq(&view[0..size_arg], "checks") || str.eq(&view[0..size_arg], "inspector") {
+        if str.eq(&view[0..size_arg], "library") {
+            ed.action(&mut e, ed.SEARCH)
+            ed.fit(&mut e)
+        } else if str.eq(&view[0..size_arg], "commands") { ed.action(&mut e, ed.COMMANDS) } else if str.eq(&view[0..size_arg], "checks") || str.eq(&view[0..size_arg], "inspector") {
             c.clear(&mut e.sheet)
             let p = c.part(c.IC, 1, c.pt(0, 0))
             assert(c.place(&mut e.sheet, p))
@@ -98,32 +123,84 @@ async fn main() -> u8 {
         }
     }
     var recovery = project.recovery()
-    let interactive = !smoke && !capture
+    let interactive = !smoke && !capture && !window_trace
     let lock = if interactive { project.claim(&mut recovery, &mut e) } else { None }
     if interactive && recovery.name.len() == 0 { ed.note(&mut e, "Recovery storage unavailable. Save changes manually.") }
+    var analysis = c.analysis()
+    if interactive {
+        if n > 0 && !ed.dirty(&e) && !str.eq(op, "--dense") && !str.eq(op, "--stress") {
+            project.open_async(&mut recovery, &mut e, op)
+        }
+        let _ = c.start_analysis(&mut analysis)
+    }
+    if window_trace {
+        assert(c.start_analysis(&mut analysis))
+        win.set_vsync(&w, true)
+        fmt.println("Window {} x {}  scale {:.2}  vsync {}", size.width, size.height, e.scale, win.is_vsync(&w))
+    }
+    var cursor = win.Cursor.Arrow
     var dropped = win.dropped(&w)
     var frame: usize = 0
+    var deadline: u64 = 0
+    var initial = true
     loop {
+        var redraw = true
+        if interactive && !initial {
+            if let Some(first) = await next_input(&mut w, deadline) {
+                if !drain(&mut e, &mut recovery, &mut w, first) { break }
+            } else { redraw = false }
+            if win.dropped(&w) != dropped {
+                dropped = win.dropped(&w)
+                ed.cancel(&mut e)
+                ed.note(&mut e, "Input interrupted. Tool cancelled.")
+                redraw = true
+            }
+        }
+        if window_trace && !window_input(&mut w, &mut e, frame) { break }
+        initial = false
+        let revision = e.revision
+        let epoch = c.epoch()
+        let pending = c.pending()
+        let dirty = ed.dirty(&e)
+        let note = e.note
         let now = clock.monotonic_us()
-        let deadline = project.tick(&mut recovery, &mut e, now)
+        deadline = project.tick(&mut recovery, &mut e, now)
+        if c.background() && analysis.revision != e.revision {
+            if ed.poll_nets(&mut e, &mut analysis) {
+                if deadline == 0 || deadline > now + 2000 { deadline = now + 2000 }
+            }
+        }
+        // A timer wake may have only advanced the worker queues. Do not
+        // acquire a drawable or submit another frame for unchanged state.
+        if !redraw && revision == e.revision && epoch == c.epoch() && pending == c.pending() &&
+            dirty == ed.dirty(&e) && str.eq(&note, &e.note) { continue }
         if capture && frame == 5 { let _ = gpu.capture(&mut dev) }
         gfx.begin(&mut r)
         let (width, height) = gfx.size(&r)
         if width <= 0.0 || height <= 0.0 {
+            if window_trace { break }
+            if interactive { continue }
             if let Some(event) = await next_input(&mut w, deadline) { if !handle(&mut e, &mut recovery, &w, event) { break } }
             continue
         }
         ed.resize(&mut e, width, height, win.scale(&w))
         if smoke { smoke_step(&mut e, &mut recovery, &w, frame) }
-        refresh_pointer(&mut e, &w)
+        let next = refresh_pointer(&mut e)
+        if cursor != next {
+            cursor = next
+            win.set_cursor(&w, cursor)
+        }
         let a = e.scale
-        gpu.scissor(&mut dev, 0, (ed.TOP * a) as u32, (ed.width(&e) * a).max(0.0) as u32, ((e.h - ed.TOP - ed.FOOT) * a).max(0.0) as u32)
+        gpu.scissor(&mut dev, (ed.left(&e) * a) as u32, (ed.TOP * a) as u32, ((ed.width(&e) - ed.left(&e)) * a).max(0.0) as u32, ((e.h - ed.TOP - ed.FOOT) * a).max(0.0) as u32)
         drawing = scene.update(drawing, &mut dev, &e)
+        if window_trace { window_draw = clock.monotonic_ns() }
         scene.draw(&mut drawing, &e)
         if drawing.failed { ed.note(&mut e, "GPU buffer allocation failed. Save before closing.") }
         if smoke { scene.verify(&drawing, &e) }
         gpu.scissor_reset(&mut dev)
+        if window_trace { window_ui = clock.monotonic_ns() }
         let complete = ui.draw(&mut r, &face, &mono, &e)
+        if e.edit { ui.ime_rect(&e, &w) }
         gfx.end(&mut r)
         e.blocked = drawing.failed || !complete || r.dropped > 0
         if e.blocked && (e.dragging || e.start.is_some() || e.box_start.is_some()) { ed.cancel(&mut e) }
@@ -131,11 +208,25 @@ async fn main() -> u8 {
             fmt.println("RookCAD: {} UI quads dropped, {:?}", r.dropped, r.error)
             ed.note(&mut e, "Some text could not render. Zoom in to inspect.")
         }
+        if window_trace { window_submit = clock.monotonic_ns() }
         await dev.present()
+        if window_trace {
+            assert(!e.blocked)
+            if frame == 0 {
+                let px = gpu.size(&dev)
+                fmt.println("Drawable {} x {}", px.width, px.height)
+            }
+            if window_sample(frame) {
+                await_nets(&mut e, &mut analysis)
+                verify_trace(&e)
+                fmt.println("partition OK, dropped input events {}", win.dropped(&w) - dropped)
+                break
+            }
+        }
         frame += 1
         if capture || smoke {
             assert(r.dropped == 0)
-            if frame < (if smoke { 16 } else { 7 }) { continue }
+            if frame < (if smoke { 23 } else { 7 }) { continue }
             assert(drawing.uploaded == 0 && r.dropped == 0)
             if capture {
                 let px = gpu.captured(&dev).unwrap()
@@ -145,16 +236,9 @@ async fn main() -> u8 {
             fmt.println("RookCAD: {} frames, {} quads, zero drops", frame, gfx.quads(&r))
             break
         }
-        // Block between frames, then consume the whole event burst in order.
-        let first = match await next_input(&mut w, deadline) { Some(ev) => ev, None => continue }
-        let running = drain(&mut e, &mut recovery, &mut w, first)
-        if !running { break }
-        if win.dropped(&w) != dropped {
-            dropped = win.dropped(&w)
-            ed.cancel(&mut e)
-            ed.note(&mut e, "Input interrupted. Tool cancelled.")
-        }
     }
+    if window_trace && win.is_borderless_fullscreen(&w) { win.set_borderless_fullscreen(&w, false) }
+    c.stop_analysis(&mut analysis)
     project.release(&mut recovery, lock)
     scene.close(&mut dev, drawing)
     gfx.close(r)
@@ -189,7 +273,7 @@ fn batch(op: &[u8]) -> u8 {
                 fmt.println("{}  {}{}.{}  {}", severity, c.prefix(p.kind), p.number, c.pin_number(p, v.pin_index), c.rule(v.code))
             }
         } else {
-            fmt.println("{}  {} at grid ({}, {})", severity, c.rule(v.code), v.at.x, v.at.y)
+            fmt.println("{}  {} at ({}, {}) nm", severity, c.rule(v.code), v.at.x, v.at.y)
         }
     }
     fmt.println("{} {}, {} {}", report.errors, if report.errors == 1 { "error" } else { "errors" }, report.warnings, if report.warnings == 1 { "warning" } else { "warnings" })
@@ -205,7 +289,7 @@ fn batch(op: &[u8]) -> u8 {
 async fn next_input(w: &mut win.Window, deadline: u64) -> Option<win.Event> {
     if deadline == 0 { return Some(await w.next()) }
     let now = clock.monotonic_us()
-    if deadline <= now { return None }
+    if deadline <= now { return w.poll() }
     select {
         event = w.next() => Some(event),
         _ = timer.after((deadline - now).us()) => None,

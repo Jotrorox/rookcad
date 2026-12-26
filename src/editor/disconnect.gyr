@@ -1,0 +1,75 @@
+use circuit as c
+use circuit.{Point, PARTS, same}
+
+// At the start of a detached move, collect each physical contact between
+// the moving and fixed records once. Internal edges of a selection and
+// isolated pins are never break points. Keep the range of translations
+// that still touch an incident wire (a pin sliding along its own lead).
+struct Contact { at: Point, lo: Point, hi: Point }
+
+fn contact(e: &mut Editor, owner_id: usize, q: Point) {
+    var lo = c.nm(0, 0)
+    var hi = lo
+    var has_fixed = false
+    let x = c.units(q.x)
+    let y = c.units(q.y)
+    for id in nearby(e, x - 7.0, y - 7.0, x + 7.0, y + 7.0) {
+        let moving = selected(e, id)
+        if id < PARTS {
+            let p = &e.base.parts[id]
+            var hit = false
+            for j in 0..c.count(p) {
+                if same(c.pin(p, j), q) { hit = true
+                    break }
+            }
+            if !hit { continue }
+        } else {
+            let wire = e.base.wires[id - PARTS]
+            if !same(wire.a, q) && !same(wire.b, q) { continue }
+            let far = if same(wire.a, q) { wire.b } else { wire.a }
+            let dx = if moving { q.x - far.x } else { far.x - q.x }
+            let dy = if moving { q.y - far.y } else { far.y - q.y }
+            lo.x = lo.x.min(dx)
+            lo.y = lo.y.min(dy)
+            hi.x = hi.x.max(dx)
+            hi.y = hi.y.max(dy)
+        }
+        if moving && id < owner_id { return }
+        if !moving { has_fixed = true }
+    }
+    if has_fixed { e.contacts.push(Contact { at: q, lo: lo, hi: hi }) }
+}
+
+fn prepare_disconnects(e: &mut Editor) {
+    e.contacts.clear()
+    if e.grouped == e.base.parts.len() + e.base.wires.len() { return }
+    if e.preview {
+        let p = &e.base.parts[e.selected]
+        for j in 0..c.count(p) { contact(e, e.selected, c.pin(p, j)) }
+        return
+    }
+    for i in 0..e.base.parts.len() {
+        if !selected(e, i) { continue }
+        let p = &e.base.parts[i]
+        for j in 0..c.count(p) { contact(e, i, c.pin(p, j)) }
+    }
+    for i in 0..e.base.wires.len() {
+        if !selected(e, PARTS + i) { continue }
+        let w = e.base.wires[i]
+        contact(e, PARTS + i, w.a)
+        contact(e, PARTS + i, w.b)
+    }
+}
+
+pub fn contact_count(e: &Editor) -> usize {
+    if e.dragging && e.detach && e.valid { e.contacts.len() } else { 0 }
+}
+
+pub fn disconnect(e: &Editor, i: usize) -> Option<(Point, Point)> {
+    if i >= contact_count(e) { return None }
+    let b = e.contacts[i]
+    let d = delta(e)
+    if (d.x == 0 && d.y >= b.lo.y && d.y <= b.hi.y) ||
+        (d.y == 0 && d.x >= b.lo.x && d.x <= b.hi.x) { return None }
+    Some((b.at, shift(b.at, d)))
+}

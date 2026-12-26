@@ -9,7 +9,7 @@ pub const TOP: f32 = 54.0
 pub const FOOT: f32 = 30.0
 pub const SIDE: f32 = 224.0
 pub const DEPTH: usize = 32
-pub const BASE: f32 = 16.0
+pub const BASE: f64 = 16.0
 
 pub struct Bend { pub a: Point, pub b: Point, pub vertical: bool }
 pub struct Editor {
@@ -39,9 +39,9 @@ pub struct Editor {
     pub scale: f32,
     pub w: f32,
     pub h: f32,
-    pub zoom: f32,
-    pub ox: f32,
-    pub oy: f32,
+    pub zoom: f64,
+    pub ox: f64,
+    pub oy: f64,
     pub mx: f32,
     pub my: f32,
     pub tool: u8,
@@ -50,12 +50,13 @@ pub struct Editor {
     pub hover: usize,
     pub start: Option<Point>,
     pub vertical: bool,
-    pub dragging: bool,
+    pub dragging: bool, pub verifying: bool,
     pub preview: bool, pub leads: [Lead; ..8],
     pub valid: bool,
     grab: Point,
     last_drag: Point,
     detach: bool,
+    contacts: [Contact; >..<],
     pub pan: bool,
     pub modifier: bool,
     pub skip_text: bool,
@@ -64,7 +65,9 @@ pub struct Editor {
     pub caret: usize,
     field_history: [FieldState; ..64],
     field_step: usize,
-    pub replace: bool,
+    pub marked: [u8; ..32], pub marked_caret: usize,
+    pub anchor: usize, pub fields_for: u64, pub selecting_text: bool,
+    pub library: Library,
     pub note: [u8; ..128],
     pub path: [u8; ..2048],
     pub example: bool,
@@ -77,9 +80,10 @@ pub fn init() -> Editor {
         sheet: c.empty(), base: c.empty(), clip: c.empty(), history: history(), stamps: [0; DEPTH], first: 0, current: 0, last: 0,
         saved: 0, session: 0, revision: 1, scale: 1.0, w: 0.0, h: 0.0, zoom: BASE, ox: 0.0, oy: 0.0,
         mx: 0.0, my: 0.0, tool: SELECT, ghost: c.part(c.RES, 1, pt(0, 0)),
-        selected: NONE, hover: NONE, start: None, vertical: false, dragging: false, preview: false, leads: [],
+        selected: NONE, hover: NONE, start: None, vertical: false, dragging: false, verifying: false, preview: false, leads: [],
         valid: true, grab: pt(0, 0), last_drag: pt(0, 0), detach: false, pan: false, modifier: false, skip_text: false,
-        edit: false, field: [], caret: 0, field_history: [], field_step: 0, replace: false, note: [], path: [], example: true,
+        contacts: [],
+        edit: false, field: [], caret: 0, field_history: [], field_step: 0, marked: [], marked_caret: 0, anchor: 0, fields_for: 0, selecting_text: false, library: library(), note: [], path: [], example: true,
     }
 }
 
@@ -103,28 +107,30 @@ pub fn note(e: &mut Editor, msg: &[u8]) {
 
 pub fn width(e: &Editor) -> f32 { if e.hidden { e.w } else { e.w - SIDE } }
 
+pub fn left(e: &Editor) -> f32 { if e.library.open { SIDE } else { 0.0 } }
+
 pub fn canvas(e: &Editor) -> bool {
-    e.mx >= 0.0 && e.mx < width(e) && e.my >= TOP && e.my < e.h - FOOT
+    e.mx >= left(e) && e.mx < width(e) && e.my >= TOP && e.my < e.h - FOOT
 }
 
 pub fn resize(e: &mut Editor, w: f32, h: f32, scale: f32) {
     e.scale = scale
     let nw = w / scale
     let nh = h / scale
-    e.ox += (nw - e.w) * 0.5
-    e.oy += (nh - e.h) * 0.5
+    e.ox += (nw - e.w) as f64 * 0.5
+    e.oy += (nh - e.h) as f64 * 0.5
     e.w = nw
     e.h = nh
 }
 
 pub fn fit(e: &mut Editor) {
-    var lo = pt(c.LIMIT, c.LIMIT)
-    var hi = pt(-c.LIMIT, -c.LIMIT)
+    var lo = c.nm(c.LIMIT, c.LIMIT)
+    var hi = c.nm(-c.LIMIT, -c.LIMIT)
     for p in &e.sheet.parts {
-        lo.x = lo.x.min(p.at.x - 4)
-        lo.y = lo.y.min(p.at.y - 5)
-        hi.x = hi.x.max(p.at.x + 5)
-        hi.y = hi.y.max(p.at.y + 5)
+        lo.x = lo.x.min(p.at.x - 4 * c.GRID)
+        lo.y = lo.y.min(p.at.y - 5 * c.GRID)
+        hi.x = hi.x.max(p.at.x + 5 * c.GRID)
+        hi.y = hi.y.max(p.at.y + 5 * c.GRID)
     }
     for w in &e.sheet.wires {
         lo.x = lo.x.min(w.a.x).min(w.b.x)
@@ -132,35 +138,70 @@ pub fn fit(e: &mut Editor) {
         hi.x = hi.x.max(w.a.x).max(w.b.x)
         hi.y = hi.y.max(w.a.y).max(w.b.y)
     }
-    let width = width(e)
-    let height = e.h - TOP - FOOT
+    let w = (width(e) - left(e)) as f64
+    let height = (e.h - TOP - FOOT) as f64
     e.zoom = BASE
     if hi.x >= lo.x {
-        e.zoom = ((width - 100.0) / (hi.x - lo.x + 1) as f32).min((height - 76.0) / (hi.y - lo.y + 1) as f32).min(30.0).max(0.005)
+        e.zoom = ((w - 100.0) / (c.units(hi.x - lo.x) + 1.0)).min((height - 76.0) / (c.units(hi.y - lo.y) + 1.0)).min(30.0).max(0.005)
     }
-    e.ox = (width - (hi.x + lo.x) as f32 * e.zoom) * 0.5
-    e.oy = TOP + (height - (hi.y + lo.y) as f32 * e.zoom) * 0.5
+    e.ox = left(e) as f64 + (w - c.units(hi.x + lo.x) * e.zoom) * 0.5
+    e.oy = TOP as f64 + (height - c.units(hi.y + lo.y) * e.zoom) * 0.5
 }
 
 pub fn zoom_at(e: &mut Editor, x: f32, y: f32, factor: f32) {
-    let z = (e.zoom * factor).min(80.0).max(0.005)
-    e.ox = x - (x - e.ox) * (z / e.zoom)
-    e.oy = y - (y - e.oy) * (z / e.zoom)
+    let z = (e.zoom * factor as f64).min(80.0).max(0.005)
+    e.ox = x as f64 - (x as f64 - e.ox) * (z / e.zoom)
+    e.oy = y as f64 - (y as f64 - e.oy) * (z / e.zoom)
     e.zoom = z
 }
 
-pub fn snap(e: &Editor) -> Point {
-    pt(((e.mx - e.ox) / e.zoom).round().max(-32768.0).min(32768.0) as i32,
-        ((e.my - e.oy) / e.zoom).round().max(-32768.0).min(32768.0) as i32)
+pub fn screen_x(e: &Editor, x: i64) -> f32 { (e.ox + c.units(x) * e.zoom) as f32 }
+pub fn screen_y(e: &Editor, y: i64) -> f32 { (e.oy + c.units(y) * e.zoom) as f32 }
+
+fn rounded(v: f64, grid: i64) -> i64 {
+    let edge = (c.LIMIT / grid) as f64
+    (v * c.GRID as f64 / grid as f64).round().max(-edge).min(edge) as i64 * grid
+}
+
+pub fn grid_snap(e: &Editor) -> Point {
+    c.nm(rounded((e.mx as f64 - e.ox) / e.zoom, e.sheet.grid),
+        rounded((e.my as f64 - e.oy) / e.zoom, e.sheet.grid))
+}
+
+pub fn snap(e: &Editor) -> Point { target(e).at }
+
+pub fn set_grid(e: &mut Editor, grid: i64) {
+    if !c.valid_grid(grid) || grid == e.sheet.grid { return }
+    cancel(e)
+    e.sheet.grid = grid
+    publish(e, Changes.Grid)
+}
+
+fn cycle_grid(e: &mut Editor) {
+    let steps: [i64; 7] = [c.GRID, 635000, 317500, 254000, 100000, 500000, 1000000]
+    for i in 0..steps.len() {
+        if e.sheet.grid == steps[i] {
+            set_grid(e, steps[(i + 1) % steps.len()])
+            return
+        }
+    }
+    set_grid(e, c.GRID)
+}
+
+fn revised(e: &mut Editor) {
+    e.revision += 1
+    c.invalidate_analysis()
 }
 
 fn rollback(e: &mut Editor) {
+    finish_delta(&mut e.history, e.revision + 1, e.history.cursor)
     c.copy(&mut e.sheet, &e.base)
-    e.revision += 1
+    revised(e)
 }
 
 pub fn cancel(e: &mut Editor) {
-    if e.preview { restore_preview(e) } else if e.dragging || e.bends.len() > 0 { rollback(e) }
+    if e.preview { restore_preview(e) } else if e.verifying || e.dragging || e.bends.len() > 0 { rollback(e) }
+    e.verifying = false
     e.bends.clear()
     e.menu = 0
     e.floating = false
@@ -172,18 +213,22 @@ pub fn cancel(e: &mut Editor) {
     e.start = None
     e.tool = SELECT
     e.edit = false
+    e.marked.clear()
+    e.selecting_text = false
     e.note.clear()
 }
 
 pub fn reset(e: &mut Editor) {
+    e.verifying = false
     clear_group(e)
     e.current = 0
     e.first = 0
     e.last = 0
-    e.revision += 1
+    revised(e)
     e.stamps[0] = e.revision
     e.session = e.revision
     e.saved = e.revision
+    e.history.draft = e.history.cursor
     e.history.head_p = 0
     e.history.head_w = 0
     c.copy(&mut e.base, &e.sheet)
@@ -203,8 +248,22 @@ fn commit(e: &mut Editor, ok: bool) {
 }
 
 fn publish(e: &mut Editor, changes: Changes) {
-    record(e, changes)
-    e.revision += 1
+    record(e, changes, &[], &[])
+    advance(e)
+}
+
+// Publish a known set of distinct in-place replacements as one transaction.
+pub fn publish_records(e: &mut Editor, parts: &[usize], wires: &[usize]) {
+    record(e, Changes.Records, parts, wires)
+    advance(e)
+}
+
+fn advance(e: &mut Editor) {
+    revised(e)
+    stamp_history(e)
+}
+
+fn stamp_history(e: &mut Editor) {
     e.current += 1
     if e.current - e.first == DEPTH { e.first += 1 }
     e.last = e.current
@@ -223,7 +282,7 @@ pub fn undo(e: &mut Editor, redo: bool) {
         apply(e, e.current, false)
         e.current -= 1
     }
-    e.revision += 1
+    revised(e)
     e.selected = NONE
 }
 
@@ -232,17 +291,50 @@ pub fn placing(e: &mut Editor, kind: u8) {
     e.selected = NONE
     clear_group(e)
     e.tool = PLACE
-    e.ghost = c.next_part(&e.sheet, kind, snap(e))
+    e.ghost = c.next_part(&e.sheet, kind, grid_snap(e))
+    e.ghost.at = snap(e)
+}
+
+fn reject_move(e: &mut Editor) {
+    rollback(e)
+    note(e, "Move would change nets. Alt-drag to detach.")
 }
 
 fn finish_move(e: &mut Editor, ok: bool, detached: bool) {
-    if ok && !detached && !c.preserves_pins(&e.base, &e.sheet) {
-        rollback(e)
-        note(e, "Move would change nets. Alt-drag to detach.")
-        return
-    }
     if ok { c.simplify(&mut e.sheet) }
+    if ok && !detached {
+        if c.background() {
+            e.verifying = true
+            publish_draft(e, true)
+            note(e, "Checking move… Escape cancels.")
+            return
+        }
+        if !c.preserves_pins(&e.base, &e.sheet) {
+            reject_move(e)
+            return
+        }
+    }
     commit(e, ok)
+}
+
+// While the worker compares partitions the preview is visible but history,
+// recovery snapshots and exports continue to refer to the committed sheet.
+pub fn poll_nets(e: &mut Editor, a: &mut c.Analysis) -> bool {
+    let changes = if let Some(base) = c.delta_base(a, e.session, e.revision) { changed_slots(e, base) } else { None }
+    if !e.verifying { return c.poll_analysis(a, drawing(e), e.session, e.revision, changes) }
+    if c.poll_request(a, &e.base, Some(&e.sheet), e.session, e.revision, changes) { return true }
+    e.verifying = false
+    if a.rejected { reject_move(e) } else {
+        e.note.clear()
+        record(e, Changes.All, &[], &[])
+        // The worker has already published this exact sheet. The history
+        // entry is new, so consumers of committed states still get a delta.
+        e.revision += 1
+        a.revision = e.revision
+        stamp_history(e)
+    }
+    // Wake once more for recovery scheduling or the rollback result.
+    true
 }
 
 pub fn committed(e: &Editor) -> &Sheet { &e.base }

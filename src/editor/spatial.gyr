@@ -2,51 +2,132 @@ use collections.vec
 use circuit as c
 use circuit.{NONE, PARTS, WIRES, Part, Sheet}
 
-// Sparse 16-step buckets. A long wire goes into one overflow list, so
-// document extent cannot inflate the index. Hash collisions get exact tests.
+// Sparse cells are fixed in the world, independent of the snap preference.
+// A part owns one link, a wire owns up to four adjacent links. Long wires
+// only use the overflow bucket. Entries are one-based so zero ends a list.
 const BUCKETS: usize = 131072
 const LINKS: usize = PARTS + 4 * WIRES
-struct Link { id: usize, next: usize }
+const CELL: i64 = 16 * c.GRID
+struct Link { next: usize, prev: u32, key: u32 }
 static var heads: [usize; BUCKETS + 1] = [0; BUCKETS + 1]
-static var links: [Link; LINKS] = [Link { id: 0, next: 0 }; LINKS]
+static var links: [Link; LINKS] = [Link { next: 0, prev: 0, key: 0 }; LINKS]
+static var lengths: [u8; NONE] = [0; NONE]
 static var indexed: u64 = 0
+static var touched: usize = 0
+
+pub fn indexed_slots() -> usize { touched }
 
 fn bucket(x: i32, y: i32) -> usize {
     ((x as u32 *% 73856093) ^ (y as u32 *% 19349663)) as usize & (BUCKETS - 1)
 }
 
-fn insert(n: &mut usize, key: usize, id: usize) {
-    links[n] = Link { id: id, next: heads[key] }
-    n += 1
-    heads[key] = n
+fn cell_nm(x: i64) -> i32 {
+    if x < 0 { ((x + 1) / CELL - 1) as i32 } else { (x / CELL) as i32 }
 }
 
-fn build_index(s: &Sheet) {
-    for k in 0..BUCKETS + 1 { heads[k] = 0 }
-    var n: usize = 0
-    for i in 0..s.parts.len() {
-        let q = s.parts[i].at
-        insert(&mut n, bucket(q.x >> 4, q.y >> 4), i)
+fn cell(x: f64) -> i32 {
+    let edge = c.units(c.LIMIT) + 16.0
+    (x.min(edge).max(-edge) / 16.0).floor() as i32
+}
+
+fn owner(entry: usize) -> usize {
+    let i = entry - 1
+    if i < PARTS { i } else { PARTS + (i - PARTS) / 4 }
+}
+
+fn first_link(id: usize) -> usize {
+    if id < PARTS { id } else { PARTS + (id - PARTS) * 4 }
+}
+
+fn insert(id: usize, key: usize) {
+    let i = first_link(id) + lengths[id] as usize
+    let next = heads[key]
+    links[i] = Link { next: next, prev: 0, key: key as u32 }
+    if next != 0 { links[next - 1].prev = (i + 1) as u32 }
+    heads[key] = i + 1
+    lengths[id] += 1
+}
+
+// Reverse links let us move a slot without finding its old geometry or
+// scanning a crowded bucket. Deletion and swap removal use the same path.
+fn unlink_slot(id: usize) {
+    let start = first_link(id)
+    for i in start..start + lengths[id] as usize {
+        let v = links[i]
+        if v.prev == 0 { heads[v.key as usize] = v.next } else { links[v.prev as usize - 1].next = v.next }
+        if v.next != 0 { links[v.next - 1].prev = v.prev }
     }
-    for i in 0..s.wires.len() {
-        let w = s.wires[i]
-        let x = w.a.x.min(w.b.x) >> 4
-        let y = w.a.y.min(w.b.y) >> 4
-        let dx = (w.a.x.max(w.b.x) >> 4) - x
-        let dy = (w.a.y.max(w.b.y) >> 4) - y
+    lengths[id] = 0
+}
+
+fn slot_keys(s: &Sheet, id: usize) -> [usize; ..4] {
+    var keys: [usize; ..4] = []
+    if id < PARTS {
+        if id < s.parts.len() {
+            let q = s.parts[id].at
+            keys.push(bucket(cell_nm(q.x), cell_nm(q.y))).unwrap()
+        }
+    } else if id - PARTS < s.wires.len() {
+        let w = s.wires[id - PARTS]
+        let x = cell_nm(w.a.x.min(w.b.x))
+        let y = cell_nm(w.a.y.min(w.b.y))
+        let dx = cell_nm(w.a.x.max(w.b.x)) - x
+        let dy = cell_nm(w.a.y.max(w.b.y)) - y
         if dx + dy > 3 {
-            insert(&mut n, BUCKETS, PARTS + i)
+            keys.push(BUCKETS).unwrap()
         } else {
-            for j in 0..dx + dy + 1 {
-                insert(&mut n, bucket(x + j.min(dx), y + j.min(dy)), PARTS + i)
-            }
+            for j in 0..dx + dy + 1 { keys.push(bucket(x + j.min(dx), y + j.min(dy))).unwrap() }
         }
     }
+    keys
 }
 
-fn body(p: &Part, x: f32, y: f32) -> bool {
-    let dx = x - p.at.x as f32
-    let dy = y - p.at.y as f32
+// A text edit, rotation or movement inside the same cells needs no
+// index writes. Exact tests always use the current sheet coordinates.
+fn relink(s: &Sheet, id: usize) {
+    let keys = slot_keys(s, id)
+    if keys.len() == lengths[id] as usize {
+        let start = first_link(id)
+        var same_keys = true
+        for j in 0..keys.len() {
+            if keys[j] != links[start + j].key as usize { same_keys = false
+                break }
+        }
+        if same_keys { return }
+    }
+    unlink_slot(id)
+    for k in &keys { insert(id, k) }
+    touched += 1
+}
+
+fn ensure_index(e: &Editor) {
+    if indexed == e.revision { return }
+    let s = drawing(e)
+    if indexed != 0 {
+        if let Some(ids) = changed_slots(e, indexed) {
+            touched = 0
+            for id in ids { relink(s, id) }
+            indexed = e.revision
+            return
+        }
+    }
+    for k in 0..BUCKETS + 1 { heads[k] = 0 }
+    for i in 0..NONE { lengths[i] = 0 }
+    for i in 0..s.parts.len() {
+        let q = s.parts[i].at
+        insert(i, bucket(cell_nm(q.x), cell_nm(q.y)))
+    }
+    for i in 0..s.wires.len() {
+        let keys = slot_keys(s, PARTS + i)
+        for k in &keys { insert(PARTS + i, k) }
+    }
+    touched = s.parts.len() + s.wires.len()
+    indexed = e.revision
+}
+
+fn body(p: &Part, x: f64, y: f64) -> bool {
+    let dx = x - c.units(p.at.x)
+    let dy = y - c.units(p.at.y)
     let (u, v) = match p.turn {
         1 => (dy, -dx),
         2 => (-dx, -dy),
@@ -54,7 +135,7 @@ fn body(p: &Part, x: f32, y: f32) -> bool {
         _ => (dx, dy),
     }
     match p.kind {
-        c.NOTE => dx >= -0.5 && dx <= p.value.len() as f32 * 0.65 && dy >= -1.3 && dy <= 0.4,
+        c.NOTE => dx >= -0.5 && dx <= p.value.len() as f64 * 0.65 && dy >= -1.3 && dy <= 0.4,
         c.IC => u.abs() <= 3.2 && v.abs() <= 4.2,
         c.REG => u.abs() <= 5.2 && v.abs() <= 3.2,
         c.JACK => u.abs() <= 1.8 && v.abs() <= 2.2,
@@ -64,66 +145,90 @@ fn body(p: &Part, x: f32, y: f32) -> bool {
     }
 }
 
+// One query can touch several links of the same wire and even the same
+// hash bucket. Test each record at most once, in any insertion order.
 static var tested: usize = 0
+static var query_stamp: u32 = 0
+static var visited: [u32; NONE] = [0; NONE]
+static var hits: [usize; ..NONE] = []
 pub fn candidates() -> usize { tested }
+
+fn gather(key: usize) {
+    var entry = heads[key]
+    while entry != 0 {
+        let id = owner(entry)
+        entry = links[entry - 1].next
+        if visited[id] != query_stamp {
+            visited[id] = query_stamp
+            hits.push(id).unwrap()
+        }
+    }
+}
+
+fn nearby(e: &Editor, x0: f64, y0: f64, x1: f64, y1: f64) -> &[usize] {
+    ensure_index(e)
+    hits.clear()
+    query_stamp +%= 1
+    if query_stamp == 0 {
+        for i in 0..NONE { visited[i] = 0 }
+        query_stamp = 1
+    }
+    for y in cell(y0)..cell(y1) + 1 {
+        for x in cell(x0)..cell(x1) + 1 { gather(bucket(x, y)) }
+    }
+    gather(BUCKETS)
+    &hits
+}
 
 pub fn pick(e: &Editor) -> usize {
     tested = 0
     if !canvas(e) { return NONE }
-    ensure_index(e)
-    let x = (e.mx - e.ox) / e.zoom
-    let y = (e.my - e.oy) / e.zoom
-    if x.abs() > 32780.0 || y.abs() > 32780.0 { return NONE }
-    let u = (x.floor() as i32 - 6) >> 4
-    let v = (y.floor() as i32 - 6) >> 4
-    let keys = [bucket(u, v), bucket(u + 1, v), bucket(u, v + 1), bucket(u + 1, v + 1), BUCKETS]
+    let x = (e.mx as f64 - e.ox) / e.zoom
+    let y = (e.my as f64 - e.oy) / e.zoom
+    let r = 6.0 / e.zoom
+    let margin = r.max(6.0)
     var best = NONE
-    var distance = (6.0 / e.zoom).min(1.0)
-    for k in keys {
-        var i = heads[k]
-        while i != 0 {
-            let item = links[i - 1]
-            i = item.next
-            tested += 1
-            let id = item.id
-            if id < PARTS {
-                if (best >= PARTS || id > best) && body(&e.sheet.parts[id], x, y) { best = id }
-            } else if best >= PARTS {
-                let w = e.sheet.wires[id - PARTS]
-                let dx = x - x.max(w.a.x.min(w.b.x) as f32).min(w.a.x.max(w.b.x) as f32)
-                let dy = y - y.max(w.a.y.min(w.b.y) as f32).min(w.a.y.max(w.b.y) as f32)
-                let d = dx.abs() + dy.abs()
-                if d < distance || (d == distance && id < best) {
-                    best = id
-                    distance = d
-                }
+    var distance = r * r
+    let s = drawing(e)
+    for id in nearby(e, x - margin.max(21.0), y - margin, x + margin, y + margin) {
+        tested += 1
+        if id < PARTS {
+            if (best >= PARTS || id > best) && body(&s.parts[id], x, y) { best = id }
+        } else if best >= PARTS {
+            let w = s.wires[id - PARTS]
+            let dx = x - x.max(c.units(w.a.x.min(w.b.x))).min(c.units(w.a.x.max(w.b.x)))
+            let dy = y - y.max(c.units(w.a.y.min(w.b.y))).min(c.units(w.a.y.max(w.b.y)))
+            let d = dx * dx + dy * dy
+            if d < distance || (d == distance && id < best) {
+                best = id
+                distance = d
             }
         }
     }
     best
 }
+
 // Symbols have one home cell. Check that cell after hashing to reject
 // collisions and preserve paint order for overlapping runs of text.
 static var visible: [usize; ..PARTS] = []
 fn earlier(x: usize, y: usize) -> bool { x < y }
-fn cell(x: f32) -> i32 { x.floor().max(-32784.0).min(32784.0) as i32 >> 4 }
 
 pub fn text_candidates(e: &Editor) -> &[usize] {
     ensure_index(e)
     visible.clear()
-    let x0 = cell(-e.ox / e.zoom - 40.0)
-    let x1 = cell((width(e) - e.ox) / e.zoom + 40.0)
-    let y0 = cell((TOP - e.oy) / e.zoom - 10.0)
-    let y1 = cell((e.h - FOOT - e.oy) / e.zoom + 10.0)
+    let x0 = cell((left(e) as f64 - e.ox) / e.zoom - 40.0)
+    let x1 = cell((width(e) as f64 - e.ox) / e.zoom + 40.0)
+    let y0 = cell((TOP as f64 - e.oy) / e.zoom - 10.0)
+    let y1 = cell(((e.h - FOOT) as f64 - e.oy) / e.zoom + 10.0)
     for y in y0..y1 + 1 {
         for x in x0..x1 + 1 {
             var entry = heads[bucket(x, y)]
             while entry != 0 {
-                let item = links[entry - 1]
-                entry = item.next
-                if item.id >= PARTS || (e.preview && item.id == e.selected) { continue }
-                let at = e.sheet.parts[item.id].at
-                if at.x >> 4 == x && at.y >> 4 == y { visible.push(item.id).unwrap() }
+                let id = owner(entry)
+                entry = links[entry - 1].next
+                if id >= PARTS || (e.preview && id == e.selected) { continue }
+                let at = e.sheet.parts[id].at
+                if cell_nm(at.x) == x && cell_nm(at.y) == y { visible.push(id).unwrap() }
             }
         }
     }
@@ -131,34 +236,27 @@ pub fn text_candidates(e: &Editor) -> &[usize] {
     vec.sort(&mut visible, earlier)
     &visible
 }
-fn ensure_index(e: &Editor) {
-    if indexed != e.revision {
-        build_index(drawing(e))
-        indexed = e.revision
-    }
-}
 
-// Seven steps cover the longest symbol pin. The 15-step search box
-// intersects at most two cells on each axis, including negative positions.
+// Seven steps cover the longest symbol pin, including after rotation.
 fn pin_on(e: &Editor, q: c.Point, skip: usize) -> Option<(usize, usize)> {
     ensure_index(e)
-    let u = (q.x - 7) >> 4
-    let v = (q.y - 7) >> 4
-    let keys = [bucket(u, v), bucket(u + 1, v), bucket(u, v + 1), bucket(u + 1, v + 1)]
+    let s = drawing(e)
     var best = PARTS
     var which: usize = 0
-    for key in keys {
-        var entry = heads[key]
-        while entry != 0 {
-            let item = links[entry - 1]
-            entry = item.next
-            if item.id >= best || item.id == skip { continue }
-            let p = &drawing(e).parts[item.id]
-            for j in 0..c.count(p) {
-                if c.same(q, c.pin(p, j)) {
-                    best = item.id
-                    which = j
-                    break
+    for y in cell_nm(q.y - 7 * c.GRID)..cell_nm(q.y + 7 * c.GRID) + 1 {
+        for x in cell_nm(q.x - 7 * c.GRID)..cell_nm(q.x + 7 * c.GRID) + 1 {
+            var entry = heads[bucket(x, y)]
+            while entry != 0 {
+                let id = owner(entry)
+                entry = links[entry - 1].next
+                if id >= best || id == skip { continue }
+                let p = &s.parts[id]
+                for j in 0..c.count(p) {
+                    if c.same(q, c.pin(p, j)) {
+                        best = id
+                        which = j
+                        break
+                    }
                 }
             }
         }
@@ -166,23 +264,28 @@ fn pin_on(e: &Editor, q: c.Point, skip: usize) -> Option<(usize, usize)> {
     if best == PARTS { None } else { Some((best, which)) }
 }
 
-// A long wire appears in the overflow bucket. Reject duplicate hash hits
-// before classifying a private endpoint as a shared branch.
-fn incident(e: &Editor, q: c.Point, skip: usize) -> (usize, usize) {
-    if pin_on(e, q, skip).is_some() { return (2, NONE) }
+// Count wire arms independently of connectivity, which may still be
+// pending. An orthogonal wire occupies each of these buckets at most once.
+fn wire_arms(s: &Sheet, q: c.Point) -> (usize, usize) {
     var index = NONE
-    for key in [bucket(q.x >> 4, q.y >> 4), BUCKETS] {
+    var arms: usize = 0
+    for key in [bucket(cell_nm(q.x), cell_nm(q.y)), BUCKETS] {
         var entry = heads[key]
         while entry != 0 {
-            let item = links[entry - 1]
-            entry = item.next
-            if item.id < PARTS || item.id - PARTS == index { continue }
-            let w = e.base.wires[item.id - PARTS]
+            let id = owner(entry)
+            entry = links[entry - 1].next
+            if id < PARTS { continue }
+            let w = s.wires[id - PARTS]
             if c.same(q, w.a) || c.same(q, w.b) {
-                if index != NONE { return (2, NONE) }
-                index = item.id - PARTS
+                index = id - PARTS
+                arms += 1
             }
         }
     }
-    if index == NONE { (0, NONE) } else { (1, index) }
+    (arms, index)
+}
+
+fn incident(e: &Editor, q: c.Point, skip: usize) -> (usize, usize) {
+    if pin_on(e, q, skip).is_some() { return (2, NONE) }
+    wire_arms(&e.base, q)
 }

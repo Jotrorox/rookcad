@@ -1,7 +1,8 @@
+use os.clock
+use win
 use editor as ed
 use circuit as c
-use circuit.pt
-use os.clock
+use scheduling
 use fmt
 
 // Reproducible 120 Hz input samples in logical pixels, independent of how
@@ -15,15 +16,15 @@ fn phase_name(phase: usize) -> &[u8] {
 }
 
 fn pointer(e: &mut ed.Editor, q: c.Point) {
-    ed.motion(e, e.ox + q.x as f32 * e.zoom, e.oy + q.y as f32 * e.zoom)
+    ed.motion(e, ed.screen_x(e, q.x), ed.screen_y(e, q.y))
 }
 
 fn replay_input(e: &mut ed.Editor, phase: usize, i: usize, focus: usize) {
     let q = e.sheet.parts[focus].at
     if i == 0 {
         e.zoom = 12.0
-        e.ox = ed.width(e) * 0.5 - q.x as f32 * e.zoom
-        e.oy = e.h * 0.5 - q.y as f32 * e.zoom
+        e.ox = ed.width(e) as f64 * 0.5 - c.units(q.x) * e.zoom
+        e.oy = e.h as f64 * 0.5 - c.units(q.y) * e.zoom
         ed.motion(e, 870.0, 720.0)
     }
     if phase == 0 {
@@ -42,22 +43,22 @@ fn replay_input(e: &mut ed.Editor, phase: usize, i: usize, focus: usize) {
             let initial = ed.committed(e).parts[focus].at
             let dx: i32 = if i % 60 < 30 { 1 } else { -1 }
             let dy = if j == 29 { 0 } else { (j % 7) as i32 - 3 }
-            pointer(e, pt(initial.x + dx, initial.y + dy))
+            pointer(e, c.nm(initial.x + dx as i64 * c.GRID, initial.y + dy as i64 * c.GRID))
             if j == 29 {
                 ed.release(e)
-                assert(e.sheet.parts[focus].at.x == initial.x + dx)
+                assert(e.sheet.parts[focus].at.x == initial.x + dx as i64 * c.GRID)
             }
         }
     } else if phase == 4 {
         let j = i % 20
         if j == 0 {
-            pointer(e, pt(q.x + 8, q.y + 3))
+            pointer(e, c.nm(q.x + 8 * c.GRID, q.y + 3 * c.GRID))
             ed.action(e, ed.DRAW)
             assert(e.start.is_some())
         } else if j < 17 {
-            pointer(e, pt(q.x + 9 + (j % 3) as i32, q.y + 3 - (j / 6) as i32))
+            pointer(e, c.nm(q.x + (9 + (j % 3) as i64) * c.GRID, q.y + (3 - (j / 6) as i64) * c.GRID))
         } else if j == 17 {
-            pointer(e, pt(q.x + 8, q.y + 1))
+            pointer(e, c.nm(q.x + 8 * c.GRID, q.y + c.GRID))
             ed.press(e, 1, false)
             assert(e.sheet.wires.len() == 20001)
         } else if j == 18 { ed.cancel(e) } else { ed.undo(e, false) }
@@ -67,8 +68,7 @@ fn replay_input(e: &mut ed.Editor, phase: usize, i: usize, focus: usize) {
 
 fn pace(start: u64, i: usize) -> u64 {
     let target = start + i as u64 * 1000000000 / HZ
-    let now = clock.monotonic_ns()
-    if now < target { clock.sleep((target - now).ns()) }
+    scheduling.wait_until(target)
     target + 1000000000 / HZ
 }
 
@@ -85,7 +85,7 @@ fn verify_trace(e: &ed.Editor) {
         for j in 0..8 {
             let q = c.pin(p, j)
             let net = c.net(q)
-            assert(net != 0 && c.net(pt(p.at.x + if j < 4 { -8 } else { 8 }, q.y)) == net)
+            assert(net != 0 && c.net(c.nm(p.at.x + if j < 4 { -8 * c.GRID } else { 8 * c.GRID }, q.y)) == net)
             if j == 0 { assert(net == supply) } else {
                 assert(!seen[net as usize])
                 seen[net as usize] = true
@@ -94,8 +94,87 @@ fn verify_trace(e: &ed.Editor) {
     }
 }
 
-fn trace_report(phase: usize, cpu: &mut [u64], elapsed: &mut [u64], missed: usize, misses: usize, draws: usize, mapped: usize) {
-    fmt.println("{}  {} samples  {} deadlines missed  {} glyph misses  {} draw calls  {} bytes mapped", phase_name(phase), elapsed.len(), missed, misses, draws, mapped)
-    report("CPU", cpu)
-    report("completion", elapsed)
+// Keep the full critical path, including any late wake or backlog from
+// the previous frame. GPU finish includes queueing and host wake-up.
+type Samples = [u64; TICKS]
+struct FrameTimes {
+    wake: Samples, input: Samples, scene: Samples, ui: Samples,
+    cpu: Samples, finish: Samples, elapsed: Samples, latency: Samples,
+}
+
+fn trace_report(phase: usize, t: &mut FrameTimes, n: usize, missed: usize, misses: usize, draws: usize, mapped: usize) {
+    fmt.println("{}  {} samples  {} deadlines missed  {} glyph misses  {} draw calls  {} bytes mapped", phase_name(phase), n, missed, misses, draws, mapped)
+    report("CPU", &mut t.cpu[0..n])
+    report("completion", &mut t.elapsed[0..n])
+    report("start delay", &mut t.wake[0..n])
+    report("input and analysis", &mut t.input[0..n])
+    report("scene", &mut t.scene[0..n])
+    report("UI", &mut t.ui[0..n])
+    report("submit and wait", &mut t.finish[0..n])
+    report("scheduled to complete", &mut t.latency[0..n])
+}
+
+// Exercise the native event pump, swapchain and fence waiter with the
+// same five-second warmup and six gestures as one full offscreen pass.
+// Present return intervals include host scheduling and swapchain waits.
+// Only external capture can measure physical input-to-pixel latency.
+const WINDOW_WARMUP: usize = 600
+static var window_start: u64 = 0
+static var last_present: u64 = 0
+static var window_input_start: u64 = 0
+static var window_draw: u64 = 0
+static var window_ui: u64 = 0
+static var window_submit: u64 = 0
+struct Gap { interval: u64, idle: u64, prepare: u64, draw: u64, ui: u64, present: u64 }
+static var slowest: [Gap; 6] = [Gap { interval: 0, idle: 0, prepare: 0, draw: 0, ui: 0, present: 0 }; 6]
+static var intervals: [u64; TICKS * 6] = [0; TICKS * 6]
+
+fn window_input(w: &mut win.Window, e: &mut ed.Editor, frame: usize) -> bool {
+    while let Some(event) = w.poll() {
+        match event {
+            win.Event.Close | win.Event.Quit | win.Event.KeyDown { key: win.Key.Escape, .. } => return false,
+            _ => {}
+        }
+    }
+    if frame == 0 { window_start = clock.monotonic_ns() }
+    if frame == WINDOW_WARMUP { window_start = last_present }
+    let warmup = frame < WINDOW_WARMUP
+    let sample = if warmup { frame } else { frame - WINDOW_WARMUP }
+    let _ = pace(window_start, if warmup { sample } else { sample + 1 })
+    window_input_start = clock.monotonic_ns()
+    replay_input(e, sample / TICKS, sample % TICKS, 1025)
+    true
+}
+
+fn window_sample(frame: usize) -> bool {
+    let now = clock.monotonic_ns()
+    if frame >= WINDOW_WARMUP {
+        let i = frame - WINDOW_WARMUP
+        intervals[i] = now - last_present
+        if intervals[i] > slowest[i / TICKS].interval {
+            slowest[i / TICKS] = Gap { interval: intervals[i], idle: window_input_start - last_present,
+                prepare: window_draw - window_input_start, draw: window_ui - window_draw,
+                ui: window_submit - window_ui, present: now - window_submit }
+        }
+    }
+    last_present = now
+    if frame + 1 != WINDOW_WARMUP + intervals.len() { return false }
+    var slow: usize = 0
+    var total: u64 = 0
+    for i in 0..6 {
+        var count: usize = 0
+        for ns in &intervals[i * TICKS..(i + 1) * TICKS] {
+            if ns > 1500000000 / HZ { count += 1 }
+            total += ns
+        }
+        slow += count
+        fmt.println("{} of {} intervals above 12.5 ms", count, TICKS)
+        report(phase_name(i), &mut intervals[i * TICKS..(i + 1) * TICKS])
+        let v = slowest[i]
+        fmt.println("worst interval in us  wait {}  input and stage {}  acquire and draw {}  UI {}  present {}",
+            v.idle / 1000, v.prepare / 1000, v.draw / 1000, v.ui / 1000, v.present / 1000)
+    }
+    report("present interval", &mut intervals)
+    fmt.println("{:.2} presents/s, {} of {} intervals above 12.5 ms", intervals.len() as f64 * 1000000000.0 / total as f64, slow, intervals.len())
+    true
 }
