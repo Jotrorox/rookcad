@@ -1,0 +1,92 @@
+use drawing as dr
+use interchange as ix
+use circuit as c
+use str
+use os.temp
+use os.dir
+use os.file
+use handoff
+
+const TABLE_DOCUMENT: &[u8] = "(table (column_count 2) (border (external yes) (header yes) (stroke (width 0) (type solid) (vendor line))) (separators (rows yes) (cols yes) (stroke (width 0.2) (type dash))) (column_widths 25.4 15.24) (row_heights 6.35 5.08) (custom table) (cells "
+const TABLE_EFFECTS: &[u8] = " (fill (type none)) (effects (font (size 1.27 1.27)) (justify left top))"
+fn sequence_diagram(path: &[u8], corrupt: bool) {
+    var data: [u8; >..] = []
+    data.extend(TABLE_DOCUMENT)
+    data.extend("(table_cell \"Power-up\" (at 7.62 12.7 0) (size 40.64 6.35) (span 2 1) (fill (type color) (color 204 238 221 1)) (effects (font (size 1.27 1.1) (bold yes) (vendor keep)) (justify right)) (uuid \"00000000-0000-0000-0000-000000000101\"))")
+    data.extend("(table_cell \"\" (at 33.02 12.7 0) (size 15.24 6.35)")
+    data.extend(if corrupt { " (span 1 1)" } else { " (span 0 0)" })
+    data.extend(TABLE_EFFECTS)
+    data.extend(" (uuid \"00000000-0000-0000-0000-000000000102\"))")
+    data.extend("(table_cell \"VCC\" (at 7.620 19.050 0) (size 25.4 5.08) (span 1 1) (extension \"untouched\") (margins 0.8 0.2 0.4 0.5)")
+    data.extend(TABLE_EFFECTS)
+    data.extend(" (uuid \"00000000-0000-0000-0000-000000000103\"))")
+    data.extend("(table_cell \"5 V\" (at 33.02 19.05 0) (size 15.24 5.08) (span 1 1)")
+    data.extend(TABLE_EFFECTS)
+    data.extend(" (uuid \"00000000-0000-0000-0000-000000000104\"))))")
+    exchange_write(path, &data)
+}
+
+#[test]
+fn legacy_kicad_table_preserves_cells_extensions_and_geometry_during_source_updates() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-table-ia-", &mut root).unwrap()
+    let src = exchange_file(&root, "input.kicad_sch")
+    let copy = exchange_file(&root, "untouched.kicad_sch")
+    let dst = exchange_file(&root, "edited.kicad_sch")
+    let added = exchange_file(&root, "rows.kicad_sch")
+    let exported = exchange_file(&root, "export.kicad_sch")
+    sequence_diagram(&src, false)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.warnings == 0 && s.parts.len() == 1)
+    let p = s.parts[0]
+    var g = dr.grid()
+    assert(dr.table_part(&p) && p.kiid.len() == 36 && dr.read_grid(&mut g, &s, &p))
+    assert(g.cells.len() == 4 && g.cells[0].columns == 2 && g.cells[1].columns == 0)
+    assert(g.cells[0].fill == Some(0xCCEEDD) && g.cells[0].typeface.bold && g.cells[0].typeface.horizontal == dr.END)
+    assert(g.cells[0].typeface.width == 1100000 && g.format.dividers.pattern == dr.DASH)
+    assert(ix.update(&s, &src, &copy, &mut r))
+    var before: [u8; >..] = []
+    var untouched: [u8; >..] = []
+    let _ = file.read_to(&src, &mut before).unwrap()
+    let _ = file.read_to(&copy, &mut untouched).unwrap()
+    assert(str.eq(&before, &untouched))
+    g.cells[0].typeface.italic = true
+    g.cells[3].text.clear()
+    g.cells[3].text.extend("3.3 V")
+    g.format.border.color = 0xD78815
+    assert(dr.replace_grid(&mut s, 0, &g) && ix.update(&s, &src, &dst, &mut r))
+    var edited: [u8; >..] = []
+    let _ = file.read_to(&dst, &mut edited).unwrap()
+    assert(str.contains(&edited, "(vendor keep)") && str.contains(&edited, "(vendor line)") &&
+        str.contains(&edited, "(at 7.620 19.050 0)") && str.contains(&edited, "(table_cell \"3.3 V\""))
+    assert(ix.read(&mut s, &dst, &mut r) && s.parts[0].uid == p.uid && r.warnings == 0)
+    var returned = dr.grid()
+    assert(dr.read_grid(&mut returned, &s, &s.parts[0]) && dr.same_grid(&g, &returned))
+    assert(dr.change_axis(&mut g, false, 1, true))
+    g.cells[2].text.extend("ADC")
+    assert(dr.replace_grid(&mut s, 0, &g))
+    s.parts[0].at.x += 1234567
+    assert(ix.update(&s, &dst, &added, &mut r))
+    var updated: [u8; >..] = []
+    let _ = file.read_to(&added, &mut updated).unwrap()
+    assert(str.contains(&updated, "(custom table)") && str.contains(&updated, "(extension \"untouched\")"))
+    assert(ix.read(&mut s, &added, &mut r) && s.parts[0].uid == p.uid && r.warnings == 0)
+    assert(dr.read_grid(&mut returned, &s, &s.parts[0]) && dr.same_grid(&g, &returned))
+    assert(handoff.export_file(&s, &exported, false))
+    assert(ix.read(&mut s, &exported, &mut r) && s.parts[0].uid == p.uid && r.warnings == 0)
+    assert(dr.read_grid(&mut returned, &s, &s.parts[0]) && dr.same_grid(&g, &returned))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn invalid_overlap_remains_in_source_with_a_warning() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-table-bad-", &mut root).unwrap()
+    let src = exchange_file(&root, "bad.kicad_sch")
+    sequence_diagram(&src, true)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.ignored == 1 && s.parts.len() == 0)
+    dir.remove_all(&root).unwrap()
+}

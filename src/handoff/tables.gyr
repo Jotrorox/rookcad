@@ -1,0 +1,73 @@
+use fmt.{Writer, add_str}
+use circuit as c
+use drawing as dr
+
+fn table_stroke(w: &mut Writer, pen: dr.Pen) {
+    let style = dr.Style { width: pen.width, color: pen.color, pattern: pen.pattern, ..dr.DEFAULT }
+    art_stroke(w, &style)
+}
+
+fn table_dimensions(w: &mut Writer, sizes: &[i64]) {
+    for v in sizes {
+        add_str(w, " ")
+        mm(w, v)
+    }
+}
+
+fn table_cell(w: &mut Writer, g: &dr.Grid, index: usize, corner: c.Point, s: &c.Sheet, p: &c.Part) {
+    let cell = &g.cells[index]
+    let at = dr.grid_origin(g, index)
+    let n = g.format.widths.len()
+    let size = if cell.columns == 0 { c.nm(g.format.widths[index % n], g.format.heights[index / n]) } else { dr.cell_extent(g, index) }
+    add_str(w, "\n   (table_cell ")
+    art_text(w, &cell.text)
+    add_str(w, if cell.typeface.exclude_sim { " (exclude_from_sim yes) (at " } else { " (exclude_from_sim no) (at " })
+    xy(w, c.nm(corner.x + at.x, corner.y + at.y))
+    add_str(w, if cell.vertical { " 90) (size " } else { " 0) (size " })
+    mm(w, size.x)
+    add_str(w, " ")
+    mm(w, size.y)
+    add_str(w, ")")
+    var face = cell.typeface
+    if cell.vertical { dr.orient_margins(&mut face, 3, false, false) }
+    if let Some(insets) = face.margins {
+        add_str(w, " (margins")
+        table_dimensions(w, &insets)
+        add_str(w, ")")
+    }
+    emit(w, " (span {} {})", cell.columns, cell.rows)
+    if let Some(color) = cell.fill {
+        add_str(w, " (fill (type color)")
+        art_rgb(w, color)
+        add_str(w, ")")
+    } else { add_str(w, " (fill (type none))") }
+    art_effects(w, &face, cell.size, dr.DEFAULT.color)
+    // A duplicated table can share all its immutable source records with
+    // the original. Only the imported instance owns the source cell UUIDs.
+    if p.kiid.len() != 0 && cell.kiid.len() != 0 { emit(w, " (uuid \"{}\")", &cell.kiid) } else { identity(w, s.project ^ index as u64, p.uid, 51) }
+    add_str(w, ")")
+}
+
+fn write_table(w: &mut Writer, s: &c.Sheet, p: &c.Part) -> bool {
+    var g = dr.grid()
+    if !dr.page_grid(&mut g, s, p) { return false }
+    let spec = match dr.read(s, p) { Some(v) => v, None => return false }
+    let corner = dr.table_corner(p, spec.delta)
+    let f = &g.format
+    emit(w, "\n (table (column_count {}) (border", f.widths.len())
+    add_str(w, if f.outer { " (external yes)" } else { " (external no)" })
+    add_str(w, if f.header { " (header yes)" } else { " (header no)" })
+    table_stroke(w, f.border)
+    add_str(w, ") (separators")
+    add_str(w, if f.rows { " (rows yes)" } else { " (rows no)" })
+    add_str(w, if f.columns { " (cols yes)" } else { " (cols no)" })
+    table_stroke(w, f.dividers)
+    add_str(w, ") (column_widths")
+    table_dimensions(w, &f.widths)
+    add_str(w, ") (row_heights")
+    table_dimensions(w, &f.heights)
+    emit(w, ") (uuid \"{}\") (cells", &symbol_uuid(s.project, p))
+    for i in 0..g.cells.len() { table_cell(w, &g, i, corner, s, p) }
+    add_str(w, "\n ))")
+    true
+}

@@ -1,0 +1,127 @@
+use drawing as dr
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+fn patch_cell(edits: &mut Patches, t: &sx.Tree, k: usize, doc: &Document, item: usize) -> bool {
+    var exact = true
+    let tree = &doc.tree
+    let a = match cell_info(t, k, &mut exact) { Some(v) => v, None => return false }
+    let b = match cell_info(tree, item, &mut exact) { Some(v) => v, None => return false }
+    if a.kiid.len() == 0 { art_copy(edits, t, k, doc, item, "uuid") }
+    if !str.eq(&a.text, &b.text) { set_string(edits, t, sx.nth(t, k, 1), &b.text) }
+    let x = match origin(t, sx.child(t, k, "at")) { Some(v) => v, None => return false }
+    let y = match origin(tree, sx.child(tree, item, "at")) { Some(v) => v, None => return false }
+    if !c.same(x, y) || a.vertical != b.vertical { art_copy(edits, t, k, doc, item, "at") }
+    if !c.same(art_size(t, k), art_size(tree, item)) { art_copy(edits, t, k, doc, item, "size") }
+    if a.rows != b.rows || a.columns != b.columns { art_copy(edits, t, k, doc, item, "span") }
+    if !dr.same_cell_type(&a, &b) || a.size != b.size { type_patch(edits, t, k, doc, item) }
+    if a.fill != b.fill {
+        let old = sx.child(t, k, "fill")
+        if old == sx.NONE { art_copy(edits, t, k, doc, item, "fill") } else {
+            let new_fill = sx.child(tree, item, "fill")
+            type_option(edits, t, old, doc, new_fill, "type")
+            type_option(edits, t, old, doc, new_fill, "color")
+        }
+    }
+    !edits.failed
+}
+
+fn table_edges(edits: &mut Patches, t: &sx.Tree, k: usize, doc: &Document, item: usize, name: &[u8], a: dr.Pen, b: dr.Pen) {
+    let old = sx.child(t, k, name)
+    let fresh = sx.child(&doc.tree, item, name)
+    if old == sx.NONE { art_copy(edits, t, k, doc, item, name)
+        return }
+    for key in ["external", "header", "rows", "cols"] {
+        if yes_or_token(t, old, key) != yes_or_token(&doc.tree, fresh, key) { art_copy(edits, t, old, doc, fresh, key) }
+    }
+    let pen = sx.child(t, old, "stroke")
+    let stroke = sx.child(&doc.tree, fresh, "stroke")
+    if pen == sx.NONE {
+        if a.color != b.color || a.width != b.width || a.pattern != b.pattern { art_copy(edits, t, old, doc, fresh, "stroke") }
+        return
+    }
+    if a.width != b.width { art_copy(edits, t, pen, doc, stroke, "width") }
+    if a.color != b.color { art_copy(edits, t, pen, doc, stroke, "color") }
+    if a.pattern != b.pattern { art_copy(edits, t, pen, doc, stroke, "type") }
+}
+
+fn same_sizes(a: &[i64], b: &[i64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// When rows move, so do their private metadata and comments. Isolate
+// each original cell's patches and append only that range of the source.
+fn updated_cell(out: &mut [u8; >..], source: &Document, k: usize, doc: &Document, item: usize) -> bool {
+    var piece = patches()
+    if !patch_cell(&mut piece, &source.tree, k, doc, item) { return false }
+    let (a, b) = sx.span(&source.tree, k)
+    for i in 0..piece.edits.len() {
+        let change = &mut piece.edits[i]
+        if change.start < a || change.end > b { return false }
+        change.start -= a
+        change.end -= a
+    }
+    patch_bytes(&mut piece, &source.data[a..b], out)
+}
+
+fn patch_table(edits: &mut Patches, source: &Document, k: usize, doc: &Document, item: usize) -> bool {
+    let t = &source.tree
+    let tree = &doc.tree
+    var a = dr.GRID_FORMAT
+    var b = dr.GRID_FORMAT
+    var exact = true
+    if !table_style(&mut a, t, k, &mut exact) || !table_style(&mut b, tree, item, &mut exact) { return false }
+    if item_id(t, k).len() == 0 { art_copy(edits, t, k, doc, item, "uuid") }
+    if a.widths.len() != b.widths.len() { art_copy(edits, t, k, doc, item, "column_count") }
+    if !same_sizes(&a.widths, &b.widths) { art_copy(edits, t, k, doc, item, "column_widths") }
+    if !same_sizes(&a.heights, &b.heights) { art_copy(edits, t, k, doc, item, "row_heights") }
+    table_edges(edits, t, k, doc, item, "border", a.border, b.border)
+    table_edges(edits, t, k, doc, item, "separators", a.dividers, b.dividers)
+    let prior = sx.child(t, k, "cells")
+    let current = sx.child(tree, item, "cells")
+    var before = sx.nth(t, prior, 1)
+    var after = sx.nth(tree, current, 1)
+    var ordered = true
+    var keys: [map.Slot<u64, usize>; >..] = []
+    while before != sx.NONE {
+        let id = item_id(t, before)
+        if id.len() > 0 { let _ = map.insert(&mut keys, local_id(id), before) }
+        if after == sx.NONE || !str.eq_ignore_case(id, item_id(tree, after)) { ordered = false }
+        before = sx.next(t, before)
+        after = sx.next(tree, after)
+    }
+    before = sx.nth(t, prior, 1)
+    if ordered && after == sx.NONE {
+        after = sx.nth(tree, current, 1)
+        while before != sx.NONE {
+            if !patch_cell(edits, t, before, doc, after) { return false }
+            before = sx.next(t, before)
+            after = sx.next(tree, after)
+        }
+        return true
+    }
+    var body: [u8; >..] = []
+    body.extend("(cells")
+    after = sx.nth(tree, current, 1)
+    while after != sx.NONE {
+        if !body.try_reserve(4) { return false }
+        body.extend("\n   ")
+        let uid = local_id(item_id(tree, after))
+        if let Some(old) = map.get(&keys, uid) {
+            if !updated_cell(&mut body, source, old, doc, after) { return false }
+        } else {
+            let text = raw(doc, after)
+            if text.len() + body.len() > MAX_FILE || !body.try_reserve(text.len()) { return false }
+            body.extend(text)
+        }
+        after = sx.next(tree, after)
+    }
+    if !body.try_reserve(1) { return false }
+    body.push(41)
+    change(edits, t, prior, &body)
+    !edits.failed
+}

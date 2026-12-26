@@ -1,0 +1,118 @@
+use drawing as dr
+use circuit as c
+use sexpr as sx
+use str
+use collections.map
+
+fn table_sizes(sizes: &mut dr.Measures, t: &sx.Tree, node: usize) -> bool {
+    var i = sx.nth(t, node, 1)
+    sizes.clear()
+    while i != sx.NONE {
+        let v = match sx.millimetres(sx.text(t, i)) { Some(n) => n, None => return false }
+        if sizes.push(v).is_none() { return false }
+        i = sx.next(t, i)
+    }
+    dr.table_sum(sizes) > 0
+}
+
+fn table_pen(t: &sx.Tree, parent: usize, exact: &mut bool) -> dr.Pen {
+    let line = sx.child(t, parent, "stroke")
+    let width = sx.nm(t, sx.child(t, line, "width"), 1).unwrap_or(0)
+    let pattern = art_pattern(attribute(t, line, "type"))
+    if pattern.is_none() { exact = false }
+    dr.Pen { width: width, color: art_color(t, line).unwrap_or(dr.GRID_PEN.color), pattern: pattern.unwrap_or(dr.SOLID) }
+}
+
+fn table_style(f: &mut dr.GridFormat, t: &sx.Tree, node: usize, exact: &mut bool) -> bool {
+    let cols = str.parse_u32(attribute(t, node, "column_count")).unwrap_or(0) as usize
+    if !table_sizes(&mut f.widths, t, sx.child(t, node, "column_widths")) ||
+        !table_sizes(&mut f.heights, t, sx.child(t, node, "row_heights")) ||
+        cols != f.widths.len() || !dr.dimensions_ok(cols, f.heights.len()) { return false }
+    let frame = sx.child(t, node, "border")
+    let dividers = sx.child(t, node, "separators")
+    f.outer = yes_or_token(t, frame, "external")
+    f.header = yes_or_token(t, frame, "header")
+    f.rows = yes_or_token(t, dividers, "rows")
+    f.columns = yes_or_token(t, dividers, "cols")
+    f.border = table_pen(t, frame, exact)
+    f.dividers = table_pen(t, dividers, exact)
+    dr.valid_pen(f.border) && dr.valid_pen(f.dividers)
+}
+
+fn cell_info(t: &sx.Tree, node: usize, exact: &mut bool) -> Option<dr.Cell> {
+    let text = sx.arg(t, node, 1)
+    let uuid = item_id(t, node)
+    if !str.eq(sx.head(t, node), "table_cell") || text.len() > 2048 ||
+        (uuid.len() > 0 && !uuid_ok(uuid)) { return None }
+    let size = art_size(t, sx.child(t, sx.child(t, node, "effects"), "font"))
+    let angle = match turn(t, node) { Some(v) => v, None => return None }
+    if size.x < 10000 || size.y < 1 { return None }
+    var spec = dr.spec(dr.BOX)
+    spec.style.size = size.x
+    if !read_type(t, node, &mut spec, angle, size) || !art_interior(t, node, dr.BOX, &mut spec.style) { exact = false }
+    var cell = dr.CELL
+    cell.kiid.extend(uuid)
+    cell.text.extend(text)
+    cell.vertical = angle % 2 == 1
+    cell.size = size.x
+    cell.typeface = spec.typeface
+    if spec.style.fill { cell.fill = Some(dr.brush(&spec.style)) }
+    let span = sx.child(t, node, "span")
+    if span != sx.NONE {
+        cell.columns = str.parse_u32(sx.arg(t, span, 1)).unwrap_or(0xFFFFFFFF) as usize
+        cell.rows = str.parse_u32(sx.arg(t, span, 2)).unwrap_or(0xFFFFFFFF) as usize
+    }
+    Some(cell)
+}
+
+// A legacy table can lack a UUID even though every child has one.
+// Derive a table ID from its first cell until an edit persists that ID.
+fn table_id(s: &c.Sheet, t: &sx.Tree, node: usize, first: usize) -> [u8; ..36] {
+    var id: [u8; ..36] = []
+    let value = item_id(t, node)
+    if uuid_ok(value) { id.extend(value)
+        return id }
+    let base = item_id(t, first)
+    if value.len() > 0 || !uuid_ok(base) { return id }
+    generated_id(s, local_id(base), 0x5441424C45)
+}
+
+fn import_table(s: &mut c.Sheet, t: &sx.Tree, node: usize, r: &mut Report) -> Option<c.Part> {
+    var g = dr.grid()
+    var exact = true
+    if !table_style(&mut g.format, t, node, &mut exact) { return None }
+    let count = g.format.widths.len() * g.format.heights.len()
+    let content = sx.child(t, node, "cells")
+    let first = sx.child(t, content, "table_cell")
+    let id = table_id(s, t, node, first)
+    let at = match origin(t, sx.child(t, first, "at")) { Some(v) => v, None => return None }
+    if id.len() == 0 || !g.cells.try_reserve(count) { return None }
+    var keys: [map.Slot<u64, bool>; >..] = []
+    var i = sx.nth(t, content, 1)
+    while i != sx.NONE {
+        let next = sx.next(t, i)
+        if !str.eq(sx.head(t, i), "table_cell") { return None }
+        if g.cells.len() >= count { return None }
+        let cell = match cell_info(t, i, &mut exact) { Some(v) => v, None => return None }
+        if cell.kiid.len() > 0 && map.insert(&mut keys, local_id(&cell.kiid), true).is_some() { return None }
+        let expected = dr.grid_origin(&g, g.cells.len())
+        let anchor = match origin(t, sx.child(t, i, "at")) { Some(v) => v, None => return None }
+        if cell.columns != 0 && (at.x + expected.x != anchor.x || at.y + expected.y != anchor.y) { exact = false }
+        g.cells.push(cell)
+        i = next
+    }
+    if g.cells.len() != count { return None }
+    var p = match dr.table(s, local_id(&id), at, &g) { Some(v) => v, None => return None }
+    p.kiid.extend(&id)
+    p.locked = yes_or_token(t, node, "locked")
+    if !exact {
+        warning(r, SIMPLIFIED, r.sheets + 1, "Normalized table positions or styling. Original details retained in source", "table", &id)
+    }
+    Some(p)
+}
+
+fn same_table(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
+    var left = dr.grid()
+    var right = dr.grid()
+    dr.page_grid(&mut left, s, a) && dr.page_grid(&mut right, t, b) && dr.same_grid(&left, &right)
+}
