@@ -78,7 +78,7 @@ fn user_net(p: &Plan, g: &mut c.Graph, s: &c.Sheet, text: &[u8]) -> Result<u32, 
     Ok(remap(p, n))
 }
 
-fn pin_mapping(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, cfg: json.Value) -> Result<(), Status> {
+fn pin_mapping(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, cfg: json.Value, assignment: &Assignment) -> Result<(), Status> {
     let part = &s.parts[i]
     let id = reference(part)
     let pins = json.get(cfg, "pins")
@@ -93,7 +93,8 @@ fn pin_mapping(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, cfg: json.V
             p.nodes.push(remap(p, n))
         }
     } else {
-        let chosen = option_text(cfg, "pins", field(s, part, "Spice.Pins"))?
+        if !json.exists(pins) && assignment.invalid_pins { return Err(explain(&id, "Review the imported pin mapping or set the physical pin order.")) }
+        let chosen = option_text(cfg, "pins", &assignment.pins)?
         let order: &[u8] = if chosen.len() == 0 && part.kind == c.LED { "2 1" } else { chosen }
         if order.len() == 0 {
             if part.units > 1 || part.package != 0 { return Err(explain(&id, "List package pins explicitly in Spice.Pins.")) }
@@ -154,18 +155,33 @@ fn add_part(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, setup: json.Va
     let enabled = json.get(cfg, "enabled")
     if json.exists(enabled) && !json.is_bool(enabled) { return Err(explain(&id, "Set enabled to true or false.")) }
     if !json.as_bool(enabled).unwrap_or(!part.dnp) { return Ok(()) }
-    let key = option_text(cfg, "device", default_device(s, part))?
+    var assigned = device_fields(s, part)
+    let key = option_text(cfg, "device", &assigned.device)?
     if str.eq_ignore_case(key, "skip") { return Ok(()) }
     if key.len() != 1 { return Err(explain(&id, "Assign Spice.Device or explicitly choose skip.")) }
     let kind = str.upper(key[0])
     let first = p.nodes.len()
-    pin_mapping(p, g, s, i, cfg)?
+    let named = str.find("DQJMX", kind).is_some()
+    if named && assigned.invalid_model && !json.has(cfg, "model") {
+        return Err(explain(&id, "Review the imported model parameters and assign a compatible model."))
+    }
+    if !named && assigned.invalid_value && !json.has(cfg, "value") {
+        return Err(explain(&id, "Unsupported simulation parameters. Set a numeric value or source waveform."))
+    }
+    let model = option_text(cfg, "model", &assigned.model)?
+    if kind == b'X' && !json.exists(named_definition(json.get(setup, "subcircuits"), model)) {
+        return Err(explain(&id, "Import a model library or choose a defined subcircuit before mapping the pins."))
+    }
+    if assigned.mapping.len() != 0 && !json.has(cfg, "pins") {
+        assigned.invalid_pins = kind != b'X' || !subcircuit_pins(&assigned.mapping, setup, model, &mut assigned.pins)
+    }
+    pin_mapping(p, g, s, i, cfg, &assigned)?
     let terminals = p.nodes.len() - first
     if !valid_count(kind, terminals) { return Err(explain(&id, "Check the SPICE device and number of mapped pins.")) }
-    let override = field(s, part, "Spice.Value")
+    let override = &assigned.value
     let value = option_text(cfg, "value", if override.len() != 0 { override } else { &part.value })?
     let offset = p.parameters.len()
-    let initial = option_text(cfg, "initial", field(s, part, "Spice.IC"))?
+    let initial = option_text(cfg, "initial", &assigned.initial)?
     if initial.len() != 0 && kind != b'C' && kind != b'L' {
         return Err(explain(&id, "Initial conditions apply to capacitors and inductors."))
     }
@@ -185,7 +201,6 @@ fn add_part(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, setup: json.Va
             if !source_tokens(value, &mut p.parameters, false, &mut p.timing) { return Err(explain(&id, "Check the voltage or current source value.")) }
         }
         _ => {
-            let model = option_text(cfg, "model", field(s, part, "Spice.Model"))?
             if !model_matches(setup, model, kind, terminals) { return Err(explain(&id, "Assign a compatible named SPICE model or subcircuit.")) }
             if kind == b'X' {
                 let index = sub_index(json.get(setup, "subcircuits"), model)

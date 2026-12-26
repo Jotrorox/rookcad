@@ -1,0 +1,64 @@
+use str
+use encoding.json
+
+fn spice_slot(kind: u8, terminal: &[u8], ports: &[[u8; ..64]]) -> usize {
+    // A subcircuit may declare numbered terminals in any order. Resolve
+    // names first, including numeric names such as 99 or 50 on op-amps.
+    if kind == b'X' {
+        for j in 0..ports.len() { if str.eq_ignore_case(terminal, &ports[j]) { return j + 1 } }
+        return 0
+    }
+    if let Some(n) = str.parse_u32(terminal) { return n as usize }
+    if terminal.len() != 1 { return 0 }
+    let ch = str.upper(terminal[0])
+    let names: &[u8] = match kind {
+        b'R' | b'C' | b'L' | b'V' | b'I' => "+-",
+        b'D' => "AK",
+        b'Q' => "CBES",
+        b'M' => "DGSB",
+        b'J' => "DGS",
+        _ => "",
+    }
+    if let Some(n) = str.find(names, ch) { return n + 1 }
+    0
+}
+
+// Sim.Pins stores physical=terminal pairs. Spice.Pins and the deck
+// generator consume physical numbers listed in model terminal order.
+pub fn mapped_pins(src: &[u8], kind: u8, ports: &[[u8; ..64]], out: &mut [u8; ..2048]) -> bool {
+    if src.len() > 512 || out.len() != 0 { return false }
+    var order: [[u8; ..32]; 256] = [[]; 256]
+    var count: usize = 0
+    var items = str.fields(src)
+    while let Some(item) = items.next() {
+        let (pin, terminal) = match str.split_once(item, b'=') { Some(v) => v, None => return false }
+        let slot = spice_slot(kind, terminal, ports)
+        if pin.len() == 0 || pin.len() > 32 || slot < 1 || slot > 256 { return false }
+        let value = &mut order[slot - 1]
+        if value.len() > 0 {
+            if !str.eq(value, pin) { return false }
+        } else { value.extend(pin) }
+        count = count.max(slot)
+    }
+    if !valid_count(kind, count) || (kind == b'X' && count != ports.len()) { return false }
+    for i in 0..count { if order[i].len() == 0 { return false } }
+    for i in 0..count {
+        if i != 0 { out.push(32).unwrap() }
+        out.extend(&order[i])
+    }
+    true
+}
+
+fn subcircuit_pins(src: &[u8], cfg: json.Value, model: &[u8], out: &mut [u8; ..2048]) -> bool {
+    let sub = named_definition(json.get(cfg, "subcircuits"), model)
+    let pins = json.get(sub, "ports")
+    if !json.is_array(pins) || !valid_count(b'X', json.len(pins)) { return false }
+    var ports: [[u8; ..64]; ..256] = []
+    var it = json.iter(pins)
+    while let Some(item) = json.next(&mut it) {
+        let id = json.as_str(item).unwrap_or("")
+        if !node_id(id) { return false }
+        ports.push(name(id)).unwrap()
+    }
+    mapped_pins(src, b'X', &ports, out)
+}

@@ -146,6 +146,20 @@ fn sim_pin_candidates(v: &SimCircuit, d: &SimDevice) -> bool {
     true
 }
 
+fn sim_assign_order(m: &mut SimMapping, order: &[u8]) -> usize {
+    var words = str.fields(order)
+    var k: usize = 0
+    while let Some(number) = words.next() {
+        if k >= 256 { break }
+        for j in 0..sim_candidates.len() {
+            if str.eq(&sim_candidates[j].number, number) { m.mapped[k] = j
+                break }
+        }
+        k += 1
+    }
+    k
+}
+
 pub fn sim_map_open(e: &Editor) {
     if form.tab != sim.DEVICES_TAB || simulation.running { return }
     if form.fields[1].readonly { sim_notice(false, "Edit this long pin mapping in the setup file.")
@@ -162,23 +176,22 @@ pub fn sim_map_open(e: &Editor) {
     let m = &mut sim_mapping_state
     m.kind = if device.len() == 1 { str.upper(device[0]) } else { 0 }
     if model.len() <= 64 && str.find("DQJMX", m.kind).is_some() { m.model.extend(model) }
-    var words = str.fields(chosen)
-    var k: usize = 0
-    while let Some(number) = words.next() {
-        if k >= 256 { break }
-        for j in 0..sim_candidates.len() {
-            if str.eq(&sim_candidates[j].number, number) { m.mapped[k] = j
-                break }
-        }
-        k += 1
-    }
+    var k = sim_assign_order(m, chosen)
     let substrate = k == 4 || (k == 0 && sim_candidates.len() == 4)
     let status = sim.port_order(&setup_bytes, m.kind, model, substrate, &mut m.order)
     if !status.ok { sim_notice(false, &status.message)
         return }
+    let mapping = sim_default(v, p, 5)
+    var invalid = p.invalid_pins && k == 0
+    if k == 0 && mapping.len() > 0 {
+        var order_text: [u8; ..2048] = []
+        if m.kind == b'X' && sim.mapped_pins(mapping, m.kind, &m.order, &mut order_text) {
+            k = sim_assign_order(m, &order_text)
+        } else { invalid = true }
+    }
     // Never guess a subset of a larger package. An existing order or a
     // single-unit symbol with an exact number of pins is a useful starting point.
-    if k == 0 && p.simple && sim_candidates.len() == m.order.len() {
+    if !invalid && k == 0 && p.simple && sim_candidates.len() == m.order.len() {
         for j in 0..m.order.len() { m.mapped[j] = j }
     }
     sim_picker_state = SIM_PICKER
@@ -186,7 +199,8 @@ pub fn sim_map_open(e: &Editor) {
     sim_picker_filter()
     sim_map_port(0)
     editing.field = SIM_BLUR
-    sim_notice(true, "Select a model terminal, then a package pin. You can reuse the same pin for tied terminals.")
+    if invalid { sim_notice(false, "Imported pins do not match this model. Map its terminals to physical pins.") }
+    else { sim_notice(true, "Select a model terminal, then a package pin. You can reuse the same pin for tied terminals.") }
 }
 
 pub fn sim_map_port(i: usize) {

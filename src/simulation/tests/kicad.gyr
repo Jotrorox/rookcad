@@ -1,0 +1,142 @@
+use circuit as c
+use simulation as sim
+use editor as ed
+use str
+use os.file
+use os.dir
+use os.temp
+
+fn numeric_source(s: &mut c.Sheet) {
+    c.demo(s)
+    for i in 2..6 { s.parts[i].dnp = true }
+    assert(c.assign_field(s, 0, "Sim.Device", "V"))
+    assert(c.assign_field(s, 0, "Sim.Type", "SIN"))
+    assert(c.assign_field(s, 0, "Sim.Params", "dc=0 ampl=1 f=1k ac=1"))
+    assert(c.assign_field(s, 0, "Sim.Pins", "2=- 1=+"))
+    assert(c.assign_field(s, 1, "Sim.Device", "C"))
+    assert(c.assign_field(s, 1, "Sim.Params", "c=\"12n\" ic=0.2"))
+}
+
+#[test]
+fn simulation_kicad_polarities_scalar_fields_and_precedence() {
+    var s = c.empty()
+    numeric_source(&mut s)
+    let cfg: &[u8] = "{\"version\":1,\"analysis\":\"ac dec 10 1 1k\"}"
+    assert(str.eq(&sim.device_fields(&s, &s.parts[0]).pins, "1 2"))
+    var data: [u8; >..] = []
+    assert(sim.deck(&s, cfg, &mut data).ok)
+    assert(str.contains(&data, " 0 DC 0e0 AC 1e0 SIN(0e0 1e0 1e3 0e0 0e0 0e0)"))
+    assert(str.contains(&data, " IC=2e-1\n"))
+    assert(str.eq(c.find_field(&s, &s.parts[0], "Sim.Pins").unwrap(), "2=- 1=+"))
+    assert(c.assign_field(&mut s, 0, "Sim.Pins", "1=- 2=+"))
+    var reversed: [u8; >..] = []
+    assert(sim.deck(&s, cfg, &mut reversed).ok && str.contains(&reversed, "VJ1 0 n"))
+    assert(c.assign_field(&mut s, 0, "Sim.Pins", "1=- 2=-"))
+    reject(&s, cfg)
+    assert(c.assign_field(&mut s, 0, "Spice.Pins", "1 2"))
+    assert(c.assign_field(&mut s, 0, "Sim.Params", "dc=5 ampl=1 f=1k f=13"))
+    reject(&s, cfg)
+    assert(c.assign_field(&mut s, 0, "Spice.Value", "5"))
+    var explicit: [u8; >..] = []
+    assert(sim.deck(&s, "{\"version\":1}", &mut explicit).ok && str.contains(&explicit, " 0 DC 5e0\n"))
+    var override: [u8; >..] = []
+    assert(sim.deck(&s, "{\"version\":1,\"parts\":{\"J1\":{\"value\":\"3.3\"}}}", &mut override).ok)
+    assert(str.contains(&override, " 0 DC 3.3e0\n"))
+    assert(c.assign_field(&mut s, 0, "Spice_Netlist_Enabled", "N"))
+    assert(str.eq(&sim.device_fields(&s, &s.parts[0]).device, "skip"))
+}
+
+#[test]
+fn simulation_kicad_source_templates_and_spice_suffixes() {
+    var s = c.empty()
+    numeric_source(&mut s)
+    let types: [&[u8]; 7] = ["DC", "SIN", "PULSE", "EXP", "PWL", "WHITENOISE", "RANDUNIFORM"]
+    let params: [&[u8]; 7] = ["ac=1 ph=-90", "dc=0 ampl=1 f=10M td=1n theta=10G",
+        "y1=-1 y2=1 td=2n tr=30n tf=2n tw=50n per=100n",
+        "y1=-4 y2=-1 td1=2n tau1=30n td2=60n tau2=40n",
+        "pwl=\"0 -1.2 10m -1.2 10.01m -1.6 20m -1.6\"",
+        "rms=100m dt=500p ac=0 ph=0", "ts=100ns td=10ns range=2 offset=-1"]
+    let expected: [&[u8]; 7] = ["AC 1e0 -9e1", "SIN(0e0 1e0 1e7", "PULSE(-1e0 1e0", "EXP(-4e0 -1e0",
+        "PWL(0e0 -1.2e0", "TRNOISE(1e-1 ", "TRRANDOM(1e0 "]
+    let cfg: &[u8] = "{\"version\":1}"
+    for i in 0..types.len() {
+        assert(c.assign_field(&mut s, 0, "Sim.Type", types[i]))
+        assert(c.assign_field(&mut s, 0, "Sim.Params", params[i]))
+        var out: [u8; >..] = []
+        assert(sim.deck(&s, cfg, &mut out).ok)
+        assert(str.contains(&out, expected[i]))
+    }
+    assert(c.assign_field(&mut s, 0, "Sim.Device", "SPICE"))
+    assert(c.assign_field(&mut s, 0, "Sim.Params", "type=\"V\" model=\"sin(0 1 10M)\" lib=\"\""))
+    var raw: [u8; >..] = []
+    assert(sim.deck(&s, cfg, &mut raw).ok && str.contains(&raw, "SIN(0e0 1e0 1e-2)"))
+    let bad: [&[u8]; 5] = ["type=V model=\"dc 0 .end\"", "type=V model=\"pulse(1 2)\"",
+        "type=V model=\"1\" junk=0", "type=V model=\"1\"model=\"2\"", "type=V model=\"dc 5\n.control\""]
+    for entry in bad {
+        if c.assign_field(&mut s, 0, "Sim.Params", entry) { reject(&s, cfg) }
+    }
+}
+
+#[test]
+fn simulation_kicad_pins_follow_named_ports_and_require_supplied_models() {
+    var s = c.empty()
+    numeric_source(&mut s)
+    s.parts[2].dnp = false
+    assert(c.assign_field(&mut s, 2, "Sim.Device", "SUBCKT"))
+    assert(c.assign_field(&mut s, 2, "Sim.Name", "Buffer"))
+    assert(c.assign_field(&mut s, 2, "Sim.Library", "/deliberately/absent.lib"))
+    assert(c.assign_field(&mut s, 2, "Sim.Pins", "1=ref 2=output 3=input"))
+    reject(&s, "{\"version\":1}")
+    let cfg: &[u8] = "{\"version\":1,\"subcircuits\":{\"Buffer\":{\"ports\":[\"input\",\"ref\",\"output\"],\"elements\":[\"E1 output ref input ref 1\"]}}}"
+    var native: [u8; >..] = []
+    assert(sim.deck(&s, cfg, &mut native).ok)
+    var manual: [u8; >..] = []
+    assert(c.assign_field(&mut s, 2, "Spice.Pins", "3 1 2"))
+    assert(sim.deck(&s, cfg, &mut manual).ok && str.eq(&manual, &native))
+    assert(c.assign_field(&mut s, 5, "Sim.Device", "D"))
+    assert(c.assign_field(&mut s, 5, "Sim.Pins", "1=K 2=A"))
+    assert(str.eq(&sim.device_fields(&s, &s.parts[5]).pins, "2 1"))
+    assert(c.assign_field(&mut s, 5, "Sim.Pins", "1=A 2=K"))
+    assert(str.eq(&sim.device_fields(&s, &s.parts[5]).pins, "1 2"))
+}
+
+fn analysis_note(s: &mut c.Sheet, body: &[u8]) {
+    var v = c.next_part(s, c.NOTE, c.pt(22, 24))
+    v.value.clear()
+    v.value.extend(body)
+    s.parts.push(v)
+}
+
+#[test]
+fn simulation_kicad_one_analysis_note_populates_setup_and_editor_only() {
+    var e = ed.init()
+    numeric_source(&mut e.sheet)
+    analysis_note(&mut e.sheet, "*.tran 1n 1m")
+    analysis_note(&mut e.sheet, ".ac dec 20 1 1Meg")
+    ed.reset(&mut e)
+    ed.sim_open(&mut e)
+    ed.sim_command(&mut e, ed.SIM_AUTO, "")
+    assert(str.eq(&ed.sim_form().fields[0].text, "ac dec 20 1 1Meg"))
+    assert(!ed.sim_dirty() && !ed.dirty(&e))
+    ed.sim_command(&mut e, ed.SIM_CLOSE, "")
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-analyses-", &mut root).unwrap()
+    let path = temp_path(&root, "template.json")
+    assert(sim.setup(&e.sheet, &path).ok)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&path, &mut data).unwrap()
+    assert(str.contains(&data, "ac dec 20 1 1Meg") && str.contains(&data, "1 2"))
+    dir.remove_all(&root).unwrap()
+    let _ = e.sheet.parts.pop()
+    analysis_note(&mut e.sheet, ".tran 1u 20M")
+    assert(str.eq(&sim.analysis_hint(&e.sheet), "tran 1u 2e-2"))
+    analysis_note(&mut e.sheet, ".op")
+    assert(sim.analysis_hint(&e.sheet).len() == 0)
+    let _ = e.sheet.parts.pop()
+    analysis_note(&mut e.sheet, ".control")
+    assert(sim.analysis_hint(&e.sheet).len() == 0)
+    let _ = e.sheet.parts.pop()
+    let _ = e.sheet.parts.pop()
+    analysis_note(&mut e.sheet, ".dc J1 0 5 0.1")
+    assert(str.eq(&sim.analysis_hint(&e.sheet), "dc J1 0 5 0.1"))
+}

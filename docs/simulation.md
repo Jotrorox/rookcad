@@ -57,7 +57,8 @@ changed on disk, reopen it first.
 
 - **Analysis** sets the directive, probes, optional component sweep, ground,
   temperature in degrees Celsius and report title. Presets populate editable
-  values. **Use fields** returns to the operating point using schematic fields.
+  values. **Use fields** reloads schematic defaults and a recognized analysis note.
+  Without a single usable note the default is an operating point.
 - **Devices** changes a package's model, pin order, value, initial condition
   or population for this simulation. Empty fields inherit schematic values.
   **Choose model** lists the setup's semiconductor models and subcircuits.
@@ -247,6 +248,41 @@ time-domain waveform. Attach a source to a component or add it under
   ],
   "probes": ["V(IN)", "V(OUT)", "I(Vtest)"]
 }
+```
+
+## Simulation fields on imported KiCad schematics
+
+The simulator reads the saved `Sim.Device`, `Sim.Pins`, `Sim.Type`,
+`Sim.Params` and `Sim.Name` fields without rewriting the original symbols.
+For instance `1=K 2=A` on a diode puts physical pin 2 before pin 1 in the
+SPICE deck. A subcircuit maps each terminal by its declared port name,
+including numeric names. Load the subcircuit before reviewing **Map pins**.
+
+- A setup override has priority. The native `Spice.Device` field selects
+  an explicit native mapping. Individual `Spice.Pins`, `Spice.Value` and
+  `Spice.Model` overrides can also replace specific imported defaults.
+- Supported imported values include numeric R, L and C parameters,
+  C and L initial conditions, DC and AC amplitudes, sine, pulse,
+  exponential, piecewise linear, white noise and uniform random sources.
+  A raw `SPICE` source or passive value uses SPICE suffixes. The simulator
+  rejects unrecognized parameters or requests a replacement assignment.
+- A single standalone `.op`, `.dc`, `.ac` or `.tran` text note can populate
+  **Use fields** or a new **Template** after validation. The explicit CLI
+  `--auto` setting always requests an operating point. Other annotations
+  cannot inject directives or a control script.
+- A library path in a symbol stays descriptive. Choose **Import library**
+  or supply the file explicitly with `--sim-import`. Check the import
+  report for unsupported models before running a design.
+
+For example, after importing the [KiCad 10 rectifier](https://gitlab.com/kicad/code/kicad/-/tree/10.0.0/demos/simulation/rectifier)
+into a new folder named `native`, its model can be assigned from the
+included `diode.mod` file. Run the full sequence from the example directory.
+
+```sh
+rookcad --import-kicad-project rectifier.kicad_pro native
+rookcad --sim-template rectifier.json native/project.rookpro
+rookcad --sim-import diode.mod ready.json rectifier.json
+rookcad --simulate native/project.rookpro ready.json rectifier-results
 ```
 
 ## Device and model assignment

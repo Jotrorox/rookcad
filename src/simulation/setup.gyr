@@ -22,7 +22,9 @@ pub fn setup(s: &c.Sheet, path: &[u8]) -> Status {
     var data: [u8; >..] = []
     if !storage.grow(&mut data, 2 * 1024 * 1024) { return fail("Could not allocate the setup buffer.") }
     var w = json.pretty(&mut data, 2)
-    w.begin_object().key("version").uint(1).key("title").str("Circuit simulation").key("analysis").str("op")
+    var hint = analysis_hint(s)
+    if hint.len() == 0 { hint.extend("op") }
+    w.begin_object().key("version").uint(1).key("title").str("Circuit simulation").key("analysis").str(&hint)
     let use_zero = lookup_net(&mut graph, s, "GND").is_none() && lookup_net(&mut graph, s, "0").is_some()
     w.key("ground").str(if use_zero { "0" } else { "GND" })
     w.key("parts").begin_object()
@@ -30,7 +32,8 @@ pub fn setup(s: &c.Sheet, path: &[u8]) -> Status {
     for i in 0..s.parts.len() {
         let v = &s.parts[i]
         if !c.physical(v.kind) || !c.first_unit(s, i) { continue }
-        let device = default_device(s, v)
+        let assignment = device_fields(s, v)
+        let device = &assignment.device
         w.key(&reference(v)).begin_object()
         if device.len() == 0 {
             w.key("device").str("assign")
@@ -38,13 +41,20 @@ pub fn setup(s: &c.Sheet, path: &[u8]) -> Status {
         } else {
             w.key("device").str(device)
             if device.len() == 1 && str.find("DQJMXdqjmx", device[0]).is_some() {
-                let key = field(s, v, "Spice.Model")
-                w.key("model").str(if key.len() == 0 { "assign" } else { key })
+                let key = &assignment.model
+                w.key("model").str(if key.len() == 0 || assignment.invalid_model { "assign" } else { key })
                 needed = true
             }
         }
-        let pins = field(s, v, "Spice.Pins")
-        if pins.len() > 0 { w.key("pins").str(pins) } else if v.kind == c.LED { w.key("pins").str("2 1") }
+        if assignment.invalid_value {
+            w.key("value").str("assign")
+            needed = true
+        }
+        let pins = &assignment.pins
+        if assignment.invalid_pins {
+            w.key("pins").str("assign")
+            needed = true
+        } else if pins.len() > 0 { w.key("pins").str(pins) } else if v.kind == c.LED { w.key("pins").str("2 1") }
         w.end()
     }
     w.end().key("models").begin_object().end().key("sources").begin_array().end().key("probes").begin_array().end()

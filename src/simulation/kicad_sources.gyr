@@ -1,0 +1,172 @@
+// KiCad's simulation parameters are a field of key/value pairs. Read only
+// the numeric sources we can reproduce. No lookup of library filenames,
+// expansion of expressions or simulator control commands occurs here.
+use str
+use fmt
+
+struct Param { key: [u8; ..32], first: usize, end: usize }
+struct Params { text: [u8; ..512], items: [Param; ..64] }
+const NO_PARAMS: Params = Params { text: [], items: [] }
+
+fn get_param(p: &Params, key: &[u8]) -> &[u8] {
+    for pair in &p.items {
+        if str.eq_ignore_case(&pair.key, key) { return &p.text[pair.first..pair.end] }
+    }
+    &p.text[0..0]
+}
+
+fn param_space(b: u8) -> bool { b == 32 || b == 9 }
+fn parse_params(p: &mut Params, src: &[u8]) -> bool {
+    if src.len() > 512 { return false }
+    p.text.extend(src)
+    var i: usize = 0
+    while i < src.len() {
+        while i < src.len() && param_space(src[i]) { i += 1 }
+        if i >= src.len() { break }
+        let start = i
+        while i < src.len() && (str.is_alnum(src[i]) || src[i] == 95) { i += 1 }
+        if i == start || i - start > 32 { return false }
+        let key = &src[start..i]
+        while i < src.len() && param_space(src[i]) { i += 1 }
+        if i >= src.len() || src[i] != b'=' { return false }
+        i += 1
+        while i < src.len() && param_space(src[i]) { i += 1 }
+        if i == src.len() { return false }
+        let q = if src[i] == 34 || src[i] == 39 { src[i] } else { 0 }
+        if q != 0 { i += 1 }
+        let first = i
+        while i < src.len() {
+            if (q != 0 && src[i] == q) || (q == 0 && param_space(src[i])) { break }
+            if src[i] < 32 || src[i] == 92 || src[i] == 34 || src[i] == 39 { return false }
+            i += 1
+        }
+        let end = i
+        if q != 0 {
+            if i == src.len() { return false }
+            i += 1
+            if i < src.len() && !param_space(src[i]) { return false }
+        }
+        for item in &p.items { if str.eq_ignore_case(&item.key, key) { return false } }
+        var entry = Param { key: [], first: first, end: end }
+        entry.key.extend(key)
+        if p.items.push(entry).is_none() { return false }
+    }
+    true
+}
+
+fn param_names(p: &Params, allowed: &[u8]) -> bool {
+    for entry in &p.items {
+        var words = str.fields(allowed)
+        var found = false
+        while let Some(word) = words.next() {
+            if str.eq_ignore_case(word, &entry.key) { found = true
+                break }
+        }
+        if !found || (entry.first == entry.end && !str.eq_ignore_case(&entry.key, "lib")) { return false }
+    }
+    true
+}
+
+fn argument(p: &Params, key: &[u8], fallback: &[u8]) -> &[u8] {
+    let v = get_param(p, key)
+    if v.len() != 0 { return v }
+    fallback
+}
+
+fn source_arguments(p: &Params, value: &mut [u8; ..2048], command: &[u8], keys: &[u8], defaults: &[u8]) -> bool {
+    if value.len() > 0 { value.push(32).unwrap() }
+    value.extend(command)
+    value.push(40).unwrap()
+    var words = str.fields(keys)
+    var i: usize = 0
+    while let Some(key) = words.next() {
+        let v = argument(p, key, if i < defaults.len() && defaults[i] == b'0' { "0" } else { "" })
+        if number(v).is_none() { return false }
+        if i > 0 { value.push(32).unwrap() }
+        value.extend(v)
+        i += 1
+    }
+    value.push(41).unwrap()
+    true
+}
+
+fn waveform(p: &Params, typ: &[u8], label: &[u8], value: &mut [u8; ..2048]) -> bool {
+    let constant = typ.len() == 0 || str.eq_ignore_case(typ, "DC")
+    let sine = str.eq_ignore_case(typ, "SIN") || str.eq_ignore_case(typ, "SINE")
+    let ac = get_param(p, "ac")
+    let phase = get_param(p, "ph")
+    var dc = get_param(p, "dc")
+    if dc.len() == 0 && constant && number(label).is_some() { dc = label }
+    if dc.len() == 0 && (sine || (constant && ac.len() > 0)) { dc = "0" }
+    if dc.len() != 0 {
+        if number(dc).is_none() { return false }
+        value.extend("DC ")
+        value.extend(dc)
+    }
+    if ac.len() > 0 {
+        if number(ac).is_none() { return false }
+        if value.len() > 0 { value.push(32).unwrap() }
+        value.extend("AC ")
+        value.extend(ac)
+        if phase.len() > 0 {
+            if number(phase).is_none() { return false }
+            value.push(32).unwrap()
+            value.extend(phase)
+        }
+    } else if phase.len() > 0 { return false }
+    if constant { return param_names(p, "dc ac ph") && value.len() > 0 }
+    if sine {
+        return param_names(p, "dc ac ph ampl f td theta phase") &&
+            source_arguments(p, value, "SIN", "dc ampl f td theta phase", "0--000")
+    }
+    if str.eq_ignore_case(typ, "PULSE") {
+        return param_names(p, "dc ac ph y1 y2 td tr tf tw per") &&
+            source_arguments(p, value, "PULSE", "y1 y2 td tr tf tw per", "--000--")
+    }
+    if str.eq_ignore_case(typ, "EXP") {
+        return param_names(p, "dc ac ph y1 y2 td1 tau1 td2 tau2") &&
+            source_arguments(p, value, "EXP", "y1 y2 td1 tau1 td2 tau2", "------")
+    }
+    if str.eq_ignore_case(typ, "PWL") {
+        if !param_names(p, "dc ac ph pwl") || get_param(p, "pwl").len() == 0 { return false }
+        if value.len() > 0 { value.push(32).unwrap() }
+        value.extend("PWL(")
+        value.extend(get_param(p, "pwl"))
+        value.push(41).unwrap()
+        return true
+    }
+    if str.eq_ignore_case(typ, "WHITENOISE") {
+        return param_names(p, "dc ac ph rms dt") && source_arguments(p, value, "TRNOISE", "rms dt", "--")
+    }
+    if str.eq_ignore_case(typ, "RANDUNIFORM") {
+        if !param_names(p, "dc ac ph ts td range offset") { return false }
+        if value.len() > 0 { value.push(32).unwrap() }
+        value.extend("TRRANDOM(1 ")
+        value.extend(get_param(p, "ts"))
+        value.push(32).unwrap()
+        value.extend(argument(p, "td", "0"))
+        value.push(32).unwrap()
+        value.extend(get_param(p, "range"))
+        value.push(32).unwrap()
+        value.extend(argument(p, "offset", "0"))
+        value.push(41).unwrap()
+        return true
+    }
+    false
+}
+
+fn checked_wave(raw: &[u8], library: bool, value: &mut [u8; ..2048]) -> bool {
+    var bytes: [u8; >..] = []
+    var timing = SOURCE_TIME
+    if !source_tokens(raw, &mut bytes, library, &mut timing) { return false }
+    let parsed = str.trim(&bytes)
+    if parsed.len() > 2048 { return false }
+    value.extend(parsed)
+    true
+}
+
+fn scalar_text(input: &[u8], library: bool, out: &mut [u8; ..2048]) -> bool {
+    let v = match amount(input, library) { Some(n) => n, None => return false }
+    if library { out.extend(fmt.bytes(&fmt.text(n = 64, "{:e}", v))) } else { out.extend(input) }
+    true
+}

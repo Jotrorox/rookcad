@@ -8,7 +8,8 @@ use collections.map
 pub struct SimDevice {
     pub reference: [u8; ..64], pub value: [u8; ..192],
     pub kind: u8, pub dnp: bool, simple: bool,
-    first: usize, last: usize, offsets: [usize; 6],
+    first: usize, last: usize, offsets: [usize; 7],
+    pub invalid_pins: bool, pub invalid_model: bool, pub invalid_value: bool,
 }
 
 pub struct SimTerminal {
@@ -23,11 +24,11 @@ pub struct SimCircuit {
     // The local table is indexed by the open drawing's source part. It
     // maps both component and label picks to their resolved project names.
     local: [[u8; ..192]; >..<], pub inputs: [SimInput; >..<],
-    pub active: [u8; ..256], pub session: u64, pub revision: u64,
+    pub active: [u8; ..256], hint: [u8; ..512], pub session: u64, pub revision: u64,
 }
 
 fn sim_circuit() -> SimCircuit {
-    SimCircuit { devices: [], pins: [], fields: [], local: [], inputs: [], active: [], session: 0, revision: 0 }
+    SimCircuit { devices: [], pins: [], fields: [], local: [], inputs: [], active: [], hint: [], session: 0, revision: 0 }
 }
 
 fn sim_clear(v: &mut SimCircuit) {
@@ -37,6 +38,7 @@ fn sim_clear(v: &mut SimCircuit) {
     v.local.clear()
     v.inputs.clear()
     v.active.clear()
+    v.hint.clear()
 }
 
 pub fn sim_default(v: &SimCircuit, d: &SimDevice, i: usize) -> &[u8] {
@@ -46,15 +48,18 @@ pub fn sim_default(v: &SimCircuit, d: &SimDevice, i: usize) -> &[u8] {
 fn sim_device(v: &mut SimCircuit, s: &c.Sheet, p: &c.Part) -> usize {
     let n = v.devices.len()
     var d = SimDevice { reference: sim.reference(p), value: p.value, kind: p.kind, dnp: p.dnp,
-        simple: p.units <= 1 && p.package == 0, first: c.TOTAL_PINS, last: c.TOTAL_PINS, offsets: [0; 6] }
-    d.offsets[0] = v.fields.len()
-    v.fields.extend(sim.default_device(s, p))
-    let keys: [&[u8]; 4] = ["Spice.Pins", "Spice.Value", "Spice.Model", "Spice.IC"]
-    for i in 0..4 {
-        d.offsets[i + 1] = v.fields.len()
-        v.fields.extend(sim.field(s, p, keys[i]))
+        simple: p.units <= 1 && p.package == 0, first: c.TOTAL_PINS, last: c.TOTAL_PINS, offsets: [0; 7],
+        invalid_pins: false, invalid_model: false, invalid_value: false }
+    let defaults = sim.device_fields(s, p)
+    d.invalid_pins = defaults.invalid_pins
+    d.invalid_value = defaults.invalid_value
+    d.invalid_model = defaults.invalid_model
+    let values: [&[u8]; 6] = [&defaults.device, &defaults.pins, &defaults.value, &defaults.model, &defaults.initial, &defaults.mapping]
+    for i in 0..values.len() {
+        d.offsets[i] = v.fields.len()
+        v.fields.extend(values[i])
     }
-    d.offsets[5] = v.fields.len()
+    d.offsets[6] = v.fields.len()
     v.devices.push(d)
     n
 }
@@ -77,6 +82,7 @@ fn sim_unit(v: &mut SimCircuit, index: usize, s: &c.Sheet, part: &c.Part) {
 
 fn sim_packages(v: &mut SimCircuit, s: &c.Sheet, selected: usize) {
     sim_clear(v)
+    v.hint = sim.analysis_hint(s)
     editing.device = 0
     var owners: [map.Slot<u64, usize>; >..] = []
     for i in 0..s.parts.len() {

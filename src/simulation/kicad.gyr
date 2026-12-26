@@ -1,0 +1,126 @@
+use circuit as c
+use str
+
+// Simulation fields are interpreted at use time. Original KiCad metadata
+// remains available for round trips and for component library refreshes.
+pub struct Assignment {
+    pub device: [u8; ..512], pub pins: [u8; ..2048], pub value: [u8; ..2048],
+    pub model: [u8; ..512], pub initial: [u8; ..512], pub mapping: [u8; ..512],
+    pub invalid_pins: bool, pub invalid_model: bool, pub invalid_value: bool,
+}
+const UNASSIGNED: Assignment = Assignment { device: [], pins: [], value: [], model: [], initial: [], mapping: [],
+    invalid_pins: false, invalid_model: false, invalid_value: false }
+
+fn model_kind(device: &[u8]) -> u8 {
+    if device.len() == 1 { return str.upper(device[0]) }
+    if str.eq_ignore_case(device, "SUBCKT") { return b'X' }
+    if str.eq_ignore_case(device, "NJFET") || str.eq_ignore_case(device, "PJFET") { return b'J' }
+    semiconductor(device)
+}
+
+fn off_setting(text: &[u8]) -> bool {
+    str.eq_ignore_case(text, "N") || str.eq_ignore_case(text, "no") ||
+        str.eq_ignore_case(text, "false") || str.eq(text, "0")
+}
+
+fn kicad_type(s: &c.Sheet, part: &c.Part, tag: &[u8], raw: bool, params: &Params, model: &[u8]) -> u8 {
+    if raw { return model_kind(get_param(params, "type")) }
+    if tag.len() > 0 { return model_kind(tag) }
+    let primitive = field(s, part, "Spice_Primitive")
+    if primitive.len() > 0 { return model_kind(primitive) }
+    let id = c.ref_prefix(part)
+    if model.len() > 0 && field(s, part, "Sim.Library").len() > 0 {
+        if id.len() == 1 && str.find("DQJM", str.upper(id[0])).is_some() { return str.upper(id[0]) }
+        return b'X'
+    }
+    model_kind(default_device(s, part))
+}
+
+fn kicad_pins(d: &mut Assignment, s: &c.Sheet, part: &c.Part, kind: u8) {
+    d.pins.extend(field(s, part, "Spice.Pins"))
+    if d.pins.len() != 0 { return }
+    let raw = field(s, part, "Sim.Pins")
+    if raw.len() == 0 {
+        d.pins.extend(field(s, part, "Spice_Node_Sequence"))
+        return
+    }
+    if kind == b'X' { d.mapping.extend(raw)
+        return }
+    let ports: [[u8; ..64]; ..256] = []
+    d.invalid_pins = !mapped_pins(raw, kind, &ports, &mut d.pins)
+}
+
+fn kicad_scalar(d: &mut Assignment, p: &Params, k: u8) -> bool {
+    let key: &[u8] = match k { b'C' => "c", b'L' => "l", b'R' => "r", _ => return false }
+    if !param_names(p, match k { b'C' => "c ic", b'L' => "l ic", _ => "r" }) { return false }
+    let ic = get_param(p, "ic")
+    if d.initial.len() == 0 && ic.len() > 0 {
+        if number(ic).is_none() { return false }
+        d.initial.extend(ic)
+    }
+    let v = get_param(p, key)
+    v.len() == 0 || scalar_text(v, false, &mut d.value)
+}
+
+fn kicad_value(d: &mut Assignment, part: &c.Part, p: &Params, k: u8, typ: &[u8], raw: bool, old: &[u8]) -> bool {
+    let source = k == b'V' || k == b'I'
+    if raw || (p.items.len() == 0 && old.len() > 0) {
+        if raw && !param_names(p, "type model lib") { return false }
+        let text = if raw { get_param(p, "model") } else { old }
+        if source { return checked_wave(text, true, &mut d.value) }
+        return scalar_text(text, true, &mut d.value)
+    }
+    if source {
+        if p.items.len() == 0 { return typ.len() == 0 || str.eq_ignore_case(typ, "DC") }
+        var parsed: [u8; ..2048] = []
+        if !waveform(p, typ, &part.value, &mut parsed) { return false }
+        // Keep the readable engineering notation in the native form. The
+        // deck writer also revalidates every quantity on use.
+        var test: [u8; >..] = []
+        var timing = SOURCE_TIME
+        if !source_tokens(&parsed, &mut test, false, &mut timing) { return false }
+        d.value = parsed
+        return true
+    }
+    if p.items.len() == 0 { return true }
+    kicad_scalar(d, p, k)
+}
+
+pub fn device_fields(s: &c.Sheet, part: &c.Part) -> Assignment {
+    var d = UNASSIGNED
+    let explicit = field(s, part, "Spice.Device")
+    d.initial.extend(field(s, part, "Spice.IC"))
+    d.value.extend(field(s, part, "Spice.Value"))
+    d.model.extend(field(s, part, "Spice.Model"))
+    // An explicit native assignment replaces the KiCad mapping, including
+    // pin order. Individual native value and model overrides also work.
+    if explicit.len() != 0 {
+        d.device.extend(explicit)
+        d.pins.extend(field(s, part, "Spice.Pins"))
+        return d
+    }
+    if off_setting(field(s, part, "Spice_Netlist_Enabled")) || off_setting(field(s, part, "Sim.Enable")) {
+        d.device.extend("skip")
+        return d
+    }
+    let tag = field(s, part, "Sim.Device")
+    let raw = str.eq_ignore_case(tag, "SPICE")
+    let model = field(s, part, "Sim.Name")
+    var params = NO_PARAMS
+    let valid = parse_params(&mut params, field(s, part, "Sim.Params"))
+    let k = kicad_type(s, part, tag, raw, &params, model)
+    if k == 0 {
+        if tag.len() == 0 { d.device.extend(default_device(s, part)) }
+    } else { d.device.push(k).unwrap() }
+    kicad_pins(&mut d, s, part, k)
+    let old = field(s, part, "Spice_Model")
+    if str.find("DQJMX", k).is_some() {
+        if d.model.len() == 0 {
+            if raw { d.model.extend(get_param(&params, "model")) } else if model.len() > 0 { d.model.extend(model) } else if old.len() > 0 { d.model.extend(old) }
+            d.invalid_model = !valid || (raw && !param_names(&params, "type model lib")) || (!raw && params.items.len() > 0)
+        }
+    } else if d.value.len() == 0 {
+        d.invalid_value = !valid || !kicad_value(&mut d, part, &params, k, field(s, part, "Sim.Type"), raw, old)
+    }
+    d
+}

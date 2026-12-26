@@ -1,0 +1,68 @@
+use circuit as c
+use str
+use fmt
+
+fn dc_part(p: &mut Plan, s: &c.Sheet, ref: &[u8]) -> bool {
+    if !identifier(ref) { return false }
+    for part in &s.parts {
+        if !c.physical(part.kind) || !str.eq_ignore_case(&reference(&part), ref) { continue }
+        let v = device_fields(s, &part)
+        if v.device.len() != 1 { return false }
+        let kind = str.upper(v.device[0])
+        if kind != b'V' && kind != b'I' { return false }
+        return finish_device(p, ref, kind, 0, 0).is_ok()
+    }
+    false
+}
+
+fn read_directive(s: &c.Sheet, text: &[u8], out: &mut [u8; ..512]) -> bool {
+    if str.find(text, 10).is_some() || str.find(text, 13).is_some() { return false }
+    var tokens = str.fields(text)
+    let command = tokens.next().unwrap_or("")
+    var p = plan()
+    var parsed: [u8; >..] = []
+    str.push_lower(&mut parsed, command)
+    if str.eq_ignore_case(command, "dc") {
+        let ref = tokens.next().unwrap_or("")
+        if !dc_part(&mut p, s, ref) { return false }
+        parsed.push(32)
+        parsed.extend(ref)
+    } else if str.eq_ignore_case(command, "ac") {
+        let mode = tokens.next().unwrap_or("")
+        parsed.push(32)
+        str.push_lower(&mut parsed, mode)
+    }
+    while let Some(token) = tokens.next() {
+        parsed.push(32)
+        if str.eq_ignore_case(token, "uic") { parsed.extend("uic")
+            continue }
+        let n = match spice_number(token) { Some(v) => v, None => return false }
+        if let Some(value) = number(token) {
+            if n == value { parsed.extend(token)
+                continue }
+        }
+        fmt.push(&mut parsed, "{:e}", n)
+    }
+    if parsed.len() > 512 || analysis(&mut p, &parsed).is_err() { return false }
+    out.extend(&parsed)
+    true
+}
+
+// Only a single standalone, validated analysis can populate the form.
+// Text notes, arbitrary control blocks and include paths never enter a deck.
+pub fn analysis_hint(s: &c.Sheet) -> [u8; ..512] {
+    var hint: [u8; ..512] = []
+    for v in &s.parts {
+        if v.kind != c.NOTE { continue }
+        let raw = str.trim(&v.value)
+        if str.find(raw, 10).is_some() || str.find(raw, 13).is_some() { continue }
+        let text = match str.strip_prefix(raw, ".") { Some(x) => x, None => continue }
+        var words = str.fields(text)
+        let typ = words.next().unwrap_or("")
+        if str.eq_ignore_case(typ, "control") || str.eq_ignore_case(typ, "endc") { return [] }
+        if !str.eq_ignore_case(typ, "op") && !str.eq_ignore_case(typ, "tran") &&
+            !str.eq_ignore_case(typ, "ac") && !str.eq_ignore_case(typ, "dc") { continue }
+        if hint.len() > 0 || !read_directive(s, text, &mut hint) { return [] }
+    }
+    hint
+}
