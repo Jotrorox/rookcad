@@ -1,0 +1,163 @@
+use editor as ed
+use editor.{Editor, ComponentPanel}
+use hierarchy as h
+use project_table as grid
+use project
+use ui
+use win
+use win.{Event, Button}
+use str
+use os.path
+use fmt
+
+fn abandon_table(e: &Editor, v: &ComponentPanel) -> bool {
+    (v.data.changed == 0 && !ed.component_pending(e, v)) ||
+        win.confirm("Discard component edits?", "Staged changes have not been applied to the project.", "Discard", "Keep editing")
+}
+
+fn leave_table(e: &mut Editor, v: &mut ComponentPanel, saved: bool) {
+    ed.work_field(e, ed.WORK_GRID)
+    e.skip_text = false
+    v.loaded = false
+    v.drag = false
+    v.bar = false
+    let _ = ed.hierarchy_tab(e, ed.PARTS_TAB)
+    if h.refresh_view(e, false) && saved { project_notice(e, "Applied component edits to the project. Source drawings are unchanged.") }
+}
+
+fn table_import(e: &mut Editor, v: &mut ComponentPanel, name: &[u8]) {
+    if !ed.component_stage(e, v) { return }
+    let id = ed.component_selected(v)
+    if !grid.import_file(&mut v.data, name) { return }
+    let row = grid.shown(&v.data, id)
+    ed.component_focus(e, v, if row == grid.NONE { 0 } else { row }, v.col, false)
+    var buf: [u8; 128] = undefined
+    let n = fmt.write(&mut buf, "CSV staged. {} changed cells in {} packages. Apply to save.", v.data.changed, v.data.changed_rows).unwrap()
+    ed.component_notice(e, v, &buf[0..n])
+}
+
+fn table_command(e: &mut Editor, r: &mut project.Recovery, v: &mut ComponentPanel, code: u8) {
+    if code == 0 { return }
+    if code == ed.CT_LOOKUP {
+        if ed.component_pending(e, v) || v.data.changed > 0 {
+            let _ = grid.fail(&mut v.data, "Apply or revert staged changes before opening a drawing.")
+        } else if h.locate_package(e, r, &mut v.data, ed.component_selected(v)) {
+            ed.work_field(e, ed.WORK_GRID)
+            e.hierarchy.form = 0
+            e.menu = 0
+            v.loaded = false
+        }
+        return
+    }
+    if code == ed.CT_CLOSE {
+        if abandon_table(e, v) { leave_table(e, v, false) }
+        return
+    }
+    if code != ed.CT_SAVE && code != ed.CT_COPY && code != ed.CT_IMPORT && code != ed.CT_EXPORT {
+        ed.component_button(e, v, code)
+        return
+    }
+    if !ed.component_stage(e, v) { return }
+    var buf: [u8; 2048] = undefined
+    if code == ed.CT_IMPORT {
+        let n = win.open_file_dialog("Import project component table", &mut buf)
+        if n > 0 { table_import(e, v, &buf[0..n]) }
+        return
+    }
+    if code == ed.CT_EXPORT {
+        let n = win.save_file_dialog("Export visible project packages", "Components.csv", &mut buf)
+        if n > 0 && h.export_table(&mut v.data, &buf[0..n]) {
+            ed.component_notice(e, v, "Exported visible packages, including staged edits.")
+        }
+        return
+    }
+    if !project.saved_source(e) {
+        let _ = grid.fail(&mut v.data, "Drawing changed. Export CSV to keep your edits and reload the project.")
+        return
+    }
+    if code == ed.CT_COPY {
+        let n = win.save_file_dialog("Save project with component edits", "Updated.rookpro", &mut buf)
+        if n > 0 && h.save_table(&mut v.data, &buf[0..n]) {
+            ed.component_notice(e, v, "Saved a new project copy. Edits are still staged in this project.")
+        }
+        return
+    }
+    if v.data.changed == 0 { ed.component_notice(e, v, "No changes to apply.")
+        return }
+    if h.save_table(&mut v.data, "") { leave_table(e, v, true) }
+}
+
+// A modal table owns input until it closes. Keep close/quit, scaling,
+// focus and resize events on the ordinary window path.
+fn table_handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event, v: &mut ComponentPanel) -> bool {
+    if !ed.component_active(e) { return handle(e, r, w, event) }
+    if !v.loaded {
+        match event {
+            Event.Close | Event.Quit | Event.Resize { .. } | Event.ScaleChanged(_) => return handle(e, r, w, event),
+            _ => return true,
+        }
+    }
+    match event {
+        Event.Close | Event.Quit => if abandon_table(e, v) { return handle(e, r, w, event) },
+        Event.Focus(active) => {
+            if !active { v.drag = false
+                v.bar = false }
+            return handle(e, r, w, event)
+        }
+        Event.Resize { .. } | Event.ScaleChanged(_) => {
+            let ok = handle(e, r, w, event)
+            ed.component_reveal(e, v)
+            return ok
+        }
+        Event.Scroll { dx, dy, precise } => ed.component_wheel(e, v, dx, dy, precise),
+        Event.MouseMove { x, y } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            ui.component_motion(e, v)
+        }
+        Event.MouseDown { button, x, y, clicks, mods } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Left {
+                let cmd = ui.component_click(e, v, clicks, mods.shift)
+                table_command(e, r, v, cmd)
+            }
+        }
+        Event.MouseUp { button, x, y, .. } => {
+            if button == Button.Left {
+                e.mx = x / e.scale
+                e.my = y / e.scale
+                ui.component_motion(e, v)
+                e.selecting_text = false
+                v.bar = false
+                v.drag = false
+            }
+        }
+        Event.KeyDown { key, mods, repeat } => {
+            e.modifier = mods.ctrl || mods.cmd
+            e.skip_text = e.modifier
+            let code = ed.component_key(e, v, key, mods)
+            if !repeat { table_command(e, r, v, code) }
+        }
+        Event.KeyUp { mods, .. } => {
+            e.modifier = mods.ctrl || mods.cmd
+            e.skip_text = false
+        }
+        Event.Preedit { text, cursor } => {
+            if e.work.panel.active == ed.WORK_GRID && ed.component_selected(v) != grid.NONE { ed.work_field(e, 2) }
+            e.marked = text
+            e.marked_caret = cursor as usize
+        }
+        Event.Text(bytes) => {
+            if !e.skip_text { ed.component_text(e, v, &bytes) }
+            e.skip_text = false
+        }
+        Event.DropFile(handle_id) => {
+            var name: [u8; win.DROP_PATH_MAX] = undefined
+            let n = win.drop_path(w, handle_id, &mut name)
+            if str.eq_ignore_case(path.ext(&name[0..n]), "csv") { table_import(e, v, &name[0..n]) } else { let _ = grid.fail(&mut v.data, "Drop a component CSV here, or close the table to open another document.") }
+        }
+        _ => {}
+    }
+    true
+}

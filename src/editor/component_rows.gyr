@@ -1,0 +1,95 @@
+use project_table as grid
+
+pub const TABLE_HEAD: f32 = 154.0
+pub const TABLE_TOP: f32 = 188.0
+pub const TABLE_LEFT: f32 = 22.0
+pub const TABLE_STEP: f32 = 30.0
+
+pub struct ColumnBox { pub col: usize, pub x: f32, pub w: f32 }
+pub type GridLayout = [ColumnBox; ..128]
+
+pub fn table_layout(e: &Editor, v: &ComponentPanel) -> GridLayout {
+    var result: GridLayout = []
+    let scope = component_scope(e)
+    let reference = component_width(grid.REF)
+    result.push(ColumnBox { col: grid.NONE, x: TABLE_LEFT, w: scope }).unwrap()
+    result.push(ColumnBox { col: grid.REF, x: TABLE_LEFT + scope, w: reference }).unwrap()
+    var x = TABLE_LEFT + scope + reference
+    let end = component_end(e, v)
+    for col in v.left..end {
+        var w = component_width(col).min(e.w - TABLE_LEFT - x)
+        if col + 1 == end && e.w - TABLE_LEFT - x - w < 62.0 { w = e.w - TABLE_LEFT - x }
+        if result.push(ColumnBox { col: col, x: x, w: w }).is_none() { break }
+        x += w
+    }
+    result
+}
+
+fn table_point(e: &Editor, v: &ComponentPanel) -> Option<ColumnBox> {
+    for b in &table_layout(e, v) { if e.mx >= b.x && e.mx < b.x + b.w { return Some(b) } }
+    None
+}
+
+fn table_bar(e: &Editor, v: &mut ComponentPanel) {
+    let count = v.data.visible.len()
+    let page = component_page(e)
+    if count <= page { return }
+    let h = page as f32 * TABLE_STEP
+    let thumb = (h * page as f32 / count as f32).max(20.0)
+    let pos = ((e.my - TABLE_TOP - thumb * 0.5) / (h - thumb).max(1.0)).min(1.0).max(0.0)
+    v.top = (pos * (count - page) as f32).round() as usize
+}
+
+pub fn component_row_motion(e: &mut Editor, v: &mut ComponentPanel) {
+    if v.bar { table_bar(e, v)
+        return }
+    if !v.drag || v.data.visible.len() == 0 { return }
+    let bottom = TABLE_TOP + TABLE_STEP * component_page(e) as f32
+    if e.my < TABLE_TOP { component_scroll(e, v, CT_UP, 1) }
+    if e.my > bottom { component_scroll(e, v, CT_DOWN, 1) }
+    let offset = ((e.my.min(bottom - 1.0) - TABLE_TOP).max(0.0) / TABLE_STEP) as usize
+    let row = (v.top + offset).min(v.data.visible.len() - 1)
+    if let Some(b) = table_point(e, v) {
+        let col = if b.col == grid.NONE { grid.REF } else { b.col }
+        if row != v.row || col != v.col { component_focus(e, v, row, col, true) }
+    }
+}
+
+pub fn component_row_click(e: &mut Editor, v: &mut ComponentPanel, clicks: u8, shift: bool) -> u8 {
+    v.drag = false
+    v.bar = false
+    if e.my < TABLE_HEAD { return 0 }
+    let bottom = TABLE_TOP + TABLE_STEP * component_page(e) as f32
+    if e.my >= bottom { return 0 }
+    if e.mx >= e.w - 20.0 && e.my >= TABLE_TOP {
+        v.bar = true
+        table_bar(e, v)
+        return 0
+    }
+    let box = match table_point(e, v) { Some(b) => b, None => return 0 }
+    if e.my < TABLE_TOP {
+        component_sort(e, v, box.col)
+        return 0
+    }
+    let visible = v.top + ((e.my - TABLE_TOP) / TABLE_STEP) as usize
+    if visible >= v.data.visible.len() { return 0 }
+    let id = v.data.visible[visible]
+    if !component_stage(e, v) { return 0 }
+    var row = visible
+    if row >= v.data.visible.len() || v.data.visible[row] != id { row = grid.shown(&v.data, id) }
+    if row == grid.NONE { return 0 }
+    let col = if box.col == grid.NONE { grid.REF } else { box.col }
+    component_focus(e, v, row, col, shift)
+    component_notice(e, v, "")
+    if box.col == grid.NONE {
+        if clicks > 1 { return CT_LOOKUP }
+        v.start = v.data.columns.len() - 1
+        return 0
+    }
+    if col >= grid.DNP && col <= grid.BOARD && !shift && (e.mx - box.x - box.w * 0.5).abs() <= 13.0 {
+        if clicks == 1 { component_toggle(e, v) }
+        return 0
+    }
+    if clicks > 1 { work_field(e, 2) } else { v.drag = true }
+    0
+}

@@ -1,0 +1,312 @@
+use editor as ed
+use editor.{Editor, ComponentPanel, TABLE_HEAD, TABLE_TOP, TABLE_LEFT, TABLE_STEP, ColumnBox, table_layout}
+use project_table as grid
+use gfx
+use gfx.font.Font
+use gfx.grapheme
+use os.path
+use str
+use fmt
+use win
+
+const TABLE_DIM: u32 = 0x637489
+const TABLE_INK: u32 = 0x141B24
+
+fn component_controls(e: &Editor, v: &ComponentPanel) -> WorkControls {
+    var items: WorkControls = []
+    let x = TABLE_LEFT
+    let edge = e.w - x
+    let top: f32 = 14.0
+    work_control(&mut items, ed.CT_IMPORT, "Import CSV", edge - 424.0, top, 92.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_EXPORT, "Export CSV", edge - 326.0, top, 92.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_COPY, "Save copy", edge - 220.0, top, 88.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_SAVE, "Apply", edge - 126.0, top, 80.0, WORK_PRIMARY, false)
+    work_control(&mut items, ed.CT_CLOSE, "", edge - 32.0, top, 32.0, WORK_NORMAL, false)
+    let y: f32 = 62.0
+    let w = ((edge - x) * 0.21).round().min(360.0)
+    work_input(&mut items, 0, "", x, y, w)
+    work_control(&mut items, ed.CT_CHANGED, "Changed", x + w + 6.0, y, 99.0, WORK_TOGGLE, v.data.only_changed)
+    let field = x + w + 118.0
+    work_input(&mut items, 1, "", field, y, (edge - 460.0 - field).max(64.0))
+    work_control(&mut items, ed.CT_NEW, "Add field", edge - 454.0, y, 74.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_UNDO, "Undo", edge - 365.0, y, 55.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_REDO, "Redo", edge - 304.0, y, 55.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_FILL, "Fill down", edge - 236.0, y, 73.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_REVERT, "Revert", edge - 157.0, y, 61.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_RESET, "Use source", edge - 90.0, y, 90.0, WORK_NORMAL, false)
+    let input = x + ed.component_scope(e) + ed.component_width(grid.REF)
+    work_input(&mut items, 2, "", input, 106.0, edge - input - 84.0)
+    work_control(&mut items, ed.CT_STAGE, "Stage", edge - 78.0, 106.0, 78.0, WORK_NORMAL, ed.component_pending(e, v))
+    let foot = e.h - 49.0
+    work_control(&mut items, ed.CT_LEFT, "‹", edge - 154.0, foot, 32.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_RIGHT, "›", edge - 118.0, foot, 32.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_UP, "↑", edge - 68.0, foot, 32.0, WORK_NORMAL, false)
+    work_control(&mut items, ed.CT_DOWN, "↓", edge - 32.0, foot, 32.0, WORK_NORMAL, false)
+    items
+}
+
+fn table_disabled(e: &Editor, v: &ComponentPanel, code: u8) -> bool {
+    let count = v.data.visible.len()
+    match code {
+        ed.CT_SAVE => v.data.changed == 0 && !ed.component_pending(e, v),
+        ed.CT_UNDO => !grid.can_undo(&v.data) && !ed.component_pending(e, v),
+        ed.CT_REDO => !grid.can_redo(&v.data),
+        ed.CT_UP => v.top == 0,
+        ed.CT_DOWN => v.top + ed.component_page(e) >= count,
+        ed.CT_LEFT => v.left == 1,
+        ed.CT_RIGHT => ed.component_end(e, v) >= v.data.columns.len(),
+        ed.CT_FILL => count == 0 || v.origin == v.row,
+        ed.CT_STAGE => !ed.component_pending(e, v),
+        ed.CT_REVERT | ed.CT_RESET => count == 0,
+        _ => false,
+    }
+}
+
+fn table_hint(v: &ComponentPanel, index: usize) -> &[u8] {
+    if index == 0 { return "Filter packages" }
+    if index == 1 { return "Custom field" }
+    let id = ed.component_selected(v)
+    if id == grid.NONE { return "No packages selected" }
+    let kind = grid.state(&v.data, id, v.col)
+    if kind == grid.VARIES { return "Different values across units" }
+    if kind == grid.ABSENT { return "No property on this package" }
+    "Empty"
+}
+
+fn table_control(d: &mut Draw, e: &Editor, v: &ComponentPanel, item: WorkControl) {
+    let b = item.area
+    if b.code == ed.CT_CLOSE {
+        if contains(b, e) { rect(d, b.x, b.y, b.w, b.h, 6.0, HOVER) }
+        close_mark(d, b.x + 16.0, b.y + 16.0, 5.0, MUTED)
+        return
+    }
+    let disabled = table_disabled(e, v, b.code)
+    if disabled || b.code >= ed.CT_LEFT && b.code <= ed.CT_DOWN {
+        rect(d, b.x, b.y, b.w, b.h, 5.0, if disabled { 0x222A35 } else if contains(b, e) { HOVER } else { 0x262F3C })
+        let size: f32 = if b.code >= ed.CT_LEFT { 18.0 } else { 12.5 }
+        let width = run_width(d.face, size * d.scale, item.caption) / d.scale
+        text(d, b.x + (b.w - width) * 0.5, b.y + if size > 14.0 { 22.0 } else { 20.0 }, size, item.caption, if disabled { TABLE_DIM } else { BLUE })
+        return
+    }
+    draw_work_control(d, e, item)
+    if item.style == WORK_INPUT {
+        let id = b.code as usize
+        if id != e.work.panel.active && e.work.panel.input[id].len() == 0 {
+            project_text(d, b.x + 9.0, b.y + 20.5, b.w - 15.0, 12.5, table_hint(v, id), MUTED)
+        }
+    }
+}
+
+fn table_name(t: &grid.Table, col: usize) -> &[u8] {
+    if col == grid.NONE { return "Sheet" }
+    if col == grid.BOM { return "Skip BOM" }
+    if col == grid.BOARD { return "Skip PCB" }
+    &t.columns[col]
+}
+
+fn table_heading(d: &mut Draw, e: &Editor, v: &ComponentPanel, b: ColumnBox) {
+    let active = v.data.sort == b.col
+    let hot = e.my >= TABLE_HEAD && e.my < TABLE_TOP && e.mx >= b.x && e.mx < b.x + b.w
+    rect(d, b.x, TABLE_HEAD, b.w - 1.0, TABLE_TOP - TABLE_HEAD - 1.0, 0.0, if hot { HOVER } else { 0x252F3C })
+    project_text(d, b.x + 10.0, TABLE_HEAD + 21.5, b.w - if active { 35.0 } else { 16.0 },
+        12.5, table_name(&v.data, b.col), if active { MINT } else if b.col == v.col { FG } else { MUTED })
+    if active { text(d, b.x + b.w - 22.0, TABLE_HEAD + 22.0, 14.0, if v.data.descending { "↓" } else { "↑" }, MINT) }
+}
+
+fn component_label(d: &mut Draw, x: f32, y: f32, w: f32, value: &[u8], tint: u32) {
+    if value.len() == 0 { return }
+    let size = 12.5 * d.scale
+    if value.len() <= 96 && run_width(d.face, size, value) <= w * d.scale {
+        text(d, x, y, 12.5, value, tint)
+        return
+    }
+    let limit = w * d.scale - run_width(d.face, size, "…")
+    var lo: usize = 0
+    var hi = value.len().min(96)
+    while hi > lo {
+        var i = (hi + lo + 1) / 2
+        while i < value.len() && value[i] & 192 == 128 { i -= 1 }
+        if i <= lo { break }
+        if run_width(d.face, size, &value[0..i]) <= limit { lo = i } else { hi = i - 1 }
+    }
+    if lo > 0 && lo < value.len() { lo = grapheme.prev(value, lo) }
+    var short: [u8; ..100] = []
+    short.extend(&value[0..lo])
+    short.extend("…")
+    project_text(d, x, y, w, 12.5, &short, tint)
+}
+
+fn table_value(d: &mut Draw, e: &Editor, v: &ComponentPanel, b: ColumnBox, visible: usize, y: f32) {
+    let area = ed.component_range(v)
+    let selected = visible >= area.top && visible < area.bottom && b.col >= area.left && b.col < area.right
+    let active = v.col == b.col && v.row == visible
+    let t = &v.data
+    let id = t.visible[visible]
+    let row = &t.rows[id]
+    let source = b.col == grid.NONE
+    let i = if source { grid.NONE } else { grid.cell(t, id, b.col) }
+    let change = grid.changed(t, i)
+    let hover = e.my >= y && e.my < y + TABLE_STEP
+    let shade: u32 = if selected { if active { 0x18443E } else { 0x203D44 } } else if change { 0x352E24 } else if hover { 0x212D3B } else if visible % 2 == 0 { 0x171F29 } else { 0x19222D }
+    let x = b.x
+    let w = b.w - 1.0
+    if active {
+        rect(d, x, y, w, TABLE_STEP - 1.0, 0.0, MINT)
+        rect(d, x + 1.5, y + 1.5, w - 3.0, TABLE_STEP - 4.0, 0.0, shade)
+    } else { rect(d, x, y, w, TABLE_STEP - 1.0, 0.0, shade) }
+    if source {
+        if row.changed > 0 { rect(d, x, y, 3.0, TABLE_STEP - 1.0, 0.0, WARM) }
+        component_label(d, x + 10.0, y + 19.0, w - 16.0, &t.sources[row.sheet].id, if row.changed > 0 { WARM } else { MUTED })
+        return
+    }
+    let span = grid.current(t, i)
+    let value = grid.bytes(t, span)
+    if b.col >= grid.DNP && b.col <= grid.BOARD {
+        work_tick(d, x + (w - 14.0) * 0.5, y + 7.5, str.eq(value, "true"))
+    } else {
+        let tint = if change { WARM } else if selected { MINT } else if b.col == grid.REF { BLUE } else { FG }
+        if span.kind == grid.VARIES { project_text(d, x + 10.0, y + 19.0, w - 18.0, 12.0, "Varies by unit", WARM) } else if span.kind == grid.ABSENT { text(d, x + 10.0, y + 19.0, 12.0, "—", TABLE_DIM) } else {
+            component_label(d, x + 10.0, y + 19.0, w - 18.0, value, tint)
+        }
+    }
+    if change { rect(d, x + w - 7.0, y + 4.0, 3.0, 3.0, 1.5, WARM) } else if i != grid.NONE && t.cells[i].overridden { rect(d, x + w - 7.0, y + 4.0, 3.0, 3.0, 1.5, BLUE) }
+}
+
+fn table_help(code: u8) -> &[u8] {
+    match code {
+        ed.CT_RESET => "Remove project overrides for the selection and inherit the original drawing values.",
+        ed.CT_REVERT => "Discard staged changes in the selection and keep saved project values.",
+        ed.CT_SAVE => "Write staged changes to the project. Shared drawings stay unchanged.",
+        ed.CT_COPY => "Save a new project manifest with all staged changes. The current project stays open.",
+        ed.CT_FILL => "Copy the top row into the rest of the selection. Mixed values cannot be filled.",
+        ed.CT_IMPORT => "Stage CSV changes by package identity. The whole import is one undo step.",
+        ed.CT_EXPORT => "Export all visible rows and columns, including staged edits.",
+        ed.CT_NEW => "Create a column or jump to an existing custom field by name.",
+        ed.CT_CHANGED => "Show only packages with staged changes.",
+        ed.CT_STAGE => "Apply the edit to selected cells. Press Enter to stage or Escape to cancel.",
+        _ => "",
+    }
+}
+
+fn table_footer(d: &mut Draw, e: &Editor, v: &ComponentPanel, hot: u8) {
+    let t = &v.data
+    let count = t.visible.len()
+    let x = TABLE_LEFT
+    let bottom = e.h - 16.0
+    let width = e.w - 216.0
+    let page = ed.component_page(e)
+    let first = if count > 0 { v.top + 1 } else { 0 }
+    let area = ed.component_range(v)
+    let size = if count > 0 { (area.bottom - area.top) * (area.right - area.left) } else { 0 }
+    var buf: [u8; 320] = undefined
+    let n = fmt.write(&mut buf, "{}–{} of {} packages    ·    {} selected    ·    {} cells changed in {} packages",
+        first, (v.top + page).min(count), count, size, t.changed, t.changed_rows).unwrap()
+    project_text(d, x, bottom - 25.0, width, 12.5, &buf[0..n], if t.changed > 0 { WARM } else { FG })
+    if t.error.len() > 0 { project_text(d, x, bottom - 3.0, width, 12.5, &t.error, 0xFFABA0) } else if e.mx >= TABLE_LEFT && e.mx < TABLE_LEFT + ed.component_scope(e) && e.my >= TABLE_TOP &&
+        e.my < TABLE_TOP + TABLE_STEP * page as f32 {
+        project_text(d, x, bottom - 3.0, width, 12.0, "Double-click the sheet name or press Mod+Enter to locate the package in its source drawing.", BLUE)
+    } else if table_help(hot).len() > 0 { project_text(d, x, bottom - 3.0, width, 12.0, table_help(hot), BLUE) } else if e.work.panel.message.len() != 0 {
+        project_text(d, x, bottom - 3.0, width, 12.5, &e.work.panel.message, if e.work.panel.error { WARM } else { MINT })
+    } else {
+        let row = ed.component_selected(v)
+        if row == grid.NONE {
+            project_text(d, x, bottom - 3.0, width, 12.0, "Clear the filter or turn off Changed to show all packages.", MUTED)
+        } else {
+            let item = &t.rows[row]
+            let id = grid.cell(t, row, v.col)
+            let overridden = id != grid.NONE && t.cells[id].overridden
+            let m = fmt.write(&mut buf, "Local {}    ·    {} unit{}    ·    {}    ·    Shift selects a range. Enter edits. Esc returns.",
+                &item.local, item.members, if item.members == 1 { "" } else { "s" },
+                if item.locked && v.col == grid.REF { "Locked reference" } else if overridden { "Project override" } else { "Drawing value" }).unwrap()
+            project_text(d, x, bottom - 3.0, width, 12.0, &buf[0..m], MUTED)
+        }
+    }
+}
+
+pub fn draw_components(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &Editor, v: &ComponentPanel) -> bool {
+    var draw = Draw { r: r, face: face, mono: fixed, scale: e.scale, entry: None, target: ed.target(e) }
+    let d = &mut draw
+    rect(d, 0.0, 0.0, e.w, e.h, 0.0, PANEL)
+    rect(d, 0.0, 0.0, e.w, 55.0, 0.0, TABLE_INK)
+    text(d, TABLE_LEFT, 36.0, 18.0, "Project components", FG)
+    project_text(d, 221.0, 35.0, e.w - 680.0, 13.0, path.basename(&v.data.manifest), MUTED)
+    var hot: u8 = 0
+    for item in &component_controls(e, v) {
+        table_control(d, e, v, item)
+        if contains(item.area, e) { hot = item.area.code }
+    }
+    let row = ed.component_selected(v)
+    if row != grid.NONE {
+        let w = ed.component_scope(e) + ed.component_width(grid.REF)
+        var label: [u8; 192] = undefined
+        let n = fmt.write(&mut label, "{}    /    {}", grid.text(&v.data, row, grid.REF), table_name(&v.data, v.col)).unwrap()
+        project_text(d, TABLE_LEFT, 127.0, w - 14.0, 13.0, &label[0..n], MINT)
+    }
+    let width = e.w - TABLE_LEFT * 2.0
+    let height = ed.component_page(e) as f32 * TABLE_STEP
+    rect(d, TABLE_LEFT, TABLE_HEAD, width, height + TABLE_TOP - TABLE_HEAD, 0.0, 0x2C3643)
+    let layout = table_layout(e, v)
+    for b in &layout { table_heading(d, e, v, b) }
+    rect(d, TABLE_LEFT, TABLE_TOP, width, height, 0.0, TABLE_INK)
+    let rows = v.data.visible.len()
+    let end = (v.top + ed.component_page(e)).min(rows)
+    for i in v.top..end {
+        let y = TABLE_TOP + (i - v.top) as f32 * TABLE_STEP
+        for b in &layout { table_value(d, e, v, b, i, y) }
+    }
+    if rows == 0 {
+        project_text(d, TABLE_LEFT + 20.0, TABLE_TOP + 37.0, width - 40.0, 14.0,
+            if v.data.only_changed { "No changed packages match the filter." } else { "No matching packages." }, MUTED)
+    }
+    if rows > ed.component_page(e) {
+        let h = (height * ed.component_page(e) as f32 / rows as f32).max(20.0)
+        let y = TABLE_TOP + (height - h) * v.top as f32 / (rows - ed.component_page(e)) as f32
+        rect(d, e.w - 15.0, TABLE_TOP, 5.0, height, 2.5, TABLE_INK)
+        rect(d, e.w - 15.0, y, 5.0, h, 2.5, TABLE_DIM)
+    }
+    table_footer(d, e, v, hot)
+    true
+}
+
+pub fn component_motion(e: &mut Editor, v: &mut ComponentPanel) {
+    if e.selecting_text { productivity_motion(e, true) } else { ed.component_row_motion(e, v) }
+}
+
+pub fn component_cursor(e: &Editor, v: &ComponentPanel) -> win.Cursor {
+    for item in &component_controls(e, v) {
+        if contains(item.area, e) {
+            if item.style == WORK_INPUT { return win.Cursor.IBeam }
+            if table_disabled(e, v, item.area.code) { return win.Cursor.Arrow }
+            return win.Cursor.Pointer
+        }
+    }
+    if e.my >= TABLE_HEAD && e.my < TABLE_TOP { return win.Cursor.Pointer }
+    if e.my >= TABLE_TOP && e.mx >= TABLE_LEFT && e.mx < TABLE_LEFT + ed.component_scope(e) { return win.Cursor.Pointer }
+    win.Cursor.Arrow
+}
+
+pub fn component_click(e: &mut Editor, v: &mut ComponentPanel, clicks: u8, shift: bool) -> u8 {
+    e.selecting_text = false
+    v.drag = false
+    v.bar = false
+    if e.marked.len() > 0 { return 0 }
+    for item in &component_controls(e, v) {
+        let b = item.area
+        if !contains(b, e) { continue }
+        if item.style == WORK_INPUT {
+            let code = b.code as usize
+            if code == 2 && ed.component_selected(v) == grid.NONE { return 0 }
+            let active = e.work.panel.active == code
+            if !active {
+                if !ed.component_stage(e, v) { return 0 }
+                ed.work_field(e, code)
+            }
+            if clicks < 2 { productivity_motion(e, shift && active)
+                e.selecting_text = true } else { ed.work_field(e, code) }
+            return 0
+        }
+        if table_disabled(e, v, b.code) { return 0 }
+        return b.code
+    }
+    ed.component_row_click(e, v, clicks, shift)
+}

@@ -1,0 +1,215 @@
+use project_table as grid
+use str
+use win
+use win.Key
+
+// Component tables have a separate lifetime from the active drawing.
+// Keyboard, mouse and clipboard commands share the same selection and
+// the same transactional editor as project CSV import.
+pub const CT_CLOSE: u8 = 30
+pub const CT_SAVE: u8 = 31
+pub const CT_COPY: u8 = 32
+pub const CT_IMPORT: u8 = 33
+pub const CT_EXPORT: u8 = 34
+pub const CT_STAGE: u8 = 35
+pub const CT_NEW: u8 = 36
+pub const CT_RESET: u8 = 37
+pub const CT_REVERT: u8 = 38
+pub const CT_UNDO: u8 = 39
+pub const CT_REDO: u8 = 40
+pub const CT_CHANGED: u8 = 41
+pub const CT_FILL: u8 = 42
+pub const CT_CLEAR: u8 = 43
+pub const CT_LEFT: u8 = 44
+pub const CT_RIGHT: u8 = 45
+pub const CT_UP: u8 = 46
+pub const CT_DOWN: u8 = 47
+pub const CT_LOOKUP: u8 = 48
+
+pub struct ComponentPanel {
+    pub data: grid.Table,
+    pub row: usize, pub col: usize, pub origin: usize, pub start: usize,
+    pub top: usize, pub left: usize, pub drag: bool, pub bar: bool, pub loaded: bool,
+    pub draft: Cell, pub typed: bool, pub scroll_x: f32, pub scroll_y: f32,
+}
+
+pub fn component_panel() -> ComponentPanel {
+    ComponentPanel { data: grid.empty(), row: 0, col: 1, origin: 0, start: 1,
+        top: 0, left: 1, drag: false, bar: false, loaded: false, draft: [], typed: false, scroll_x: 0.0, scroll_y: 0.0 }
+}
+
+pub fn component_active(e: &Editor) -> bool { e.menu == PROJECT && e.hierarchy.form == H_TABLE }
+
+pub fn component_range(v: &ComponentPanel) -> grid.Range {
+    grid.rectangle(v.row, v.col, v.origin, v.start)
+}
+
+pub fn component_page(e: &Editor) -> usize { ((e.h - 258.0).max(30.0) / 30.0) as usize }
+
+pub fn component_scope(e: &Editor) -> f32 { (e.w * 0.16).round().max(134.0).min(248.0) }
+pub fn component_width(col: usize) -> f32 {
+    if col == grid.REF { return 108.0 }
+    if col == grid.VALUE { return 142.0 }
+    if col == grid.FOOTPRINT { return 238.0 }
+    if col == grid.MPN { return 156.0 }
+    if col == grid.DNP { return 68.0 }
+    if col == grid.BOM || col == grid.BOARD { return 110.0 }
+    158.0
+}
+
+pub fn component_end(e: &Editor, v: &ComponentPanel) -> usize {
+    let edge = e.w - 22.0
+    var x = 22.0 + component_scope(e) + component_width(grid.REF)
+    var col = v.left
+    while col < v.data.columns.len() && x + 62.0 <= edge {
+        x += component_width(col)
+        col += 1
+    }
+    col
+}
+
+pub fn component_reveal(e: &Editor, v: &mut ComponentPanel) {
+    let page = component_page(e)
+    let count = v.data.visible.len()
+    v.row = v.row.min(count.max(1) - 1)
+    v.origin = v.origin.min(count.max(1) - 1)
+    v.col = v.col.min(v.data.columns.len().max(1) - 1)
+    v.start = v.start.min(v.data.columns.len().max(1) - 1)
+    if v.row < v.top { v.top = v.row }
+    if v.row >= v.top + page { v.top = v.row + 1 - page }
+    v.top = v.top.min(count.max(page) - page)
+    if v.col > 0 {
+        v.left = v.left.min(v.col).max(1)
+        while v.left < v.col && component_end(e, v) <= v.col { v.left += 1 }
+    }
+}
+
+pub fn component_selected(v: &ComponentPanel) -> usize {
+    if v.row >= v.data.visible.len() { return grid.NONE }
+    v.data.visible[v.row]
+}
+
+fn load_draft(e: &mut Editor, v: &mut ComponentPanel) {
+    let row = component_selected(v)
+    let p = &mut e.work.panel
+    p.input[2].clear()
+    if row != grid.NONE { p.input[2].extend(grid.text(&v.data, row, v.col)) }
+    v.draft = p.input[2]
+    v.typed = false
+}
+
+pub fn component_focus(e: &mut Editor, v: &mut ComponentPanel, row: usize, col: usize, extend: bool) {
+    v.row = row
+    v.col = col
+    if !extend {
+        v.origin = row
+        v.start = col
+    }
+    component_reveal(e, v)
+    work_field(e, WORK_GRID)
+    load_draft(e, v)
+}
+
+pub fn component_ready(e: &mut Editor, v: &mut ComponentPanel) {
+    let h = &e.hierarchy
+    var row: usize = 0
+    if h.tab == PARTS_TAB && e.row < h.matches.len() {
+        let target = &h.rows[h.matches[e.row]]
+        for i in 0..v.data.visible.len() {
+            let item = &v.data.rows[v.data.visible[i]]
+            if item.component == target.index && (item.sheet == target.sheet && item.uid == target.uid || str.starts_with(&target.name, grid.text(&v.data, v.data.visible[i], grid.REF))) { row = i
+                break }
+        }
+    }
+    v.loaded = true
+    v.top = 0
+    v.left = 1
+    v.drag = false
+    v.bar = false
+    v.scroll_x = 0.0
+    v.scroll_y = 0.0
+    e.work.panel.input = [[], [], [], []]
+    e.work.panel.message.clear()
+    e.work.panel.error = false
+    e.skip_text = false
+    component_focus(e, v, row, grid.VALUE, false)
+}
+
+pub fn component_notice(e: &mut Editor, v: &mut ComponentPanel, msg: &[u8]) {
+    v.data.error.clear()
+    work_message(e, msg, false)
+}
+
+fn after_action(e: &mut Editor, v: &mut ComponentPanel, id: usize, old_count: usize) {
+    if old_count == v.data.visible.len() && component_selected(v) == id {
+        component_focus(e, v, v.row, v.col, true)
+    } else {
+        let i = grid.shown(&v.data, id)
+        component_focus(e, v, if i == grid.NONE { v.row } else { i }, v.col, false)
+    }
+}
+
+pub fn component_pending(e: &Editor, v: &ComponentPanel) -> bool {
+    if e.work.panel.active != 2 { return false }
+    !str.eq(&e.work.panel.input[2], &v.draft) || (v.typed && v.draft.len() == 0)
+}
+
+pub fn component_stage(e: &mut Editor, v: &mut ComponentPanel) -> bool {
+    if !component_pending(e, v) { return true }
+    let id = component_selected(v)
+    let count = v.data.visible.len()
+    let area = component_range(v)
+    if !grid.edit(&mut v.data, area, grid.SET, &e.work.panel.input[2]) { return false }
+    after_action(e, v, id, count)
+    true
+}
+
+pub fn component_filter(e: &mut Editor, v: &mut ComponentPanel) {
+    let text = &e.work.panel.input[0]
+    v.data.filter.clear()
+    v.data.filter.extend(text)
+    grid.refresh(&mut v.data)
+    v.row = 0
+    v.top = 0
+    v.origin = 0
+    v.start = v.col
+    load_draft(e, v)
+}
+
+pub fn component_sort(e: &mut Editor, v: &mut ComponentPanel, col: usize) {
+    if !component_stage(e, v) { return }
+    grid.sort(&mut v.data, col)
+    component_focus(e, v, 0, if col == grid.NONE { v.col } else { col }, false)
+}
+
+pub fn component_scroll(e: &Editor, v: &mut ComponentPanel, code: u8, amount: usize) {
+    let page = component_page(e)
+    let last = v.data.visible.len().max(page) - page
+    if code == CT_UP { v.top = v.top.max(amount) - amount }
+    if code == CT_DOWN { v.top = (v.top + amount).min(last) }
+    if code == CT_LEFT { v.left = v.left.max(amount + 1) - amount }
+    if code == CT_RIGHT {
+        for _i in 0..amount {
+            if component_end(e, v) >= v.data.columns.len() { break }
+            v.left += 1
+        }
+    }
+}
+
+pub fn component_wheel(e: &Editor, v: &mut ComponentPanel, dx: f32, dy: f32, precise: bool) {
+    if dx.abs() > dy.abs() {
+        v.scroll_x += if precise { dx / e.scale / 68.0 } else { dx }
+        if v.scroll_x.abs() >= 1.0 {
+            let step = v.scroll_x.abs().min(12.0) as usize
+            component_scroll(e, v, if v.scroll_x > 0.0 { CT_LEFT } else { CT_RIGHT }, step)
+            v.scroll_x = 0.0
+        }
+    } else {
+        v.scroll_y += if precise { dy / e.scale / 24.0 } else { dy * 3.0 }
+        if v.scroll_y.abs() >= 1.0 {
+            let step = v.scroll_y.abs().min(120.0) as usize
+            component_scroll(e, v, if v.scroll_y > 0.0 { CT_UP } else { CT_DOWN }, step)
+            v.scroll_y = 0.0
+        }
+    }
+}

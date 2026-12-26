@@ -42,7 +42,7 @@ async fn main() -> u8 {
         sim_help()
         managed_help()
         fmt.println("INPUT accepts a .rooksch file or --demo")
-        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|checks|rules|pin-matrix|issues|exclusions|commands|library|symbols [QUERY]|designer|drawing|drawing-box|class-flag|rule-area|find|table|navigator|annotate|array|filters|shortcuts|appearance|paper|sheet FILE [REF[.PIN]|label=NAME]|project|project-actions|project-checks|project-waive|project-exclusions|project-restore|ports|project-canvas|project-extract|project-pcb DESIGN [BOARD]|project-eco DESIGN [BOARD]|pcb|eco|footprints|footprint-checks|simulation|simulation-project|simulation-devices|simulation-pins [DESIGN ID SETUP]|publishing|catalog|review]")
+        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|checks|rules|pin-matrix|issues|exclusions|commands|library|symbols [QUERY]|designer|drawing|drawing-box|class-flag|rule-area|find|table|navigator|annotate|array|filters|shortcuts|appearance|paper|sheet FILE [REF[.PIN]|label=NAME]|project|project-actions|project-checks|project-waive|project-exclusions|project-restore|ports|project-canvas|project-table DESIGN [CSV]|project-extract|project-pcb DESIGN [BOARD]|project-eco DESIGN [BOARD]|pcb|eco|footprints|footprint-checks|simulation|simulation-project|simulation-devices|simulation-pins [DESIGN ID SETUP]|publishing|catalog|review]")
         return 0
     }
     if let Some(rc) = drawing_cli(op) { host.end(rc as i32) }
@@ -128,6 +128,7 @@ async fn main() -> u8 {
         }
     }
     var e = ed.init()
+    var table = ed.component_panel()
     ed.start(&mut e)
     let size = win.size(&w)
     ed.resize(&mut e, size.width as f32, size.height as f32, win.scale(&w))
@@ -152,6 +153,12 @@ async fn main() -> u8 {
                 fmt.println("RookCAD: unknown capture reference, pin or label")
                 host.end(2)
             }
+        } else if str.eq(&view[0..size_arg], "project-table") {
+            if !hierarchy_capture(&mut e, "project-table", &symbol_arg(4)) {
+                fmt.println("RookCAD: cannot open project table")
+                host.end(2)
+            }
+            e.hierarchy.form = ed.H_TABLE
         } else if str.eq(&view[0..size_arg], "ports") || str.starts_with(&view[0..size_arg], "project") {
             if !hierarchy_capture(&mut e, &view[0..size_arg], &symbol_arg(4)) {
                 fmt.println("RookCAD: cannot open project view")
@@ -239,12 +246,19 @@ async fn main() -> u8 {
         var redraw = true
         if interactive && !initial {
             if let Some(first) = await next_input(&mut w, deadline) {
-                if !drain(&mut e, &mut recovery, &mut w, first) { break }
+                if !drain(&mut e, &mut recovery, &mut w, first, &mut table) { break }
             } else { redraw = false }
             if win.dropped(&w) != dropped {
                 dropped = win.dropped(&w)
-                ed.cancel(&mut e)
-                ed.note(&mut e, "Input interrupted. Tool cancelled.")
+                if ed.component_active(&e) {
+                    table.drag = false
+                    table.bar = false
+                    e.selecting_text = false
+                    ed.component_notice(&mut e, &mut table, "Input interrupted. Check your last edit.")
+                } else {
+                    ed.cancel(&mut e)
+                    ed.note(&mut e, "Input interrupted. Tool cancelled.")
+                }
                 redraw = true
             }
         }
@@ -258,6 +272,24 @@ async fn main() -> u8 {
         let now = clock.monotonic_us()
         deadline = project.tick(&mut recovery, &mut e, now)
         hierarchy_tick(&mut e, &mut recovery)
+        if ed.component_active(&e) && !table.loaded {
+            if h.open_table(&mut table.data, &e.hierarchy.manifest) {
+                ed.component_ready(&mut e, &mut table)
+                if capture && env.count() > 5 {
+                    table_import(&mut e, &mut table, &symbol_arg(5))
+                    if table.data.error.len() > 0 {
+                        fmt.println("RookCAD: {}", &table.data.error)
+                        host.end(2)
+                    }
+                }
+            }
+            else {
+                e.hierarchy.form = 0
+                project_notice(&mut e, &table.data.error)
+                if capture { host.end(2) }
+            }
+            redraw = true
+        }
         if interactive && h.poll_project(&mut checker, &mut e, now, &mut deadline) { redraw = true }
         if sim_tick(&mut simulator, &mut e, now, &mut deadline) { redraw = true }
         if ed.poll_libraries(&mut e, now, &mut deadline) { redraw = true }
@@ -277,12 +309,12 @@ async fn main() -> u8 {
         if width <= 0.0 || height <= 0.0 {
             if window_trace { break }
             if interactive { continue }
-            if let Some(event) = await next_input(&mut w, deadline) { if !handle(&mut e, &mut recovery, &w, event) { break } }
+            if let Some(event) = await next_input(&mut w, deadline) { if !table_handle(&mut e, &mut recovery, &w, event, &mut table) { break } }
             continue
         }
         ed.resize(&mut e, width, height, win.scale(&w))
         if smoke { smoke_step(&mut e, &mut recovery, &w, frame) }
-        let next = refresh_pointer(&mut e)
+        let next = if ed.component_active(&e) { ui.component_cursor(&e, &table) } else { refresh_pointer(&mut e) }
         if cursor != next {
             cursor = next
             win.set_cursor(&w, cursor)
@@ -297,8 +329,9 @@ async fn main() -> u8 {
         gpu.scissor_reset(&mut dev)
         if window_trace { window_ui = clock.monotonic_ns() }
         if ed.productivity_menu(e.menu) { ed.refresh_work(&mut e) }
-        let complete = ui.draw(&mut r, &face, &mono, &e)
-        if e.designer.active { ui.symbol_design_ime(&e, &w) } else if e.edit { ui.ime_rect(&e, &w) } else if ed.productivity_menu(e.menu) { ui.productivity_ime(&e, &w) } else if e.menu == ed.DRAWING { ui.drawing_ime(&e, &w) }
+        let complete = if ed.component_active(&e) { ui.draw_components(&mut r, &face, &mono, &e, &table) }
+            else { ui.draw(&mut r, &face, &mono, &e) }
+        if e.designer.active { ui.symbol_design_ime(&e, &w) } else if e.edit { ui.ime_rect(&e, &w) } else if ed.component_active(&e) || ed.productivity_menu(e.menu) { ui.productivity_ime(&e, &w) } else if e.menu == ed.DRAWING { ui.drawing_ime(&e, &w) }
         gfx.end(&mut r)
         e.blocked = drawing.failed || !complete || r.dropped > 0
         if e.blocked && (e.dragging || e.start.is_some() || e.box_start.is_some()) { ed.cancel(&mut e) }
