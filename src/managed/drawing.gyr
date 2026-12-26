@@ -70,19 +70,8 @@ fn symbol_text(w: &mut Writer, s: &c.Sheet, p: &c.Part) {
         caption(w, c.units(at.x), c.units(at.y), &p.value, true)
         return
     }
-    if p.symbol != 0 {
-        library_text(w, s, p)
-        return
-    }
-    let centered = p.kind == c.IC || p.kind == c.JACK || p.kind == c.REG || p.turn % 2 == 1
-    let u = if centered { x } else { x + if p.kind == c.LED { 2.5 } else { 1.8 } }
-    let v = if p.kind == c.JACK { y - 3.9 } else if p.kind == c.REG && p.turn % 2 == 0 { y - 4.85 }
-        else if p.kind == c.IC { y - 0.3 } else if centered { y - 3.15 } else { y - 0.18 }
-    if c.physical(p.kind) {
-        caption(w, u, v, &ref_text(p), centered)
-        caption(w, u, v + 1.22, &p.value, centered)
-        if p.dnp { caption(w, u, v + 2.44, "DNP", centered) }
-    }
+    if p.symbol != 0 { library_text(w, s, p) }
+    if c.physical(p.kind) { draw_fields(w, s, p) }
 }
 
 fn draw_symbol(w: &mut Writer, s: &c.Sheet, p: &c.Part, lines: &mut [c.Segment; >..<]) {
@@ -108,7 +97,7 @@ fn draw_symbol(w: &mut Writer, s: &c.Sheet, p: &c.Part, lines: &mut [c.Segment; 
     symbol_text(w, s, p)
 }
 
-fn draw_object(w: &mut Writer, s: &c.Sheet, slot: usize, class: &[u8], id: usize, lines: &mut [c.Segment; >..<]) {
+fn draw_object(w: &mut Writer, s: &c.Sheet, slot: usize, class: &[u8], id: usize, masks: &[u8], lines: &mut [c.Segment; >..<]) {
     emit(w, "<g class='{} {}'", class, if slot >= c.PARTS { "wire" } else { "symbol" })
     if id > 0 { emit(w, " data-entry='{}'", id) }
     add_str(w, "><title>")
@@ -117,7 +106,11 @@ fn draw_object(w: &mut Writer, s: &c.Sheet, slot: usize, class: &[u8], id: usize
     if slot >= c.PARTS {
         let wire = &s.wires[slot - c.PARTS]
         emit(w, "<path d='M{:.4} {:.4}L{:.4} {:.4}'/>", c.units(wire.a.x), c.units(wire.a.y), c.units(wire.b.x), c.units(wire.b.y))
-    } else { draw_symbol(w, s, &s.parts[slot], lines) }
+    } else {
+        var p = s.parts[slot]
+        c.apply_area(&mut p, c.area_mask(masks, slot))
+        draw_symbol(w, s, &p, lines)
+    }
     add_str(w, "</g>\n")
 }
 
@@ -147,39 +140,39 @@ fn draw_connections(w: &mut Writer, s: &c.Sheet, class: &[u8]) {
     add_str(w, "</g>")
 }
 
-fn draw_changes(w: &mut Writer, a: &c.Sheet, b: &c.Sheet, d: &Delta) {
+fn draw_changes(w: &mut Writer, a: &c.Sheet, b: &c.Sheet, d: &Delta, old_rules: &[u8], new_rules: &[u8]) {
     var lines: [c.Segment; >..<] = []
     for slot in &d.same {
         if fmt.written(w) > MAX_OUT { return }
-        draw_object(w, b, slot, "same", 0, &mut lines)
+        draw_object(w, b, slot, "same", 0, new_rules, &mut lines)
     }
     for i in 0..d.edits.len() {
         if fmt.written(w) > MAX_OUT { return }
         let edit = d.edits[i]
         if edit.prior != c.NONE {
-            draw_object(w, a, edit.prior, if edit.current == c.NONE { "removed" } else { "prior" }, i + 1, &mut lines)
+            draw_object(w, a, edit.prior, if edit.current == c.NONE { "removed" } else { "prior" }, i + 1, old_rules, &mut lines)
         }
     }
     for i in 0..d.edits.len() {
         if fmt.written(w) > MAX_OUT { return }
         let edit = d.edits[i]
         if edit.current != c.NONE {
-            draw_object(w, b, edit.current, category(edit), i + 1, &mut lines)
+            draw_object(w, b, edit.current, category(edit), i + 1, new_rules, &mut lines)
         }
     }
     draw_connections(w, a, "same prior-dots")
     draw_connections(w, b, "same current-dots")
 }
 
-fn draw_review(w: &mut Writer, s: &c.Sheet, r: &Review) {
+fn draw_review(w: &mut Writer, s: &c.Sheet, r: &Review, masks: &[u8]) {
     var lines: [c.Segment; >..<] = []
     for j in 0..s.wires.len() {
         if fmt.written(w) > MAX_OUT { return }
-        draw_object(w, s, c.PARTS + j, "base", 0, &mut lines)
+        draw_object(w, s, c.PARTS + j, "base", 0, masks, &mut lines)
     }
     for i in 0..s.parts.len() {
         if fmt.written(w) > MAX_OUT { return }
-        draw_object(w, s, i, "base", 0, &mut lines)
+        draw_object(w, s, i, "base", 0, masks, &mut lines)
     }
     draw_connections(w, s, "base wire")
     for i in 0..r.topics.len() {

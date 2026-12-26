@@ -7,7 +7,7 @@ use str
 // Reference numbers, dense array indices and local graph IDs can all change.
 pub struct Change {
     pub prior: usize, pub current: usize, pub pins: usize, pub count: usize,
-    pub symbol: bool, pub terminals: bool,
+    pub symbol: bool, pub terminals: bool, pub prior_rules: u8, pub current_rules: u8,
 }
 pub struct PinChange {
     pub owner: usize, pub pin: usize, pub prior_label: usize, pub current_label: usize,
@@ -167,15 +167,15 @@ fn same_properties(a: &c.Sheet, x: &c.Part, b: &c.Sheet, y: &c.Part) -> bool {
 }
 
 fn same_instance(a: &c.Sheet, x: &c.Part, b: &c.Sheet, y: &c.Part) -> bool {
-    x.number == y.number && x.turn == y.turn && x.mirror == y.mirror && x.group == y.group &&
+    x.number == y.number && x.area_rules == y.area_rules && x.label_source == y.label_source && x.turn == y.turn && x.mirror == y.mirror && x.group == y.group &&
         x.locked == y.locked && x.unit == y.unit && x.units == y.units && x.package == y.package &&
         x.dnp == y.dnp && x.exclude_bom == y.exclude_bom && x.exclude_board == y.exclude_board && x.exclude_sim == y.exclude_sim &&
         c.same(x.at, y.at) && str.eq(&x.kiid, &y.kiid) && str.eq(c.ref_prefix(x), c.ref_prefix(y)) &&
-        str.eq(&x.value, &y.value) && str.eq(&x.footprint, &y.footprint) && str.eq(&x.mpn, &y.mpn) && same_properties(a, x, b, y)
+        str.eq(&x.value, &y.value) && str.eq(&x.footprint, &y.footprint) && str.eq(&x.mpn, &y.mpn) && same_properties(a, x, b, y) && same_appearance(a, x, b, y)
 }
 
 fn single(d: &mut Delta, old: usize, new: usize) {
-    d.edits.push(Change { prior: old, current: new, pins: 0, count: 0, symbol: false, terminals: false })
+    d.edits.push(Change { prior: old, current: new, pins: 0, count: 0, symbol: false, terminals: false, prior_rules: 0, current_rules: 0 })
     if old == c.NONE { d.added += 1 } else if new == c.NONE { d.removed += 1 } else { d.changed += 1 }
 }
 
@@ -190,6 +190,10 @@ pub fn compare(d: &mut Delta, prior: &c.Sheet, current: &c.Sheet) -> bool {
     d.pins.clear()
     d.same.clear()
     connectivity(d, prior, current)
+    var old_rules: [u8; >..] = []
+    var new_rules: [u8; >..] = []
+    c.area_effects(prior, &mut old_rules)
+    c.area_effects(current, &mut new_rules)
     var objects: [map.Slot<u64, usize>; >..] = []
     object_index(prior, &mut objects)
     var first: usize = 0
@@ -206,10 +210,13 @@ pub fn compare(d: &mut Delta, prior: &c.Sheet, current: &c.Sheet) -> bool {
         while first < d.pins.len() && d.pins[first].owner == i { first += 1 }
         let symbol = !same_symbol(prior, x, current, y)
         let terminals = !same_terminals(prior, x, current, y)
-        if !symbol && !terminals && first == start && same_instance(prior, x, current, y) {
+        let before = c.area_mask(&old_rules, k)
+        let after = c.area_mask(&new_rules, i)
+        if before == after && !symbol && !terminals && first == start && same_instance(prior, x, current, y) {
             d.same.push(i)
         } else {
-            d.edits.push(Change { prior: k, current: i, pins: start, count: first - start, symbol: symbol, terminals: terminals })
+            d.edits.push(Change { prior: k, current: i, pins: start, count: first - start, symbol: symbol, terminals: terminals,
+                prior_rules: before, current_rules: after })
             d.changed += 1
         }
     }

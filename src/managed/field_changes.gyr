@@ -1,0 +1,103 @@
+use fmt
+use fmt.{Writer, add_str}
+use circuit as c
+use str
+
+// Field arenas and custom field slots are local to each file. Compare the
+// appearance of the same named property, even after reordering the list.
+fn matching_slot(a: &c.Sheet, x: &c.Part, slot: usize, b: &c.Sheet, y: &c.Part) -> usize {
+    if slot < c.FIELD_CUSTOM { return slot }
+    let name = c.display_name(a, x, slot)
+    if slot < c.display_count(b, y) && str.eq(name, c.display_name(b, y, slot)) { return slot }
+    c.display_slot(b, y, name)
+}
+
+fn same_appearance(a: &c.Sheet, x: &c.Part, b: &c.Sheet, y: &c.Part) -> bool {
+    if !c.same_captions(x.captions, y.captions) || x.layout_count != y.layout_count { return false }
+    for v in c.field_layouts(a, x) {
+        let slot = matching_slot(a, x, v.slot, b, y)
+        if slot == c.NONE { return false }
+        let other = c.field_layout(b, y, slot)
+        if v.slot >= c.FIELD_FOOTPRINT && !c.same_anchor(v.anchor, other.anchor) { return false }
+        if !c.same_field_style(&v.style, &other.style) { return false }
+    }
+    true
+}
+
+fn describe_field(w: &mut Writer, p: &c.Part, v: &c.FieldLayout) {
+    add_str(w, if v.anchor.hidden { "hidden" } else { "visible" })
+    if v.anchor.fixed {
+        let q = c.field_center(p, v.anchor)
+        emit(w, " · offset {:.6}, {:.6} mm", (q.x - p.at.x) as f64 / 1000000.0, (q.y - p.at.y) as f64 / 1000000.0)
+    } else { add_str(w, " · automatic") }
+    let t = c.page_style(p, v.style)
+    if t.manual { add_str(w, " · keep position") }
+    if t.show_name { add_str(w, " · show name") }
+    add_str(w, if t.rotated { " · vertical" } else { " · horizontal" })
+    if v.style.follows { add_str(w, " · rotate with symbol") }
+    add_str(w, if t.horizontal == c.ALIGN_START { " · left" } else if t.horizontal == c.ALIGN_END { " · right" } else { " · center" })
+    add_str(w, if t.vertical == c.ALIGN_START { " top" } else if t.vertical == c.ALIGN_END { " bottom" } else { " middle" })
+    if t.face.len() > 0 { add_str(w, " · ")
+        html(w, &t.face) }
+    emit(w, " · {:.6} mm high", t.height as f64 / 1000000.0)
+    if t.width > 0 { emit(w, " · {:.6} mm wide", t.width as f64 / 1000000.0) }
+    if t.thickness > 0 { emit(w, " · {:.6} mm stroke", t.thickness as f64 / 1000000.0) }
+    if t.bold { add_str(w, " · bold") }
+    if t.italic { add_str(w, " · italic") }
+    if let Some(rgb) = t.ink { emit(w, " · #{:06x}", rgb) }
+}
+
+fn appearance_details(w: &mut Writer, a: &c.Sheet, x: &c.Part, b: &c.Sheet, y: &c.Part) {
+    if !c.physical(x.kind) || !c.physical(y.kind) || same_appearance(a, x, b, y) { return }
+    for slot in 0..c.display_count(b, y) {
+        let old = matching_slot(b, y, slot, a, x)
+        let v = c.field_layout(b, y, slot)
+        var prior = if old != c.NONE { c.field_layout(a, x, old) } else { c.default_layout(slot) }
+        prior.slot = slot
+        if c.same_field_layout(&prior, &v) { continue }
+        add_str(w, "<div><dt>Appearance · ")
+        html(w, c.display_name(b, y, slot))
+        add_str(w, "</dt><dd><del>")
+        if old == c.NONE { add_str(w, "—") } else { describe_field(w, x, &prior) }
+        add_str(w, "</del> → <ins>")
+        describe_field(w, y, &v)
+        add_str(w, "</ins></dd></div>")
+    }
+}
+
+fn draw_field(w: &mut Writer, s: &c.Sheet, p: &c.Part, item: &c.FieldLayout) {
+    if item.anchor.hidden { return }
+    var value = c.display_text(s, p, item)
+    if p.dnp && item.slot == c.FIELD_REF { value.extend(" DNP") }
+    if value.len() == 0 { return }
+    let q = c.display_position(s, p, item)
+    let t = c.page_style(p, item.style)
+    let size = c.units(t.height)
+    let (x, y) = c.display_midpoint(&t, c.units(q.x), c.units(q.y), 0.0, size)
+    let align = if t.horizontal == c.ALIGN_START { "start" } else if t.horizontal == c.ALIGN_END { "end" } else { "middle" }
+    emit(w, "<text text-anchor='{}' dominant-baseline='central' style='font-size:{:.6}px", align, size)
+    if t.bold { add_str(w, ";font-weight:bold") }
+    if t.italic { add_str(w, ";font-style:italic") }
+    // Preserve the report's change colors, including before/after highlights.
+    emit(w, "' transform='translate({:.6} {:.6})", x, y)
+    if t.rotated { add_str(w, " rotate(-90)") }
+    if t.width > 0 { emit(w, " scale({:.6} 1)", t.width as f64 / t.height as f64) }
+    add_str(w, "'>")
+    html(w, &value)
+    add_str(w, "</text>")
+}
+
+fn draw_fields(w: &mut Writer, s: &c.Sheet, p: &c.Part) {
+    if p.dnp {
+        let (lo, hi) = c.symbol_bounds(s, p)
+        emit(w, "<path d='M{:.4} {:.4}L{:.4} {:.4}M{:.4} {:.4}L{:.4} {:.4}'/>",
+            c.units(lo.x), c.units(lo.y), c.units(hi.x), c.units(hi.y), c.units(hi.x), c.units(lo.y), c.units(lo.x), c.units(hi.y))
+    }
+    for slot in 0..c.FIELD_FOOTPRINT {
+        let item = c.field_layout(s, p, slot)
+        draw_field(w, s, p, &item)
+    }
+    for v in c.field_layouts(s, p) {
+        if v.slot >= c.FIELD_FOOTPRINT { draw_field(w, s, p, &v) }
+    }
+}
