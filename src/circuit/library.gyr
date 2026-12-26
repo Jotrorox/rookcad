@@ -25,6 +25,22 @@ pub struct Entry {
     pub field: usize, pub fields: usize,
 }
 
+// The symbol editor keeps only the immutable definitions in its draft
+// journal. Field overrides, exclusions and pin choices belong to sheets.
+pub struct SymbolPool {
+    pub entries: [Entry; >..<], pub pins: [sy.Pin; >..<],
+    pub strokes: [sy.Stroke; >..<], pub texts: [sy.Text; >..<],
+    pub alternates: [sy.Alternate; >..<], pub fields: [sy.Property; >..<],
+}
+
+pub fn symbol_pool() -> SymbolPool {
+    SymbolPool { entries: [], pins: [], strokes: [], texts: [], alternates: [], fields: [] }
+}
+
+struct SymbolView {
+    entries: &[Entry], pins: &[sy.Pin], strokes: &[sy.Stroke], texts: &[sy.Text], alternates: &[sy.Alternate], fields: &[sy.Property],
+}
+
 pub struct PinChoice { pub index: u32, pub alternate: u32, pub nc: bool }
 pub struct Library {
     pub entries: [Entry; >..<], pub pins: [sy.Pin; >..<],
@@ -41,15 +57,28 @@ pub fn library() -> Library {
 pub fn clear_library(a: &mut Library) {
     a.field_refs.clear()
     a.field_bytes.clear()
-    a.entries.clear()
-    a.pins.clear()
-    a.strokes.clear()
-    a.texts.clear()
-    a.alternates.clear()
-    a.fields.clear()
+    clear_symbols(&mut a.entries, &mut a.pins, &mut a.strokes, &mut a.texts, &mut a.alternates, &mut a.fields)
     a.choices.clear()
     a.exclusions.clear()
     a.epoch = 0
+}
+
+pub fn clear_pool(a: &mut SymbolPool) { clear_symbols(&mut a.entries, &mut a.pins, &mut a.strokes, &mut a.texts, &mut a.alternates, &mut a.fields) }
+
+fn clear_symbols(
+    entries: &mut [Entry; >..<],
+    pins: &mut [sy.Pin; >..<],
+    strokes: &mut [sy.Stroke; >..<],
+    texts: &mut [sy.Text; >..<],
+    alternates: &mut [sy.Alternate; >..<],
+    fields: &mut [sy.Property; >..<],
+) {
+    entries.clear()
+    pins.clear()
+    strokes.clear()
+    texts.clear()
+    alternates.clear()
+    fields.clear()
 }
 
 pub fn copy_library(dst: &mut Library, src: &Library) {
@@ -57,15 +86,34 @@ pub fn copy_library(dst: &mut Library, src: &Library) {
     clear_library(dst)
     for link in &src.field_refs { dst.field_refs.push(link) }
     dst.field_bytes.extend(&src.field_bytes)
-    for v in &src.entries { dst.entries.push(v) }
-    for v in &src.pins { dst.pins.push(v) }
-    for v in &src.strokes { dst.strokes.push(v) }
-    for v in &src.texts { dst.texts.push(v) }
-    for v in &src.alternates { dst.alternates.push(v) }
-    for v in &src.fields { dst.fields.push(v) }
+    copy_symbols(&mut dst.entries, &mut dst.pins, &mut dst.strokes, &mut dst.texts, &mut dst.alternates, &mut dst.fields,
+        &SymbolView { entries: &src.entries, pins: &src.pins, strokes: &src.strokes, texts: &src.texts, alternates: &src.alternates, fields: &src.fields })
     for v in &src.choices { dst.choices.push(v) }
     for v in &src.exclusions { dst.exclusions.push(v) }
     dst.epoch = src.epoch
+}
+
+pub fn copy_pool(dst: &mut SymbolPool, src: &SymbolPool) {
+    clear_symbols(&mut dst.entries, &mut dst.pins, &mut dst.strokes, &mut dst.texts, &mut dst.alternates, &mut dst.fields)
+    copy_symbols(&mut dst.entries, &mut dst.pins, &mut dst.strokes, &mut dst.texts, &mut dst.alternates, &mut dst.fields,
+        &SymbolView { entries: &src.entries, pins: &src.pins, strokes: &src.strokes, texts: &src.texts, alternates: &src.alternates, fields: &src.fields })
+}
+
+fn copy_symbols(
+    entries: &mut [Entry; >..<],
+    pins: &mut [sy.Pin; >..<],
+    strokes: &mut [sy.Stroke; >..<],
+    texts: &mut [sy.Text; >..<],
+    alternates: &mut [sy.Alternate; >..<],
+    fields: &mut [sy.Property; >..<],
+    src: &SymbolView,
+) {
+    for v in src.entries { entries.push(v) }
+    for v in src.pins { pins.push(v) }
+    for v in src.strokes { strokes.push(v) }
+    for v in src.texts { texts.push(v) }
+    for v in src.alternates { alternates.push(v) }
+    for v in src.fields { fields.push(v) }
 }
 
 fn new_content(a: &mut Library) {
@@ -118,7 +166,7 @@ pub fn same_attributes(a: &Attributes, b: &Attributes) -> bool {
         a.name_offset.unwrap_or(-1) == b.name_offset.unwrap_or(-1) && a.body_strokes == b.body_strokes
 }
 
-fn same_geometry(a: &Library, e: &Entry, b: &sy.Symbol) -> bool {
+fn same_geometry(a: &SymbolView, e: &Entry, b: &sy.Symbol) -> bool {
     if e.pins != b.pins.len() || e.strokes != b.strokes.len() || e.texts != b.texts.len() ||
         e.fields != b.fields.len() || e.alts != b.alternates.len() { return false }
     for i in 0..e.pins {
@@ -160,18 +208,37 @@ fn expand(e: &mut Entry, q: sy.Point) -> bool {
 }
 
 pub fn intern(lib: &mut Library, sym: &sy.Symbol, id: &[u8]) -> u32 {
+    let count = lib.entries.len()
+    let key = add_symbol(&mut lib.entries, &mut lib.pins, &mut lib.strokes, &mut lib.texts, &mut lib.alternates, &mut lib.fields, sym, id)
+    if lib.entries.len() != count { new_content(lib) }
+    key
+}
+
+pub fn pool_insert(lib: &mut SymbolPool, sym: &sy.Symbol, id: &[u8]) -> u32 {
+    add_symbol(&mut lib.entries, &mut lib.pins, &mut lib.strokes, &mut lib.texts, &mut lib.alternates, &mut lib.fields, sym, id)
+}
+
+fn add_symbol(
+    entries: &mut [Entry; >..<],
+    pins: &mut [sy.Pin; >..<],
+    strokes: &mut [sy.Stroke; >..<],
+    texts: &mut [sy.Text; >..<],
+    alternates: &mut [sy.Alternate; >..<],
+    fields: &mut [sy.Property; >..<],
+    sym: &sy.Symbol, id: &[u8],
+) -> u32 {
     if sym.name_offset < -1 || sym.name_offset > LIMIT || sym.pins.len() > MAX_PINS || sym.strokes.len() > MAX_STROKES || id.len() == 0 || id.len() > 256 ||
         !single_line(id) || !single_line(&sym.name) || sym.name.len() == 0 || !valid_prefix(&sym.prefix) ||
         sym.unit == 0 || sym.unit > sym.units || sym.style == 0 || sym.style > sym.styles ||
         sym.body_strokes > sym.strokes.len() || !single_line(&sym.value) || !single_line(&sym.footprint) { return 0 }
     let meta = attributes(sym, id)
-    for i in 0..lib.entries.len() {
-        let e = &lib.entries[i]
-        if same_attributes(&e.meta, &meta) && same_geometry(lib, e, sym) { return i as u32 + 1 }
+    for i in 0..entries.len() {
+        let e = &entries[i]
+        if same_attributes(&e.meta, &meta) && same_geometry(&SymbolView { entries: entries, pins: pins, strokes: strokes, texts: texts, alternates: alternates, fields: fields }, e, sym) { return i as u32 + 1 }
     }
-    var entry = Entry { meta: meta, lo: nm(0, 0), hi: nm(0, 0), pin: lib.pins.len(), pins: sym.pins.len(),
-        stroke: lib.strokes.len(), strokes: sym.strokes.len(), text: lib.texts.len(), texts: sym.texts.len(),
-        alt: lib.alternates.len(), alts: sym.alternates.len(), field: lib.fields.len(), fields: sym.fields.len() }
+    var entry = Entry { meta: meta, lo: nm(0, 0), hi: nm(0, 0), pin: pins.len(), pins: sym.pins.len(),
+        stroke: strokes.len(), strokes: sym.strokes.len(), text: texts.len(), texts: sym.texts.len(),
+        alt: alternates.len(), alts: sym.alternates.len(), field: fields.len(), fields: sym.fields.len() }
     for p in &sym.pins {
         if p.number.len() == 0 || !single_line(&p.number) || !single_line(&p.name) ||
             p.role > sy.UNCONNECTED || p.shape > sy.NON_LOGIC || p.length < 0 || p.length > LIMIT ||
@@ -186,20 +253,27 @@ pub fn intern(lib: &mut Library, sym: &sy.Symbol, id: &[u8]) -> u32 {
     for a in &sym.alternates {
         if a.pin >= sym.pins.len() || a.role > sy.UNCONNECTED || a.shape > sy.NON_LOGIC || !single_line(&a.name) { return 0 }
     }
-    if !lib.entries.try_reserve(1) || !lib.pins.try_reserve(entry.pins) ||
-        !lib.strokes.try_reserve(entry.strokes) || !lib.texts.try_reserve(entry.texts) ||
-        !lib.alternates.try_reserve(entry.alts) || !lib.fields.try_reserve(entry.fields) { return 0 }
-    for p in &sym.pins { lib.pins.push(p) }
-    for l in &sym.strokes { lib.strokes.push(l) }
-    for t in &sym.texts { lib.texts.push(t) }
-    for a in &sym.alternates { lib.alternates.push(a) }
-    for f in &sym.fields { lib.fields.push(f) }
-    lib.entries.push(entry)
-    new_content(lib)
-    lib.entries.len() as u32
+    if !entries.try_reserve(1) || !pins.try_reserve(entry.pins) ||
+        !strokes.try_reserve(entry.strokes) || !texts.try_reserve(entry.texts) ||
+        !alternates.try_reserve(entry.alts) || !fields.try_reserve(entry.fields) { return 0 }
+    for p in &sym.pins { pins.push(p) }
+    for l in &sym.strokes { strokes.push(l) }
+    for t in &sym.texts { texts.push(t) }
+    for a in &sym.alternates { alternates.push(a) }
+    for f in &sym.fields { fields.push(f) }
+    entries.push(entry)
+    entries.len() as u32
 }
 
 pub fn extract(sym: &mut sy.Symbol, lib: &Library, key: u32) -> bool {
+    load_symbol(sym, &SymbolView { entries: &lib.entries, pins: &lib.pins, strokes: &lib.strokes, texts: &lib.texts, alternates: &lib.alternates, fields: &lib.fields }, key)
+}
+
+pub fn pool_extract(sym: &mut sy.Symbol, lib: &SymbolPool, key: u32) -> bool {
+    load_symbol(sym, &SymbolView { entries: &lib.entries, pins: &lib.pins, strokes: &lib.strokes, texts: &lib.texts, alternates: &lib.alternates, fields: &lib.fields }, key)
+}
+
+fn load_symbol(sym: &mut sy.Symbol, lib: &SymbolView, key: u32) -> bool {
     if key == 0 || key as usize > lib.entries.len() { return false }
     let e = &lib.entries[key as usize - 1]
     set_attributes(sym, &e.meta)
