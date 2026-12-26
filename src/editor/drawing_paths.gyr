@@ -1,0 +1,78 @@
+use drawing as dr
+use circuit as c
+
+pub fn path_target(e: &Editor, at: c.Point) -> c.Point {
+    let v = &e.art.vertices
+    if !e.shift || v.len() == 0 || c.same(v[0], at) { return at }
+    let last = v[v.len() - 1]
+    let x = at.x - last.x
+    let y = at.y - last.y
+    if x.abs() > y.abs() * 2 { return c.nm(at.x, last.y) }
+    if y.abs() > x.abs() * 2 { return c.nm(last.x, at.y) }
+    let length = x.abs().max(y.abs())
+    let q = c.nm(last.x + if x < 0 { -length } else { length },
+        last.y + if y < 0 { -length } else { length })
+    if c.inside(q) { q } else { last }
+}
+
+fn path_press(e: &mut Editor, at: c.Point) {
+    let a = &mut e.art
+    if a.stage == 0 {
+        a.vertices.clear()
+        a.vertices.push(at)
+        a.anchor = at
+        a.stage = 1
+        sketch_prompt(e)
+        return
+    }
+    let q = path_target(e, at)
+    let n = a.vertices.len()
+    if n == 0 { return }
+    if c.same(q, a.vertices[n - 1]) || (n >= 3 && c.same(q, a.vertices[0])) {
+        finish_path(e, c.same(q, a.vertices[0]))
+        return
+    }
+    if n >= dr.MAX_VERTICES {
+        note(e, "Point limit reached    Enter  Finish    Backspace  Undo point")
+        return
+    }
+    a.vertices.push(q)
+    sketch_prompt(e)
+}
+
+// Keep all points out of the document until the complete path is valid.
+// Finishing a contour, with or without a closing segment, is one undo step.
+pub fn finish_path(e: &mut Editor, close: bool) {
+    let a = &mut e.art
+    if e.tool != SKETCH || !a.path_mode || e.blocked || a.stage == 0 { return }
+    let area = a.item.kind == dr.RULE_AREA
+    let kind = if area { dr.RULE_AREA } else { dr.POLYLINE }
+    if a.vertices.len() < (if area { 3 } else { 2 }) {
+        note(e, if area { "Choose at least three corners for the area" } else { "Choose at least two points for the line" })
+        return
+    }
+    if close && !area {
+        if a.vertices.len() >= dr.MAX_VERTICES { note(e, "Remove a point before closing the line")
+            return }
+        let first = a.vertices[0]
+        a.vertices.push(first)
+    }
+    let built = dr.make_contour(&mut e.sheet, kind, a.item.style, c.fresh(), &a.vertices)
+    if close && !area { let _ = a.vertices.pop() }
+    let p = match built {
+        Some(p) => p,
+        None => { note(e, "Choose distinct corners or reduce the path size")
+            return }
+    }
+    let index = e.sheet.parts.len()
+    if !c.place(&mut e.sheet, p) { note(e, "Drawing or sheet limit reached")
+        return }
+    publish(e, Changes.Property(index))
+    a.vertices.clear()
+    a.stage = 0
+    if e.repeated { sketch_prompt(e) } else {
+        e.selected = index
+        e.tool = SELECT
+        note(e, if area { "Attach a net class flag to the area border" } else { "Double-click the polyline to edit its properties" })
+    }
+}
