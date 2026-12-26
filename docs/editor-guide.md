@@ -42,6 +42,18 @@ output, bidirectional, tri-state or passive graphics on global labels and
 ports. The [project port binding](hierarchy.md) controls electrical checks
 and the generated child interface. Changing a label's drawing leaves that
 binding in place. Switching back to a local label clears the direction.
+
+Local text sits above its wire. Rotate a label to read along a vertical
+wire, then click anywhere on its text to select it. Labels support
+`~{RESET}` for an overbar, `IO_{3}` for a subscript and `V^{2}` for a
+superscript. The canvas, PDF and SVG draw these marks while the inspector
+and netlist keep the original spelling. Every part of a linked caption
+in the printed document goes to the same destination.
+
+At overview zoom the names of sheet blocks remain visible. Selecting a
+generated sheet contact shows its child sheet, direction and pin name.
+Use **Trace project net** to follow it across sheets. When viewing a
+drawing on its own, **Open project** loads the project for tracing.
 The same commands can be assigned keyboard shortcuts.
 
 A worker updates connectivity and rechecks affected nets. **Nets pending**

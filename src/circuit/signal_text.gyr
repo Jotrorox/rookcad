@@ -1,0 +1,61 @@
+use symbols as sy
+use str.utf8
+
+// The text origin is the start of its baseline in grid units. Vertical
+// captions read bottom to top regardless of the pointing direction.
+pub struct SignalText {
+    pub x: f64, pub y: f64, pub vertical: bool,
+    pub left: f64, pub top: f64, pub right: f64, pub bottom: f64,
+}
+
+pub fn signal_layout(p: &Part, width: f64, em: f64) -> SignalText {
+    let vertical = p.turn % 2 == 0
+    let forward = p.turn == 0 || p.turn == 1
+    let gap: f64 = if p.kind == LABEL { 0.28 } else { 1.85 }
+    let along = if forward { gap } else { -gap - width }
+    // Local labels often run back over their wire, so place the glyphs
+    // above the conductor. Port and global tags face away from the wire.
+    let baseline = em * if p.kind == LABEL { -0.70 } else { 0.33 }
+    let x = units(p.at.x) + if vertical { baseline } else { along }
+    let y = units(p.at.y) + if vertical { -along } else { baseline }
+    SignalText { x: x, y: y, vertical: vertical,
+        left: if vertical { x - em } else { x }, top: if vertical { y - width } else { y - em },
+        right: if vertical { x + em * 0.32 } else { x + width },
+        bottom: if vertical { y } else { y + em * 0.32 } }
+}
+
+pub fn signal_caption(p: &Part) -> bool {
+    p.definition == 2 && scoped_label(p.kind) && !sheet_contact(p)
+}
+
+// Picking and spatial culling have no access to the font atlas. Use cell
+// counts including script scaling, with conservative margins for culling.
+pub fn signal_cells(p: &Part) -> f64 {
+    var count: f64 = 0.0
+    let runs = sy.legend(&p.value)
+    for run in &runs {
+        let span = &p.value[run.start..run.end]
+        count += utf8.count(span).unwrap_or(span.len()) as f64 * if run.script == 0 { 1.0 } else { 0.72 }
+    }
+    count
+}
+
+pub fn signal_bounds(p: &Part) -> (Point, Point) {
+    let layout = signal_layout(p, p.value.len() as f64 * 0.95 + 0.4, 1.4)
+    let scale = GRID as f64
+    (nm((layout.left * scale).floor() as i64, (layout.top * scale).floor() as i64),
+        nm((layout.right * scale).ceil() as i64, (layout.bottom * scale).ceil() as i64))
+}
+
+pub fn signal_size(p: &Part, zoom: f64) -> f64 {
+    let factor: f64 = if p.kind == LABEL { 0.80 } else { 0.90 }
+    (factor * zoom).min(42.0).max(10.0)
+}
+
+pub fn signal_hit(p: &Part, x: f64, y: f64, zoom: f64) -> bool {
+    if !signal_caption(p) || zoom < 6.66 { return false }
+    let em = signal_size(p, zoom) / zoom
+    let layout = signal_layout(p, signal_cells(p) * 0.61 * em, em)
+    let pad = 1.6 / zoom
+    x >= layout.left - pad && x <= layout.right + pad && y >= layout.top - pad && y <= layout.bottom + pad
+}
