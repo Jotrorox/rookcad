@@ -31,14 +31,18 @@ async fn main() -> u8 {
         fmt.println("rookcad --bom INPUT NEW_CSV")
         fmt.println("rookcad --footprints [QUERY [SYMBOL_FILTERS]]")
         fmt.println("rookcad --footprint LIBRARY:NAME [NEW_SVG]")
+        symbol_help()
+        project_help()
         publishing_help()
         exchange_help()
         sim_help()
         managed_help()
         fmt.println("INPUT accepts a .rooksch file or --demo")
-        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|checks|commands|library]")
+        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|checks|commands|library|symbols [QUERY]|designer|sheet FILE|footprints|footprint-checks|simulation|publishing|catalog|review]")
         return 0
     }
+    if let Some(rc) = symbol_cli(op) { host.end(rc as i32) }
+    if let Some(rc) = project_command(op) { host.end(rc as i32) }
     if let Some(rc) = publishing_cli(op) { host.end(rc as i32) }
     if let Some(rc) = fp.cli(op) { host.end(rc as i32) }
     if let Some(rc) = exchange_command(op) { host.end(rc as i32) }
@@ -121,12 +125,23 @@ async fn main() -> u8 {
         large_sheet(&mut e, str.eq(&arg[0..n], "--stress"))
     }
     if small {
-        if str.eq(&view[0..size_arg], "designer") {
+        if str.eq(&view[0..size_arg], "symbols") {
+            let query = symbol_arg(4)
+            let term: &[u8] = if query.len() > 0 { &query } else { "STM32F405RGTx" }
+            let _ = ed.browser_fixture(&mut e, &symbol_arg(5), term)
+        } else if str.eq(&view[0..size_arg], "sheet") {
+            let path = symbol_arg(4)
+            if !project.load(&mut e.sheet, &path) {
+                fmt.println("RookCAD: cannot open capture input")
+                host.end(2)
+            }
+            ed.reset(&mut e)
+        } else if str.eq(&view[0..size_arg], "designer") {
             ed.symbol_design_capture(&mut e)
         } else if str.eq(&view[0..size_arg], "simulation") {
             sim_gui(&mut e)
         } else if str.eq(&view[0..size_arg], "publishing") {
-            e.menu = ed.PUBLISH
+            ed.open_publishing(&mut e)
         } else if str.eq(&view[0..size_arg], "footprints") || str.eq(&view[0..size_arg], "footprint-checks") {
             e.selected = 2
             ed.action(&mut e, if str.eq(&view[0..size_arg], "footprints") { ed.FP_BROWSE } else { ed.FP_CHECK })
@@ -153,7 +168,9 @@ async fn main() -> u8 {
     var simulator = sim_session()
     if interactive {
         if n > 0 && !ed.dirty(&e) && !str.eq(op, "--dense") && !str.eq(op, "--stress") {
-            if is_project(op) {
+            if symbol_drop(&mut e, op) {
+                ed.fit(&mut e)
+            } else if is_project(op) {
                 let _ = open_project(&mut e, &mut recovery, op)
             } else if !exchange_drop(&mut e, &mut recovery, op) {
                 project.open_async(&mut recovery, &mut e, op)
@@ -195,6 +212,7 @@ async fn main() -> u8 {
         deadline = project.tick(&mut recovery, &mut e, now)
         hierarchy_tick(&mut e, &mut recovery)
         if sim_tick(&mut simulator, &mut e, now, &mut deadline) { redraw = true }
+        if ed.poll_libraries(&mut e, now, &mut deadline) { redraw = true }
         if ed.poll_packages(&mut e, now, &mut deadline) { redraw = true }
         if c.background() && analysis.revision != e.revision {
             if ed.poll_nets(&mut e, &mut analysis) {
@@ -232,7 +250,7 @@ async fn main() -> u8 {
         if window_trace { window_ui = clock.monotonic_ns() }
         if ed.productivity_menu(e.menu) { ed.refresh_work(&mut e) }
         let complete = ui.draw(&mut r, &face, &mono, &e)
-        if e.edit { ui.ime_rect(&e, &w) } else if ed.productivity_menu(e.menu) { ui.productivity_ime(&e, &w) }
+        if e.designer.active { ui.symbol_design_ime(&e, &w) } else if e.edit { ui.ime_rect(&e, &w) } else if ed.productivity_menu(e.menu) { ui.productivity_ime(&e, &w) }
         gfx.end(&mut r)
         e.blocked = drawing.failed || !complete || r.dropped > 0
         if e.blocked && (e.dragging || e.start.is_some() || e.box_start.is_some()) { ed.cancel(&mut e) }
@@ -270,6 +288,8 @@ async fn main() -> u8 {
         }
     }
     if window_trace && win.is_borderless_fullscreen(&w) { win.set_borderless_fullscreen(&w, false) }
+    ed.stop_libraries(&mut e)
+    ed.stop_libraries(&mut e)
     sim_stop(&mut simulator)
     c.stop_analysis(&mut analysis)
     project.release(&mut recovery, lock)

@@ -1,0 +1,140 @@
+use symbols as sy
+use circuit as c
+use project
+use fmt
+use str
+use os.env
+use os.file
+
+fn symbol_help() {
+    fmt.println("rookcad --symbols [QUERY [LIBRARY_PATH]]")
+    fmt.println("rookcad --symbol LIBRARY:NAME [UNIT [STYLE]]")
+    fmt.println("rookcad --symbol-pins LIBRARY:NAME NEW.csv [UNIT [STYLE]]")
+    fmt.println("rookcad --build-symbol INPUT.csv NAME PREFIX NEW.kicad_sym")
+    fmt.println("rookcad --place-symbol INPUT_OR_- NEW.rooksch LIBRARY:NAME X_MM Y_MM [UNIT [STYLE]]")
+    fmt.println("rookcad --update-symbol INPUT NEW.rooksch REFERENCE LIBRARY:NAME [UNIT [STYLE]]")
+}
+
+fn symbol_arg(i: usize) -> [u8; ..4096] {
+    var buf: [u8; 4096] = undefined
+    let n = env.arg(i, &mut buf).unwrap_or(0)
+    var a: [u8; ..4096] = []
+    a.extend(&buf[0..n])
+    a
+}
+
+fn symbol_unit(i: usize) -> u16 {
+    let v = symbol_arg(i)
+    if v.len() == 0 { return 1 }
+    let n = str.parse_u32(&v).unwrap_or(0)
+    if n > 65535 { 0 } else { n as u16 }
+}
+
+fn lookup_symbol(sym: &mut sy.Symbol, name: &[u8], i: usize) -> bool {
+    let unit = symbol_unit(i)
+    let style = symbol_unit(i + 1)
+    if unit == 0 || style == 0 || !sy.load(sym, "", name, unit, style) {
+        fmt.println("Cannot read {} unit {}, body style {}. Check --symbols or set ROOKCAD_SYMBOL_PATH.", name, unit, style)
+        return false
+    }
+    true
+}
+
+fn list_symbols(query: &[u8], path: &[u8]) -> u8 {
+    var catalog = sy.catalog()
+    if !sy.discover(&mut catalog, path) {
+        fmt.println("No symbol library found. Set ROOKCAD_SYMBOL_PATH or supply a .kicad_sym, sym-lib-table or directory.")
+        return 2
+    }
+    let _ = sy.index_all(&mut catalog)
+    let n = sy.search(&mut catalog, query)
+    for i in &catalog.results {
+        let v = &catalog.entries[i]
+        fmt.println("{}:{}\t{}\t{}\t{}", &catalog.libraries[v.library].name, &v.name, v.units, &v.footprint, &v.description)
+    }
+    fmt.println("{} matches, {} libraries, {} skipped", n, catalog.indexed, catalog.failures)
+    if catalog.indexed == catalog.failures { 1 } else { 0 }
+}
+
+fn symbol_build() -> u8 {
+    let csv = symbol_arg(2)
+    let name = symbol_arg(3)
+    let prefix = symbol_arg(4)
+    let path = symbol_arg(5)
+    let expected = sy.destination(&path)
+    if expected.exists || path.len() == 0 { return 2 }
+    var book = sy.book()
+    var unit: u16 = 1
+    loop {
+        var sym = sy.empty()
+        if !sy.load_csv(&mut sym, &csv, &name, &prefix, unit) || !sy.add_unit(&mut book, &sym) {
+            fmt.println("Cannot build unit {} from the pin table. Check headers and terminal roles.", unit)
+            return 1
+        }
+        if unit >= sym.units { break }
+        unit += 1
+    }
+    if !sy.write_checked(&path, &book, false, expected) {
+        fmt.println("Cannot create symbol library. Choose a new .kicad_sym file.")
+        return 1
+    }
+    0
+}
+
+fn millimeters(text: &[u8]) -> Option<i64> {
+    let x = match str.parse_f64(text) { Some(x) => x, None => return None }
+    let nm = (x * 1000000.0).round()
+    if nm >= -c.LIMIT as f64 && nm <= c.LIMIT as f64 { Some(nm as i64) } else { None }
+}
+
+fn symbol_modify(update: bool) -> u8 {
+    let input = symbol_arg(2)
+    let output = symbol_arg(3)
+    let id = symbol_arg(if update { 5 } else { 4 })
+    if output.len() == 0 || file.exists(&output) { return 2 }
+    var s = c.empty()
+    if str.eq(&input, "-") { c.clear(&mut s) } else if !project.load(&mut s, &input) { return 2 }
+    var sym = sy.empty()
+    if !lookup_symbol(&mut sym, &id, if update { 6 } else { 7 }) { return 1 }
+    if update {
+        let reference = symbol_arg(4)
+        var slot = c.NONE
+        for i in 0..s.parts.len() {
+            let p = &s.parts[i]
+            var ref: [u8; 40] = undefined
+            let n = fmt.write(&mut ref, "{}{}", c.ref_prefix(p), p.number).unwrap_or(0)
+            if p.unit == sym.unit && c.physical(p.kind) && str.eq_ignore_case(&ref[0..n], &reference) {
+                if slot != c.NONE { return 2 }
+                slot = i
+            }
+        }
+        if !c.substitute(&mut s, slot, &sym, &id) {
+            fmt.println("Cannot update {}. Check unit, pad positions, pin functions and locked state.", &reference)
+            return 1
+        }
+    } else {
+        let x = match millimeters(&symbol_arg(5)) { Some(x) => x, None => return 2 }
+        let y = match millimeters(&symbol_arg(6)) { Some(y) => y, None => return 2 }
+        let p = match c.new_instance(&mut s, &sym, &id, c.fresh(), c.nm(x, y)) { Some(p) => p, None => return 1 }
+        if !c.place(&mut s, p) { return 1 }
+    }
+    if project.write_new(&s, &output) { 0 } else { 1 }
+}
+
+fn symbol_cli(op: &[u8]) -> Option<u8> {
+    if str.eq(op, "--symbols") { return Some(list_symbols(&symbol_arg(2), &symbol_arg(3))) }
+    if str.eq(op, "--build-symbol") { return Some(symbol_build()) }
+    if str.eq(op, "--place-symbol") || str.eq(op, "--update-symbol") { return Some(symbol_modify(str.eq(op, "--update-symbol"))) }
+    let pins = str.eq(op, "--symbol-pins")
+    if !pins && !str.eq(op, "--symbol") { return None }
+    let name = symbol_arg(2)
+    var sym = sy.empty()
+    if !lookup_symbol(&mut sym, &name, if pins { 4 } else { 3 }) { return Some(1) }
+    if pins { return Some(if sy.write_csv(&symbol_arg(3), &sym, false) { 0 } else { 1 }) }
+    fmt.println("{}  Unit {} of {}  Style {} of {}  {} pins", &name, sym.unit, sym.units, sym.style, sym.styles, sym.pins.len())
+    fmt.println("{}\n{}\n{}", &sym.description, &sym.footprint, &sym.datasheet)
+    for p in &sym.pins {
+        fmt.println("{}\t{}\t{}\t{}\t{}", &p.number, &p.name, sy.role_name(p.role), p.at.x, p.at.y)
+    }
+    Some(0)
+}
