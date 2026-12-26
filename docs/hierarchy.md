@@ -221,9 +221,12 @@ previous layout in one step.
 
 Imported KiCad sheet symbols can also be linked blocks. The importer keeps
 their original rectangle and pin anchors, including different sides and
-irregular spacing. Double-click to enter a child. These source layouts
-keep their existing geometry instead of taking the generated spacing from
-the placement form.
+irregular spacing. An aggregate bus pin carries all its members on one
+anchor. The manifest records `bus_pin` and `kicad_uuid` on each member
+binding. A member can pass through a parent with no individual label or
+wire. The report marks these entries with `virtual` and includes the
+KiCad signal path in `kicad_name` for named nets. Double-click a block
+to enter its child. Imported layouts retain their original spacing.
 
 ## Manifest example
 

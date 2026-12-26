@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare physical pin connectivity with an independent KiCad XML export."""
+"""Compare pin connectivity, net names and classes using independent KiCad XML exports."""
 
 import argparse
+from collections import namedtuple
 import contextlib
 import json
 from pathlib import Path
@@ -10,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+
+
+Network = namedtuple("Network", "pins attributes")
 
 
 def schematics(source):
@@ -27,17 +31,21 @@ def schematics(source):
 
 
 def partition(groups):
-    """Group by reference and pad. Ignore net spelling, ordering and stacked pins."""
+    """Keep attributes separate so renames can never mask connectivity errors."""
     pins = {}
-    for group in groups:
+    attributes = {}
+    for group, name, classes in groups:
         members = frozenset(group)
+        if not members:
+            continue
+        attributes[members] = (name, classes)
         for pin in members:
             if not all(pin):
                 raise ValueError(f"Missing reference or pin number in {pin!r}")
             if pin in pins:
                 raise ValueError(f"{pin[0]}.{pin[1]} appears on more than one net")
             pins[pin] = members
-    return pins
+    return Network(pins, attributes)
 
 
 def kicad_nodes(path):
@@ -45,7 +53,8 @@ def kicad_nodes(path):
     if nets is None:
         raise ValueError("KiCad XML has no netlist")
     return partition(
-        ((pin.attrib["ref"], pin.attrib["pin"]) for pin in net.findall("node"))
+        ([(pin.attrib["ref"], pin.attrib["pin"]) for pin in net.findall("node")],
+         net.attrib["name"], net.get("class") or "Default")
         for net in nets.findall("net")
     )
 
@@ -54,7 +63,9 @@ def native_nodes(report):
     if report["report"] != "project-check":
         raise ValueError("Expected a RookCAD project report")
     return partition(
-        ((pin["reference"], pin["pin"]) for pin in net["pins"])
+        ([(pin["reference"], pin["pin"]) for pin in net["pins"]],
+         net.get("kicad_name", "" if net["labels"] else None),
+         ",".join(net.get("classes", [])) or net.get("class") or "Default")
         for net in report["nets"]
     )
 
@@ -68,21 +79,32 @@ def describe(group):
     return " ".join(names)
 
 
-def compare(expected, actual, stage):
+def compare(expected, actual, stage, args, native=False):
     # Compare each net once. Repeating a large power net comparison for
     # every member would be quadratic in the number of connected pads.
     seen = set()
-    for pin in sorted(expected.keys() | actual.keys()):
-        group = expected.get(pin)
+    for pin in sorted(expected.pins.keys() | actual.pins.keys()):
+        group = expected.pins.get(pin)
         if group in seen:
             continue
-        result = actual.get(pin)
+        result = actual.pins.get(pin)
         if group != result:
             raise ValueError(
                 f"{stage} differs at {pin[0]}.{pin[1]}. "
                 f"Expected [{describe(group)}], got [{describe(result)}]"
             )
         seen.add(group)
+        name, classes = expected.attributes[group]
+        found, membership = actual.attributes[result]
+        # Native unnamed nets use a stable @ref.pin identifier. KiCad
+        # generates a name for them. Compare those names after export.
+        anonymous = native and found is None and name.startswith(("unconnected-(", "Net-("))
+        if args.names and not anonymous and name != found:
+            raise ValueError(f"{stage} net name differs on [{describe(group)}]. "
+                             f"Expected {name!r}, got {found!r}")
+        if args.classes and classes != membership:
+            raise ValueError(f"{stage} classes differ on {name!r} [{describe(group)}]. "
+                             f"Expected {classes!r}, got {membership!r}")
     return len(seen)
 
 
@@ -132,13 +154,25 @@ def check_one(sch, folder, args):
     run(args.rookcad, "--import-kicad-project", sch, manifest.parent)
     run(args.rookcad, "--project-report", manifest, review)
     report = json.loads(review.read_text(encoding="utf-8"))
-    nets = compare(expected, native_nodes(report), "Imported schematic")
+    imported = native_nodes(report)
+    nets = compare(expected, imported, "Imported schematic", args, native=True)
     if args.round_trip or args.review_copy:
         bundle = folder / "bundle"
         run(args.rookcad, "--project-schematic" if args.review_copy else "--project-bundle", manifest, bundle)
-        compare(expected, export(bundle / "RookCAD.kicad_sch", "round-trip.xml"), "Exported schematic")
+        generated = bundle / "RookCAD.kicad_sch"
+        compare(expected, export(generated, "round-trip.xml"), "Exported schematic", args)
+        if args.reimport:
+            reopened = folder / "reopened"
+            second = folder / "reopened.json"
+            run(args.rookcad, "--import-kicad-project", generated, reopened)
+            run(args.rookcad, "--project-report", reopened / "project.rookpro", second)
+            snapshot = json.loads(second.read_text(encoding="utf-8"))
+            compare(expected, native_nodes(snapshot), "Reimported schematic", args, native=True)
     return {
-        "sheets": len(report["sheets"]), "pins": len(expected), "nets": nets,
+        "sheets": len(report["sheets"]), "pins": len(expected.pins), "nets": nets,
+        "named": sum(bool(name) for name, _ in imported.attributes.values()),
+        "checked_names": args.names, "checked_classes": args.classes,
+        "checked_export": args.round_trip or args.review_copy, "checked_reimport": args.reimport,
         "errors": report["errors"], "warnings": report["warnings"],
     }
 
@@ -152,8 +186,13 @@ def main():
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--review-copy", action="store_true", help="Compare the exported schematic even with ERC errors or missing footprints")
     checks.add_argument("--round-trip", action="store_true", help="Also require a checked KiCad bundle and compare its pins")
+    parser.add_argument("--names", action="store_true", help="Check all named nets and KiCad's generated names on export")
+    parser.add_argument("--classes", action="store_true", help="Compare ordered net class membership on each physical net")
+    parser.add_argument("--reimport", action="store_true", help="Import the exported project into a second native directory and check it again")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for each command")
     args = parser.parse_args()
+    if args.reimport and not (args.round_trip or args.review_copy):
+        parser.error("--reimport requires --round-trip or --review-copy")
     args.rookcad = args.rookcad.resolve()
     kicad = shutil.which(args.kicad_cli)
     if not kicad or not args.rookcad.is_file() or args.timeout < 1:
@@ -190,8 +229,9 @@ def main():
             results.append(row)
         if args.keep:
             (root / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    totals = [sum(row.get(key, 0) for row in results) for key in ("pins", "nets")]
-    print(f"{len(files) - failures}/{len(files)} projects match, {totals[0]} pins on {totals[1]} nets")
+    pins, nets, named = (sum(row.get(key, 0) for row in results) for key in ("pins", "nets", "named"))
+    suffix = f", {named} named" if args.names else ""
+    print(f"{len(files) - failures}/{len(files)} projects match, {pins} pins on {nets} nets{suffix}")
     return int(failures != 0)
 
 
