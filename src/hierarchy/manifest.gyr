@@ -1,0 +1,231 @@
+use encoding.json
+use str
+use fmt
+use os.path
+use os.file
+use storage
+use circuit as c
+
+const MANIFEST_BYTES: usize = 16 * 1024 * 1024
+
+// Unknown and repeated keys are rejected. Saving a manifest loaded from
+// another writer must not silently erase that writer's design settings.
+fn keys(v: json.Value, names: &[u8]) -> bool {
+    if !json.is_object(v) { return false }
+    var seen: u32 = 0
+    var items = json.iter(v)
+    while let Some(item) = json.next(&mut items) {
+        let key = json.key(item)
+        var bit: u32 = 1
+        var valid = false
+        var fields = str.split(names, 32)
+        while let Some(field) = fields.next() {
+            if json.eq(key, field) {
+                if seen & bit != 0 { return false }
+                seen |= bit
+                valid = true
+                break
+            }
+            bit <<= 1
+        }
+        if !valid { return false }
+    }
+    true
+}
+
+fn arrays(v: json.Value, names: &[u8]) -> bool {
+    var fields = str.split(names, 32)
+    while let Some(field) = fields.next() {
+        if json.has(v, field) && !json.is_array(json.get(v, field)) { return false }
+    }
+    true
+}
+
+struct Entry { id: Id, file: Path, offset: Option<u32>, repeat: Option<u32>, channel: Option<u32> }
+struct Binding { local: Expression, parent: Expression, direction: Option<[u8; ..12]> }
+struct Mapping { #[name("from")] old: Reference, #[name("to")] replacement: Reference }
+struct Parameter { reference: Reference, field: [u8; ..32], value: [u8; ..256] }
+
+fn read_members(p: &mut Project, row: json.Value, sheet: usize, channel: u32) -> bool {
+    var ports = json.iter(json.get(row, "ports"))
+    while let Some(item) = json.next(&mut ports) {
+        if !keys(item, "local parent direction") { return false }
+        let b = match json.decode<Binding>(item) { Ok(b) => b, Err(_) => return false }
+        let local = match expand_channel(&b.local, channel, false) { Some(s) => s, None => return false }
+        let parent = match expand_channel(&b.parent, channel, false) { Some(s) => s, None => return false }
+        if let Some(d) = b.direction {
+            if !append_port(p, sheet, &local, &parent, &d) { return false }
+        } else if !append_port(p, sheet, &local, &parent, "passive") { return false }
+    }
+    var refs = json.iter(json.get(row, "refs"))
+    while let Some(item) = json.next(&mut refs) {
+        if !keys(item, "from to") { return false }
+        let m = match json.decode<Mapping>(item) { Ok(m) => m, Err(_) => return false }
+        let name = match expand_channel(&m.replacement, channel, false) { Some(s) => s, None => return false }
+        if !remap(p, sheet, &m.old, &name) { return false }
+    }
+    var parameters = json.iter(json.get(row, "overrides"))
+    while let Some(item) = json.next(&mut parameters) {
+        if !keys(item, "reference field value") { return false }
+        let x = match json.decode<Parameter>(item) { Ok(x) => x, Err(_) => return false }
+        let value = match expand_channel(&x.value, channel, false) { Some(s) => s, None => return false }
+        if !append_override(p, sheet, &x.reference, &x.field, &value) { return false }
+    }
+    true
+}
+
+fn read_instances(p: &mut Project, row: json.Value) -> bool {
+    if !keys(row, "id file repeat offset channel ports refs overrides") || !arrays(row, "ports refs overrides") {
+        return fail(p, "Invalid sheet instance fields")
+    }
+    let entry = match json.decode<Entry>(row) {
+        Ok(v) => v, Err(_) => return fail(p, "Each instance needs an id and file"),
+    }
+    let file_name = match resolve(path.dirname(&p.manifest), &entry.file) {
+        Some(f) => f, None => return problem(p, "Invalid path for sheet ", &entry.id),
+    }
+    let times = entry.repeat.unwrap_or(1)
+    if times == 0 || times as usize > MAX_SHEETS - p.sheets.len() || (entry.repeat.is_some() && entry.channel.is_some()) {
+        return problem(p, "Invalid number of channels on ", &entry.id)
+    }
+    for k in 0..times as usize {
+        let multiplier = k as u32 + 1
+        let channel = if entry.repeat.is_some() { multiplier } else { 0 }
+        let offset = entry.offset.unwrap_or(0) as u64 * multiplier as u64
+        if offset > 999998 { return problem(p, "Reference offset out of range on ", &entry.id) }
+        let id = match expand_channel(&entry.id, channel, channel > 0) {
+            Some(s) => s, None => return problem(p, "Sheet id too long on ", &entry.id),
+        }
+        let index = p.sheets.len()
+        if !insert_sheet(p, &id, file_name, offset as u32, entry.channel.unwrap_or(channel)) { return false }
+        if !read_members(p, row, index, channel) { return problem(p, "Invalid port, reference or parameter on ", &id) }
+    }
+    true
+}
+
+fn read_class(p: &mut Project, row: json.Value) -> bool {
+    if !keys(row, "name nets width_nm clearance_nm via_diameter_nm via_drill_nm impedance_ohms max_length_nm") ||
+        !json.is_array(json.get(row, "nets")) { return false }
+    var x = NetClass { name: [], width_nm: 0, clearance_nm: 0, via_diameter_nm: 0, via_drill_nm: 0,
+        impedance_ohms: 0, max_length_nm: 0 }
+    if json.update(row, &mut x).is_err() || !nonempty(&x.name) || p.classes.len() >= MAX_SHEETS ||
+        (x.via_drill_nm > 0 && x.via_drill_nm >= x.via_diameter_nm) { return false }
+    for y in &p.classes { if str.eq(&x.name, &y.name) { return false } }
+    let index = p.classes.len()
+    p.classes.push(x)
+    var nets = json.iter(json.get(row, "nets"))
+    while let Some(item) = json.next(&mut nets) {
+        let signal = match json.decode<Qualified>(item) { Ok(s) => s, Err(_) => return false }
+        if !nonempty(&signal) || p.assignments.len() >= c.PARTS { return false }
+        p.assignments.push(Assignment { class: index, signal: signal })
+    }
+    true
+}
+
+fn read_pair(p: &mut Project, row: json.Value) -> bool {
+    if !keys(row, "name positive negative gap_nm skew_nm") || p.pairs.len() >= MAX_SHEETS { return false }
+    var pair = Pair { name: [], positive: [], negative: [], gap_nm: 0, skew_nm: 0 }
+    if json.update(row, &mut pair).is_err() || !nonempty(&pair.name) || !nonempty(&pair.positive) || !nonempty(&pair.negative) {
+        return false
+    }
+    for y in &p.pairs { if str.eq(&pair.name, &y.name) { return false } }
+    p.pairs.push(pair)
+    true
+}
+
+fn decode(p: &mut Project, root: json.Value) -> bool {
+    if !keys(root, "version sheets aliases globals classes pairs") || json.as_u8(json.get(root, "version")).unwrap_or(0) != 1 ||
+        !arrays(root, "sheets aliases globals classes pairs") { return fail(p, "Expected a version 1 RookCAD project manifest") }
+    var rows = json.iter(json.get(root, "sheets"))
+    while let Some(row) = json.next(&mut rows) { if !read_instances(p, row) { return false } }
+    if p.sheets.len() == 0 { return fail(p, "A project must contain a sheet") }
+    for i in 0..p.sheets.len() { if !find_parent(p, i) { return false } }
+    var aliases = json.iter(json.get(root, "aliases"))
+    while let Some(row) = json.next(&mut aliases) {
+        if !keys(row, "name members") || p.aliases.len() >= MAX_SHEETS { return fail(p, "Invalid signal alias") }
+        let a = match json.decode<Alias>(row) { Ok(a) => a, Err(_) => return fail(p, "Invalid signal alias") }
+        if !declare_alias(p, &a.name, &a.members) { return problem(p, "Invalid or duplicate signal alias ", &a.name) }
+    }
+    var members: [Name; >..<] = []
+    for a in &p.aliases {
+        if !expand(p, &a.members, &mut members) { return problem(p, "Invalid signal expression or alias cycle in ", &a.name) }
+    }
+    var globals = json.iter(json.get(root, "globals"))
+    while let Some(item) = json.next(&mut globals) {
+        let name = match json.decode<Name>(item) { Ok(n) => n, Err(_) => return fail(p, "Invalid global net name") }
+        if !add_global(p, &name) { return false }
+    }
+    var classes = json.iter(json.get(root, "classes"))
+    while let Some(row) = json.next(&mut classes) { if !read_class(p, row) { return fail(p, "Invalid or duplicate net class") } }
+    var pairs = json.iter(json.get(root, "pairs"))
+    while let Some(row) = json.next(&mut pairs) { if !read_pair(p, row) { return fail(p, "Invalid or duplicate differential pair") } }
+    true
+}
+
+fn parse(p: &mut Project, data: &[u8]) -> bool {
+    var tape: [json.Node; >..<] = []
+    var n = (data.len() / 4 + 128).min(2000000)
+    loop {
+        if !tape.try_reserve(n - tape.len()) { return fail(p, "Manifest exceeds parser capacity") }
+        while tape.len() < n { tape.push(json.NODE) }
+        match json.parse(data, &mut tape) {
+            Ok(root) => return decode(p, root),
+            Err(err) => match err.fault {
+                json.Fault.Full => {
+                    if n >= 2000000 { return fail(p, "Manifest contains too many entries") }
+                    n = (n * 2).min(2000000)
+                }
+                _ => {
+                    let (line, column) = json.line_col(data, err.at)
+                    var buf: [u8; 160] = undefined
+                    let size = fmt.write(&mut buf, "Invalid project JSON at line {}, column {}", line, column).unwrap()
+                    return fail(p, &buf[0..size])
+                }
+            }
+        }
+    }
+}
+
+fn copy_manifest(p: &mut Project, src: &Project) {
+    clear(p)
+    p.manifest = src.manifest
+    p.changed = src.changed
+    p.bytes = src.bytes
+    for x in &src.sheets { p.sheets.push(x) }
+    for x in &src.ports { p.ports.push(x) }
+    for x in &src.globals { p.globals.push(x) }
+    for x in &src.aliases { p.aliases.push(x) }
+    for x in &src.refs { p.refs.push(x) }
+    for x in &src.overrides { p.overrides.push(x) }
+    for x in &src.classes { p.classes.push(x) }
+    for x in &src.assignments { p.assignments.push(x) }
+    for x in &src.pairs { p.pairs.push(x) }
+}
+
+fn current(name: &[u8], updated: u64, bytes: u64) -> bool {
+    if let Ok(stat) = file.stat(name) {
+        return stat.mtime == updated && stat.size == bytes
+    }
+    false
+}
+
+// A bad open only replaces the error string. The previous manifest, compiled
+// connectivity and selection indices remain usable until a successful load.
+pub fn load(p: &mut Project, name: &[u8]) -> bool {
+    var staged = empty()
+    staged.manifest = match resolve("", name) { Some(f) => f, None => return fail(p, "Invalid project path") }
+    let path_name = &staged.manifest
+    let stat = match file.stat(path_name) { Ok(s) => s, Err(_) => return problem(p, "Cannot read project ", name) }
+    if stat.size == 0 || stat.size > MANIFEST_BYTES as u64 || !file.is_file(path_name) { return fail(p, "Invalid project file size") }
+    var data: [u8; >..] = []
+    if !storage.grow(&mut data, stat.size as usize) { return fail(p, "Cannot reserve project file storage") }
+    let input = match file.open(path_name) { Ok(f) => f, Err(_) => return problem(p, "Cannot open project ", name) }
+    let ok = file.read_exact_at(&input, &mut data, 0).is_ok()
+    let _ = file.close(input)
+    if !ok || !current(path_name, stat.mtime, stat.size) { return fail(p, "Project changed while opening") }
+    staged.changed = stat.mtime
+    staged.bytes = stat.size
+    if !parse(&mut staged, &data) { return fail(p, &staged.error) }
+    copy_manifest(p, &staged)
+    true
+}

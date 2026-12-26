@@ -1,0 +1,127 @@
+use hierarchy as h
+use str
+
+#[test]
+fn hierarchy_signal_groups_and_order() {
+    var p = h.empty()
+    var names: [h.Name; >..<] = []
+    assert(h.add_alias(&mut p, "SPI", "{SCLK MISO MOSI}"))
+    assert(h.add_alias(&mut p, "IFACE", "BUS{@SPI CS[3..0] CTRL{OE WE}}"))
+    assert(h.expand(&p, "@IFACE", &mut names))
+    assert(names.len() == 9)
+    assert(str.eq(&names[0], "BUS.SCLK") && str.eq(&names[3], "BUS.CS3"))
+    assert(str.eq(&names[6], "BUS.CS0") && str.eq(&names[8], "BUS.CTRL.WE"))
+    assert(h.expand(&p, "{D[0..2], `PIN[0]`}", &mut names))
+    assert(names.len() == 4 && str.eq(&names[0], "D0") && str.eq(&names[3], "PIN[0]"))
+    assert(!h.add_alias(&mut p, "SPI", "A"))
+    assert(!h.add_alias(&mut p, "LOOP", "@LOOP"))
+    assert(!h.expand(&p, "@BAD", &mut names))
+    assert(!h.expand(&p, "{A[1..3] A2}", &mut names))
+    assert(!h.expand(&p, "{M{A B}", &mut names))
+    assert(!h.expand(&p, "{A,,B}", &mut names))
+    assert(!h.expand(&p, "A[0..4294967295]", &mut names))
+    assert(!h.expand(&p, "D[0..]", &mut names))
+    assert(!h.expand(&p, "D[..0]", &mut names))
+    assert(names.len() == 0)
+}
+
+use os.temp
+use os.file
+use os.dir
+use os.path
+use circuit as c
+use project
+
+fn location(root: &[u8], name: &[u8]) -> h.Path {
+    var p: h.Path = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn hierarchy_manifest_templates_and_port_edits() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookchannels-", &mut root).unwrap()
+    let manifest = location(&root, "shared.rookpro")
+    let data: &[u8] = "{\"version\":1,\"sheets\":[{\"id\":\"main/adc\",\"file\":\"module.rooksch\",\"repeat\":2,\"offset\":100,\"ports\":[{\"local\":\"A\",\"parent\":\"VIN${i}\",\"direction\":\"in\"}],\"refs\":[{\"from\":\"R1\",\"to\":\"R9${i}\"}],\"overrides\":[{\"reference\":\"R1\",\"field\":\"Value\",\"value\":\"${i}k\"}]},{\"id\":\"main\",\"file\":\"root.rooksch\"}],\"globals\":[\"VCC\"],\"aliases\":[{\"name\":\"GPIO\",\"members\":\"D[3..0]\"}],\"classes\":[{\"name\":\"Power\",\"nets\":[\"VCC\"],\"width_nm\":500000}],\"pairs\":[{\"name\":\"USB\",\"positive\":\"D+\",\"negative\":\"D-\"}]}"
+    file.write_all(&manifest, data).unwrap()
+    var p = h.empty()
+    assert(h.load(&mut p, &manifest))
+    assert(p.sheets.len() == 3 && p.sheets[1].parent == 2 && p.sheets[2].parent == h.NONE)
+    assert(str.eq(&p.sheets[0].id, "main/adc1") && p.sheets[1].offset == 200)
+    assert(str.eq(&p.sheets[1].file, &location(&root, "module.rooksch")))
+    assert(str.eq(&p.ports[0].parent, "VIN1") && p.ports[1].direction == h.IN)
+    assert(str.eq(&p.refs[1].replacement, "R92") && str.eq(&p.overrides[0].value, "1k"))
+    assert(p.globals.len() == 1 && p.aliases.len() == 1 && p.classes[0].width_nm == 500000)
+    assert(p.assignments.len() == 1 && p.pairs.len() == 1)
+    assert(!h.connect(&mut p, 2, "A", "B", "in"))
+    assert(!h.connect(&mut p, 0, "A", "@GPIO", "out"))
+    assert(h.connect(&mut p, 0, "B[0..3]", "@GPIO", "out"))
+    assert(h.set_ref(&mut p, 1, "R1", "R42") && p.refs.len() == 2)
+    assert(h.set_field(&mut p, 1, "R1", "Value", "4k") && p.overrides.len() == 2)
+    assert(!h.set_ref(&mut p, 1, "R1", "C42"))
+    assert(!h.write(&p, &manifest))
+    assert(h.save(&mut p))
+    assert(h.load(&mut p, &manifest) && p.ports.len() == 3 && p.sheets.len() == 3)
+    assert(str.eq(&p.refs[1].replacement, "R42") && str.eq(&p.overrides[1].value, "4k"))
+    assert(p.sheets[1].channel == 2 && p.sheets[1].offset == 200)
+    let moved = location(&root, "alt")
+    dir.create(&moved).unwrap()
+    let other = location(&moved, "copy.rookpro")
+    assert(h.write(&p, &other))
+    assert(h.load(&mut p, &other))
+    assert(str.eq(&p.sheets[0].file, &location(&root, "module.rooksch")))
+    file.write_all(&other, "newer").unwrap()
+    assert(!h.save(&mut p))
+    assert(!h.load(&mut p, &other) && p.sheets.len() == 3 && p.error.len() > 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_rejects_malformed_manifests() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookproject-", &mut root).unwrap()
+    let manifest = location(&root, "bad.rookpro")
+    let samples: [&[u8]; 8] = [
+        "{\"version\":1,\"sheets\":[]}",
+        "{\"version\":1,\"sheets\":[{\"id\":\"r/child\",\"file\":\"x\"}]}",
+        "{\"version\":1,\"sheets\":[{\"id\":\"r\",\"file\":\"x\"},{\"id\":\"r\",\"file\":\"y\"}]}",
+        "{\"version\":1,\"sheets\":[{\"id\":\"r\",\"file\":\"x\",\"ofset\":0}]}",
+        "{\"version\":1,\"sheets\":[{\"id\":\"r\",\"file\":\"x\",\"repeat\":4294967295}]}",
+        "{\"version\":1,\"version\":1,\"sheets\":[{\"id\":\"r\",\"file\":\"x\"}]}",
+        "{\"version\":1,\"sheets\":[{\"id\":\"r\",\"file\":\"x\"}],\"aliases\":[{\"name\":\"X\",\"members\":\"@Y\"},{\"name\":\"Y\",\"members\":\"@X\"}]}",
+        "{\"version\":1,\"sheets\":[{\"id\":\"r\",\"file\":\"x\"}],\"classes\":[{\"name\":\"X\",\"nets\":[],\"via_drill_nm\":400000,\"via_diameter_nm\":300000}]}",
+    ]
+    for sample in samples {
+        file.write_all(&manifest, sample).unwrap()
+        assert(!h.load(&mut p, &manifest))
+        assert(p.error.len() > 0 && p.sheets.len() == 0)
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_create_and_attach() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookproject-", &mut root).unwrap()
+    let manifest = location(&root, "new.rookpro")
+    let sheet = location(&root, "supply.rooksch")
+    var s = c.empty()
+    c.demo(&mut s)
+    assert(project.write(&s, &sheet))
+    assert(h.create(&manifest, &sheet) && !h.create(&manifest, &sheet))
+    assert(h.load(&mut p, &manifest))
+    assert(!h.add_sheet(&mut p, "missing/adc", &sheet, 0))
+    assert(!h.add_sheet(&mut p, "root/", &sheet, 0))
+    assert(h.add_sheet(&mut p, "root/left", &sheet, 100))
+    assert(h.add_global(&mut p, "GND") && !h.add_global(&mut p, "GND"))
+    assert(h.save(&mut p))
+    assert(h.load(&mut p, &manifest))
+    assert(p.sheets.len() == 2 && p.globals.len() == 1 && p.sheets[1].parent == 0)
+    assert(h.sheet_id(&p, "root/left").unwrap() == 1 && str.eq(path.basename(&p.sheets[0].file), "supply.rooksch"))
+    dir.remove_all(&root).unwrap()
+}

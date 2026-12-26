@@ -1,0 +1,168 @@
+// A manifest references editable .rooksch documents. An instance path, not
+// its filename or a page number, is the scope of local electrical names.
+// A repeated sheet therefore shares its drawing but owns distinct pins.
+use circuit as c
+use str
+use str.utf8
+
+pub const NONE: usize = 0xFFFFFFFF
+pub const MAX_SHEETS: usize = 4096
+pub type Name = [u8; ..192]
+pub type Expression = [u8; ..512]
+pub type Path = [u8; ..2048]
+pub type Id = [u8; ..256]
+pub type Reference = [u8; ..64]
+pub type Qualified = [u8; ..512]
+
+pub struct Instance {
+    pub id: Id, pub file: Path, pub parent: usize,
+    pub offset: u32, pub channel: u32,
+    depth: usize, first: usize, end: usize,
+    first_label: usize, end_label: usize,
+    low: c.Point, high: c.Point, updated: u64, bytes: u64,
+}
+
+pub const PASSIVE: u8 = 0
+pub const IN: u8 = 1
+pub const OUT: u8 = 2
+pub const INOUT: u8 = 3
+
+pub struct Port {
+    pub sheet: usize, pub local: Expression, pub parent: Expression, pub direction: u8,
+}
+
+pub struct Alias { pub name: Name, pub members: Expression }
+pub struct RefMap { pub sheet: usize, pub old: Reference, pub replacement: Reference }
+pub struct Override { pub sheet: usize, pub reference: Reference, pub field: [u8; ..32], pub value: [u8; ..256] }
+pub struct NetClass {
+    pub name: Name, pub width_nm: u32, pub clearance_nm: u32, pub via_diameter_nm: u32,
+    pub via_drill_nm: u32, pub impedance_ohms: u32, pub max_length_nm: u64,
+}
+pub struct Assignment { pub class: usize, pub signal: Qualified }
+pub struct Pair {
+    pub name: Name, pub positive: Qualified, pub negative: Qualified,
+    pub gap_nm: u32, pub skew_nm: u64,
+}
+
+// Compiled records refer to one another by index. IDs in the source files
+// stay intact, so a net inspector can find specific pins in the editor even
+// after a drawing has been sorted on disk or references have changed.
+pub struct Component {
+    pub sheet: usize, pub uid: u64, pub at: c.Point,
+    pub reference: Reference, pub local: Reference, pub unit: u16,
+    pub value: Name, pub footprint: [u8; ..256], pub mpn: Name,
+    pub number: u32, pub first_pin: usize, pub end_pin: usize,
+}
+pub struct Pin {
+    pub component: usize, pub number: Reference, pub role: u8,
+    pub net: usize, pub at: c.Point, pub nc: bool,
+}
+pub struct Label {
+    pub sheet: usize, pub uid: u64, pub at: c.Point, pub name: Name,
+    pub net: usize, pub global: bool,
+}
+pub struct Link { pub port: usize, pub local: usize, pub parent: usize }
+pub struct Net {
+    pub name: Qualified, pub pins: usize, pub class: usize, pub pair: usize,
+    pub label: usize, pub first_pin: usize, pub global: bool,
+}
+pub struct Target { pub sheet: usize, pub uid: u64, pub at: c.Point }
+pub struct Issue {
+    pub sheet: usize, pub uid: u64, pub at: c.Point,
+    pub error: bool, pub message: [u8; ..640],
+}
+
+pub struct Project {
+    pub manifest: Path, pub error: [u8; ..640],
+    pub sheets: [Instance; >..<], pub ports: [Port; >..<],
+    pub globals: [Name; >..<], pub aliases: [Alias; >..<],
+    pub refs: [RefMap; >..<], pub overrides: [Override; >..<],
+    pub classes: [NetClass; >..<], pub assignments: [Assignment; >..<],
+    pub pairs: [Pair; >..<],
+    pub components: [Component; >..<], pub pins: [Pin; >..<],
+    pub labels: [Label; >..<], pub links: [Link; >..<],
+    pub nets: [Net; >..<], pub issues: [Issue; >..<],
+    pub compiled: bool, pub errors: usize, pub warnings: usize,
+    changed: u64, bytes: u64, overlay: bool,
+}
+
+pub fn empty() -> Project {
+    Project { manifest: [], error: [], sheets: [], ports: [], globals: [], aliases: [],
+        refs: [], overrides: [], classes: [], assignments: [], pairs: [],
+        components: [], pins: [], labels: [], links: [], nets: [], issues: [],
+        compiled: false, errors: 0, warnings: 0, changed: 0, bytes: 0, overlay: false }
+}
+
+fn invalidate(p: &mut Project) {
+    p.compiled = false
+    p.overlay = false
+    p.errors = 0
+    p.warnings = 0
+    p.components.clear()
+    p.pins.clear()
+    p.labels.clear()
+    p.links.clear()
+    p.nets.clear()
+    p.issues.clear()
+    p.error.clear()
+}
+
+pub fn clear(p: &mut Project) {
+    invalidate(p)
+    p.manifest.clear()
+    p.changed = 0
+    p.bytes = 0
+    p.sheets.clear()
+    p.ports.clear()
+    p.globals.clear()
+    p.aliases.clear()
+    p.refs.clear()
+    p.overrides.clear()
+    p.classes.clear()
+    p.assignments.clear()
+    p.pairs.clear()
+}
+
+fn fail(p: &mut Project, msg: &[u8]) -> bool {
+    p.error.clear()
+    for b in msg { if p.error.push(b).is_none() { break } }
+    false
+}
+
+fn problem(p: &mut Project, msg: &[u8], detail: &[u8]) -> bool {
+    let _ = fail(p, msg)
+    for b in detail { if p.error.push(b).is_none() { break } }
+    false
+}
+
+fn clean(s: &[u8]) -> bool {
+    if !utf8.valid(s) { return false }
+    for b in s { if b < 32 || b == 127 { return false } }
+    true
+}
+
+fn nonempty(s: &[u8]) -> bool { s.len() > 0 && str.trim(s).len() == s.len() && clean(s) }
+
+pub fn sheet_id(p: &Project, id: &[u8]) -> Option<usize> {
+    for i in 0..p.sheets.len() {
+        if str.eq(&p.sheets[i].id, id) { return Some(i) }
+    }
+    None
+}
+
+pub fn direction_name(d: u8) -> &[u8] {
+    match d {
+        IN => "in",
+        OUT => "out",
+        INOUT => "inout",
+        _ => "passive",
+    }
+}
+
+fn direction_code(d: &[u8]) -> Option<u8> {
+    if str.eq(d, "in") { return Some(IN) }
+    if str.eq(d, "out") { return Some(OUT) }
+    if str.eq(d, "inout") { return Some(INOUT) }
+    if str.eq(d, "passive") { return Some(PASSIVE) }
+    None
+}

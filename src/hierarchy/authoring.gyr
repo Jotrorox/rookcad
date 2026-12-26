@@ -1,0 +1,207 @@
+use circuit as c
+use str
+use os.path
+use os.env
+use os.file
+use fmt
+
+// All in-memory paths are absolute. Manifest writes rebase to the target
+// directory, so an entire project folder can move without breaking links.
+fn resolve(base: &[u8], file_name: &[u8]) -> Option<Path> {
+    if !nonempty(file_name) || file_name.len() > 2048 { return None }
+    var dir: [u8; >..] = []
+    if base.len() > 0 { dir.extend(base) } else if env.cwd(&mut dir).is_err() { return None }
+    var joined: [u8; >..] = []
+    path.join(&mut joined, &dir, file_name)
+    if joined.len() >= 4095 { return None }
+    var count: usize = 0
+    for b in &joined { if b == 47 || b == 92 { count += 1 } }
+    if count > 510 { return None }
+    var normalized: [u8; >..] = []
+    path.clean(&mut normalized, &joined)
+    if normalized.len() > 2048 || !path.is_abs(&normalized) { return None }
+    var name: Path = []
+    name.extend(&normalized)
+    Some(name)
+}
+
+fn valid_id(id: &[u8]) -> bool {
+    if !nonempty(id) || id.len() > 256 || str.find(id, 58).is_some() || str.find(id, 92).is_some() { return false }
+    var chunks = str.split(id, 47)
+    while let Some(t) = chunks.next() {
+        if !nonempty(t) || str.eq(t, ".") || str.eq(t, "..") { return false }
+    }
+    true
+}
+
+fn insert_sheet(p: &mut Project, id: &[u8], name: Path, offset: u32, channel: u32) -> bool {
+    if p.sheets.len() >= MAX_SHEETS || !valid_id(id) || offset > 999998 || sheet_id(p, id).is_some() {
+        return problem(p, "Invalid or duplicate sheet instance ", id)
+    }
+    var sheet = Instance {
+        id: [], file: name, parent: NONE, offset: offset, channel: channel,
+        depth: 0, first: 0, end: 0, first_label: 0, end_label: 0,
+        low: c.nm(0, 0), high: c.nm(0, 0), updated: 0, bytes: 0,
+    }
+    sheet.id.extend(id)
+    for b in id { if b == 47 { sheet.depth += 1 } }
+    p.sheets.push(sheet)
+    true
+}
+
+fn find_parent(p: &mut Project, i: usize) -> bool {
+    let id = p.sheets[i].id
+    if let Some(end) = str.rfind(&id, 47) {
+        let parent = match sheet_id(p, &id[0..end]) {
+            Some(k) => k,
+            None => return problem(p, "Missing parent sheet for ", &id),
+        }
+        p.sheets[i].parent = parent
+    }
+    true
+}
+
+pub fn add_sheet(p: &mut Project, id: &[u8], name: &[u8], offset: u32) -> bool {
+    let file_name = match resolve("", name) {
+        Some(f) => f,
+        None => return problem(p, "Invalid sheet path ", name),
+    }
+    if !insert_sheet(p, id, file_name, offset, 0) { return false }
+    if !find_parent(p, p.sheets.len() - 1) {
+        let _ = p.sheets.pop()
+        return false
+    }
+    invalidate(p)
+    true
+}
+
+pub fn add_global(p: &mut Project, name: &[u8]) -> bool {
+    if !nonempty(name) || name.len() > 192 { return fail(p, "Invalid global net name") }
+    for g in &p.globals {
+        if str.eq(&g, name) { return problem(p, "Duplicate global net ", name) }
+    }
+    if p.globals.len() >= c.PARTS { return fail(p, "Too many global nets") }
+    var n: Name = []
+    n.extend(name)
+    p.globals.push(n)
+    invalidate(p)
+    true
+}
+
+fn append_port(p: &mut Project, sheet: usize, local: &[u8], parent: &[u8], direction: &[u8]) -> bool {
+    let d = match direction_code(direction) {
+        Some(k) => k,
+        None => return problem(p, "Unknown port direction ", direction),
+    }
+    if sheet >= p.sheets.len() || p.sheets[sheet].depth == 0 || !nonempty(local) || !nonempty(parent) ||
+        local.len() > 512 || parent.len() > 512 || p.ports.len() >= c.PARTS { return fail(p, "Invalid sheet port") }
+    var t = Port { sheet: sheet, local: [], parent: [], direction: d }
+    t.local.extend(local)
+    t.parent.extend(parent)
+    p.ports.push(t)
+    true
+}
+
+pub fn connect(p: &mut Project, child: usize, local: &[u8], parent: &[u8], direction: &[u8]) -> bool {
+    var a: [Name; >..<] = []
+    var b: [Name; >..<] = []
+    if !expand(p, local, &mut a) || !expand(p, parent, &mut b) || a.len() != b.len() {
+        return fail(p, "Invalid port expressions or unequal widths")
+    }
+    if !append_port(p, child, local, parent, direction) { return false }
+    invalidate(p)
+    true
+}
+
+fn split_ref(s: &[u8]) -> Option<(usize, u32)> {
+    if !nonempty(s) || s.len() > 64 { return None }
+    var n = s.len()
+    while n > 0 && s[n - 1] >= 48 && s[n - 1] <= 57 { n -= 1 }
+    if n == 0 || n == s.len() || s[n] == 48 { return None }
+    let code = str.parse_u32(&s[n..s.len()]).unwrap_or(0)
+    if code == 0 || code > 999999 { return None }
+    Some((n, code))
+}
+
+fn remap(p: &mut Project, sheet: usize, old: &[u8], replacement: &[u8]) -> bool {
+    let (a, _) = match split_ref(old) { Some(v) => v, None => return false }
+    let (b, _) = match split_ref(replacement) { Some(v) => v, None => return false }
+    if sheet >= p.sheets.len() || !str.eq(&old[0..a], &replacement[0..b]) || p.refs.len() >= c.PARTS { return false }
+    var refmap = RefMap { sheet: sheet, old: [], replacement: [] }
+    refmap.old.extend(old)
+    refmap.replacement.extend(replacement)
+    p.refs.push(refmap)
+    true
+}
+
+pub fn set_ref(p: &mut Project, sheet: usize, old: &[u8], replacement: &[u8]) -> bool {
+    if !remap(p, sheet, old, replacement) { return fail(p, "Invalid reference mapping") }
+    let last = p.refs.len() - 1
+    for i in 0..last {
+        if p.refs[i].sheet == sheet && str.eq(&p.refs[i].old, old) {
+            p.refs[i] = p.refs[last]
+            let _ = p.refs.pop()
+            break
+        }
+    }
+    invalidate(p)
+    true
+}
+
+fn append_override(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: &[u8]) -> bool {
+    if sheet >= p.sheets.len() || split_ref(reference).is_none() || !nonempty(field) || field.len() > 32 ||
+        !clean(value) || value.len() > 256 || p.overrides.len() >= c.PARTS { return false }
+    var x = Override { sheet: sheet, reference: [], field: [], value: [] }
+    x.reference.extend(reference)
+    x.field.extend(field)
+    x.value.extend(value)
+    p.overrides.push(x)
+    true
+}
+
+pub fn set_field(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: &[u8]) -> bool {
+    if !append_override(p, sheet, reference, field, value) { return fail(p, "Invalid channel parameter") }
+    let last = p.overrides.len() - 1
+    for i in 0..last {
+        if p.overrides[i].sheet == sheet && str.eq(&p.overrides[i].reference, reference) &&
+            str.eq_ignore_case(&p.overrides[i].field, field) {
+            p.overrides[i] = p.overrides[last]
+            let _ = p.overrides.pop()
+            break
+        }
+    }
+    invalidate(p)
+    true
+}
+
+pub fn create(manifest: &[u8], first_sheet: &[u8]) -> bool {
+    var p = empty()
+    if !file.is_file(first_sheet) || !add_sheet(&mut p, "root", first_sheet, 0) { return false }
+    write(&p, manifest)
+}
+
+// Substitute the one-based channel index wherever the template contains
+// ${i}. There is no expression interpreter or environment substitution.
+fn expand_channel(src: &[u8], i: u32, suffix: bool) -> Option<Expression> {
+    var n: [u8; 12] = undefined
+    let size = fmt.write(&mut n, "{}", i).unwrap()
+    var out: Expression = []
+    var a: usize = 0
+    var found = false
+    while a < src.len() {
+        if i > 0 && str.starts_with(&src[a..src.len()], "${i}") {
+            if out.len() + size > 512 { return None }
+            out.extend(&n[0..size])
+            found = true
+            a += 4
+        } else {
+            if out.push(src[a]).is_none() { return None }
+            a += 1
+        }
+    }
+    if suffix && !found {
+        if out.len() + size > 512 { return None }
+        out.extend(&n[0..size])
+    }
+    Some(out)
+}

@@ -1,0 +1,140 @@
+use str
+use fmt
+use collections.intern
+
+// Expressions are evaluated only at interfaces. Sheet wires always carry a
+// single scalar signal. Never join bus members into one conductor.
+const MEMBERS: usize = 4096
+fn scalar(out: &mut [Name; >..<], prefix: &[u8], text: &[u8]) -> bool {
+    if text.len() == 0 || out.len() == MEMBERS || prefix.len() + text.len() > 192 { return false }
+    var name: Name = []
+    name.extend(prefix)
+    name.extend(text)
+    out.push(name)
+    true
+}
+
+fn vector(out: &mut [Name; >..<], prefix: &[u8], text: &[u8], range: &[u8]) -> bool {
+    let split = match str.find_str(range, "..") { Some(i) => i, None => return false }
+    if split == 0 || split + 2 == range.len() || text.len() == 0 { return false }
+    let first = match str.parse_u32(&range[0..split]) { Some(n) => n, None => return false }
+    let last = match str.parse_u32(&range[split + 2..range.len()]) { Some(n) => n, None => return false }
+    let count = first.max(last) as usize - first.min(last) as usize + 1
+    if count > MEMBERS - out.len() { return false }
+    var n: [u8; 192] = undefined
+    for i in 0..count {
+        let index = if last < first { first - i as u32 } else { first + i as u32 }
+        let len = match fmt.write(&mut n, "{}{}", text, index) { Ok(k) => k, Err(_) => return false }
+        if !scalar(out, prefix, &n[0..len]) { return false }
+    }
+    true
+}
+
+fn token(text: &[u8]) -> bool {
+    if !nonempty(text) { return false }
+    for b in text {
+        if b == 32 || b == 96 || b == 64 || b == 123 || b == 125 || b == 91 || b == 93 || b == 44 { return false }
+    }
+    true
+}
+
+fn alias_index(p: &Project, key: &[u8]) -> Option<usize> {
+    for k in 0..p.aliases.len() {
+        if str.eq(&p.aliases[k].name, key) { return Some(k) }
+    }
+    None
+}
+
+// A group such as MEM{CLK A[3..0] @DATA} prefixes each fully expanded
+// member. Backticks quote literal names that contain grouping punctuation.
+#[recursive(max_depth = 20)]
+fn parse_signal(p: &Project, src: &[u8], prefix: &[u8], out: &mut [Name; >..<], depth: usize) -> bool {
+    if depth > 16 || src.len() == 0 { return false }
+    let len = src.len()
+    if src[0] == 96 && len >= 3 && src[len - 1] == 96 {
+        let text = &src[1..len - 1]
+        return str.find(text, 96).is_none() && scalar(out, prefix, text)
+    }
+    if src[0] == 64 {
+        let a = match alias_index(p, &src[1..len]) { Some(i) => i, None => return false }
+        return parse_signal(p, &p.aliases[a].members, prefix, out, depth + 1)
+    }
+    if let Some(brace) = str.find(src, 123) {
+        if src[len - 1] != 125 || brace + 1 >= len - 1 { return false }
+        var group: Name = []
+        group.extend(prefix)
+        if brace > 0 {
+            if !token(&src[0..brace]) || group.len() + brace + 1 > 192 { return false }
+            group.extend(&src[0..brace])
+            group.push(46).unwrap()
+        }
+        let before = out.len()
+        var start = brace + 1
+        var nesting: usize = 0
+        var quoted = false
+        var comma = false
+        for i in start..len {
+            let b = src[i]
+            if b == 96 { quoted = !quoted }
+            if quoted { continue }
+            if nesting == 0 && (b == 32 || b == 44 || i == len - 1) {
+                if start < i {
+                    if !parse_signal(p, &src[start..i], &group, out, depth + 1) { return false }
+                    comma = false
+                }
+                if b == 44 {
+                    if before == out.len() || comma { return false }
+                    comma = true
+                }
+                start = i + 1
+            } else if b == 123 {
+                nesting += 1
+            } else if b == 125 {
+                if nesting == 0 { return false }
+                nesting -= 1
+            }
+        }
+        return !quoted && !comma && start == len && out.len() > before
+    }
+    if let Some(bracket) = str.find(src, 91) {
+        if src[len - 1] != 93 || !token(&src[0..bracket]) { return false }
+        return vector(out, prefix, &src[0..bracket], &src[bracket + 1..len - 1])
+    }
+    token(src) && scalar(out, prefix, src)
+}
+
+pub fn expand(p: &Project, expression: &[u8], out: &mut [Name; >..<]) -> bool {
+    out.clear()
+    if !nonempty(expression) || expression.len() > 512 || !parse_signal(p, expression, "", out, 0) {
+        out.clear()
+        return false
+    }
+    var unique = intern.new()
+    for i in 0..out.len() {
+        if intern.intern(&mut unique, &out[i]) as usize != i {
+            out.clear()
+            return false
+        }
+    }
+    true
+}
+
+fn declare_alias(p: &mut Project, name: &[u8], expression: &[u8]) -> bool {
+    if name.len() > 192 || !token(name) || !nonempty(expression) || expression.len() > 512 || alias_index(p, name).is_some() { return false }
+    var a = Alias { name: [], members: [] }
+    a.name.extend(name)
+    a.members.extend(expression)
+    p.aliases.push(a)
+    true
+}
+
+pub fn add_alias(p: &mut Project, name: &[u8], expression: &[u8]) -> bool {
+    if !declare_alias(p, name, expression) { return fail(p, "Invalid or duplicate signal alias") }
+    var out: [Name; >..<] = []
+    if !expand(p, expression, &mut out) {
+        let _ = p.aliases.pop()
+        return fail(p, "Invalid signal group or alias cycle")
+    }
+    invalidate(p)
+    true
+}
