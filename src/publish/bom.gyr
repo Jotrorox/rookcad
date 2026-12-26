@@ -34,12 +34,12 @@ fn ref_before(a: &Part, b: &Part) -> bool {
     }
 }
 
-fn property(s: &Sheet, p: &Part, name: &[u8]) -> &[u8] {
+fn property(s: &Sheet, p: &Part, name: &[u8], mask: u8) -> &[u8] {
     if str.eq_ignore_case(name, "Value") { return &p.value }
     if str.eq_ignore_case(name, "Footprint") { return &p.footprint }
     if str.eq_ignore_case(name, "MPN") { return &p.mpn }
-    if str.eq_ignore_case(name, "DNP") { return if p.dnp { "yes" } else { "no" } }
-    if str.eq_ignore_case(name, "On board") { return if p.exclude_board { "no" } else { "yes" } }
+    if str.eq_ignore_case(name, "DNP") { return if p.dnp || (mask & c.AREA_DNP) != 0 { "yes" } else { "no" } }
+    if str.eq_ignore_case(name, "On board") { return if p.exclude_board || (mask & c.AREA_BOARD) != 0 { "no" } else { "yes" } }
     // A placed field (including an intentional blank) overrides the
     // library default. Keep long catalog values out of the undo records.
     if let Some(value) = c.find_field(s, p, name) { return value }
@@ -57,32 +57,36 @@ fn property(s: &Sheet, p: &Part, name: &[u8]) -> &[u8] {
 
 // Include population state even when a custom grouping omits the DNP
 // column. A fitted part must never share a quantity with an unplaced one.
-fn key_hash(s: &Sheet, p: &Part, opt: &Page) -> usize {
-    var hash: usize = if p.dnp { 1 } else { 0 }
+fn key_hash(s: &Sheet, p: &Part, opt: &Page, mask: u8) -> usize {
+    var hash: usize = if p.dnp || (mask & c.AREA_DNP) != 0 { 1 } else { 0 }
     for key in &opt.group_by {
-        for b in property(s, p, &key) { hash = (hash ^ b as usize) *% 16777619 }
+        for b in property(s, p, &key, mask) { hash = (hash ^ b as usize) *% 16777619 }
         hash = (hash ^ 255) *% 16777619
     }
     hash
 }
 
-fn equivalent(s: &Sheet, a: &Part, b: &Part, opt: &Page) -> bool {
-    if a.dnp != b.dnp { return false }
+fn equivalent(s: &Sheet, i: usize, j: usize, opt: &Page, masks: &[u8]) -> bool {
+    let a = &s.parts[i]
+    let b = &s.parts[j]
+    let left = c.area_mask(masks, i)
+    let right = c.area_mask(masks, j)
+    if (a.dnp || (left & c.AREA_DNP) != 0) != (b.dnp || (right & c.AREA_DNP) != 0) { return false }
     for key in &opt.group_by {
-        if !str.eq(property(s, a, &key), property(s, b, &key)) { return false }
+        if !str.eq(property(s, a, &key, left), property(s, b, &key, right)) { return false }
     }
     true
 }
 
 struct Row { first: usize, last: usize, count: usize }
 
-fn row_before(a: Row, b: Row, s: &Sheet, p: &Page) -> bool {
+fn row_before(a: Row, b: Row, s: &Sheet, p: &Page, masks: &[u8]) -> bool {
     let x = &s.parts[a.first]
     let y = &s.parts[b.first]
     if str.eq_ignore_case(&p.sort_by, "Quantity") {
         if a.count != b.count { return (a.count < b.count) != p.descending }
     } else if !str.eq_ignore_case(&p.sort_by, "References") {
-        match str.cmp(property(s, x, &p.sort_by), property(s, y, &p.sort_by)) {
+        match str.cmp(property(s, x, &p.sort_by, c.area_mask(masks, a.first)), property(s, y, &p.sort_by, c.area_mask(masks, b.first))) {
             str.Ordering.Less => return !p.descending,
             str.Ordering.Greater => return p.descending,
             str.Ordering.Equal => {}
@@ -96,7 +100,7 @@ fn header(w: &mut Writer, name: &[u8], sep: &[u8]) {
     if str.contains(name, sep) || str.find(name, 34).is_some() { csv(w, name) } else { add_str(w, name) }
 }
 
-fn cell(w: &mut Writer, s: &Sheet, row: Row, next: &[usize], name: &[u8], build: &[u8]) {
+fn cell(w: &mut Writer, s: &Sheet, row: Row, next: &[usize], masks: &[u8], name: &[u8], build: &[u8]) {
     if str.eq_ignore_case(name, "Quantity") {
         emit(w, "{}", row.count)
     } else if str.eq_ignore_case(name, "References") {
@@ -111,12 +115,12 @@ fn cell(w: &mut Writer, s: &Sheet, row: Row, next: &[usize], name: &[u8], build:
     } else if str.eq_ignore_case(name, "Variant") {
         csv(w, build)
     } else {
-        let v = property(s, &s.parts[row.first], name)
+        let v = property(s, &s.parts[row.first], name, c.area_mask(masks, row.first))
         var i = next[row.first]
         while i != c.NONE {
             // A broad group can contain distinct supplier codes. Never
             // promote a single member's code to an entire group by accident.
-            if !str.eq(v, property(s, &s.parts[i], name)) {
+            if !str.eq(v, property(s, &s.parts[i], name, c.area_mask(masks, i))) {
                 csv(w, "(varies)")
                 return
             }
@@ -131,12 +135,16 @@ fn cell(w: &mut Writer, s: &Sheet, row: Row, next: &[usize], name: &[u8], build:
 pub fn bom(w: &mut Writer, s: &Sheet) { table(w, s, &DEFAULT, "") }
 
 pub fn table(w: &mut Writer, s: &Sheet, opt: &Page, build: &[u8]) {
+    var masks: [u8; >..] = []
+    c.area_effects(s, &mut masks)
     var ids: [usize; >..] = []
     var next: [usize; >..] = []
     for i in 0..s.parts.len() {
         next.push(c.NONE)
         let p = &s.parts[i]
-        if c.physical(p.kind) && !p.exclude_bom && (opt.include_dnp || !p.dnp) && c.first_unit(s, i) { ids.push(i) }
+        let mask = c.area_mask(&masks, i)
+        if c.physical(p.kind) && !p.exclude_bom && (mask & c.AREA_BOM) == 0 &&
+            (opt.include_dnp || (!p.dnp && (mask & c.AREA_DNP) == 0)) && c.first_unit(s, i) { ids.push(i) }
     }
     vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { ref_before(&s.parts[a], &s.parts[b]) })
     var rows: [Row; >..] = []
@@ -150,8 +158,8 @@ pub fn table(w: &mut Writer, s: &Sheet, opt: &Page, build: &[u8]) {
             continue
         }
         let p = &s.parts[i]
-        var k = key_hash(s, p, opt) & (capacity - 1)
-        while buckets[k] != c.NONE && !equivalent(s, p, &s.parts[rows[buckets[k]].first], opt) { k = (k + 1) & (capacity - 1) }
+        var k = key_hash(s, p, opt, c.area_mask(&masks, i)) & (capacity - 1)
+        while buckets[k] != c.NONE && !equivalent(s, i, rows[buckets[k]].first, opt, &masks) { k = (k + 1) & (capacity - 1) }
         if buckets[k] == c.NONE {
             buckets[k] = rows.len()
             rows.push(Row { first: i, last: i, count: 1 })
@@ -162,7 +170,7 @@ pub fn table(w: &mut Writer, s: &Sheet, opt: &Page, build: &[u8]) {
             row.count += 1
         }
     }
-    vec.sort(&mut rows, fn(a: Row, b: Row) -> bool { row_before(a, b, s, opt) })
+    vec.sort(&mut rows, fn(a: Row, b: Row) -> bool { row_before(a, b, s, opt, &masks) })
     var extra = opt.include_dnp
     for i in 0..opt.columns.len() {
         let key = &opt.columns[i]
@@ -175,11 +183,11 @@ pub fn table(w: &mut Writer, s: &Sheet, opt: &Page, build: &[u8]) {
     for row in &rows {
         for i in 0..opt.columns.len() {
             if i != 0 { add_str(w, &opt.separator) }
-            cell(w, s, row, &next, &opt.columns[i], build)
+            cell(w, s, row, &next, &masks, &opt.columns[i], build)
         }
         if extra {
             add_str(w, &opt.separator)
-            cell(w, s, row, &next, "DNP", build)
+            cell(w, s, row, &next, &masks, "DNP", build)
         }
         add_str(w, "\r\n")
     }

@@ -12,13 +12,14 @@ const END: usize = 0xFFFFFFFF
 struct Connection { id: usize, pin: usize, next: usize }
 struct Net { first: usize, last: usize, label: usize, open: bool }
 struct List {
-    classes: [dr.ComponentClass; >..<],
+    classes: [dr.ComponentClass; >..<], masks: [u8; >..],
     connections: [Connection; >..], nets: [Net; >..], packages: [usize; >..],
 }
 
-fn list() -> List { List { classes: [], connections: [], nets: [], packages: [] } }
+fn list() -> List { List { classes: [], masks: [], connections: [], nets: [], packages: [] } }
 
 fn connections(l: &mut List, s: &Sheet, graph: &mut c.Graph) -> bool {
+    c.area_effects(s, &mut l.masks)
     var ids: [usize; >..] = []
     for i in 0..s.parts.len() {
         if c.physical(s.parts[i].kind) { ids.push(i) }
@@ -75,8 +76,12 @@ fn netlist(s: &Sheet, l: &List, build: &[u8], out: &mut [u8]) -> usize {
         let p = &s.parts[i]
         w.begin_object().key("reference").str(&designator(p))
         w.key("value").str(&p.value).key("footprint").str(&p.footprint).key("mpn").str(&p.mpn)
-        w.key("dnp").boolean(p.dnp).key("on_board").boolean(!p.exclude_board).key("in_bom").boolean(!p.exclude_bom)
-        if p.exclude_sim { w.key("exclude_sim").boolean(true) }
+        let mask = c.area_mask(&l.masks, i)
+        w.key("dnp").boolean(p.dnp || (mask & c.AREA_DNP) != 0)
+        w.key("on_board").boolean(!p.exclude_board && (mask & c.AREA_BOARD) == 0)
+        w.key("in_bom").boolean(!p.exclude_bom && (mask & c.AREA_BOM) == 0)
+        if p.exclude_sim || (mask & c.AREA_SIM) != 0 { w.key("exclude_sim").boolean(true) }
+        if mask != 0 { w.key("area_rules").uint(mask as u64) }
         dr.write_classes(&mut w, &l.classes, i)
         w.key("fields").begin_object()
         for j in 0..c.field_count(s, p) {
@@ -123,7 +128,7 @@ fn pin_list(s: &Sheet, l: &List, out: &mut [u8]) -> usize {
             csv(&mut w, c.terminal_number(s, p, x.pin))
             fmt.add_str(&mut w, ",")
             csv(&mut w, c.terminal_name(s, p, x.pin))
-            emit(&mut w, ",{},{},{}\r\n", c.role_name(c.terminal_role(s, p, x.pin)), (c.terminal_marked(s, p, x.pin) || c.terminal_role(s, p, x.pin) == c.UNCONNECTED), p.dnp)
+            emit(&mut w, ",{},{},{}\r\n", c.role_name(c.terminal_role(s, p, x.pin)), (c.terminal_marked(s, p, x.pin) || c.terminal_role(s, p, x.pin) == c.UNCONNECTED), p.dnp || (c.area_mask(&l.masks, x.id) & c.AREA_DNP) != 0)
             j = x.next
         }
     }
