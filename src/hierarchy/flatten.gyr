@@ -208,8 +208,11 @@ fn copy_waivers(p: &mut Project, sheet: usize, src: &c.Sheet, out: &mut [c.Exclu
     true
 }
 
+struct PagePlacement { shift: c.Point, part_end: usize, wire_end: usize }
+
 fn assemble(p: &mut Project, dest: &mut c.Sheet) -> bool {
-    combine(p, dest, false)
+    var placements: [PagePlacement; >..] = []
+    combine(p, dest, false, &mut placements)
 }
 
 // The simulator uses the same resolved references, overrides, graph and
@@ -217,9 +220,24 @@ fn assemble(p: &mut Project, dest: &mut c.Sheet) -> bool {
 // simulation-only devices that have no physical footprint or power flag.
 pub fn simulation_sheet(p: &mut Project, out: &mut c.Sheet) -> bool {
     var staged = c.empty()
-    if !combine(p, &mut staged, true) { return false }
+    var placements: [PagePlacement; >..] = []
+    if !combine(p, &mut staged, true, &mut placements) { return false }
     c.copy(out, &staged)
     true
+}
+
+// The physical order is the same as in same_partition. Even a component
+// with no pins must keep the same assembly and simulation exclusions.
+fn same_areas(p: &Project, dest: &c.Sheet) -> bool {
+    var masks: [u8; >..] = []
+    c.area_effects(dest, &mut masks)
+    var component: usize = 0
+    for i in 0..dest.parts.len() {
+        if !c.physical(dest.parts[i].kind) { continue }
+        if component >= p.components.len() || p.components[component].area_rules != c.area_mask(&masks, i) { return false }
+        component += 1
+    }
+    component == p.components.len()
 }
 
 fn simulation_ready(p: &mut Project) -> bool {
@@ -235,7 +253,7 @@ fn simulation_ready(p: &mut Project) -> bool {
     true
 }
 
-fn combine(p: &mut Project, dest: &mut c.Sheet, simulation: bool) -> bool {
+fn combine(p: &mut Project, dest: &mut c.Sheet, simulation: bool, placements: &mut [PagePlacement; >..]) -> bool {
     if p.overlay { return fail(p, "Save the active sheet before project export") }
     if !compile(p) { return false }
     if simulation {
@@ -260,10 +278,12 @@ fn combine(p: &mut Project, dest: &mut c.Sheet, simulation: bool) -> bool {
         }
         if !copy_waivers(p, i, &page, &mut exceptions) { return false }
         if !append_page(p, i, &mut page, dest, shifts[i]) { return false }
+        placements.push(PagePlacement { shift: shifts[i], part_end: dest.parts.len(), wire_end: dest.wires.len() })
     }
     vec.sort(&mut exceptions, fn(a: c.Exclusion, b: c.Exclusion) -> bool { a.uid < b.uid })
     if !c.load_policy(dest, p.sheets[top].policy, &exceptions) { return fail(p, "Cannot merge project ERC policy") }
     if !c.valid(dest) || !same_partition(p, dest) { return fail(p, "Flattening would change project connectivity") }
+    if !same_areas(p, dest) { return fail(p, "Flattening would change component area settings") }
     if !current_project(p) { return fail(p, "Project changed while combining sheets") }
     true
 }

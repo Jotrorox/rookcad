@@ -1,9 +1,10 @@
 use circuit as c
+use str
 
 // The board uses the KiCad sheet-symbol path (without the root document
 // UUID). Keep paths once per sheet and retain the original coordinate
 // system for a cross-probe into each instance of a reused diagram.
-struct BoardPage { first: usize, end: usize, id: Id, file: Path, stamp: u64, size: u64 }
+struct BoardPage { first: usize, end: usize, id: Id, file: Path, stamp: u64, size: u64, placement: PagePlacement }
 pub struct BoardSource {
     pub component: usize, pub sheet: usize, pub uid: u64, pub local: Reference,
     pub delta: c.Point,
@@ -41,7 +42,35 @@ pub fn board_current(b: &BoardMap) -> bool {
     true
 }
 
-fn board_routes(p: &mut Project, book: &Book, s: &mut c.Sheet, out: &mut BoardMap) -> bool {
+// A longer value can change the width of a page and shift the temporary
+// layout of every page on the combined sheet. Translate the staged copy
+// by the layout engine's displacement before comparing full signatures.
+// The relative position of every part, label and wire stays unchanged.
+pub fn align_review(s: &mut c.Sheet, before: &BoardMap, after: &BoardMap) -> bool {
+    if before.pages.len() != after.pages.len() { return false }
+    var part: usize = 0
+    var wire: usize = 0
+    for i in 0..before.pages.len() {
+        let a = &before.pages[i]
+        let b = &after.pages[i]
+        if !str.eq(&a.id, &b.id) || !str.eq(&a.file, &b.file) ||
+            a.placement.part_end != b.placement.part_end || a.placement.wire_end != b.placement.wire_end ||
+            b.placement.part_end > s.parts.len() || b.placement.wire_end > s.wires.len() { return false }
+        let delta = c.nm(b.placement.shift.x - a.placement.shift.x, b.placement.shift.y - a.placement.shift.y)
+        while part < b.placement.part_end {
+            s.parts[part].at = translated(s.parts[part].at, delta)
+            part += 1
+        }
+        while wire < b.placement.wire_end {
+            s.wires[wire].a = translated(s.wires[wire].a, delta)
+            s.wires[wire].b = translated(s.wires[wire].b, delta)
+            wire += 1
+        }
+    }
+    part == s.parts.len() && wire == s.wires.len()
+}
+
+fn board_routes(p: &mut Project, book: &Book, s: &mut c.Sheet, out: &mut BoardMap, placements: &[PagePlacement]) -> bool {
     out.manifest = p.manifest
     out.stamp = p.changed
     out.size = p.bytes
@@ -52,7 +81,7 @@ fn board_routes(p: &mut Project, book: &Book, s: &mut c.Sheet, out: &mut BoardMa
         let first = out.data.len()
         let root = 1 + book.pages[book.root].doc.len()
         out.data.extend(&path[root..path.len()])
-        out.pages.push(BoardPage { first: first, end: out.data.len(), id: v.id, file: v.file, stamp: v.updated, size: v.bytes })
+        out.pages.push(BoardPage { first: first, end: out.data.len(), id: v.id, file: v.file, stamp: v.updated, size: v.bytes, placement: placements[i] })
     }
     var component: usize = 0
     var label: usize = 0
@@ -86,10 +115,11 @@ fn board_routes(p: &mut Project, book: &Book, s: &mut c.Sheet, out: &mut BoardMa
 pub fn board_sheet(p: &mut Project, s: &mut c.Sheet, out: &mut BoardMap) -> bool {
     clear_board_map(out)
     var staged = c.empty()
-    if !assemble(p, &mut staged) { return false }
+    var placements: [PagePlacement; >..] = []
+    if !combine(p, &mut staged, false, &mut placements) { return false }
     var book = new_book()
     if !layout(p, &mut book) { return fail(p, "Cannot build schematic instance paths") }
-    if !board_routes(p, &book, &mut staged, out) { clear_board_map(out)
+    if !board_routes(p, &book, &mut staged, out, &placements) { clear_board_map(out)
         return false }
     c.copy(s, &staged)
     true
