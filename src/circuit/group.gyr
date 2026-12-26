@@ -4,17 +4,59 @@ static var changed: [MovedWire; ..WIRES] = []
 
 fn translated(q: Point, d: Point) -> Point { nm(q.x + d.x, q.y + d.y) }
 
+// Carry an unbranched run between selected pins as a rigid shape. The
+// XOR of wire indices at a two-contact vertex gives the other arm in
+// constant time, or zero when that contact is a stationary pin.
+fn internal_runs(s: &Sheet, anchors: &mut Contacts) {
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        for q in [w.a, w.b] {
+            let k = at_slot(anchors, q)
+            let slot = &mut anchors.table[k]
+            slot.first_pin = slot.first_pin ^ (i as u32 + 1)
+        }
+    }
+    var run: [usize; >..<] = []
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        let a = anchors.table[at_slot(anchors, w.a)].moving
+        let b = anchors.table[at_slot(anchors, w.b)].moving
+        if a == b { continue }
+        var q = if a { w.b } else { w.a }
+        var prev = i
+        run.clear()
+        loop {
+            let k = at_slot(anchors, q)
+            let slot = anchors.table[k]
+            if slot.moving {
+                for j in &run { anchors.table[j].moving = true }
+                break
+            }
+            if slot.degree != 2 { break }
+            let other = slot.first_pin as usize ^ (prev + 1)
+            if other == 0 { break }
+            run.push(k)
+            prev = other - 1
+            let next = s.wires[prev]
+            q = if same(next.a, q) { next.b } else { next.a }
+        }
+    }
+}
+
 pub fn translate(s: &mut Sheet, group: &[bool], d: Point, detach: bool) -> bool {
     var anchors = contacts()
     count_contacts(&mut anchors, s)
+    var selected: usize = 0
     for i in 0..s.parts.len() {
         if !group[i] { continue }
+        selected += 1
         let p = &s.parts[i]
         for j in 0..count(p) { anchors.table[at_slot(&anchors, pin_at(s, p, j))].moving = true }
         let dest = translated(p.at, d)
         if !inside(dest) { return false }
         s.parts[i].at = dest
     }
+    if !detach && selected > 1 { internal_runs(s, &mut anchors) }
     for i in 0..s.wires.len() {
         if !group[PARTS + i] { continue }
         anchors.table[at_slot(&anchors, s.wires[i].a)].moving = true

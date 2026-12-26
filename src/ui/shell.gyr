@@ -17,6 +17,8 @@ fn project_status(e: &Editor) -> bool {
     e.hierarchy.manifest.len() > 0 && e.hierarchy.active.len() > 0
 }
 
+const APPLY_EDIT: u8 = 47
+const CANCEL_EDIT: u8 = 48
 const QUICK_ROW: f32 = 28.0
 const QUICK_TOP: f32 = TOP + 76.0
 fn summary_top(e: &Editor) -> f32 {
@@ -37,14 +39,17 @@ fn buttons(e: &Editor) -> Buttons {
     let x = side + 16.0
     if e.selected < e.sheet.parts.len() {
         let p = &e.sheet.parts[e.selected]
-        add(&mut b, ed.SEARCH, x - 4.0, TOP + 8.0, 121.0, 28.0)
+        if e.edit {
+            add(&mut b, CANCEL_EDIT, x, TOP + 8.0, 91.0, 28.0)
+            add(&mut b, APPLY_EDIT, x + 101.0, TOP + 8.0, 91.0, 28.0)
+        } else { add(&mut b, ed.SEARCH, x - 4.0, TOP + 8.0, 121.0, 28.0) }
         if c.sheet_contact(p) {
             add(&mut b, if e.hierarchy.manifest.len() > 0 { ed.PROJECT_PROBE } else { ed.PROJECT_OPEN },
                 x, TOP + 153.0, 192.0, 30.0)
             return b
         }
         if c.physical(p.kind) {
-            add(&mut b, ed.FIELDS, x + 130.0, TOP + 8.0, 66.0, 28.0)
+            if !e.edit { add(&mut b, ed.FIELDS, x + 130.0, TOP + 8.0, 66.0, 28.0) }
             if e.fields_for == p.uid {
                 add(&mut b, ed.FIELD_APPEARANCE, x, TOP + 476.0, 192.0, 29.0)
                 let start = ed.field_offset(e)
@@ -127,6 +132,7 @@ fn contains(b: Button, e: &Editor) -> bool {
 }
 
 pub fn hit(e: &Editor) -> u8 {
+    for b in &toolbar(e) { if contains(b, e) { return b.code } }
     if e.edit && e.property == canvas_line.b.code && contains(canvas_line.b, e) { return e.property }
     let list = buttons(e)
     for b in &list {
@@ -161,6 +167,7 @@ fn tip(code: u8) -> &[u8] {
         ed.PLUS => "Zoom in",
         ed.FIT => "Fit sheet",
         ed.TURN => "Rotate clockwise",
+        ed.DUPLICATE | ed.ADD_JOG | ed.REMOVE_JOG | ed.FLIP_BEND | ed.FRAME | ed.ALIGN_X | ed.ALIGN_Y | ed.LOCK_PARTS => ed.title(code),
         ed.REMOVE => "Delete selection",
         ed.LABEL_SCOPE => "Cycle local, global and hierarchical labels",
         ed.LABEL_SHAPE => "Cycle label direction without changing the project port rule",
@@ -185,6 +192,14 @@ fn paint_button(d: &mut Draw, e: &Editor, b: Button) {
     let y = b.y + b.h * 0.5
     if b.y < TOP || b.x < RAIL {
         workspace_button(d, e, b, hot)
+        return
+    }
+    if k == APPLY_EDIT || k == CANCEL_EDIT {
+        let apply = k == APPLY_EDIT
+        rect(d, b.x, b.y, b.w, b.h, 4.0, if apply { if hot { 0xA7E9D4 } else { MINT } } else if hot { ACTIVE } else { FIELD })
+        let label = if apply { "Apply" } else { "Cancel" }
+        let w = run_width(d.face, 13.0 * d.scale, label) / d.scale
+        text(d, b.x + (b.w - w) * 0.5, y + 4.5, 13.0, label, if apply { PANEL } else { FG })
         return
     }
     let on = e.tool == ed.PLACE && e.ghost.kind == k
@@ -336,11 +351,11 @@ fn inspector(d: &mut Draw, e: &Editor) {
             } else { text(d, x, TOP + 114.0, 12.0, "Name = Value", MUTED) }
             return
         }
-        text(d, x, TOP + 96.0, 12.0, "Value", MUTED)
+        text(d, x, TOP + 96.0, 12.0, "Value", if e.edit && e.property == ed.VALUE { MINT } else { MUTED })
         if c.physical(p.kind) {
-            text(d, x, TOP + 149.0, 12.0, "Reference", MUTED)
-            text(d, x, TOP + 202.0, 12.0, "Footprint", MUTED)
-            text(d, x, TOP + 255.0, 12.0, "Manufacturer part number", MUTED)
+            text(d, x, TOP + 149.0, 12.0, "Reference", if e.edit && e.property == ed.REF { MINT } else { MUTED })
+            text(d, x, TOP + 202.0, 12.0, "Footprint", if e.edit && e.property == ed.FOOTPRINT { MINT } else { MUTED })
+            text(d, x, TOP + 255.0, 12.0, "Manufacturer part number", if e.edit && e.property == ed.MPN { MINT } else { MUTED })
         }
         if c.rail_kind(p.kind) { text(d, x, TOP + 211.0, 12.0, "Power input check", MUTED) }
         if c.scoped_label(p.kind) { text(d, x, TOP + 211.0, 12.0, "Label scope", MUTED) }
@@ -391,7 +406,9 @@ fn mode_name(e: &Editor) -> &[u8] {
 }
 
 fn hint(e: &Editor, code: u8) -> &[u8] {
-    if !e.valid { return "Can't move here" }
+    if !e.valid { return "No clear route here. Move the part or detach with Alt." }
+    if e.risk.is_some() { return "Possible short at the red ring. Release to check or Esc to cancel." }
+    if e.tool == ed.PLACE && ed.insertion(e) != c.NONE { return "Place in series and cut the wire between the two pins" }
     if e.note.len() > 0 { return &e.note }
     if ed.contact_count(e) > 0 { return "Red marks show contacts that will break" }
     if e.edit && ed.custom(e.property) { return "Name = Value    Enter to apply    Esc to cancel" }
@@ -471,7 +488,7 @@ fn status(d: &mut Draw, e: &Editor, code: u8) {
         let v = d.target
         let target: &[u8] = match v.kind {
             ed.SNAP_PIN => "Pin", ed.SNAP_END => "Endpoint", ed.SNAP_JUNCTION => "Junction",
-            ed.SNAP_WIRE => "On wire", _ => "Grid",
+            ed.SNAP_WIRE => if ed.wire_target(e, v.at) > 1 { "Crossing" } else { "T junction" }, _ => "Grid",
         }
         text(d, x, y + 17.0, 12.0, target, BLUE)
         x += 68.0
@@ -509,6 +526,7 @@ fn shell(d: &mut Draw, e: &Editor) {
             if b.x < RAIL && b.y >= TOP && b.y < e.h - FOOT && e.menu == 0 { tool_tip(d, e, b) }
         }
     }
+    for b in &toolbar(e) { if contains(b, e) { hot = b.code } }
     status(d, e, hot)
     if e.menu == 0 && !e.edit && e.selected < e.sheet.parts.len() {
         if ed.editable(hot) {

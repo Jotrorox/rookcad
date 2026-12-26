@@ -1,0 +1,177 @@
+use editor as ed
+use circuit as c
+use circuit.{pt, same, NONE}
+use win
+
+fn smart_view(e: &mut ed.Editor) {
+    ed.start(e)
+    ed.resize(e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    ed.reset(e)
+    e.zoom = 16.0
+    e.ox = 480.0
+    e.oy = 400.0
+}
+
+fn point_at(e: &mut ed.Editor, q: c.Point) {
+    ed.motion(e, ed.screen_x(e, q.x), ed.screen_y(e, q.y))
+}
+
+fn tap_at(e: &mut ed.Editor, q: c.Point) {
+    point_at(e, q)
+    ed.press(e, 1, false)
+    ed.release(e)
+}
+
+#[test]
+fn smart_detour_retracts_as_one_step_and_preserves_crossings() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.place(&mut e.sheet, c.part(c.REG, 1, pt(0, 0))))
+    assert(c.append(&mut e.sheet, pt(-8, -8), pt(-8, 8)))
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    let a = pt(-11, 0)
+    let b = pt(11, 0)
+    tap_at(&mut e, a)
+    let path = ed.wire_path(&e, a, b, false, c.ORTHOGONAL, false)
+    assert(path.len() == 4 && path[1].y.abs() > 3 * c.GRID)
+    tap_at(&mut e, b)
+    assert(e.bends.len() == 1 && e.sheet.wires.len() == 4)
+    let _ = ed.key(&mut e, win.Key.Backspace, win.NO_MODS)
+    assert(e.sheet.wires.len() == 1 && same(e.start.unwrap(), a))
+    tap_at(&mut e, b)
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(c.valid(&e.sheet) && e.current == 1)
+    c.rebuild(&e.sheet)
+    assert(c.net(a) == c.net(b) && c.net(a) != c.net(pt(-8, -8)))
+    assert(c.net(a) != c.net(pt(-7, 0)))
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 1)
+}
+
+#[test]
+fn generated_elbows_avoid_unrequested_contacts() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.append(&mut e.sheet, pt(5, -2), pt(5, 2)))
+    ed.reset(&mut e)
+    let path = ed.wire_path(&e, pt(0, 0), pt(5, 5), false, c.ORTHOGONAL, false)
+    assert(path.len() == 3 && same(path[1], pt(0, 5)))
+    ed.action(&mut e, ed.DRAW)
+    tap_at(&mut e, pt(0, 0))
+    tap_at(&mut e, pt(5, 0))
+    c.rebuild(&e.sheet)
+    assert(e.start.is_none() && c.degree(pt(5, 0)) == 3 && c.valid(&e.sheet))
+}
+
+#[test]
+fn placing_a_resistor_in_series_splits_only_the_wire_under_it() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.append(&mut e.sheet, pt(0, 8), pt(0, -8)))
+    ed.reset(&mut e)
+    ed.placing(&mut e, c.RES)
+    point_at(&mut e, pt(0, 0))
+    assert(ed.insertion(&e) == c.PARTS)
+    tap_at(&mut e, pt(0, 0))
+    c.rebuild(&e.sheet)
+    assert(c.valid(&e.sheet) && e.sheet.wires.len() == 2 && e.sheet.parts.len() == 1)
+    assert(c.net(pt(0, 8)) == c.net(pt(0, 3)) && c.net(pt(0, -8)) == c.net(pt(0, -3)))
+    assert(c.net(pt(0, 3)) != c.net(pt(0, -3)))
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 0 && e.sheet.wires.len() == 1)
+    assert(c.route(&mut e.sheet, pt(0, 0), pt(5, 0), false))
+    ed.reset(&mut e)
+    ed.placing(&mut e, c.RES)
+    assert(ed.insertion(&e) == NONE)
+    tap_at(&mut e, pt(0, 0))
+    assert(e.sheet.parts.len() == 0 && e.sheet.wires.len() == 3 && c.valid(&e.sheet))
+}
+
+#[test]
+fn right_click_targets_the_object_and_drag_still_pans() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, pt(6, 0))))
+    ed.reset(&mut e)
+    point_at(&mut e, pt(0, 0))
+    ed.right_down(&mut e)
+    ed.right_up(&mut e)
+    assert(e.selected == 0 && e.context.items[0] == ed.VALUE)
+    let _ = ed.key(&mut e, win.Key.Down, win.NO_MODS)
+    assert(ed.key(&mut e, win.Key.Return, win.NO_MODS) == ed.VALUE && e.context.items.len() == 0)
+    ed.right_down(&mut e)
+    ed.motion(&mut e, 520.0, 430.0)
+    ed.right_up(&mut e)
+    assert(e.context.items.len() == 0 && e.ox == 520.0 && e.oy == 430.0 && !e.pan)
+    let (col, row) = ed.guides(&e, pt(6, 4))
+    assert(row.is_none() && same(col.unwrap(), pt(6, 0)))
+}
+
+#[test]
+fn right_click_join_and_separate_at_a_crossing() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.append(&mut e.sheet, pt(-6, 0), pt(6, 0)))
+    assert(c.append(&mut e.sheet, pt(0, -6), pt(0, 6)))
+    ed.reset(&mut e)
+    for joined in [false, true] {
+        point_at(&mut e, pt(0, 0))
+        ed.right_down(&mut e)
+        ed.right_up(&mut e)
+        assert(e.context.items[0] == ed.DOT && e.context.joined == joined)
+        let _ = ed.context_choice(&mut e, 0)
+        assert(e.sheet.wires.len() == if joined { 2 } else { 4 })
+        assert(c.valid(&e.sheet))
+    }
+}
+
+#[test]
+fn connected_drag_routes_around_a_body_even_on_a_straight_stretch() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.place(&mut e.sheet, c.part(c.GND, 1, pt(-6, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.append(&mut e.sheet, pt(-10, 0), pt(-6, 0)))
+    ed.reset(&mut e)
+    point_at(&mut e, pt(-6, 1))
+    ed.press(&mut e, 1, false)
+    point_at(&mut e, pt(6, 1))
+    assert(e.preview && e.valid && e.leads.len() == 1)
+    let path = ed.lead_route(&e, e.leads[0], ed.delta(&e))
+    assert(path.len() == 4 && path[1].y.abs() >= 2 * c.GRID)
+    ed.release(&mut e)
+    assert(c.valid(&e.sheet) && e.sheet.wires.len() == 3)
+    for i in 1..path.len() {
+        let w = e.sheet.wires[i - 1]
+        assert(c.on(w, path[i - 1]) && c.on(w, path[i]))
+    }
+    point_at(&mut e, pt(6, 1))
+    ed.press(&mut e, 1, false)
+    point_at(&mut e, pt(-6, 1))
+    assert(e.leads.len() == 1 && e.leads[0].path.len() == 2)
+    ed.release(&mut e)
+    assert(e.sheet.wires.len() == 1 && c.valid(&e.sheet))
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 3)
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 1)
+}
+
+#[test]
+fn live_pin_conflict_warns_and_rejects_drop() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.GND, 1, pt(4, 3))))
+    ed.reset(&mut e)
+    c.rebuild(&e.sheet)
+    point_at(&mut e, pt(0, 0))
+    ed.press(&mut e, 1, false)
+    point_at(&mut e, pt(4, 0))
+    assert(same(e.risk.unwrap(), pt(4, 3)))
+    ed.release(&mut e)
+    assert(e.risk.is_none() && !ed.dirty(&e) && same(e.sheet.parts[0].at, pt(0, 0)))
+}

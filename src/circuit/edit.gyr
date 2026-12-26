@@ -104,6 +104,40 @@ pub fn place(s: &mut Sheet, p: Part) -> bool {
     true
 }
 
+// Exclude the pin's part or the incoming wire. A second wire or any
+// remaining pin (including a label) makes this a fixed contact.
+fn incident(s: &Sheet, q: Point, skip: usize) -> (usize, usize) {
+    var link = NONE
+    for i in 0..s.wires.len() {
+        if PARTS + i == skip { continue }
+        let w = s.wires[i]
+        if !same(w.a, q) && !same(w.b, q) { continue }
+        if link != NONE { return (2, NONE) }
+        link = i
+    }
+    for i in 0..s.parts.len() {
+        if i == skip { continue }
+        let p = &s.parts[i]
+        for j in 0..count(p) {
+            if same(pin_at(s, p, j), q) { return (2, NONE) }
+        }
+    }
+    if link == NONE { (0, NONE) } else { (1, link) }
+}
+
+// Slide only the last free orthogonal bend, leaving earlier routing
+// intact. An elbow between two pins of the moving part has no fixed end.
+pub fn can_slide(s: &Sheet, p: &Part, w: Wire, corner: Point, arm: Wire) -> bool {
+    if diagonal(w) || diagonal(arm) || (w.a.x == w.b.x) == (arm.a.x == arm.b.x) { return false }
+    let far = if same(arm.a, corner) { arm.b } else { arm.a }
+    for j in 0..count(p) {
+        if same(pin_at(s, p, j), far) { return false }
+    }
+    true
+}
+
+struct Displacement { source: Point, to: Point }
+
 // Collect both ends before changing any wire. A rotation can put a pin
 // exactly where another pin used to be. Shared anchors stay behind.
 pub fn move_part(s: &mut Sheet, id: usize, p: Part, detach: bool) -> bool {
@@ -117,23 +151,27 @@ pub fn move_part(s: &mut Sheet, id: usize, p: Part, detach: bool) -> bool {
     var leads: [Wire; >..] = []
     var vertical: [bool; >..] = []
     var style: [u8; >..] = []
-    var anchors: [u32; >..] = []
-    for _i in 0..count(&p) { anchors.push(0) }
+    var moves: [Displacement; >..] = []
     for j in 0..count(&p) {
         let q = pin_at(s, &old, j)
-        for w in &s.wires {
-            if same(w.a, q) || same(w.b, q) { anchors[j] += 1 }
-        }
-        for i in 0..s.parts.len() {
-            if i == id { continue }
-            for k in 0..count(&s.parts[i]) {
-                if same(pin_at(s, &s.parts[i], k), q) { anchors[j] += 2 }
-            }
-        }
-        if anchors[j] >= 2 && !same(q, pin_at(s, &p, j)) {
-            leads.push(Wire { uid: 0, a: q, b: pin_at(s, &p, j) })
+        let dest = pin_at(s, &p, j)
+        if same(q, dest) { continue }
+        let (degree, link) = incident(s, q, id)
+        if degree >= 2 {
+            leads.push(Wire { uid: 0, a: q, b: dest })
             vertical.push(false)
             style.push(ORTHOGONAL)
+        } else if degree == 1 {
+            moves.push(Displacement { source: q, to: dest })
+            if p.turn != old.turn || p.mirror != old.mirror { continue }
+            let w = s.wires[link]
+            let corner = if same(w.a, q) { w.b } else { w.a }
+            let next = elbow(corner, dest, w.a.y == w.b.y)
+            if same(next, corner) { continue }
+            let (arms, arm) = incident(s, corner, PARTS + link)
+            if arms == 1 && can_slide(s, &old, w, corner, s.wires[arm]) {
+                moves.push(Displacement { source: corner, to: next })
+            }
         }
     }
     var i = s.wires.len()
@@ -142,11 +180,9 @@ pub fn move_part(s: &mut Sheet, id: usize, p: Part, detach: bool) -> bool {
         let w = s.wires[i]
         var a = w.a
         var b = w.b
-        for j in 0..count(&p) {
-            if anchors[j] != 1 { continue }
-            let q = pin_at(s, &old, j)
-            if same(w.a, q) { a = pin_at(s, &p, j) }
-            if same(w.b, q) { b = pin_at(s, &p, j) }
+        for m in &moves {
+            if same(w.a, m.source) { a = m.to }
+            if same(w.b, m.source) { b = m.to }
         }
         if same(a, w.a) && same(b, w.b) { continue }
         erase(s, PARTS + i)

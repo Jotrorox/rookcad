@@ -30,6 +30,12 @@ Each paste, fill or replacement is one undo step. Invalid data, a duplicate refe
 
 ## Selection and arrangement
 
+Right-click a symbol, a wire or empty space for actions at that location. Use the arrow keys and Enter to choose an action, or Escape to dismiss the menu. Drag with the right button to pan. During wiring or a move, right-click still cancels the gesture.
+
+Corner marks show the selected component. Rings mark a selected wire's endpoints. The floating toolbar at the bottom of the canvas changes with the selection. For multiple symbols, **Align X** puts centers in one column and **Align Y** puts them in one row. Dashed guides show exact alignment with nearby component centers while placing or dragging. They leave the snap grid and grab point unchanged.
+
+Choose **Edit** or double-click the component to change its value. Use **Apply** or Enter to save the edit and **Cancel** or Escape to discard it. An invalid entry stays open for correction. Tab applies the current field and moves to the next.
+
 **Selection filters** controls components, wires, labels and ports, power symbols, notes, drawings and locked items. Click a category or press Space on its row. The filter applies to clicks, cycling, box selection, lasso and Mod+A. Electrical snapping remains available on filtered objects. **Lasso selection** uses a freehand loop. Hold Shift to extend the current selection.
 
 **Select similar symbols or net wires** matches a symbol's kind, reference prefix and library ID. On drawings it matches the shape type. On a wire it selects the wires of that net. **Select matching value and footprint** also checks those two properties. Mod+G groups selected symbols. Mod+Shift+G ungroups them. Mod+L locks or unlocks positions. Locked symbols can still have their properties edited.
@@ -38,9 +44,19 @@ R rotates selected symbols and wires around the active symbol or a selected wire
 
 Use the alignment commands on two or more symbols and distribution on three or more. Attached wires follow the symbols. Mod+D duplicates a selection. **Create rectangular array** (Mod+Shift+D) uses signed offsets in snap-grid steps. Counts include the source cell. Each copy receives new component identities, references and group identities. Copies of the same label name remain electrically connected. Use a different label name if the circuits must be independent.
 
+## Wiring and connected moves
+
 Press **W** to draw a wire and **Shift+Space** to change its angle. The status bar shows **Wire 90°**, **Wire 45°** or **Wire free**. Space swaps the order of the two legs of a bend. In free mode each click adds one straight segment. A route can mix all three modes. Backspace removes the last click and Enter finishes the route as a single undo step. **Cycle wire routing angle** also appears in Commands and can be bound to a shortcut. Save preferences to keep the current mode for future sessions.
 
+In 90° mode the preview tries the preferred elbow, the opposite elbow and short detours around symbol bodies. The search handles up to two turns per click. A red preview means you should add a waypoint or change the angle. Backspace removes the entire last section, including automatic turns. The 45° and free modes follow your explicit geometry.
+
+- End a wire on a single conductor to make a T. The green dot previews the contact. Crossing two interiors keeps them insulated. At a red crossing, right-click to cancel wiring, then right-click the crossing and choose **Join crossing**. Use **Separate crossing** to reverse it.
+- Place a two-pin symbol with both terminals on one continuous wire to insert it in series. Two green rings preview the cut. The editor leaves the conductor intact and rejects insertion across an intervening branch or label. Undo restores the original wire in one step.
+- A red ring during a connected drag warns about possible pin contact with another net. The full connectivity check runs on drop. Moving several components together carries unbranched wire runs between their pins, including bends.
+
 Drag a wire segment to slide it perpendicular to its direction. Drag near a free end or a bend to reposition it. **Add wire jog** and **Add opposite wire jog** offset a section of a selected wire by two grid steps in either direction. An angled jog needs two distinct interior points on the nanometre grid. Choose the middle segment and run **Remove wire jog** to restore a straight path. **Flip wire bend** switches an isolated elbow to the opposite corner. Pins and branches constrain which bends can move. Connected moves are checked against the original pin connectivity. Escape cancels an active drag or pending check. F4 repeats the most recent repeatable tool, arrangement or duplicate operation. This includes drawing lines, arrows, shapes, text and text boxes.
+
+When you drag a single component, the nearest free right-angle bend on each lead slides with its pin. The wire straightens when the pin lines up again. A two-turn detour that matches the automatic route can straighten once the obstacle clears. Bends at labels, other pins and branches stay fixed.
 
 ## Placing component fields
 

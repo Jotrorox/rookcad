@@ -1,0 +1,173 @@
+use editor as ed
+use editor.{Editor, TOP, FOOT}
+use circuit as c
+use gfx
+use fmt
+
+const POP_WIDTH: f32 = 234.0
+const POP_ROW: f32 = 27.0
+
+fn popup_bounds(e: &Editor) -> (f32, f32, f32) {
+    let h = e.context.items.len() as f32 * POP_ROW + 10.0
+    ((e.context.x + 2.0).min(ed.width(e) - POP_WIDTH - 6.0).max(ed.left(e) + 6.0),
+        (e.context.y + 2.0).min(e.h - FOOT - h - 6.0).max(TOP + 6.0), h)
+}
+
+pub fn context_row(e: &Editor) -> usize {
+    let (x, y, h) = popup_bounds(e)
+    if e.mx < x + 4.0 || e.mx >= x + POP_WIDTH - 4.0 || e.my < y + 5.0 || e.my >= y + h - 5.0 { return c.NONE }
+    ((e.my - y - 5.0) / POP_ROW) as usize
+}
+
+fn floating_panel(d: &mut Draw, x: f32, y: f32, w: f32, h: f32) {
+    let a = d.scale
+    gfx.round_rect(d.r, (x - 3.0) * a, y * a, (w + 6.0) * a, (h + 5.0) * a, 9.0 * a, gfx.rgba(SCRIM, 0.4))
+    rect(d, x - 1.0, y - 1.0, w + 2.0, h + 2.0, 7.0, FRAME)
+    rect(d, x, y, w, h, 6.0, STRIPE)
+}
+
+fn context_label(e: &Editor, code: u8) -> &[u8] {
+    match code {
+        ed.DOT => if e.context.joined { "Separate crossing" } else { "Join crossing" },
+        ed.DRAW => "Start wire here",
+        ed.SEARCH => "Place symbol…",
+        ed.VALUE => if e.sheet.parts[e.selected].kind == c.ART { "Edit drawing…" } else { "Edit value" },
+        ed.REF => "Edit reference",
+        ed.FOOTPRINT => "Edit footprint",
+        ed.FIELDS => "Custom fields",
+        ed.SELECT_SIMILAR => "Select net wires",
+        ed.LOCK_PARTS => if e.sheet.parts[e.selected].locked { "Unlock position" } else { "Lock position" },
+        ed.DUPLICATE => "Duplicate",
+        ed.COMMANDS => "Commands…",
+        c.LABEL => "Place net label",
+        _ => ed.title(code),
+    }
+}
+
+fn context_menu(d: &mut Draw, e: &Editor) {
+    let (x, y, h) = popup_bounds(e)
+    floating_panel(d, x, y, POP_WIDTH, h)
+    for i in 0..e.context.items.len() {
+        let code = e.context.items[i]
+        let top = y + 5.0 + i as f32 * POP_ROW
+        let hot = i == e.context.row
+        if hot { rect(d, x + 4.0, top, POP_WIDTH - 8.0, POP_ROW, 4.0, if code == ed.REMOVE { 0x48282B } else { TOOL_BG }) }
+        let key = file_shortcut(e, code)
+        let w = run_width(d.face, 12.0 * d.scale, &key) / d.scale
+        let ink = if code == ed.REMOVE { RED } else if hot { MINT } else { FG }
+        fitted_label(d, d.face, 13.0, x + 14.0, top + 18.0, POP_WIDTH - w - 35.0, context_label(e, code), ink)
+        text(d, x + POP_WIDTH - 14.0 - w, top + 17.5, 12.0, &key, MUTED)
+    }
+}
+
+fn valid_selection(e: &Editor) -> bool {
+    e.selected < e.sheet.parts.len() || (e.selected >= c.PARTS && e.selected - c.PARTS < e.sheet.wires.len())
+}
+
+fn toolbar(e: &Editor) -> Buttons {
+    var list: Buttons = []
+    if !valid_selection(e) || e.menu != 0 || e.context.items.len() != 0 || e.edit || e.dragging ||
+        e.pan || e.tool != ed.SELECT || e.box_start.is_some() || e.work.lasso || e.verifying || e.blocked { return list }
+    var codes: [u8; ..5] = []
+    if e.grouped > 1 { codes.extend(&[ed.ALIGN_X, ed.ALIGN_Y, ed.DUPLICATE, ed.FRAME, ed.REMOVE]) }
+    else if e.selected >= c.PARTS { codes.extend(&[ed.ADD_JOG, ed.REMOVE_JOG, ed.FLIP_BEND, ed.REMOVE]) }
+    else {
+        let p = &e.sheet.parts[e.selected]
+        if p.kind != c.OPEN_END && !c.sheet_contact(p) { codes.push(ed.VALUE).unwrap() }
+        if p.locked { codes.push(ed.LOCK_PARTS).unwrap() }
+        else { codes.extend(&[ed.TURN, ed.MIRROR, ed.DUPLICATE, ed.REMOVE]) }
+    }
+    let w = codes.len() as f32 * 67.0
+    if ed.width(e) - ed.left(e) < w + 26.0 { return list }
+    let x = ((ed.left(e) + ed.width(e) - w) * 0.5).round()
+    let y = e.h - FOOT - 49.0
+    for i in 0..codes.len() { add(&mut list, codes[i], x + i as f32 * 67.0, y, 67.0, 28.0) }
+    list
+}
+
+fn quick_label(code: u8) -> &[u8] {
+    match code {
+        ed.VALUE => "Edit", ed.TURN => "Rotate", ed.DUPLICATE => "Duplicate",
+        ed.FRAME => "Frame", ed.LOCK_PARTS => "Unlock",
+        ed.ADD_JOG => "Add jog", ed.REMOVE_JOG => "Unjog", ed.FLIP_BEND => "Flip",
+        ed.ALIGN_X => "Align X", ed.ALIGN_Y => "Align Y",
+        _ => ed.title(code),
+    }
+}
+
+fn selection_bar(d: &mut Draw, e: &Editor) {
+    let list = toolbar(e)
+    if list.len() == 0 { return }
+    let x = list[0].x
+    let y = list[0].y
+    floating_panel(d, x - 4.0, y - 4.0, list.len() as f32 * 67.0 + 8.0, 36.0)
+    for b in &list {
+        let hot = contains(b, e)
+        if hot { rect(d, b.x, y, b.w, b.h, 4.0, if b.code == ed.REMOVE { 0x48282B } else { TOOL_BG }) }
+        let label = quick_label(b.code)
+        let width = run_width(d.face, 12.0 * d.scale, label) / d.scale
+        text(d, b.x + (b.w - width) * 0.5, y + 18.0, 12.0, label, if b.code == ed.REMOVE { RED } else if hot { MINT } else { FG })
+    }
+}
+
+fn guide_line(d: &mut Draw, e: &Editor, a: c.Point, b: c.Point) {
+    let x = screen_x(e, a.x)
+    let y = screen_y(e, a.y)
+    let u = screen_x(e, b.x)
+    let v = screen_y(e, b.y)
+    let len = (x - u).abs() + (y - v).abs()
+    if len < 1.0 { return }
+    var pos: f32 = 0.0
+    while pos < len && pos < 960.0 {
+        let t = pos / len
+        let z = ((pos + 4.0) / len).min(1.0)
+        ln(d, x + (u - x) * t, y + (v - y) * t, x + (u - x) * z, y + (v - y) * z, 1.0, MINT)
+        pos += 8.0
+    }
+    gfx.ring(d.r, u * d.scale, v * d.scale, 3.0 * d.scale, d.scale, gfx.rgb(canvas_ink(MINT)))
+}
+
+fn canvas_feedback(d: &mut Draw, e: &Editor) {
+    let moving = e.dragging && e.selected < e.sheet.parts.len()
+    if (moving || e.tool == ed.PLACE) && ed.canvas(e) && !e.pan {
+        let p = if moving { &e.sheet.parts[e.selected] } else { &e.ghost }
+        if c.physical(p.kind) {
+            let (col, row) = ed.guides(e, p.at)
+            if let Some(q) = col { guide_line(d, e, p.at, q) }
+            if let Some(q) = row { guide_line(d, e, p.at, q) }
+            if ed.insertion(e) != c.NONE {
+                for j in 0..2 {
+                    let q = c.pin_at(&e.sheet, p, j)
+                    gfx.ring(d.r, screen_x(e, q.x) * d.scale, screen_y(e, q.y) * d.scale, 6.0 * d.scale, 2.0 * d.scale, gfx.rgb(canvas_ink(MINT)))
+                }
+            }
+        }
+    }
+    if e.tool != ed.SELECT || !valid_selection(e) || e.edit { return }
+    let ink = if !e.valid || e.risk.is_some() { RED } else { WARM }
+    if e.grouped > 1 {
+        var buf: [u8; 40] = undefined
+        let n = fmt.write(&mut buf, "{} selected", e.grouped).unwrap()
+        rect(d, ed.left(e) + 13.0, TOP + 13.0, 132.0, 26.0, 5.0, PANEL)
+        text(d, ed.left(e) + 24.0, TOP + 30.0, 12.0, &buf[0..n], ink)
+    } else if e.selected >= c.PARTS {
+        let w = e.sheet.wires[e.selected - c.PARTS]
+        for q in [w.a, w.b] {
+            gfx.ring(d.r, screen_x(e, q.x) * d.scale, screen_y(e, q.y) * d.scale, 4.5 * d.scale, 1.5 * d.scale, gfx.rgb(canvas_ink(ink)))
+        }
+    } else if c.physical(e.sheet.parts[e.selected].kind) {
+        let (lo, hi) = ed.bounds(&e.sheet, e.selected)
+        let signs: [f32; 2] = [-1.0, 1.0]
+        for side in signs {
+            for edge in signs {
+                let x = screen_x(e, if side < 0.0 { lo.x } else { hi.x }) + side * 6.0
+                let y = screen_y(e, if edge < 0.0 { lo.y } else { hi.y }) + edge * 6.0
+                ln(d, x, y, x - side * 6.0, y, 1.5, ink)
+                ln(d, x, y, x, y - edge * 6.0, 1.5, ink)
+            }
+        }
+    }
+    if let Some(q) = e.risk {
+        gfx.ring(d.r, screen_x(e, q.x) * d.scale, screen_y(e, q.y) * d.scale, 9.0 * d.scale, 2.5 * d.scale, gfx.rgb(canvas_ink(RED)))
+    }
+}

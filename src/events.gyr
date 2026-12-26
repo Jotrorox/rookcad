@@ -83,6 +83,8 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
         Event.ScaleChanged(scale) => { e.scale = scale }
         Event.Focus(false) => {
             if e.menu == ed.FILE_MENU { e.menu = 0 }
+            e.context.items.clear()
+            e.context.pressed = false
             e.pan = false
             e.modifier = false
             e.selecting_text = false
@@ -90,6 +92,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
             if e.dragging || e.caption_drag || e.box_start.is_some() { ed.cancel(e) }
         }
         Event.Scroll { dx, dy, precise } => {
+            e.context.items.clear()
             if e.menu != 0 && e.menu != ed.SEARCH { ed.scroll_menu(e, dy < 0.0) } else if ed.over_library(e) {
                 ed.scroll_library(e, dy < 0.0)
             } else if ed.canvas(e) {
@@ -106,6 +109,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
         }
         Event.MouseMove { x, y } => {
             ed.motion(e, x / e.scale, y / e.scale)
+            if e.context.items.len() != 0 { e.context.row = ui.context_row(e) }
             if e.menu == ed.FILE_MENU { e.row = ui.file_row(e) }
             if e.selecting_text {
                 if ed.productivity_menu(e.menu) { ui.productivity_motion(e, true) } else { ui.field_motion(e) }
@@ -113,6 +117,12 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
         }
         Event.MouseDown { button, x, y, clicks, mods } => {
             ed.motion(e, x / e.scale, y / e.scale)
+            if e.context.items.len() != 0 {
+                let row = if button == Button.Left { ui.context_row(e) } else { circuit.NONE }
+                let cmd = ed.context_choice(e, row)
+                run_command(e, r, cmd)
+                return true
+            }
             if e.menu == ed.FILE_MENU && button != Button.Left {
                 e.menu = 0
                 return true
@@ -120,7 +130,10 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
             if let Button.Left = button {
                 if ui.field_click(e, clicks, mods.shift) { return true }
             }
-            ed.finish_field(e)
+            if e.edit {
+                let _ = ed.key(e, Key.Return, win.NO_MODS)
+                if e.edit { return true }
+            }
             if e.menu == 0 || e.menu == ed.SEARCH {
                 if ed.over_library(e) {
                     if let Button.Left = button { if !e.blocked { ed.library_press(e) } }
@@ -150,7 +163,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
                 }
                 Button.Middle => { e.pan = true }
                 Button.Right => {
-                    if e.tool != ed.SELECT || e.dragging { ed.cancel(e) } else { e.pan = true }
+                    ed.right_down(e)
                 }
                 _ => {}
             }
@@ -172,7 +185,8 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
             }
             match button {
                 Button.Left => ed.release(e),
-                Button.Middle | Button.Right => { e.pan = false }
+                Button.Middle => { e.pan = false }
+                Button.Right => ed.right_up(e),
                 _ => {}
             }
         }
@@ -226,7 +240,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
 
 fn refresh_pointer(e: &mut Editor) -> win.Cursor {
     if e.designer.active { return ui.symbol_design_cursor(e) }
-    if e.menu == ed.FILE_MENU { return win.Cursor.Arrow }
+    if e.menu == ed.FILE_MENU || e.context.items.len() > 0 { return win.Cursor.Arrow }
     if ed.symbol_menu(e.menu) { return win.Cursor.Arrow }
     if e.menu == ed.SIMULATE { return win.Cursor.Arrow }
     e.hover = if e.menu == 0 && e.tool == ed.SELECT && !e.dragging && !e.pan { ed.pick(e) } else { circuit.NONE }
@@ -363,6 +377,27 @@ fn smoke_step(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, frame: u
         assert(handle(e, r, w, Event.MouseUp { button: Button.Left, x: 200.0 * a, y: 403.0 * a, clicks: 1, mods: win.NO_MODS }))
         assert(e.menu == ed.PUBLISH)
         ed.cancel(e)
+    } else if frame == 38 {
+        ed.fit(e)
+        let u = e.ox as f32 * a
+        let v = e.oy as f32 * a
+        assert(handle(e, r, w, Event.MouseDown { button: Button.Right, x: u, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(handle(e, r, w, Event.MouseUp { button: Button.Right, x: u, y: v, clicks: 1, mods: win.NO_MODS }))
+        assert(e.context.items.len() > 0 && e.selected == 2)
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Down, mods: win.NO_MODS, repeat: false }))
+        assert(handle(e, r, w, Event.KeyDown { key: Key.Return, mods: win.NO_MODS, repeat: false }))
+        assert(e.edit && e.property == ed.VALUE)
+        ed.type_text(e, "Cancelled")
+        field_press(e, r, w, e.w - 160.0, ed.TOP + 20.0, 1)
+        assert(!e.edit && !ed.dirty(e))
+        let center = (ed.left(e) + ed.width(e)) * 0.5
+        field_press(e, r, w, center - 134.0, e.h - ed.FOOT - 35.0, 1)
+        assert(e.edit && e.property == ed.VALUE)
+        ed.type_text(e, "Applied")
+        field_press(e, r, w, e.w - 56.0, ed.TOP + 20.0, 1)
+        assert(!e.edit && ed.dirty(e))
+        ed.undo(e, false)
+        assert(!ed.dirty(e))
     }
 }
 

@@ -1,0 +1,157 @@
+// One click is a single undo/retract unit, including any automatic turns.
+// Paths include both endpoints. An empty path means no clear local route.
+pub type Route = [Point; ..4]
+struct Obstacle { lo: Point, hi: Point }
+
+fn body_box(s: &Sheet, p: &Part) -> Obstacle {
+    if p.symbol != 0 {
+        let (lo, hi) = symbol_bounds(s, p)
+        // Library bounds include the outer ends of pins. Leave the edge
+        // accessible so a wire can approach a terminal from outside.
+        return Obstacle { lo: nm(lo.x + 1, lo.y + 1), hi: nm(hi.x - 1, hi.y - 1) }
+    }
+    let (x, y) = match p.kind {
+        REG => (5 * GRID, 3 * GRID), IC => (3 * GRID, 4 * GRID),
+        JACK => (14 * GRID / 10, 2 * GRID), RES => (6 * GRID / 10, 16 * GRID / 10),
+        CAP => (13 * GRID / 10, 3 * GRID / 10), _ => (GRID, GRID),
+    }
+    let (u, v) = if p.turn % 2 == 0 { (x, y) } else { (y, x) }
+    Obstacle { lo: nm(p.at.x - u, p.at.y - v), hi: nm(p.at.x + u, p.at.y + v) }
+}
+
+fn touches_body(path: &Route, box: Obstacle) -> bool {
+    for k in 1..path.len() {
+        let a = path[k - 1]
+        let b = path[k]
+        if a.x.min(b.x) <= box.hi.x && a.x.max(b.x) >= box.lo.x &&
+            a.y.min(b.y) <= box.hi.y && a.y.max(b.y) >= box.lo.y { return true }
+    }
+    false
+}
+
+fn stray_contact(path: &Route, q: Point) -> bool {
+    if same(q, path[0]) || same(q, path[path.len() - 1]) { return false }
+    for k in 1..path.len() {
+        if on(Wire { uid: 0, a: path[k - 1], b: path[k] }, q) { return true }
+    }
+    false
+}
+
+// A deliberately drawn straight span still picks up pins along its length.
+// Generated bends must never silently turn a crossing into a junction.
+fn obstruction(s: &Sheet, path: &Route, local: Option<&[usize]>, moving: bool) -> Option<Obstacle> {
+    let contacts = path.len() > 2 && !moving
+    let n = if let Some(ids) = local { ids.len() } else { s.parts.len() + if contacts { s.wires.len() } else { 0 } }
+    for i in 0..n {
+        let id = if let Some(ids) = local { ids[i] } else if i < s.parts.len() { i } else { PARTS + i - s.parts.len() }
+        if id >= PARTS {
+            if !contacts { continue }
+            let w = s.wires[id - PARTS]
+            for k in 1..path.len() - 1 {
+                let q = path[k]
+                if on(w, q) { return Some(Obstacle { lo: q, hi: q }) }
+            }
+            for q in [w.a, w.b] {
+                if stray_contact(path, q) { return Some(Obstacle { lo: q, hi: q }) }
+            }
+            continue
+        }
+        let p = &s.parts[id]
+        if physical(p.kind) {
+            let box = body_box(s, p)
+            if touches_body(path, box) {
+                // Some imported terminals lie inside the artwork envelope.
+                var terminal = false
+                if p.symbol != 0 {
+                    for j in 0..count(p) {
+                        let q = pin_at(s, p, j)
+                        if same(q, path[0]) || same(q, path[path.len() - 1]) { terminal = true }
+                    }
+                }
+                if !terminal { return Some(box) }
+            }
+            if path.len() == 4 && !moving {
+                for j in 0..2 {
+                    let field = field_layout(s, p, j)
+                    if field.anchor.hidden { continue }
+                    let ext = display_bounds(s, p, &field)
+                    let pad = GRID / 3
+                    let caption = Obstacle { lo: nm(ext.low.x - pad, ext.low.y - pad), hi: nm(ext.high.x + pad, ext.high.y + pad) }
+                    if touches_body(path, caption) { return Some(caption) }
+                }
+            }
+        }
+        if contacts {
+            for j in 0..count(p) {
+                let q = pin_at(s, p, j)
+                if stray_contact(path, q) { return Some(Obstacle { lo: q, hi: q }) }
+            }
+        }
+    }
+    None
+}
+
+pub fn direct_path(a: Point, b: Point, vertical: bool, mode: u8) -> Route {
+    let m = waypoint(a, b, vertical, mode)
+    if same(a, m) || same(m, b) { return [a, b] }
+    [a, m, b]
+}
+
+// Look along both sides of each encountered obstruction. Keep the search
+// bounded even when a large sheet has no clear corridor. Try the requested
+// elbow first and rank doglegs by length, breaking ties in pointer order.
+pub fn smart_path(s: &Sheet, a: Point, b: Point, vertical: bool, mode: u8, local: Option<&[usize]>, moving: bool) -> Route {
+    let direct = direct_path(a, b, vertical, mode)
+    if mode != ORTHOGONAL || same(a, b) { return direct }
+    var blocks: [Obstacle; ..8] = []
+    if let Some(box) = obstruction(s, &direct, local, moving) { blocks.push(box).unwrap() }
+    else { return direct }
+    if direct.len() == 3 {
+        let flip = direct_path(a, b, !vertical, mode)
+        if let Some(box) = obstruction(s, &flip, local, moving) { blocks.push(box).unwrap() }
+        else { return flip }
+    }
+    var best: Route = []
+    var length = 16 * LIMIT
+    var i: usize = 0
+    while i < blocks.len() {
+        let box = blocks[i]
+        i += 1
+        for v in [vertical, !vertical] {
+            for upper in [false, true] {
+                let edge = coordinate(if upper { box.hi } else { box.lo }, v)
+                let step = s.grid
+                let t = if upper { (edge / step + 1) * step } else { (edge / step - 1) * step }
+                let x = coordinate(a, v)
+                let y = coordinate(b, v)
+                let cost = (x - t).abs() + (y - t).abs() + (coordinate(a, !v) - coordinate(b, !v)).abs()
+                if cost >= length || t == x || t == y || t.abs() > LIMIT || coordinate(a, !v) == coordinate(b, !v) { continue }
+                let m = if v { nm(a.x, t) } else { nm(t, a.y) }
+                let n = if v { nm(b.x, t) } else { nm(t, b.y) }
+                let path: Route = [a, m, n, b]
+                // The indexed preview covers a 16-grid-unit margin. A
+                // farther detour must check the rest of the sheet too.
+                let ids: Option<&[usize]> = if t < x.min(y) - 16 * GRID || t > x.max(y) + 16 * GRID { None } else { local }
+                if let Some(hit) = obstruction(s, &path, ids, moving) {
+                    var seen = false
+                    for old in &blocks {
+                        if same(old.lo, hit.lo) && same(old.hi, hit.hi) { seen = true }
+                    }
+                    if !seen { let _ = blocks.push(hit) }
+                } else {
+                    length = cost
+                    best = path
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn apply_path(s: &mut Sheet, path: &Route) -> bool {
+    if path.len() < 2 { return false }
+    for i in 1..path.len() {
+        if !route_style(s, path[i - 1], path[i], false, STRAIGHT) { return false }
+    }
+    true
+}

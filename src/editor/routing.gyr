@@ -1,0 +1,130 @@
+use circuit as c
+use circuit.{Point, same, NONE}
+
+// Preview and commit use the same search. Query the existing index for
+// ordinary routes and avoid walking millions of cells on sheet-wide spans.
+pub fn wire_path(e: &Editor, a: Point, b: Point, vertical: bool, mode: u8, moving: bool) -> c.Route {
+    if mode != c.ORTHOGONAL { return c.direct_path(a, b, vertical, mode) }
+    if (a.x - b.x).abs() + (a.y - b.y).abs() > 512 * c.GRID {
+        return c.smart_path(&e.sheet, a, b, vertical, mode, None, moving)
+    }
+    let _ = nearby(e, c.units(a.x.min(b.x)) - 23.0, c.units(a.y.min(b.y)) - 23.0,
+        c.units(a.x.max(b.x)) + 23.0, c.units(a.y.max(b.y)) + 23.0)
+    // The index still contains the original symbol position during a drag.
+    if moving && e.preview && visited[e.selected] != query_stamp { hits.push(e.selected).unwrap() }
+    c.smart_path(&e.sheet, a, b, vertical, mode, Some(&hits), moving)
+}
+
+pub fn lead_route(e: &Editor, lead: Lead, d: Point) -> c.Route {
+    let a = lead_point(lead.a, lead.move_a, d)
+    let b = lead_point(lead.b, lead.move_b, d)
+    let mode = if lead.replaced.len() == 0 && lead.a.x != lead.b.x && lead.a.y != lead.b.y { c.STRAIGHT } else { c.ORTHOGONAL }
+    if lead.move_a != 0 { wire_path(e, b, a, lead.vertical, mode, true) }
+    else { wire_path(e, a, b, lead.vertical, mode, true) }
+}
+
+// Inserting a two-terminal part in a single unbranched conductor cuts
+// only the span between its pins. Leave crossings and branches alone.
+pub fn insertion(e: &Editor) -> usize {
+    let p = &e.ghost
+    if e.tool != PLACE || e.sheet.wires.len() == 0 || !c.physical(p.kind) || c.count(p) != 2 { return NONE }
+    let a = c.pin_at(&e.sheet, p, 0)
+    let b = c.pin_at(&e.sheet, p, 1)
+    if same(a, b) { return NONE }
+    let x = c.units(a.x)
+    let y = c.units(a.y)
+    for id in nearby(e, x, y, x, y) {
+        if id < c.PARTS { continue }
+        let w = e.sheet.wires[id - c.PARTS]
+        if c.on(w, a) && c.on(w, b) {
+            // Cutting first must not make an ambiguous crossing look
+            // like a single conductor to attach().
+            if wire_target(e, a) > 1 || wire_target(e, b) > 1 { return NONE }
+            return id
+        }
+    }
+    NONE
+}
+
+// Do not place a part across a continuous span split by a branch or
+// label. Following collinear segments strictly towards b prevents loops.
+fn bypassed(e: &Editor, a: Point, b: Point) -> bool {
+    var q = a
+    while !same(q, b) {
+        let span = c.Wire { uid: 0, a: q, b: b }
+        var next = q
+        let x = c.units(q.x)
+        let y = c.units(q.y)
+        for id in nearby(e, x, y, x, y) {
+            if id < c.PARTS { continue }
+            let w = e.sheet.wires[id - c.PARTS]
+            if !c.on(w, q) { continue }
+            if c.on(w, b) { return true }
+            if c.interior(span, w.a) { next = w.a }
+            if c.interior(span, w.b) { next = w.b }
+        }
+        if same(q, next) { return false }
+        q = next
+    }
+    false
+}
+
+fn place_inline(e: &mut Editor) -> bool {
+    let id = insertion(e)
+    let p = e.ghost
+    if id == NONE && e.sheet.wires.len() != 0 && c.physical(p.kind) && c.count(&p) == 2 &&
+        bypassed(e, c.pin_at(&e.sheet, &p, 0), c.pin_at(&e.sheet, &p, 1)) { return false }
+    if id != NONE {
+        let w = e.sheet.wires[id - c.PARTS]
+        let a = c.pin_at(&e.sheet, &p, 0)
+        let b = c.pin_at(&e.sheet, &p, 1)
+        let first = (a.x - w.a.x).abs() + (a.y - w.a.y).abs() < (b.x - w.a.x).abs() + (b.y - w.a.y).abs()
+        let left = if first { a } else { b }
+        let right = if first { b } else { a }
+        if !same(w.a, left) {
+            e.sheet.wires[id - c.PARTS].b = left
+            if !c.append(&mut e.sheet, right, w.b) { return false }
+        } else if !same(right, w.b) { e.sheet.wires[id - c.PARTS].a = right }
+        else { c.erase(&mut e.sheet, id) }
+    }
+    c.place(&mut e.sheet, p)
+}
+
+// This early warning works on local contacts. The complete pin partition
+// check on release remains authoritative, including while analysis is busy.
+fn drag_risk(e: &Editor) -> Option<Point> {
+    if e.detach || !e.valid { return None }
+    let p = &e.sheet.parts[e.selected]
+    for j in 0..c.count(p) {
+        let q = c.pin_at(&e.sheet, p, j)
+        let old = c.pin_at(&e.base, &e.base.parts[e.selected], j)
+        let net = c.net(old)
+        let x = c.units(q.x)
+        let y = c.units(q.y)
+        for id in nearby(e, x - 7.0, y - 7.0, x + 7.0, y + 7.0) {
+            if id == e.selected { continue }
+            if id >= c.PARTS {
+                let w = e.base.wires[id - c.PARTS]
+                if !c.on(w, q) || same(w.a, old) || same(w.b, old) { continue }
+                if net == 0 || net != c.net(w.a) { return Some(q) }
+            } else {
+                let other = &e.base.parts[id]
+                for k in 0..c.count(other) {
+                    if same(q, c.pin_at(&e.base, other, k)) && (net == 0 || net != c.net(q)) { return Some(q) }
+                }
+            }
+        }
+    }
+    None
+}
+
+// Distinguish an intentional T from an ambiguous insulated crossing.
+pub fn wire_target(e: &Editor, q: Point) -> usize {
+    let x = c.units(q.x)
+    let y = c.units(q.y)
+    var n: usize = 0
+    for id in nearby(e, x, y, x, y) {
+        if id >= c.PARTS && c.interior(e.sheet.wires[id - c.PARTS], q) { n += 1 }
+    }
+    n
+}

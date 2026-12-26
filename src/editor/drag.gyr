@@ -1,9 +1,51 @@
+use collections.vec
 use circuit as c
-use circuit.{Point, pt, same, NONE}
+use circuit.{Point, same, NONE}
 
-// A sole wire end follows the pin. At a shared anchor the original
-// conductors stay put and a new lead stretches back to the anchor.
-pub struct Lead { pub id: usize, pub a: Point, pub b: Point, pub move_a: bool, pub move_b: bool, pub vertical: bool }
+// Pins follow both axes. Both wires at a sliding corner follow just
+// one axis, even when two leads share the same intermediate segment.
+const MOVE_X: u8 = 1
+const MOVE_Y: u8 = 2
+const MOVE_XY: u8 = 3
+pub struct Lead {
+    pub id: usize, pub a: Point, pub b: Point, pub move_a: u8, pub move_b: u8, pub vertical: bool,
+    pub path: c.Route, pub replaced: [usize; ..2],
+}
+
+fn draft_arm(leads: &mut [Lead; >..<], link: usize, w: c.Wire, at: Point, axes: u8) {
+    let id = c.PARTS + link
+    for i in 0..leads.len() {
+        if leads[i].id != id { continue }
+        if same(w.a, at) { leads[i].move_a = axes } else { leads[i].move_b = axes }
+        return
+    }
+    leads.push(Lead { id: id, a: w.a, b: w.b, move_a: if same(w.a, at) { axes } else { 0 },
+        move_b: if same(w.b, at) { axes } else { 0 }, vertical: w.a.x == w.b.x, path: [w.a, w.b], replaced: [] })
+}
+
+pub fn lead_point(q: Point, axes: u8, d: Point) -> Point {
+    c.nm(if axes & MOVE_X != 0 { q.x + d.x } else { q.x },
+        if axes & MOVE_Y != 0 { q.y + d.y } else { q.y })
+}
+
+// Recognize a two-corner detour only if the current obstacle search
+// reproduces it exactly. A hand-routed jog on a clear span stays intact.
+fn detour(e: &Editor, link: usize, anchor: Point, corner: Point, arm: usize) -> Option<Lead> {
+    let v = e.base.wires[arm]
+    let turn = other_end(v, corner)
+    let (degree, next) = incident(e, turn, c.PARTS + arm)
+    if degree != 1 { return None }
+    let w = e.base.wires[next]
+    if !c.can_slide(&e.base, &e.base.parts[e.selected], v, turn, w) { return None }
+    let far = other_end(w, turn)
+    let (more, _) = incident(e, far, c.PARTS + next)
+    if more == 1 { return None }
+    let vertical = v.a.x == v.b.x
+    let path = wire_path(e, far, anchor, vertical, c.ORTHOGONAL, true)
+    if path.len() != 4 || !same(path[1], turn) || !same(path[2], corner) { return None }
+    Some(Lead { id: c.PARTS + link, a: far, b: anchor, move_a: 0, move_b: MOVE_XY, vertical: vertical,
+        path: path, replaced: [c.PARTS + arm, c.PARTS + next] })
+}
 
 fn draft_leads(e: &mut Editor) {
     e.leads.clear()
@@ -15,22 +57,24 @@ fn draft_leads(e: &mut Editor) {
         let (degree, link) = incident(e, anchor, e.selected)
         if degree == 0 { continue }
         if degree > 1 {
-            e.leads.push(Lead { id: NONE, a: anchor, b: anchor, move_a: false, move_b: true, vertical: false })
+            e.leads.push(Lead { id: NONE, a: anchor, b: anchor, move_a: 0, move_b: MOVE_XY, vertical: false, path: [anchor, anchor], replaced: [] })
             continue
         }
         let w = e.base.wires[link]
-        let id = c.PARTS + link
-        var seen = false
-        for k in 0..e.leads.len() {
-            if e.leads[k].id == id {
-                e.leads[k].move_a = true
-                e.leads[k].move_b = true
-                seen = true
+        let corner = if same(w.a, anchor) { w.b } else { w.a }
+        let (arms, arm) = incident(e, corner, c.PARTS + link)
+        let slide = arms == 1 && c.can_slide(&e.base, p, w, corner, e.base.wires[arm])
+        if slide {
+            if let Some(full) = detour(e, link, anchor, corner, arm) {
+                e.leads.push(full)
+                continue
             }
         }
-        if !seen {
-            e.leads.push(Lead { id: id, a: w.a, b: w.b, move_a: same(w.a, anchor), move_b: same(w.b, anchor), vertical: w.a.x == w.b.x })
-        }
+        draft_arm(&mut e.leads, link, w, anchor, MOVE_XY)
+        if !slide { continue }
+        let axes = if w.a.x == w.b.x { MOVE_X } else { MOVE_Y }
+        draft_arm(&mut e.leads, link, w, corner, axes)
+        draft_arm(&mut e.leads, arm, e.base.wires[arm], corner, axes)
     }
 }
 
@@ -42,6 +86,7 @@ pub fn delta(e: &Editor) -> Point { c.nm(e.last_drag.x - e.grab.x, e.last_drag.y
 
 fn restore_preview(e: &mut Editor) {
     e.sheet.parts[e.selected].at = e.base.parts[e.selected].at
+    e.risk = None
     e.preview = false
     e.leads.clear()
 }
@@ -52,7 +97,49 @@ fn preview_move(e: &mut Editor) {
     let p = &e.sheet.parts[e.selected]
     e.valid = c.inside(q)
     for j in 0..c.count(p) { if !c.inside(c.pin_at(&e.base, p, j)) { e.valid = false } }
+    e.risk = drag_risk(e)
+    for i in 0..e.leads.len() {
+        let path = lead_route(e, e.leads[i], delta(e))
+        e.leads[i].path = path
+        if path.len() == 0 { e.valid = false }
+    }
 }
+
+// Commit exactly the previewed paths. Remove all old arms before splitting
+// any new ones so a moving wire never connects to its own previous geometry.
+fn commit_drag(e: &mut Editor) -> bool {
+    var ids: [usize; >..] = []
+    for lead in &e.leads {
+        if lead.id != NONE { ids.push(lead.id) }
+        for id in &lead.replaced { ids.push(id) }
+    }
+    vec.sort(&mut ids, earlier)
+    var i = ids.len()
+    while i > 0 {
+        i -= 1
+        if i + 1 == ids.len() || ids[i] != ids[i + 1] { c.erase(&mut e.sheet, ids[i]) }
+    }
+    let p = e.sheet.parts[e.selected]
+    if !c.attach(&mut e.sheet, &p) { return false }
+    for lead in &e.leads {
+        let path = lead.path
+        if path.len() < 2 { return false }
+        let end = path[path.len() - 1]
+        if same(path[0], end) { continue }
+        let start = e.sheet.wires.len()
+        if !c.apply_path(&mut e.sheet, &path) { return false }
+        if lead.id == NONE { continue }
+        for j in start..e.sheet.wires.len() {
+            let w = e.sheet.wires[j]
+            if same(w.a, end) || same(w.b, end) {
+                e.sheet.wires[j].uid = e.base.wires[lead.id - c.PARTS].uid
+                break
+            }
+        }
+    }
+    true
+}
+
 // Prove a straight stretch preserves the pin partition without rebuilding
 // two graphs. Each pin must have its own private lead. A shortened lead
 // keeps its fixed end, and an extension may cross interiors but may never
@@ -84,10 +171,12 @@ fn stretch(e: &mut Editor) -> bool {
     ensure_index(e)
     for i in 0..e.leads.len() {
         let lead = e.leads[i]
-        if lead.id == NONE || lead.move_a == lead.move_b || lead.vertical != (d.x == 0) ||
+        let straight = (lead.move_a == MOVE_XY && lead.move_b == 0) || (lead.move_b == MOVE_XY && lead.move_a == 0)
+        if lead.id == NONE || !straight || lead.vertical != (d.x == 0) ||
             c.diagonal(e.base.wires[lead.id - c.PARTS]) { return false }
-        let a = if lead.move_a { lead.a } else { lead.b }
-        let fixed = if lead.move_a { lead.b } else { lead.a }
+        if lead.replaced.len() != 0 || lead.path.len() != 2 { return false }
+        let a = if lead.move_a == MOVE_XY { lead.a } else { lead.b }
+        let fixed = if lead.move_a == MOVE_XY { lead.b } else { lead.a }
         let b = shift(a, d)
         if same(b, fixed) || (a.x < fixed.x) != (b.x < fixed.x) || (a.y < fixed.y) != (b.y < fixed.y) { return false }
         let line = c.Wire { uid: 0, a: a, b: b }
@@ -104,9 +193,10 @@ fn stretch(e: &mut Editor) -> bool {
     }
     for lead in &e.leads {
         let w = &mut e.sheet.wires[lead.id - c.PARTS]
-        if lead.move_a { w.a = shift(w.a, d) } else { w.b = shift(w.b, d) }
+        if lead.move_a == MOVE_XY { w.a = shift(w.a, d) } else { w.b = shift(w.b, d) }
     }
     publish(e, Changes.Stretch)
+    e.risk = None
     e.preview = false
     e.leads.clear()
     true

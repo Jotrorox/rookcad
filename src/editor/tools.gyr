@@ -21,6 +21,12 @@ pub const DOT: u8 = 23
 pub const AS: u8 = 24
 
 pub fn motion(e: &mut Editor, x: f32, y: f32) {
+    if e.context.pressed && ((x - e.context.x).abs() > 4.0 || (y - e.context.y).abs() > 4.0) {
+        e.context.pressed = false
+        e.pan = true
+        e.mx = e.context.x
+        e.my = e.context.y
+    }
     if e.pan {
         e.ox += (x - e.mx) as f64
         e.oy += (y - e.my) as f64
@@ -50,7 +56,7 @@ fn pin_at(e: &Editor) -> Option<(usize, usize)> {
 fn replay(e: &mut Editor) {
     c.copy(&mut e.sheet, &e.base)
     for v in &e.bends {
-        if !c.route_style(&mut e.sheet, v.a, v.b, v.vertical, v.mode) {
+        if !c.apply_path(&mut e.sheet, &v.path) {
             cancel(e)
             return
         }
@@ -62,9 +68,10 @@ fn replay(e: &mut Editor) {
 // simplification. A previous split or overlapping leg takes the full path.
 fn simple_wire(e: &Editor) -> bool {
     if e.bends.len() != 1 || e.sheet.wires.len() != e.base.wires.len() + 1 { return false }
-    let b = e.bends[0]
+    let b = e.bends[0].path
+    if b.len() != 2 { return false }
     let line = e.sheet.wires[e.base.wires.len()]
-    if !((same(b.a, line.a) && same(b.b, line.b)) || (same(b.a, line.b) && same(b.b, line.a))) { return false }
+    if !((same(b[0], line.a) && same(b[1], line.b)) || (same(b[0], line.b) && same(b[1], line.a))) { return false }
     for w in &e.base.wires {
         if c.side_of(line.a, line.b, w.a) != 0 || c.side_of(line.a, line.b, w.b) != 0 { continue }
         if same(w.a, line.a) || same(w.b, line.a) || same(w.a, line.b) || same(w.b, line.b) { return false }
@@ -132,7 +139,12 @@ fn wire(e: &mut Editor, v: Snap, clicks: u8) {
             }
         }
     }
-    if end && e.bends.len() == 0 && clear_leg(e, a, at) {
+    let path = wire_path(e, a, at, e.vertical, e.route_mode, false)
+    if path.len() == 0 {
+        note(e, "No clear path. Add a corner or switch the wire angle.")
+        return
+    }
+    if end && path.len() == 2 && e.bends.len() == 0 && clear_leg(e, a, at) {
         let forward = a.x < at.x || a.y < at.y
         if c.append(&mut e.sheet, if forward { a } else { at }, if forward { at } else { a }) {
             publish(e, Changes.AppendWire)
@@ -140,12 +152,12 @@ fn wire(e: &mut Editor, v: Snap, clicks: u8) {
             return
         }
     }
-    if e.bends.len() == 256 || !c.route_style(&mut e.sheet, a, at, e.vertical, e.route_mode) {
+    if e.bends.len() == 256 || !c.apply_path(&mut e.sheet, &path) {
         replay(e)
         note(e, "Ambiguous crossing or sheet limit. Use J to join.")
         return
     }
-    e.bends.push(Bend { a: a, b: at, vertical: e.vertical, mode: e.route_mode }).unwrap()
+    e.bends.push(Bend { path: path }).unwrap()
     e.start = Some(at)
     if end { finish_wire(e) } else { publish_draft(e, false) }
 }
@@ -171,7 +183,7 @@ pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
     if e.tool == PLACE {
         e.ghost.at = at
         let n = e.sheet.parts.len()
-        let ok = e.ghost.number <= 999999 && c.place(&mut e.sheet, e.ghost)
+        let ok = e.ghost.number <= 999999 && place_inline(e)
         commit(e, ok)
         if ok {
             if e.repeated {
@@ -245,12 +257,14 @@ pub fn release(e: &mut Editor) {
     e.dragging = false
     if e.preview {
         if canvas(e) && !same(e.grab, e.last_drag) && stretch(e) { return }
-        let p = e.sheet.parts[e.selected]
-        restore_preview(e)
         if canvas(e) && !same(e.grab, e.last_drag) {
-            let ok = e.valid && c.move_part(&mut e.sheet, e.selected, p, e.detach)
+            let ok = e.valid && commit_drag(e)
+            e.preview = false
+            e.risk = None
+            e.leads.clear()
             finish_move(e, ok, e.detach)
-        }
+            if !e.valid { note(e, "No clear route here. Move the part or detach with Alt.") }
+        } else { restore_preview(e) }
     } else if !canvas(e) { rollback(e) } else if !same(e.grab, e.last_drag) {
         finish_move(e, e.valid, e.detach)
         if e.grouped > 1 || e.selected >= c.PARTS {
@@ -367,6 +381,7 @@ pub fn action(e: &mut Editor, requested: u8) {
 }
 
 pub fn key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
+    if e.context.items.len() > 0 { return context_key(e, k) }
     if e.menu == FILE_MENU && (mods.cmd || mods.ctrl) { e.menu = 0 }
     if !e.edit && (e.menu == 0 || e.menu == FILE_MENU) && k == Key.F && mods.alt && !mods.ctrl && !mods.cmd {
         if e.menu == FILE_MENU { e.menu = 0
@@ -417,7 +432,7 @@ pub fn key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
             else if e.tool == WIRE {
                 if let Some(v) = e.bends.pop() {
                     replay(e)
-                    e.start = Some(v.a)
+                    e.start = Some(v.path[0])
                 } else { e.start = None }
             } else { return REMOVE }
         }

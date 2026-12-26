@@ -1,0 +1,120 @@
+use circuit as c
+use circuit.{NONE, PARTS}
+use win.Key
+
+pub struct Context {
+    pub x: f32, pub y: f32, pub pressed: bool, pub items: [u8; ..16], pub row: usize,
+    pub junction: Option<c.Point>, pub joined: bool,
+}
+
+fn context() -> Context {
+    Context { x: 0.0, y: 0.0, pressed: false, items: [], row: NONE, junction: None, joined: false }
+}
+
+pub fn right_down(e: &mut Editor) {
+    if e.tool != SELECT || e.dragging || e.work.lasso || e.box_start.is_some() {
+        cancel(e)
+        return
+    }
+    if !canvas(e) || e.blocked { return }
+    e.context = context()
+    e.context.x = e.mx
+    e.context.y = e.my
+    e.context.pressed = true
+}
+
+pub fn right_up(e: &mut Editor) {
+    e.pan = false
+    if !e.context.pressed { return }
+    e.context.pressed = false
+    if !canvas(e) || e.blocked { return }
+    let id = pick(e)
+    if !selected(e, id) {
+        clear_group(e)
+        e.selected = id
+        expand_related(e, id)
+    }
+    let locked = locked_selection(e)
+    if e.grouped > 1 {
+        e.context.items.extend(&[MOVE, DUPLICATE, COPY, ALIGN_X, ALIGN_Y, GROUP_PARTS, UNGROUP_PARTS, FRAME])
+    } else if id >= PARTS && id != NONE {
+        e.tool = JOIN
+        let hit = smart_snap(e)
+        e.tool = SELECT
+        if hit.kind == SNAP_JUNCTION {
+            e.context.junction = Some(hit.at)
+            let (arms, _) = wire_arms(&e.sheet, hit.at, NONE)
+            e.context.joined = arms == 4
+            e.context.items.push(DOT).unwrap()
+        }
+        e.context.items.extend(&[DRAW, LIGHT, SELECT_SIMILAR, ADD_JOG, REMOVE_JOG, FLIP_BEND, COPY])
+    } else if id < e.sheet.parts.len() {
+        let p = &e.sheet.parts[id]
+        if p.kind != c.OPEN_END && !c.sheet_contact(p) { e.context.items.push(VALUE).unwrap() }
+        if c.physical(p.kind) { e.context.items.extend(&[REF, FOOTPRINT, FIELDS]) }
+        if !locked { e.context.items.extend(&[MOVE, DETACH, TURN, MIRROR]) }
+        e.context.items.extend(&[DUPLICATE, COPY, LOCK_PARTS, FRAME])
+    } else {
+        e.context.items.extend(&[DRAW, SEARCH, c.LABEL, PASTE, FIT, COMMANDS])
+    }
+    if id != NONE && !locked { e.context.items.push(REMOVE).unwrap() }
+}
+
+pub fn context_choice(e: &mut Editor, row: usize) -> u8 {
+    let code = if row < e.context.items.len() { e.context.items[row] } else { 0 }
+    e.context.items.clear()
+    if code == 0 { return 0 }
+    // Commands that use the pointer must see the original canvas target.
+    e.mx = e.context.x
+    e.my = e.context.y
+    if code == DOT {
+        if let Some(q) = e.context.junction {
+            if c.toggle_junction(&mut e.sheet, q) {
+                clear_group(e)
+                e.selected = NONE
+                commit(e, true)
+            } else { note(e, "A pin or branch holds this junction") }
+        }
+        return 0
+    }
+    if code == DRAW {
+        let hit = smart_snap(e)
+        action(e, DRAW)
+        e.start = Some(hit.at)
+        return 0
+    }
+    code
+}
+
+fn context_key(e: &mut Editor, k: Key) -> u8 {
+    let n = e.context.items.len()
+    let row = e.context.row
+    match k {
+        Key.Escape => e.context.items.clear(),
+        Key.Home => { e.context.row = 0 }
+        Key.End => { e.context.row = n - 1 }
+        Key.Up => { e.context.row = if row >= n || row == 0 { n - 1 } else { row - 1 } }
+        Key.Down => { e.context.row = if row >= n { 0 } else { (row + 1) % n } }
+        Key.Return | Key.PadEnter => return context_choice(e, row),
+        _ => {}
+    }
+    0
+}
+
+// Exact guides supplement the active grid without changing the grab offset.
+pub fn guides(e: &Editor, at: c.Point) -> (Option<c.Point>, Option<c.Point>) {
+    var col: Option<c.Point> = None
+    var row: Option<c.Point> = None
+    let x = c.units(at.x)
+    let y = c.units(at.y)
+    let range = (440.0 / e.zoom).min(96.0)
+    for id in nearby(e, x - range, y - range, x + range, y + range) {
+        if id >= PARTS || (e.dragging && selected(e, id)) { continue }
+        let p = &e.sheet.parts[id]
+        if !c.physical(p.kind) { continue }
+        let q = p.at
+        if q.x == at.x && q.y != at.y && (col.is_none() || (q.y - at.y).abs() < (col.unwrap().y - at.y).abs()) { col = Some(q) }
+        if q.y == at.y && q.x != at.x && (row.is_none() || (q.x - at.x).abs() < (row.unwrap().x - at.x).abs()) { row = Some(q) }
+    }
+    (col, row)
+}
