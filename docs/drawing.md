@@ -20,6 +20,7 @@ in Commands. The pointer shows a preview and measurements in millimetres.
 | Arc | Start, a point on the curve, then the end. Use three distinct points away from a straight line. |
 | Text | Alignment point, initially the center. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
 | Text box | Two corners. The text scales down as needed to fit the box. |
+| Table | Edit the [table](#drawing-tables), then choose the upper-left corner. |
 | Image | Center of a full-color image or upper-left corner of a monochrome trace. |
 | Rule area | Draw opposite corners or toggle **Shape** to draw a polygon. Press Enter to close a polygon of at least three corners. |
 | Net class flag | Attach the stem to a signal. A project can use that signal's [net class](hierarchy.md#place-a-net-class-flag) for the PCB handoff. |
@@ -92,6 +93,65 @@ position inside a box. Rotating or mirroring the box moves its margins with it.
 Return to **Content** to edit the wording and dimensions. Applying the
 dialog records all changes as one undo step. Esc exits a focused field
 first, then cancels the dialog.
+
+## Drawing tables
+
+Use **Drawing tools → Table** for pin assignments, power sequencing,
+revision notes or a test-point list. These cells are printed on the page.
+To edit part records across sheets, use the
+[project component table](hierarchy.md#project-component-table).
+
+Start with a blank grid or choose **Import CSV**. Type directly in a cell
+to replace it. Double-click or press **F2** to continue editing the current
+value. The text area below the grid shows the entire raw value. A long
+value can be clipped in the grid. **Fit cells** sizes the rows and columns
+using the expanded text. A cell can hold 2048 UTF-8 bytes and 32 lines.
+
+| Gesture | Result |
+| --- | --- |
+| Click and drag, or Shift + arrow | Select a rectangle. Click a heading for a whole row or column. |
+| Tab or Enter | Move to the next visible cell across or down. Shift+Tab goes back. |
+| Shift+Enter while editing | Insert a line break. Ctrl+Tab or Cmd+Tab inserts a tab. |
+| Drag a heading separator | Change a width or height. The Cell panel also accepts exact mm values. |
+| + Row or + Column | Insert after the selection. Hold Shift to insert before it. |
+| Merge or Split | Join the selection under the top-left value or restore its covered cells. |
+| Delete or Backspace | Clear the visible values in the selection and keep the formatting. |
+| Ctrl/Cmd+C, X, V | Copy, cut or paste a rectangle. In a text field these operate on the selected text. |
+| Ctrl/Cmd+Z or Shift+Ctrl/Cmd+Z | Undo or redo draft changes. The editor keeps up to 128 actions or 16,384 changed cells. |
+| Esc | Cancel the current text edit first, then close the draft. |
+| Ctrl/Cmd+Enter | Start placing the table, or apply the changes to the selected table. |
+
+**Cell** changes the selected range's emphasis, alignment, orientation,
+letter height and colors. **Text** controls margins, font name and stroke
+dimensions. **Lines** controls the outer border, rule under the first row
+and interior separators. A zero pen width uses the default. Click the
+upper-left corner of the grid to select everything. The first placement
+point is the table's upper-left corner before rotation. The sheet's undo
+command reverses an entire placement or edit.
+
+### References and spreadsheets
+
+Rows and columns are numbered from zero. The first cell is **A0**.
+Use `${ROW}`, `${COL}` or `${ADDR}` to display the current location.
+`${CELL(2,1)}` displays the contents of **B2**. References use coordinates
+even after inserting or removing a row. The viewer leaves unresolved or
+circular references visible. Other document variables can expand during
+[publishing](publishing.md).
+
+Drop a CSV on the open table, or press Ctrl/Cmd+O. This replaces the draft
+with a new grid and can be undone. Ctrl/Cmd+S exports a new CSV. A CSV
+holds raw cell text, with blank entries under merged cells. Keep the
+native sheet for styles, dimensions, spans and covered text. Clipboard
+ranges use tabs. Both formats accept quoted values, double quotes escaped
+by doubling them, embedded newlines and a UTF-8 byte order mark. Export
+prefixes possible spreadsheet formulas and leading apostrophes with a
+single apostrophe. RookCAD removes this escape on import.
+
+Paste can expand the table from one cell, repeat one row or column across
+the selection, or fill a selection with one value. A nonempty value
+landing under a merge in a multi-cell paste cancels the paste. Use up to
+256 rows or columns, 4096 cells total and 8 MiB per CSV or clipboard
+range. The sheet's geometry and file-size limits still apply.
 
 ## Place an image
 
@@ -168,7 +228,7 @@ null properties are rejected.
 
 | Property | Meaning |
 | --- | --- |
-| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `image`, `bitmap`, `polyline`, `rule_area` or `net_class` |
+| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `table`, `image`, `bitmap`, `polyline`, `rule_area` or `net_class` |
 | `end` | Second absolute point for two-point shapes, arcs and rectangular rule areas. |
 | `vertices` | Absolute points after `at` for a polyline or polygonal rule area. Omit `end`. |
 | `shape`, `stem`, `hidden` | A `net_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
@@ -209,6 +269,50 @@ leader. Grouping keeps the class flag and border together. Define
 ]
 ```
 
+### Generate a table
+
+The [power sequence plan](../examples/drawing/rails.json) imports a
+[CSV](../examples/drawing/rails.csv), merges its heading and styles the
+nominal voltage and test point columns.
+
+```sh
+build/rookcad --draw --blank rails.rooksch examples/drawing/rails.json
+build/rookcad --capture rails.png drawing-table rails.rooksch
+build/rookcad --kicad rails.rooksch rails.kicad_sch
+```
+
+A table requires either a `csv` path or a rectangular `cells` array.
+Paths resolve relative to the plan. Arrays include every position, even
+those hidden under a span. A cell can be a string or an object with
+`text`, positive `columns` and `rows` for its span, and text box formatting.
+Use `vertical` for rotated text and `fill_color` for a cell background.
+
+```json
+[
+  {
+    "kind": "table", "at": [5, 12],
+    "widths": [24, 28], "heights": [7, 6, 6],
+    "cells": [
+      [{"text": "Supply rails", "columns": 2, "align": "center"}, ""],
+      ["Digital", "3.30 V"],
+      ["Analog", "${CELL(1,1)}"]
+    ],
+    "styles": [
+      {"range": [1, 1, 1, 2], "align": "right", "text_color": "#287E7A"}
+    ]
+  }
+]
+```
+
+`styles` applies formatting in order. Each `range` is an inclusive
+`[left column, top row, right column, bottom row]`. Use `"merge": true`
+to combine that rectangle. Widths and heights are in mm and default to
+25.4 and 5.08 respectively. Cells default to 1.27 mm lettering, left
+aligned, vertically centered and bold in the first row. The switches
+`outer`, `header`, `row_lines` and `column_lines` default to true. Each
+of `border` and `dividers` accepts a pen with optional `color`, `width`
+and `style`.
+
 ## Interchange
 
 [Publishing](publishing.md) preserves the same geometry in PDF, SVG and
@@ -218,7 +322,7 @@ shapes, keeping the result sharp at print resolution. Filled contours
 use the even-odd rule. PDF and SVG place fills behind the circuit and
 omit text box backgrounds in monochrome mode. KiCad export uses
 native graphic lines, polylines, rectangles, circles, arcs, text, text
-boxes, rule areas, directive labels and images. An exported image has
+boxes, tables, rule areas, directive labels and images. An exported image has
 its rotation and reflection applied to the pixels. Arrowheads and bitmap
 runs become separate polylines. Keep the native sheet to retain editable
 arrow and trace objects.

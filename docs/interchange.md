@@ -370,6 +370,14 @@ electrical rule checks.
   the simpler note tool. Oversized text may split into single-line notes.
   Source updates preserve unknown font fields and links during edits.
   Some fills are simplified. Unsupported artwork stays in the source.
+- [Drawing tables](drawing.md#drawing-tables) keep cell UUIDs, dimensions,
+  merges, text styles, separators and fills. Updating a copy carries
+  unknown cell metadata along when inserting or moving rows. Older tables
+  without an identifier receive one when edited. A rotated or mirrored
+  table exports in page coordinates. This resolves local table references
+  to their displayed values and omits the header rule when its position
+  can no longer be expressed as a line under the first row. Use the native
+  sheet to keep the original formulas and transform.
 - [Embedded images](drawing.md#place-an-image) keep their center, scale and
   pixels. Native image copies share storage until edited. Updating the source
   keeps untouched PNG bytes, unknown attributes and original formatting.
