@@ -73,16 +73,19 @@ fn extend_bounds(inst: &mut Instance, q: c.Point) {
     inst.high.y = inst.high.y.max(q.y)
 }
 
-fn label(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, node: usize) -> bool {
-    if !p.labels.try_reserve(1) { return false }
-    let id = match intern.try_intern(&mut g.names, &part.value) { Ok(k) => k, Err(_) => return false }
+fn label(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, node: usize,
+    text: &[u8], at: c.Point, implicit: bool, uid: u64) -> bool {
+    if !p.labels.try_reserve(1) || text.len() > 192 { return false }
+    let id = match intern.try_intern(&mut g.names, text) { Ok(k) => k, Err(_) => return false }
     let i = p.labels.len()
     let key = (sheet, id)
     if !map.contains(&g.labels, key) { let _ = map.insert(&mut g.labels, key, i) }
-    let global = part.kind == c.GND || part.kind == c.POWER || part.kind == c.GLOBAL_LABEL ||
+    let global = implicit || part.kind == c.GND || part.kind == c.POWER || part.kind == c.GLOBAL_LABEL ||
         map.contains(&g.declared, id)
-    p.labels.push(Label { sheet: sheet, uid: part.uid, at: part.at, name: part.value, global: global,
-        port: part.kind == c.PORT, net: node })
+    var name: Name = []
+    name.extend(text)
+    p.labels.push(Label { sheet: sheet, uid: part.uid, at: at, name: name, global: global,
+        port: part.kind == c.PORT, net: node, implicit: implicit, identity: uid })
     if global {
         if let Some(prior) = map.insert(&mut g.globals, id, i) {
             if prior != NONE { join(g, node, p.labels[prior].net) }
@@ -111,6 +114,8 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
     let inst = &mut p.sheets[sheet]
     inst.first = p.components.len()
     inst.first_label = p.labels.len()
+    inst.source_id = s.project
+    inst.policy = s.policy
     inst.low = c.nm(c.LIMIT, c.LIMIT)
     inst.high = c.nm(-c.LIMIT, -c.LIMIT)
     var graph = c.graph()
@@ -119,19 +124,26 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
     for i in 0..report.errors + report.warnings {
         let v = c.graph_issue(&graph, i)
         // These rules must see the complete net after inter-sheet merges.
-        if v.code == c.UNPOWERED || v.code == c.DRIVERS || v.code == c.INPUT_FLOATING { continue }
+        if v.code == c.UNPOWERED || v.code == c.DRIVERS || v.code == c.INPUT_FLOATING || v.code == c.PIN_CONFLICT { continue }
         note(p, sheet, v.uid, v.at, i < report.errors, c.rule(v.code), "")
     }
     var index: [map.Slot<u32, usize>; >..] = []
     for i in 0..s.parts.len() {
         let part = &s.parts[i]
         extend_bounds(inst, part.at)
+        if part.symbol != 0 {
+            let (low, high) = c.symbol_bounds(s, part)
+            extend_bounds(inst, low)
+            extend_bounds(inst, high)
+        }
         if c.named(part.kind) || part.kind == c.POWER_FLAG {
             let node = vertex(g, &mut index, c.graph_net(&mut graph, part.at), sheet, part.uid, part.at)
             if node == NONE { return false }
             if part.kind == c.POWER_FLAG {
                 g.nodes[root(g, node)].power = true
-            } else if !label(p, g, sheet, part, node) { return false }
+                p.flags.push(Flag { before: p.pins.len(), sheet: sheet, uid: part.uid, at: part.at,
+                    net: node, exempt: exclusions(s, i, c.NONE, part.at) })
+            } else if !label(p, g, sheet, part, node, &part.value, part.at, false, part.uid) { return false }
             continue
         }
         if !c.physical(part.kind) { continue }
@@ -143,8 +155,12 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
             let node = vertex(g, &mut index, c.graph_net(&mut graph, q), sheet, part.uid, q)
             if node == NONE { return false }
             var pin = Pin { component: owner, number: [], role: c.terminal_role(s, part, j),
-                at: q, nc: c.terminal_marked(s, part, j), net: node }
+                at: q, nc: c.terminal_marked(s, part, j), net: node, exempt: exclusions(s, i, j, q) }
             if !assign(&mut pin.number, c.terminal_number(s, part, j)) { return false }
+            if c.implicit_supply(s, part, j) {
+                let key = str.hash_seeded(&pin.number, part.uid)
+                if !label(p, g, sheet, part, node, c.terminal_name(s, part, j), q, true, key) { return false }
+            }
             p.pins.push(pin)
         }
     }
@@ -290,6 +306,7 @@ fn compact(p: &mut Project, g: &mut Network) -> bool {
         if p.pins[i].role == c.SOURCE { p.nets[k].powered = true }
     }
     for i in 0..p.wires.len() { p.wires[i].net = g.nodes[p.wires[i].net].resolved }
+    for i in 0..p.flags.len() { p.flags[i].net = g.nodes[p.flags[i].net].resolved }
     for i in 0..p.labels.len() {
         let v = &mut p.labels[i]
         let k = g.nodes[v.net].resolved
@@ -302,6 +319,13 @@ fn compact(p: &mut Project, g: &mut Network) -> bool {
         if v.global { p.nets[k].global = true }
     }
     for i in 0..p.nets.len() { p.nets[i].name = canonical(p, i) }
+    // A written label on the same conductor as a global declaration
+    // inherits the declaration. Equal names in unrelated scopes stay local.
+    for i in 0..p.labels.len() {
+        let l = &mut p.labels[i]
+        let n = &p.nets[l.net]
+        if n.global && str.eq(&n.name, &l.name) { l.global = true }
+    }
     true
 }
 
@@ -341,6 +365,9 @@ fn build(p: &mut Project, active: usize, overlay: Option<&c.Sheet>) -> bool {
 pub fn compile(p: &mut Project) -> bool { build(p, NONE, None) }
 
 pub fn compile_active(p: &mut Project, index: usize, s: &c.Sheet) -> bool {
-    if index >= p.sheets.len() || !c.valid(s) { return fail(p, "Invalid active project sheet") }
+    if index >= p.sheets.len() || !c.valid(s) {
+        invalidate(p)
+        return fail(p, "Invalid active project sheet")
+    }
     build(p, index, Some(s))
 }

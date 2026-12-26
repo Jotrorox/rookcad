@@ -9,52 +9,93 @@ fn in_subtree(p: &Project, child: usize, sheet: usize) -> bool {
     name.len() > id.len() && name[id.len()] == 47 && str.starts_with(name, id)
 }
 
+// Waivers are keyed to the source component and physical pad number. Cache
+// only the four rules whose decisions are postponed until after net merging.
+fn exclusions(s: &c.Sheet, i: usize, j: usize, at: c.Point) -> u32 {
+    if s.policy.count == 0 { return 0 }
+    var mask: u32 = 0
+    for code in [c.DRIVERS, c.PIN_CONFLICT, c.UNPOWERED, c.INPUT_FLOATING] {
+        let v = c.Issue { uid: s.parts[i].uid, generation: 0, code: code, id: i, at: at, pin_index: j }
+        if c.excluded(s, &v) { mask |= 1 << code }
+    }
+    mask
+}
+
 struct Drive {
-    first: usize, driver: usize, wire: bool, input: usize, input_source: bool,
+    first: usize, roles: u16, input_source: bool,
 }
 
 fn supports_input(role: u8) -> bool {
     role != c.INPUT && role != c.SUPPLY && role != c.UNCONNECTED && role != c.FREE
 }
 
+fn report_net(p: &mut Project, sheet: usize, uid: u64, at: c.Point, net: usize,
+    exempt: u32, code: u8, level: u8) {
+    if level <= c.IGNORE || (exempt & (1 << code)) != 0 { return }
+    let text = match code {
+        c.DRIVERS => "Multiple output drivers on ",
+        c.PIN_CONFLICT => "Incompatible pin types on ",
+        c.INPUT_FLOATING => "No signal driver on ",
+        _ => "No power source for ",
+    }
+    note(p, sheet, uid, at, level == c.ERROR, text, &p.nets[net].name)
+}
+
+// Match the circuit worker's one most-severe pair per incoming terminal.
+// In a multi-page net, the source drawing of that terminal owns the policy
+// and its waiver. Power flags participate at their actual drawing position.
+fn pair_check(p: &mut Project, d: &mut Drive, sheet: usize, uid: u64, at: c.Point, net: usize,
+    exempt: u32, role: u8) {
+    var code: u8 = 0
+    var level = c.IGNORE
+    var other: u8 = 0
+    var mask = d.roles
+    while mask > 0 {
+        if mask & 1 != 0 {
+            let v = c.pair_level(&p.sheets[sheet].policy, role, other)
+            if v > level {
+                code = c.pair_rule(role, other)
+                level = v
+                if level == c.ERROR { break }
+            }
+        }
+        mask >>= 1
+        other += 1
+    }
+    d.roles |= 1 << role
+    if supports_input(role) { d.input_source = true }
+    if code != 0 { report_net(p, sheet, uid, at, net, exempt, code, level) }
+}
+
 fn validate_nets(p: &mut Project) {
     var drive: [Drive; >..] = []
     var next: [usize; >..] = []
     for _i in 0..p.nets.len() {
-        drive.push(Drive { first: NONE, driver: NONE, wire: false, input: NONE, input_source: false })
+        drive.push(Drive { first: NONE, roles: 0, input_source: false })
     }
-    for w in &p.wires { drive[w.net].wire = true }
-    for i in 0..p.pins.len() {
+    var flag: usize = 0
+    for i in 0..p.pins.len() + 1 {
+        while flag < p.flags.len() && p.flags[flag].before == i {
+            let f = &p.flags[flag]
+            pair_check(p, &mut drive[f.net], f.sheet, f.uid, f.at, f.net, f.exempt, c.SOURCE)
+            flag += 1
+        }
+        if i == p.pins.len() { break }
         let v = &p.pins[i]
         let owner = &p.components[v.component]
         let d = &mut drive[v.net]
-        let net = &p.nets[v.net]
         next.push(d.first)
         d.first = i
-        if v.nc { continue }
-        if v.role == c.SUPPLY && !net.powered && (d.wire || net.label != NONE || net.pins > 1) {
-            note(p, owner.sheet, owner.uid, v.at, false, "No power source for ", &net.name)
-        }
-        if v.role == c.INPUT && d.input == NONE { d.input = i }
-        if supports_input(v.role) { d.input_source = true }
-        if v.role == c.SOURCE || v.role == c.OUTPUT {
-            if d.driver != NONE {
-                let prior = &p.pins[d.driver]
-                let other = &p.components[prior.component]
-                if owner.sheet != other.sheet || !str.eq(&owner.reference, &other.reference) || !str.eq(&v.number, &prior.number) {
-                    note(p, owner.sheet, owner.uid, v.at, true, "Multiple output drivers on ", &net.name)
-                }
-            } else { d.driver = i }
-        }
+        pair_check(p, d, owner.sheet, owner.uid, v.at, v.net, v.exempt, v.role)
     }
-    for i in 0..drive.len() {
-        let d = &drive[i]
-        let net = &p.nets[i]
-        if d.input != NONE && !d.input_source && (net.pins > 1 || net.label != NONE || d.wire) {
-            let pin = &p.pins[d.input]
-            let owner = &p.components[pin.component]
-            note(p, owner.sheet, owner.uid, pin.at, false, "No signal driver on ", &net.name)
-        }
+    for v in &p.pins {
+        if v.nc { continue }
+        let code = if v.role == c.SUPPLY && !p.nets[v.net].powered { c.UNPOWERED }
+            else if v.role == c.INPUT && !drive[v.net].input_source { c.INPUT_FLOATING } else { 0 }
+        if code == 0 { continue }
+        let owner = &p.components[v.component]
+        let level = c.severity(&p.sheets[owner.sheet].policy, code)
+        report_net(p, owner.sheet, owner.uid, v.at, v.net, v.exempt, code, level)
     }
     for link in &p.links {
         let a = &p.labels[link.local]

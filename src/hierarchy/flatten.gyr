@@ -2,6 +2,7 @@ use circuit as c
 use str
 use project
 use collections.map
+use collections.vec
 use os.file
 use os.sys
 
@@ -17,7 +18,7 @@ fn project_identity(p: &Project) -> u64 {
     for i in 1..p.sheets.len() {
         if str.less(&p.sheets[i].id, &p.sheets[first].id) { first = i }
     }
-    identity(&p.sheets[first], 0)
+    identity(&p.sheets[first], p.sheets[first].source_id)
 }
 
 fn remap_ids(instance: &Instance, s: &mut c.Sheet) {
@@ -86,6 +87,7 @@ fn append_page(p: &mut Project, i: usize, src: &mut c.Sheet, dest: &mut c.Sheet,
         let v = &mut src.parts[j]
         if decode_marker(v).is_some() { v.value = [] }
         if !c.named(v.kind) { continue }
+        while n < instance.end_label && p.labels[n].implicit { n += 1 }
         if n >= instance.end_label || p.labels[n].uid != v.uid { return fail(p, "Sheet labels changed during export") }
         let name = &p.nets[p.labels[n].net].name
         if !assign(&mut v.value, name) { return problem(p, "Qualified net name exceeds single-sheet limit ", name) }
@@ -94,6 +96,7 @@ fn append_page(p: &mut Project, i: usize, src: &mut c.Sheet, dest: &mut c.Sheet,
         if v.kind == c.PORT || v.kind == c.LABEL { v.kind = c.GLOBAL_LABEL }
         n += 1
     }
+    while n < instance.end_label && p.labels[n].implicit { n += 1 }
     if n != instance.end_label { return fail(p, "Sheet changed during export") }
     remap_ids(instance, src)
     for j in 0..src.parts.len() {
@@ -118,9 +121,18 @@ fn same_partition(p: &Project, s: &c.Sheet) -> bool {
     var reverse: [map.Slot<u32, usize>; >..] = []
     var component: usize = 0
     var label_index: usize = 0
+    var flag: usize = 0
     for j in 0..s.parts.len() {
         let part = &s.parts[j]
+        if part.kind == c.POWER_FLAG {
+            if flag >= p.flags.len() { return false }
+            let local = c.graph_net(&mut graph, part.at)
+            if local == 0 || !bind(&mut forward, &mut reverse, p.flags[flag].net, local) { return false }
+            flag += 1
+            continue
+        }
         if c.named(part.kind) {
+            while label_index < p.labels.len() && p.labels[label_index].implicit { label_index += 1 }
             if label_index >= p.labels.len() { return false }
             let net = p.labels[label_index].net
             let local = c.graph_net(&mut graph, part.at)
@@ -145,7 +157,8 @@ fn same_partition(p: &Project, s: &c.Sheet) -> bool {
         let local = c.graph_net(&mut graph, s.wires[i].a)
         if local == 0 || !bind(&mut forward, &mut reverse, p.wires[i].net, local) { return false }
     }
-    component == p.components.len() && label_index == p.labels.len()
+    while label_index < p.labels.len() && p.labels[label_index].implicit { label_index += 1 }
+    component == p.components.len() && label_index == p.labels.len() && flag == p.flags.len()
 }
 
 fn bind(forward: &mut [map.Slot<usize, u32>; >..], reverse: &mut [map.Slot<u32, usize>; >..],
@@ -155,20 +168,63 @@ fn bind(forward: &mut [map.Slot<usize, u32>; >..], reverse: &mut [map.Slot<u32, 
     true
 }
 
+// A waiver can outlive a deleted part, removed pin, or replaced wire.
+// Never silently transfer such an exception to an unrelated object.
+fn waiver_target(s: &c.Sheet, id: usize, v: &c.Exclusion) -> bool {
+    if id == NONE { return false }
+    if id >= c.PARTS { return v.endpoint != 0 }
+    if v.endpoint != 0 { return false }
+    if v.pin.len() == 0 { return true }
+    let part = &s.parts[id]
+    for j in 0..c.count(part) {
+        if str.eq(c.terminal_number(s, part, j), &v.pin) { return true }
+    }
+    false
+}
+
+fn copy_waivers(p: &mut Project, sheet: usize, src: &c.Sheet, out: &mut [c.Exclusion; >..]) -> bool {
+    if src.policy.count == 0 { return true }
+    var owners: [map.Slot<u64, usize>; >..] = []
+    for i in 0..src.parts.len() { let _ = map.insert(&mut owners, src.parts[i].uid, i) }
+    for i in 0..src.wires.len() { let _ = map.insert(&mut owners, src.wires[i].uid, c.PARTS + i) }
+    for i in 0..src.policy.count as usize {
+        let v = c.exclusion(src, i)
+        if !waiver_target(src, map.get(&owners, v.uid).unwrap_or(NONE), v) {
+            note(p, sheet, v.uid, c.nm(0, 0), false, "Skipped stale ERC exclusion for ", c.rule_key(v.code))
+            continue
+        }
+        if out.len() >= c.EXCLUSION_LIMIT { return fail(p, "Combined ERC exclusions exceed the single-sheet limit") }
+        out.push(c.Exclusion { uid: identity(&p.sheets[sheet], v.uid), code: v.code, pin: v.pin, endpoint: v.endpoint, reason: v.reason })
+    }
+    true
+}
+
 fn assemble(p: &mut Project, dest: &mut c.Sheet) -> bool {
     if p.overlay { return fail(p, "Save the active sheet before project export") }
     if !compile(p) { return false }
     if p.errors != 0 { return fail(p, "Fix project errors before export") }
-    if p.pins.len() + p.labels.len() > c.TOTAL_PINS { return fail(p, "Too many pins for one sheet") }
+    var pins = p.pins.len() + p.flags.len()
+    for label in &p.labels { if !label.implicit { pins += 1 } }
+    if pins > c.TOTAL_PINS { return fail(p, "Too many pins for one sheet") }
     var shifts: [c.Point; >..] = []
     if !positions(p, &mut shifts) { return fail(p, "Combined drawings exceed the coordinate range") }
     dest.project = project_identity(p)
     var page = c.empty()
+    var top: usize = 0
+    while top < p.sheets.len() && p.sheets[top].parent != NONE { top += 1 }
+    if top == p.sheets.len() { return fail(p, "No top-level sheet in project") }
+    var exceptions: [c.Exclusion; >..] = []
     for i in 0..p.sheets.len() {
         if !reload(p, i, &mut page) { return false }
-        if i == 0 { dest.grid = page.grid }
+        if i == top { dest.grid = page.grid }
+        if !c.same_settings(&p.sheets[top].policy, &page.policy) {
+            note(p, i, 0, c.nm(0, 0), false, "Different ERC settings. Flattened sheet uses policy from ", &p.sheets[top].id)
+        }
+        if !copy_waivers(p, i, &page, &mut exceptions) { return false }
         if !append_page(p, i, &mut page, dest, shifts[i]) { return false }
     }
+    vec.sort(&mut exceptions, fn(a: c.Exclusion, b: c.Exclusion) -> bool { a.uid < b.uid })
+    if !c.load_policy(dest, p.sheets[top].policy, &exceptions) { return fail(p, "Cannot merge project ERC policy") }
     if !c.valid(dest) || !same_partition(p, dest) { return fail(p, "Flattening would change project connectivity") }
     true
 }

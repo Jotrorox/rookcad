@@ -9,6 +9,7 @@ use os.file
 use os.dir
 use storage
 use encoding.json
+use collections.map
 
 // One physical KiCad file per instance keeps channel-specific value,
 // footprint and assembly overrides editable in downstream tools. All
@@ -147,11 +148,15 @@ fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, left: bool) 
 // Off-sheet connections use ordinary KiCad hierarchical pins and labels.
 // Short labelled leads keep long buses legible and avoid connecting an
 // unrelated drawing that happens to lie between a label and its sheet.
+fn interface_key(instance: &Instance, label: &Label) -> u64 {
+    identity(instance, label.identity)
+}
+
 fn lead(w: &mut Writer, p: &Project, b: &Book, index: usize, x: i64, y: i64, parent: bool) {
     let link = &p.links[index]
     let binding = &p.ports[link.port]
     let local = &p.labels[link.local]
-    let key = identity(&p.sheets[local.sheet], local.uid)
+    let key = interface_key(&p.sheets[local.sheet], local)
     let endpoint = if parent { x - 5 } else { x + 5 }
     let wire = identifier(b.project, key, if parent { 802 } else { 803 })
     add_str(w, "\n (wire (pts (xy ")
@@ -190,7 +195,7 @@ fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
     while j != NONE {
         let link = &p.links[j]
         let label = &p.labels[link.local]
-        let pin_id = identifier(b.project, identity(&p.sheets[i], label.uid), 807)
+        let pin_id = identifier(b.project, interface_key(&p.sheets[i], label), 807)
         add_str(w, "\n  (pin ")
         quoted(w, &label.name)
         emit(w, " {} (at ", k_direction(p.ports[link.port].direction))
@@ -294,10 +299,25 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
     }
     if i < p.sheets.len() {
         let instance = &p.sheets[i]
+        var written: [map.Slot<(i64, i64), bool>; >..] = []
+        var hidden = false
+        for j in instance.first_label..instance.end_label {
+            if p.labels[j].implicit { hidden = true
+                break }
+        }
+        if hidden {
+            for j in instance.first_label..instance.end_label {
+                let l = &p.labels[j]
+                if !l.implicit { let _ = map.insert(&mut written, (l.at.x, l.at.y), true) }
+            }
+        }
         for j in instance.first_label..instance.end_label {
             let label = &p.labels[j]
+            // KiCad ERC requires an attachment on a lone hidden power pin.
+            // A global label preserves its named connection without a wire.
+            if label.implicit && map.insert(&mut written, (label.at.x, label.at.y), true).is_some() { continue }
             k_label(w, label, label.at.x + 115 * c.GRID, label.at.y + 80 * c.GRID,
-                identifier(b.project, identity(instance, label.uid), 808), false)
+                identifier(b.project, interface_key(instance, label), if label.implicit { 809 } else { 808 }), false)
         }
     }
     let _ = interfaces(w, p, b, i, hierarchy)

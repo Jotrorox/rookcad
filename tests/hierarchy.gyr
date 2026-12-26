@@ -901,3 +901,146 @@ fn hierarch_verify_interfaces(manifest: &[u8]) {
     s.parts[index].value.extend("WRONG")
     assert(h.compile_active(&mut p, 0, &s) && hierarch_mentions(&p, "Members changed"))
 }
+
+#[test]
+fn hierarchy_pin_policy_and_exclusions_after_cross_sheet_merge() {
+    var p = h.empty()
+    var s = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-policy-", &mut root).unwrap()
+    let main = hierarch_location(&root, "root.rooksch")
+    let power = hierarch_location(&root, "power.rooksch")
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "VCC", c.OUTPUT)
+    assert(project.write(&s, &main) && h.add_sheet(&mut p, "root", &main, 0))
+    c.clear(&mut s)
+    hierarch_chip(&mut s, 2, c.GLOBAL_LABEL, "VCC", c.SOURCE)
+    assert(project.write(&s, &power) && h.add_sheet(&mut p, "root/power", &power, 0))
+    assert(h.compile(&mut p) && p.errors == 1 && p.warnings == 0)
+    assert(c.configure(&mut s.policy, c.DRIVERS, c.WARNING))
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 0 && p.warnings == 1)
+    assert(c.configure_pair(&mut s.policy, c.OUTPUT, c.SOURCE, c.IGNORE))
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 0 && p.warnings == 0)
+    s.parts[0].table[0].role = c.SUPPLY
+    assert(c.configure_pair(&mut s.policy, c.OUTPUT, c.SUPPLY, c.ERROR))
+    assert(c.configure(&mut s.policy, c.UNPOWERED, c.ERROR))
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 2 && p.warnings == 0)
+    assert(hierarch_mentions(&p, "Incompatible pin types") && hierarch_mentions(&p, "No power source"))
+    let issue = c.Issue { uid: s.parts[0].uid, generation: 0, code: c.UNPOWERED, id: 0,
+        at: c.pin_at(&s, &s.parts[0], 0), pin_index: 0 }
+    assert(c.waive(&mut s, &issue, "Bench supply"))
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 1 && !hierarch_mentions(&p, "No power source"))
+    assert(c.waive(&mut s, &c.Issue { code: c.PIN_CONFLICT, ..issue }, "Reviewed buffer"))
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 0 && p.warnings == 0)
+    assert(c.place(&mut s, c.next_part(&s, c.POWER_FLAG, issue.at)))
+    assert(h.compile_active(&mut p, 1, &s) && p.warnings == 0)
+    assert(c.configure_pair(&mut s.policy, c.OUTPUT, c.SOURCE, c.WARNING))
+    assert(h.compile_active(&mut p, 1, &s) && p.warnings == 1 && hierarch_mentions(&p, "Multiple output drivers"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_flatten_merges_remapped_exceptions_and_skips_stale_ones() {
+    var p = h.empty()
+    var s = c.empty()
+    var flat = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-merge-", &mut root).unwrap()
+    let main = hierarch_location(&root, "root.rooksch")
+    let shared_file = hierarch_location(&root, "repeat.rooksch")
+    let exported = hierarch_location(&root, "combined.rooksch")
+    assert(c.configure(&mut s.policy, c.UNPOWERED, c.ERROR))
+    assert(project.write(&s, &main))
+    c.clear(&mut s)
+    hierarch_chip(&mut s, 1, c.LABEL, "VCC", c.SUPPLY)
+    let issue = c.Issue { uid: s.parts[0].uid, generation: 0, code: c.UNPOWERED, id: 0,
+        at: c.pin_at(&s, &s.parts[0], 0), pin_index: 0 }
+    assert(c.waive(&mut s, &issue, "External supply"))
+    assert(c.append(&mut s, c.pt(30, 30), c.pt(33, 30)))
+    let wire = c.Issue { uid: s.wires[0].uid, generation: 0, code: c.DANGLING, id: c.PARTS,
+        at: s.wires[0].a, pin_index: c.NONE }
+    assert(c.waive(&mut s, &wire, "Reserved wire"))
+    assert(c.waive(&mut s, &c.Issue { uid: s.parts[1].uid, pin_index: c.NONE, id: 1, ..issue }, "Old label"))
+    s.parts[1].uid = c.fresh()
+    assert(project.write(&s, &shared_file))
+    let source: &[u8] = "{\"version\":1,\"sheets\":[{\"id\":\"root/ch\",\"file\":\"repeat.rooksch\",\"repeat\":2,\"offset\":100},{\"id\":\"root\",\"file\":\"root.rooksch\"}]}"
+    let manifest = hierarch_location(&root, "project.rookpro")
+    file.write_all(&manifest, source).unwrap()
+    assert(h.load(&mut p, &manifest))
+    assert(h.write_flat(&mut p, &exported) && project.load(&mut flat, &exported))
+    assert(hierarch_mentions(&p, "uses policy from root") && hierarch_mentions(&p, "Skipped stale ERC exclusion"))
+    assert(flat.policy.count == 4 && c.severity(&flat.policy, c.UNPOWERED) == c.ERROR)
+    var g = c.graph()
+    let result = c.analyze(&mut g, &flat)
+    assert(result.errors == 0 && result.warnings == 2)
+    for i in 0..2 {
+        assert(c.graph_issue(&g, i).code == c.DANGLING && c.same(c.graph_issue(&g, i).at, flat.wires[i].b))
+    }
+    for i in 0..4 {
+        let v = c.exclusion(&flat, i)
+        if v.code == c.UNPOWERED {
+            var found = false
+            for part in &flat.parts { if part.kind == c.IC && part.uid == v.uid { found = true } }
+            assert(found && str.eq(&v.reason, "External supply"))
+        } else {
+            assert(v.code == c.DANGLING && v.endpoint == 1 && (v.uid == flat.wires[0].uid || v.uid == flat.wires[1].uid))
+        }
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_implicit_power_pins_bind_across_channels() {
+    var p = h.empty()
+    var s = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-implicit-", &mut root).unwrap()
+    let src = hierarch_location(&root, "source.rooksch")
+    let load = hierarch_location(&root, "load.rooksch")
+    let output = hierarch_location(&root, "board")
+    hierarch_resistor(&mut s, 1, 0, "VCC", "RETURN")
+    hierarch_resistor(&mut s, 2, 20, "VCC", "RETURN")
+    s.parts[1].kind = c.GLOBAL_LABEL
+    assert(c.place(&mut s, c.next_part(&s, c.POWER_FLAG, s.parts[1].at)))
+    assert(project.write(&s, &src))
+    c.clear(&mut s)
+    var sym = sy.empty()
+    sym.name.extend("Supply")
+    sym.value.extend("Logic")
+    sym.prefix.extend("U")
+    sym.footprint.extend("Connector_PinHeader_2.54mm:PinHeader_1x01_P2.54mm_Vertical")
+    var pin = sy.Pin { at: sy.Point { x: -3 * c.GRID, y: 0 }, number: [], name: [],
+        length: c.GRID, angle: 0, role: sy.SUPPLY, shape: 0, hidden: true }
+    pin.number.extend("1")
+    pin.name.extend("VCC")
+    sym.pins.push(pin)
+    assert(sy.redraw_pins(&mut sym))
+    let device = c.new_instance(&mut s, &sym, "Local:Supply", 300, c.pt(10, 0)).unwrap()
+    assert(c.place(&mut s, device) && c.implicit_supply(&s, &device, 0))
+    assert(project.write(&s, &load))
+    assert(h.add_sheet(&mut p, "left", &load, 100) && h.add_sheet(&mut p, "right", &load, 200))
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 2 && p.nets.len() == 1)
+    assert(h.add_sheet(&mut p, "source", &src, 0))
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0)
+    let n = h.find_net(&p, "VCC").unwrap()
+    assert(h.find_net(&p, "left:VCC").unwrap() == n && h.find_net(&p, "right:U1.1").unwrap() == n)
+    assert(p.nets[n].powered && p.nets[n].global && p.nets[n].pins == 4)
+    var targets: [h.Target; >..<] = []
+    assert(h.probe(&p, "VCC", &mut targets) && targets.len() == 6)
+    var flat = c.empty()
+    assert(h.flatten(&mut p, &mut flat) && c.implicit_supply(&flat, &flat.parts[0], 0))
+    var graph = c.graph()
+    let report = c.analyze(&mut graph, &flat)
+    assert(report.errors == 0 && report.warnings == 0)
+    let saved = h.bundle(&mut p, &output)
+    if !saved { fmt.println("Implicit supply export failed in {}. {}", &root, &p.error) }
+    assert(saved)
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) {
+        hierarch_kicad_cli(&output, false)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&output, "nets.xml"), &mut xml).unwrap()
+        hierarch_partition(&p, &xml)
+        hierarch_kicad_cli(&output, true)
+    }
+    dir.remove_all(&root).unwrap()
+}
