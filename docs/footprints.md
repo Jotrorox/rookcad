@@ -103,10 +103,10 @@ A footprint ID such as `Resistor_SMD:R_0805_2012Metric` resolves to
 `Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod`. The first matching file
 wins. RookCAD looks in the following locations in order.
 
-1. The mapped-copy directory above, under the nickname `RookCAD_Mapped`.
-2. `ROOKCAD_FOOTPRINT_PATH`, a list of library roots, individual `.pretty`
+1. `ROOKCAD_FOOTPRINT_PATH`, a list of library roots, individual `.pretty`
    folders or explicit `fp-lib-table` files. Separate entries with a colon on
    macOS and Linux, or a semicolon on Windows.
+2. The mapped-copy directory above, under the nickname `RookCAD_Mapped`.
 3. `ROOKCAD_FOOTPRINT_DIR`, `KICAD10_FOOTPRINT_DIR`,
    `KICAD9_FOOTPRINT_DIR`, `KICAD8_FOOTPRINT_DIR` and `KISYSMOD`.
 4. Standard KiCad application locations on macOS, common Linux system,
@@ -126,6 +126,11 @@ Disabled entries, unsupported variables and remote plugins are skipped.
 Opening a sheet alone never executes a library plugin or searches a
 project-local table. Configure the same paths for the GUI and automated
 checks to keep resolution consistent.
+
+To review a received bundle, put its `fp-lib-table` first in
+`ROOKCAD_FOOTPRINT_PATH`. Its mappings take precedence over local copies
+with the same name. The mapper also refuses to create a copy whose ID is
+already available from a configured library.
 
 ## Command line
 

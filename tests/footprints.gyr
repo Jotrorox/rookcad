@@ -644,3 +644,95 @@ fn footprint_editor_batch_map_and_undo_across_connectors() {
     env.unset("ROOKCAD_FOOTPRINT_PATH").unwrap()
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn footprint_mapping_refuses_different_pins_and_board_data() {
+    var s = c.empty()
+    s.parts.push(c.part(c.JACK, 1, c.pt(0, 0)))
+    s.parts.push(c.part(c.REG, 2, c.pt(10, 0)))
+    var m = fp.model()
+    var a = fp.EMPTY_MAPPING
+    let id = "Lab:Pair"
+    assert(fp.parse(&mut m, "(footprint Pair (net_tie_pad_groups \"1,2\") (pad 1 smd rect (at 0 0)(size 1 1)(layers F.Cu))(pad 2 smd rect (at 2 0)(size 1 1)(layers F.Cu)))"))
+    assert(fp.compare(&m, &s, 0).code == fp.OK)
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0], id).code == fp.UNSAFE_MAPPING)
+    assert(fp.parse(&mut m, "(footprint Pair (pad 1 smd rect (at 0 0)(size 1 1)(layers F.Cu)(net 1 GND))(pad 2 smd rect (at 2 0)(size 1 1)(layers F.Cu)))"))
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0], id).code == fp.UNSAFE_MAPPING)
+    assert(fp.parse(&mut m, "(footprint Pair (pad 1 smd rect (at 0 0)(size 1 1)(layers F.Cu))(pad 2 smd rect (at 2 0)(size 1 1)(layers F.Cu)(pinfunction OUT)))"))
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0], id).code == fp.UNSAFE_MAPPING)
+    assert(fp.parse(&mut m, "(footprint Pair (pad 1 smd rect (at 0 0)(size 1 1)(layers F.Cu))(pad 2 smd rect (at 2 0)(size 1 1)(layers F.Cu)))"))
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[1], id).code == fp.MAP_SIZE)
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0, 1], id).code == fp.DIFFERENT_PINS)
+    assert(a.links.len() == 0 && a.order.len() == 0)
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0], id).code == fp.OK && a.missing == 0)
+}
+
+#[test]
+fn footprint_mapping_project_precedence_and_copy_name_conflicts() {
+    var root: [u8; >..] = []
+    let roots = fp_mapping_case(&mut root)
+    let table = fp_child(&root, "fp-lib-table")
+    file.write_all(&table, "(fp_lib_table (lib(name RookCAD_Mapped)(type KiCad)(uri \"${KIPRJMOD}/Lab.pretty\")))").unwrap()
+    env.set("ROOKCAD_FOOTPRINT_PATH", &table).unwrap()
+    let folder = fp.mapped_directory()
+    dir.create(&folder).unwrap()
+    file.write_all(&fp_child(&folder, "Pair.kicad_mod"), "(footprint LocalCopy)").unwrap()
+    file.write_all(&fp_child(&root, "Lab.pretty/Pair_mapped.kicad_mod"), "(footprint FromBundle)").unwrap()
+    let installed = fp.discover()
+    var m = fp.model()
+    assert(fp.load(&mut m, &installed, "RookCAD_Mapped:Pair") == fp.OK && fp.contacts(&m) == 2)
+    assert(str.eq(&fp.suggest_mapping_name(&m), "Pair_mapped_2"))
+    var s = c.empty()
+    s.parts.push(c.part(c.JACK, 1, c.pt(0, 0)))
+    fp_set(&mut s.parts[0], "Lab:Pair")
+    var a = fp.EMPTY_MAPPING
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0], "Lab:Pair").code == fp.OK)
+    fp.order_mapping(&mut a, &m, &s, true)
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0], "Triple").code == fp.NAME_TAKEN)
+    assert(!file.exists(&fp_child(&folder, "Triple.kicad_mod")))
+    assert(str.eq(&s.parts[0].footprint, "Lab:Pair"))
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0], "Pair_mapped_2").code == fp.OK)
+    assert(fp.load(&mut m, &installed, &s.parts[0].footprint) == fp.OK && str.eq(&m.pads[0].number, "2"))
+    env.unset("ROOKCAD_FOOTPRINT_PATH").unwrap()
+    env.unset("ROOKCAD_MAPPED_FOOTPRINT_DIR").unwrap()
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn footprint_mapping_installed_package_and_portable_project() {
+    let source = "Package_TO_SOT_SMD:SOT-223-3_TabPin2"
+    let roots = fp.discover()
+    var m = fp.model()
+    if fp.load(&mut m, &roots, source) != fp.OK { return }
+    var s = c.empty()
+    c.demo(&mut s)
+    var report = fp.report()
+    if !fp.check(&mut report, &s, &roots) { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-mapped-", &mut root).unwrap()
+    let library = fp_child(&root, "Generated.pretty")
+    env.set("ROOKCAD_MAPPED_FOOTPRINT_DIR", &library).unwrap()
+    var a = fp.EMPTY_MAPPING
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[2], source).code == fp.OK)
+    fp.order_mapping(&mut a, &m, &s, true)
+    assert(a.changed == 2 && a.missing == 0)
+    let name = fp.suggest_mapping_name(&m)
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[2], &name).code == fp.OK)
+    let project = fp_child(&root, "Receiver")
+    assert(handoff.bundle(&s, &project))
+    dir.remove_all(&library).unwrap()
+    var packaged = fp.roots()
+    assert(fp.add_table(&mut packaged, &fp_child(&project, "fp-lib-table")))
+    var copy = fp.model()
+    assert(fp.load(&mut copy, &packaged, &s.parts[2].footprint) == fp.OK)
+    assert(copy.pads.len() == 4 && fp.contacts(&copy) == 3 && fp.compare(&copy, &s, 2).code == fp.OK)
+    assert(str.eq(&copy.model_file, &m.model_file) && m.lines.len() == copy.lines.len())
+    for i in 0..copy.pads.len() {
+        let p = &m.pads[i]
+        let q = &copy.pads[i]
+        let number: &[u8] = if str.eq(&p.number, "1") { "3" } else if str.eq(&p.number, "3") { "1" } else { "2" }
+        assert(str.eq(&q.number, number) && p.x == q.x && p.y == q.y && p.width == q.width && p.height == q.height)
+    }
+    env.unset("ROOKCAD_MAPPED_FOOTPRINT_DIR").unwrap()
+    dir.remove_all(&root).unwrap()
+}
