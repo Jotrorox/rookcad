@@ -1,0 +1,327 @@
+use encoding.csv
+use encoding.csv.write as csv_write
+use str
+use str.utf8
+use sexpr as sx
+use fmt
+use os.file
+use collections.map
+
+// The spreadsheet and rectangular builder share this parser. The file's
+// row order is the pin order on each side, independent of the pad numbers.
+const NUMBER: usize = 0
+const NAME: usize = 1
+const TYPE: usize = 2
+const SIDE: usize = 3
+const UNIT: usize = 4
+const X: usize = 5
+const Y: usize = 6
+const LENGTH: usize = 7
+const SHAPE: usize = 8
+const HIDE: usize = 9
+const ALTERNATE: usize = 10
+const COLUMNS: usize = 11
+const GRID: i64 = 1270000
+
+pub struct CsvIssue { pub line: usize, pub message: [u8; ..128] }
+pub const CSV_OK: CsvIssue = CsvIssue { line: 0, message: [] }
+
+fn issue(err: &mut CsvIssue, message: &[u8]) -> bool {
+    err.message.clear()
+    err.message.extend(message)
+    false
+}
+
+fn column_id(key: &[u8]) -> usize {
+    let labels: [&[u8]; COLUMNS] = ["number", "name", "type", "side", "unit", "x_mm", "y_mm", "length_mm", "shape", "hidden", "alternate_of"]
+    for i in 0..COLUMNS {
+        if str.eq_ignore_case(key, labels[i]) { return i }
+    }
+    if str.eq_ignore_case(key, "pin") || str.eq_ignore_case(key, "pin_number") { return NUMBER }
+    if str.eq_ignore_case(key, "pin_name") { return NAME }
+    if str.eq_ignore_case(key, "role") || str.eq_ignore_case(key, "electrical_type") { return TYPE }
+    sx.NONE
+}
+
+type Header = [usize; COLUMNS]
+
+fn columns(row: &csv.Record) -> Option<Header> {
+    if csv.len(row) > 256 { return None }
+    var out: Header = [sx.NONE; COLUMNS]
+    for i in 0..csv.len(row) {
+        let bytes = csv.as_str(csv.at(row, i).unwrap()).unwrap_or("")
+        let id = column_id(str.trim(bytes))
+        if id == sx.NONE { continue }
+        if out[id] != sx.NONE { return None }
+        out[id] = i
+    }
+    if out[NUMBER] == sx.NONE || (out[X] == sx.NONE) != (out[Y] == sx.NONE) { return None }
+    Some(out)
+}
+
+fn cell(row: &csv.Record, id: usize) -> &[u8] {
+    if id == sx.NONE { return "" }
+    match csv.as_str(csv.at(row, id).unwrap()) { Some(v) => str.trim(v), None => "\x01" }
+}
+
+fn one_line(s: &[u8]) -> bool {
+    for ch in s { if ch < 32 || ch == 127 { return false } }
+    utf8.valid(s)
+}
+
+fn prefix_ok(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 16 || !one_line(name) { return false }
+    for ch in name {
+        if ch == 32 || ch == 34 || ch == 63 || ch == 92 { return false }
+    }
+    true
+}
+
+fn side_angle(side: &[u8], index: usize) -> u16 {
+    if side.len() == 0 { return if index % 2 == 0 { 0 } else { 180 } }
+    if str.eq_ignore_case(side, "L") || str.eq_ignore_case(side, "left") { return 0 }
+    if str.eq_ignore_case(side, "R") || str.eq_ignore_case(side, "right") { return 180 }
+    if str.eq_ignore_case(side, "T") || str.eq_ignore_case(side, "top") { return 270 }
+    if str.eq_ignore_case(side, "B") || str.eq_ignore_case(side, "bottom") { return 90 }
+    360
+}
+
+fn truth(v: &[u8]) -> Option<bool> {
+    if str.eq_ignore_case(v, "yes") || str.eq_ignore_case(v, "true") || str.eq(v, "1") { return Some(true) }
+    if v.len() == 0 || str.eq_ignore_case(v, "no") || str.eq_ignore_case(v, "false") || str.eq(v, "0") { return Some(false) }
+    None
+}
+
+struct Position { start: usize, end: usize, line: usize, explicit: bool }
+struct Function { number: [u8; ..32], name: [u8; ..128], role: u8, shape: u8, line: usize }
+struct Rows {
+    positions: [Position; >..], functions: [Function; >..],
+    count: [i64; 4], longest: [i64; 4], edge: [i64; 4], fixed: [bool; 4],
+}
+fn rows() -> Rows {
+    Rows { positions: [], functions: [], count: [0; 4], longest: [0; 4], edge: [0; 4], fixed: [false; 4] }
+}
+
+fn parse_row(s: &mut Symbol, r: &mut Rows, row: &csv.Record, h: &Header, err: &mut CsvIssue) -> bool {
+    let unit_text = cell(row, h[UNIT])
+    let unit = if unit_text.len() == 0 { 1 } else { str.parse_u32(unit_text).unwrap_or(65536) }
+    if unit > 65535 { return issue(err, "Invalid unit number") }
+    s.units = s.units.max(unit as u16)
+    let selected = unit == 0 || unit as u16 == s.unit
+
+    let number = cell(row, h[NUMBER])
+    let kind = cell(row, h[TYPE])
+    let form = cell(row, h[SHAPE])
+    let alternate = cell(row, h[ALTERNATE])
+    var buffer: [u8; 128] = undefined
+    let name: &[u8] = if h[NAME] == sx.NONE { "" } else {
+        match csv.text(csv.at(row, h[NAME]).unwrap(), &mut buffer) { Some(v) => v, None => return issue(err, "Pin name is too long") }
+    }
+    if name.len() > 128 || !one_line(name) { return issue(err, "Use a single-line pin name of at most 128 bytes") }
+    let electrical = if kind.len() == 0 { PASSIVE } else { role(kind).unwrap_or(255) }
+    let style = if form.len() == 0 { LINE } else { shape(form).unwrap_or(255) }
+    if electrical == 255 { return issue(err, "Unknown electrical pin type") }
+    if style == 255 { return issue(err, "Unknown pin shape") }
+    if alternate.len() > 0 {
+        if number.len() != 0 || alternate.len() > 32 || !one_line(alternate) || name.len() == 0 || !r.functions.try_reserve(1) {
+            return issue(err, "Alternate rows need a name and alternate_of, with number empty")
+        }
+        if selected {
+            var alt = Function { number: [], name: [], role: electrical, shape: style, line: err.line }
+            alt.number.extend(alternate)
+            alt.name.extend(name)
+            r.functions.push(alt)
+        }
+        return true
+    }
+    if number.len() == 0 || !one_line(number) { return issue(err, "A pin number is required") }
+    let angle = side_angle(cell(row, h[SIDE]), r.positions.len())
+    if angle >= 360 { return issue(err, "Side must be L, R, T or B") }
+    let length_cell = cell(row, h[LENGTH])
+    let length = if length_cell.len() == 0 { GRID * 2 } else { sx.millimetres(length_cell).unwrap_or(-1) }
+    if length < 0 || length > LIMIT { return issue(err, "Invalid length in millimetres") }
+    let hide = match truth(cell(row, h[HIDE])) { Some(v) => v, None => return issue(err, "Hidden must be yes or no") }
+    let x = cell(row, h[X])
+    let y = cell(row, h[Y])
+    let explicit = x.len() != 0 || y.len() != 0
+    var at = point(0, 0)
+    if explicit {
+        at = point(sx.millimetres(x).unwrap_or(LIMIT + 1), sx.millimetres(y).unwrap_or(LIMIT + 1))
+        if !in_range(at) { return issue(err, "Provide valid x_mm and y_mm together") }
+    }
+    if !selected { return true }
+    var pin = Pin { at: at, number: [], name: [], angle: angle, length: length, role: electrical, shape: style, hidden: hide }
+    pin.name.extend(name)
+    let first = s.pins.len()
+    if !numbered_pin(s, &pin, number) || !r.positions.try_reserve(1) {
+        return issue(err, "Invalid pad number or pin stack, or too many pins")
+    }
+    r.positions.push(Position { start: first, end: s.pins.len(), line: err.line, explicit: explicit })
+    let side = (angle / 90) as usize
+    r.count[side] += 1
+    r.longest[side] = r.longest[side].max(utf8.count(name).unwrap_or(0) as i64)
+    if explicit && !hide {
+        let end = tip(&pin)
+        if !in_range(end) { return issue(err, "Pin tip outside the drawing area") }
+        let edge = if side % 2 == 0 { end.x } else { end.y }
+        if !r.fixed[side] { r.edge[side] = edge } else if side == 0 || side == 3 {
+            r.edge[side] = r.edge[side].min(edge)
+        } else { r.edge[side] = r.edge[side].max(edge) }
+        r.fixed[side] = true
+    }
+    true
+}
+
+fn positions(s: &mut Symbol, r: &Rows, build: bool, err: &mut CsvIssue) -> bool {
+    // All four sides use a 100 mil pitch and a 50 mil half-step so the
+    // anchors stay on the standard grid with even and odd pin counts.
+    let width = GRID * (r.count[1].max(r.count[3]) + 1).max(4).max(2 + (r.longest[0] + r.longest[2]) / 2)
+    let height = GRID * (r.count[0].max(r.count[2]) + 1).max(3).max(2 + (r.longest[1] + r.longest[3]) / 2)
+    var edges = [-width, height, width, -height]
+    for i in 0..4 {
+        if r.fixed[i] { edges[i] = r.edge[i] }
+    }
+    if edges[0] >= edges[2] || edges[3] >= edges[1] {
+        // Nonrectangular layouts can still be imported at explicit locations.
+        edges = [-width, height, width, -height]
+    }
+    if build {
+        if !rectangle(s, point(edges[0], edges[3]), point(edges[2], edges[1]), 254000) {
+            return issue(err, "Generated body outside the drawing area")
+        }
+        s.body_strokes = s.strokes.len()
+    }
+    var next: [i64; 4] = [0; 4]
+    for row in &r.positions {
+        let pin = &s.pins[row.start]
+        let side = (pin.angle / 90) as usize
+        let tick = GRID * (2 * next[side] + 1 - r.count[side])
+        next[side] += 1
+        if row.explicit { continue }
+        let along_x = (edges[0] + edges[2]) / 2 + tick
+        let along_y = (edges[3] + edges[1]) / 2 + tick
+        let p = match side {
+            0 => point(edges[0] - pin.length, along_y),
+            1 => point(along_x, edges[1] + pin.length),
+            2 => point(edges[2] + pin.length, along_y),
+            _ => point(along_x, edges[3] - pin.length),
+        }
+        if !in_range(p) {
+            err.line = row.line
+            return issue(err, "Generated pin outside the drawing area")
+        }
+        for i in row.start..row.end { s.pins[i].at = p }
+    }
+    true
+}
+
+fn functions(s: &mut Symbol, src: &Symbol, rows: &Rows, preserve: bool, err: &mut CsvIssue) -> bool {
+    var ids: [map.Slot<&[u8], usize>; >..] = []
+    for row in &rows.positions {
+        for i in row.start..row.end {
+            if map.insert(&mut ids, &s.pins[i].number, i).is_some() {
+                err.line = row.line
+                return issue(err, "Duplicate pin number in this unit")
+            }
+        }
+    }
+    if preserve {
+        for a in &src.alternates {
+            if a.pin >= src.pins.len() { return issue(err, "Invalid alternate pin index") }
+            if let Some(i) = map.get(&ids, &src.pins[a.pin].number) {
+                if !s.alternates.try_reserve(1) { return issue(err, "Too many alternate functions") }
+                s.alternates.push(Alternate { pin: i, ..a })
+            }
+        }
+    }
+    for item in &rows.functions {
+        err.line = item.line
+        let i = match map.get(&ids, &item.number) { Some(i) => i, None => return issue(err, "Unknown alternate_of pin") }
+        if !s.alternates.try_reserve(1) { return issue(err, "Too many alternate functions") }
+        s.alternates.push(Alternate { pin: i, name: item.name, role: item.role, shape: item.shape })
+    }
+    true
+}
+
+// Pass build=false to keep the drawing and replace the pin table of an
+// existing unit. All changes are staged until validation succeeds.
+pub fn import_pins(dst: &mut Symbol, bytes: &[u8], name: &[u8], prefix: &[u8], unit: u16, build: bool, err: &mut CsvIssue) -> bool {
+    err.line = 1
+    err.message.clear()
+    if !utf8.valid(bytes) || str.find(bytes, 0).is_some() { return issue(err, "The pin table must be UTF-8") }
+    var s = empty()
+    if build {
+        if name.len() == 0 || name.len() > 192 || !one_line(name) || !prefix_ok(prefix) || unit == 0 {
+            return issue(err, "Check the symbol name, reference prefix and unit")
+        }
+        s.name.extend(name)
+        s.value.extend(name)
+        s.prefix.extend(prefix)
+        s.unit = unit
+    } else {
+        if !copy(&mut s, dst) { return issue(err, "The existing definition is too large") }
+        s.pins.clear()
+        s.alternates.clear()
+    }
+    var reader = csv.reader_with(bytes, csv.Options { trim: true, skip_empty: true, ..csv.RFC4180 })
+    let header = match csv.next_record(&mut reader) { Ok(Some(v)) => v, _ => return issue(err, "Missing CSV header") }
+    let h = match columns(&header) { Some(h) => h, None => return issue(err, "Use unique columns, including number and optional paired x_mm,y_mm") }
+    var r = rows()
+    loop {
+        err.line = csv.line(&reader)
+        let row = match csv.next_record(&mut reader) {
+            Ok(Some(v)) => v, Ok(None) => break,
+            Err(_) => return issue(err, "Malformed CSV row"),
+        }
+        if csv.len(&row) != csv.len(&header) { return issue(err, "Row and header have different field counts") }
+        if !parse_row(&mut s, &mut r, &row, &h, err) { return false }
+    }
+    if s.unit > s.units || s.pins.len() == 0 { return issue(err, "No pins for the selected unit") }
+    if !positions(&mut s, &r, build, err) || !functions(&mut s, dst, &r, !build && h[ALTERNATE] == sx.NONE, err) { return false }
+    if !redraw_pins(&mut s) || !copy(dst, &s) { return issue(err, "Invalid or oversized pin geometry") }
+    err.line = 0
+    true
+}
+
+pub fn from_csv(s: &mut Symbol, bytes: &[u8], name: &[u8], prefix: &[u8], unit: u16) -> bool {
+    var err = CSV_OK
+    import_pins(s, bytes, name, prefix, unit, true, &mut err)
+}
+
+pub fn load_csv(s: &mut Symbol, path_name: &[u8], name: &[u8], prefix: &[u8], unit: u16) -> bool {
+    let stamp = match file.stamp(path_name) { Ok(v) => v, Err(_) => return false }
+    var bytes: [u8; >..] = []
+    read_file(&mut bytes, path_name, stamp) && from_csv(s, &bytes, name, prefix, unit)
+}
+
+pub fn edit_csv(s: &mut Symbol, bytes: &[u8]) -> bool {
+    var err = CSV_OK
+    import_pins(s, bytes, "", "", s.unit, false, &mut err)
+}
+
+fn csv_mm(writer: &mut csv_write.Writer, nm: i64) {
+    var buf: [u8; 48] = undefined
+    let n = fmt.write(&mut buf, "{:.6}", nm as f64 / 1000000.0).unwrap()
+    writer.field(&buf[0..n])
+}
+
+// Returns the required byte count even when the caller's buffer is short.
+pub fn pin_csv(s: &Symbol, out: &mut [u8]) -> usize {
+    var w = csv.writer(out)
+    w.field("number").field("name").field("type").field("side").field("unit").field("x_mm").field("y_mm")
+    w.field("length_mm").field("shape").field("hidden").field("alternate_of").end_row()
+    for p in &s.pins {
+        let side: &[u8] = match p.angle { 0 => "L", 90 => "B", 180 => "R", _ => "T" }
+        w.field(&p.number).field(&p.name).field(role_name(p.role)).field(side).uint(s.unit as u64)
+        csv_mm(&mut w, p.at.x)
+        csv_mm(&mut w, p.at.y)
+        csv_mm(&mut w, p.length)
+        w.field(shape_name(p.shape)).field(if p.hidden { "yes" } else { "no" }).field("").end_row()
+    }
+    for a in &s.alternates {
+        if a.pin >= s.pins.len() { continue }
+        w.field("").field(&a.name).field(role_name(a.role)).field("").uint(s.unit as u64).field("").field("").field("")
+        w.field(shape_name(a.shape)).field("").field(&s.pins[a.pin].number).end_row()
+    }
+    csv_write.written(&w)
+}

@@ -178,3 +178,49 @@ fn symbol_expands_numeric_ranges_and_ball_lists_for_pad_checks() {
     assert(!sy.embedded(&mut s, &t, sx.ROOT, "U", 1, 1))
     assert(s.pins.len() == 8)
 }
+
+#[test]
+fn symbol_csv_builds_all_sides_multiunit_and_explicit_pins() {
+    var s = sy.empty()
+    let data = "Number,Name,Type,Side,Unit,x_mm,y_mm,length_mm,shape,hidden,alternate_of\r\n1,\"A, B\",input,L,1,,,,line,no,\r\n2,Q,output,R,1,,,,inverted,no,\r\n3,VCC,power_in,T,0,,,,,no,\r\n4,GND,power_in,B,0,,,,,no,\r\n5,\"Crystal \"\"CLK\"\"\",input,L,2,-15.240001,0.000002,1.27,clock,yes,\r\n,GPIO,bidirectional,,2,,,,line,,5\r\n"
+    assert(sy.from_csv(&mut s, data, "Dual", "U", 1))
+    assert(s.pins.len() == 4 && s.units == 2 && s.alternates.len() == 0)
+    assert(s.body_strokes == 4 && str.eq(&s.pins[0].name, "A, B"))
+    assert(s.pins[0].at.x < 0 && s.pins[1].at.x > 0 && s.pins[2].at.y < 0 && s.pins[3].at.y > 0)
+    assert(s.pins[0].angle == 0 && s.pins[1].angle == 180 && s.pins[2].angle == 270 && s.pins[3].angle == 90)
+    assert(sy.from_csv(&mut s, data, "Dual", "U", 2))
+    assert(s.pins.len() == 3 && s.alternates.len() == 1 && s.alternates[0].pin == 2)
+    assert(s.pins[2].at.x == -15240001 && s.pins[2].at.y == 2 && str.eq(&s.pins[2].name, "Crystal \"CLK\""))
+    assert(s.pins[2].hidden && s.pins[2].shape == sy.CLOCK)
+    var buf: [u8; 1024] = undefined
+    let n = sy.pin_csv(&s, &mut buf)
+    assert(n < buf.len() && sy.pin_csv(&s, &mut buf[0..2]) == n)
+    assert(sy.edit_csv(&mut s, &buf[0..n]))
+    assert(s.pins.len() == 3 && s.pins[2].at.y == 2 && s.alternates.len() == 1 && s.alternates[0].pin == 2)
+    var err = sy.CSV_OK
+    assert(!sy.import_pins(&mut s, "number,side\nA1,L\nA1,R\n", "Chip", "IC", 1, true, &mut err))
+    assert(err.line == 3 && str.contains(&err.message, "Duplicate") && s.pins.len() == 3)
+    assert(!sy.from_csv(&mut s, "number,side\n1,middle", "Chip", "IC", 1))
+    assert(!sy.from_csv(&mut s, "number,x_mm,y_mm\n1,1.27,", "Chip", "IC", 1))
+    assert(!sy.from_csv(&mut s, "number,hidden\n1,maybe", "Chip", "IC", 1))
+    assert(!sy.from_csv(&mut s, "number,role\n1,unknown", "Chip", "IC", 1))
+    assert(!sy.from_csv(&mut s, "number,name\n1,\"unterminated", "Chip", "IC", 1))
+    assert(s.pins.len() == 3 && s.alternates.len() == 1)
+}
+
+#[test]
+fn symbol_csv_scales_to_large_ic_and_rebuilds_leads_once() {
+    var pins: [u8; >..] = "number,name,type,side\n"
+    var row_data: [u8; 128] = undefined
+    for i in 0..144 {
+        let n = fmt.write(&mut row_data, "{},GPIO{},bidirectional,{}\n", i + 1, i, if i < 72 { "left" } else { "right" }).unwrap()
+        pins.extend(&row_data[0..n])
+    }
+    var s = sy.empty()
+    assert(sy.from_csv(&mut s, &pins, "MCU", "IC", 1))
+    assert(s.pins.len() == 144 && s.strokes.len() == 148)
+    assert(s.pins[0].at.y == -s.pins[71].at.y && s.pins[0].at.x == -s.pins[72].at.x)
+    s.pins[100].hidden = true
+    assert(sy.redraw_pins(&mut s) && s.strokes.len() == 147)
+    assert(sy.redraw_pins(&mut s) && s.strokes.len() == 147)
+}
