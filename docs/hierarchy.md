@@ -158,6 +158,10 @@ list of project references and an unused directory.
   immediate parent's labelled signals. Ordinary child net labels may also
   be bound explicitly. A dedicated child port without a binding produces
   an error. Parent and child spellings may differ.
+- Set `"allow_unused": true` on a port to carry spare signals through
+  a bus. The KiCad importer sets this for expanded bus members. Both
+  endpoints must exist. Once a member has a physical pin, normal direction
+  and drive checks apply. Scalar ports warn about missing pins by default.
 - The directions are `in`, `out`, `inout`, `tristate` and `passive`. The
   default is `passive`. A direction describes the child's interface. A
   tri-state port is checked for an internal source like an output, and
