@@ -1,0 +1,119 @@
+use hierarchy as h
+use encoding.json
+use fmt
+use encoding.json.write.Writer
+use collections.intern
+
+// Keep unknown per-class properties. Index by decoded class name, since
+// source order need not coincide with native priority order.
+struct ClassVersions {
+    names: intern.Interner, rows: [SettingsPatch; >..],
+    renumber: bool, rebuild: bool,
+}
+fn versions() -> ClassVersions {
+    ClassVersions { names: intern.new(), rows: [], renumber: false, rebuild: false }
+}
+
+fn collect_classes(v: &mut ClassVersions, val: json.Value, origin: u8) -> bool {
+    if !json.exists(val) || json.is_null(val) { return true }
+    if !json.is_array(val) { return false }
+    var entries = json.iter(val)
+    while let Some(rule) = json.next(&mut entries) {
+        let name = match json.decode<h.Path>(json.get(rule, "name")) { Ok(k) => k, Err(_) => return false }
+        let id = intern.intern(&mut v.names, &name) as usize
+        if id == v.rows.len() {
+            if !v.rows.try_reserve(1) { return false }
+            let missing = json.at(rule, h.NONE)
+            v.rows.push(SettingsPatch { source: missing, prior: missing, edited: missing })
+        }
+        let item = &mut v.rows[id]
+        if origin == SOURCE {
+            if json.exists(item.source) { return false }
+            item.source = rule
+        } else if origin == PRIOR {
+            if json.exists(item.prior) { return false }
+            item.prior = rule
+        } else {
+            if json.exists(item.edited) { return false }
+            item.edited = rule
+        }
+    }
+    true
+}
+
+fn plan_classes(result: &mut Imported, v: &mut ClassVersions, x: SettingsPatch, links: &MemberChanges) -> bool {
+    if !collect_classes(v, x.source, SOURCE) || !collect_classes(v, x.prior, PRIOR) ||
+        !collect_classes(v, x.edited, EDITED) {
+        return fail(result, "Cannot merge invalid or duplicate class names. Check for a class named after a differential pair.")
+    }
+    v.rebuild = !json.is_array(x.source) || changed_links(links)
+    for item in &v.rows {
+        if changed(member(item, "priority")) { v.renumber = true }
+        if json.has(item.source, "nets") { v.rebuild = true }
+        // Never replace a source definition which could not be imported.
+        if json.exists(item.source) && !json.exists(item.prior) && json.exists(item.edited) {
+            return fail(result, "Cannot merge a class that was skipped on import. Check the original definition.")
+        }
+    }
+    // A deleted class must not leave a dangling board-only assignment.
+    for link in &links.rows {
+        if !keep_link(link) { continue }
+        if let Some(id) = intern.lookup(&v.names, intern.get(&links.names, link.key.rule)) {
+            let rule = &v.rows[id as usize]
+            if json.exists(rule.prior) && !json.exists(rule.edited) {
+                let message = fmt.text(n = 640, "Cannot merge. Class {} is still assigned to {} in KiCad.",
+                    intern.get(&links.names, link.key.rule), intern.get(&links.names, link.key.signal))
+                return fail(result, fmt.bytes(&message))
+            }
+        }
+    }
+    true
+}
+
+fn write_classes(w: &mut Writer, v: &ClassVersions) -> bool {
+    w.key("classes").begin_array()
+    for item in &v.rows {
+        if !json.exists(item.edited) && json.exists(item.prior) { continue }
+        if !json.exists(item.source) { w.raw(json.raw(item.edited))
+            continue }
+        if !changed(item) && !v.renumber && !json.has(item.source, "nets") { w.raw(json.raw(item.source))
+            continue }
+        w.begin_object()
+        if !merge_fields(w, item, &["nets", "priority"]) { return false }
+        let priority = member(item, "priority")
+        if v.renumber && json.exists(priority.edited) { w.key("priority").raw(json.raw(priority.edited)) } else if json.exists(priority.source) { w.key("priority").raw(json.raw(priority.source)) }
+        w.end()
+    }
+    w.end()
+    true
+}
+
+fn net_patch(w: &mut Writer, x: SettingsPatch, links: &MemberChanges, v: &ClassVersions, revise: bool) -> bool {
+    if !revise {
+        if json.exists(x.source) { w.key("net_settings").raw(json.raw(x.source)) }
+        return true
+    }
+    w.key("net_settings").begin_object()
+    if !v.rebuild {
+        if !preserve_fields(w, x.source, &["classes"]) || !write_classes(w, v) { return false }
+        w.end()
+        return true
+    }
+    if !preserve_fields(w, x.source, &["classes", "meta", "netclass_assignments", "netclass_patterns"]) { return false }
+    let meta = json.get(x.source, "meta")
+    let version = json.as_u32(json.get(meta, "version")).unwrap_or(0)
+    w.key("meta").begin_object()
+    if !preserve_fields(w, meta, &["version"]) { return false }
+    w.key("version").uint(version.max(4) as u64).end()
+    if !write_classes(w, v) { return false }
+    write_direct(w, links)
+    if !write_patterns(w, links, x.source) { return false }
+    w.end()
+    true
+}
+
+fn needs_metadata(p: &h.Project) -> bool {
+    if p.pairs.len() > 0 { return true }
+    for rule in &p.classes { if rule.max_length_nm > 0 || rule.impedance_ohms > 0 { return true } }
+    false
+}

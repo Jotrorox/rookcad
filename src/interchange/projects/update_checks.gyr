@@ -1,7 +1,6 @@
 use hierarchy as h
 use circuit as c
 use drawing as dr
-use interchange as ix
 use str
 use collections.map
 use collections.intern
@@ -109,6 +108,27 @@ fn same_signals(a: &h.Project, b: &h.Project, pages: &[Page], nets: &mut Network
     true
 }
 
+fn same_net_rules(a: &h.Project, i: usize, b: &h.Project, j: usize) -> bool {
+    let x = &a.nets[i]
+    let y = &b.nets[j]
+    if x.class_count != y.class_count { return false }
+    for k in 0..x.class_count {
+        let old = &a.memberships[x.class_start + k]
+        let next = &b.memberships[y.class_start + k]
+        if old.direct != next.direct || old.graphic != next.graphic ||
+            !str.eq(&a.classes[old.class].name, &b.classes[next.class].name) { return false }
+    }
+    let prior = h.effective_class(a, i)
+    let after = h.effective_class(b, j)
+    for k in 0..h.DIMENSIONS {
+        if h.specified(&prior, k) != h.specified(&after, k) || h.dimension(&prior, k) != h.dimension(&after, k) { return false }
+    }
+    prior.impedance_ohms == after.impedance_ohms && prior.max_length_nm == after.max_length_nm &&
+        prior.line_style.unwrap_or(255) == after.line_style.unwrap_or(255) &&
+        str.eq(&prior.schematic_color, &after.schematic_color) && str.eq(&prior.pcb_color, &after.pcb_color) &&
+        str.eq(&prior.tuning_profile, &after.tuning_profile)
+}
+
 fn verify_book(result: &mut Imported, expected: &h.Project, reopened: &h.Project) -> bool {
     var pages: [Page; >..] = []
     if !align_pages(result, reopened, expected, &mut pages, false) { return false }
@@ -124,12 +144,11 @@ fn verify_book(result: &mut Imported, expected: &h.Project, reopened: &h.Project
     if !same_conductors(expected, reopened, &pages, &mut nets) { return fail(result, "Reopening changed wire connectivity") }
     if !same_signals(expected, reopened, &pages, &mut nets) { return fail(result, "Reopening changed a label or its electrical scope") }
     if result.metadata && expected.pairs.len() != reopened.pairs.len() { return fail(result, "Differential pairs changed on reimport") }
-    var different = false
     for i in 0..nets.forward.len() {
         let j = nets.forward[i]
         if j == h.NONE || expected.nets[i].global != reopened.nets[j].global ||
             expected.nets[i].pins != reopened.nets[j].pins { return fail(result, "Reopening changed a net or its scope") }
-        if !str.eq(&h.class_names(expected, i), &h.class_names(reopened, j)) { different = true }
+        if !same_net_rules(expected, i, reopened, j) { return fail(result, "Net class assignments or effective rules changed on reimport") }
         if result.metadata {
             let a = expected.nets[i].pair
             let b = reopened.nets[j].pair
@@ -139,15 +158,7 @@ fn verify_book(result: &mut Imported, expected: &h.Project, reopened: &h.Project
                 expected.pairs[a].skew_nm != reopened.pairs[b].skew_nm) {
                 return fail(result, "Differential pair polarity, gap or skew changed on reimport")
             }
-            let prior = h.effective_class(expected, i)
-            let after = h.effective_class(reopened, j)
-            if prior.max_length_nm != after.max_length_nm || prior.impedance_ohms != after.impedance_ohms {
-                return fail(result, "Length or impedance targets changed on reimport")
-            }
         }
-    }
-    if different {
-        ix.warning(&mut result.report, ix.ADVISORY, 0, "Net class assignments differ. The copy keeps the original KiCad settings.", "", "")
     }
     true
 }

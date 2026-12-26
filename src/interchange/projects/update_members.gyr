@@ -1,0 +1,132 @@
+use hierarchy as h
+use encoding.json
+use encoding.json.write.Writer
+use collections.map
+use collections.intern
+
+// A KiCad project can also contain assignments for nets found only on
+// the PCB. Only remove a membership the native importer actually owned.
+// A generated exact pattern and its direct assignment have separate keys.
+const PRIOR: u8 = 1
+const EDITED: u8 = 2
+const SOURCE: u8 = 4
+struct MemberKey { signal: u32, rule: u32, pattern: bool }
+struct MemberChange { key: MemberKey, origins: u8 }
+struct MemberChanges {
+    names: intern.Interner, rows: [MemberChange; >..],
+    by_key: [map.Slot<MemberKey, usize>; >..],
+}
+
+fn member_changes() -> MemberChanges { MemberChanges { names: intern.new(), rows: [], by_key: [] } }
+
+fn track_member(rows: &mut MemberChanges, signal: json.Value, name: json.Value, pattern: bool, origin: u8) -> bool {
+    let net = match json.decode<h.Path>(signal) { Ok(v) => v, Err(_) => return false }
+    let rule = match json.decode<h.Path>(name) { Ok(v) => v, Err(_) => return false }
+    let key = MemberKey { signal: intern.intern(&mut rows.names, &net),
+        rule: intern.intern(&mut rows.names, &rule), pattern: pattern }
+    if let Some(i) = map.get(&rows.by_key, key) {
+        rows.rows[i].origins |= origin
+    } else {
+        if rows.rows.len() >= SETTINGS_NODES || !rows.rows.try_reserve(1) { return false }
+        let _ = map.insert(&mut rows.by_key, key, rows.rows.len())
+        rows.rows.push(MemberChange { key: key, origins: origin })
+    }
+    true
+}
+
+fn read_links(rows: &mut MemberChanges, obj: json.Value, origin: u8) -> bool {
+    let direct = json.get(obj, "netclass_assignments")
+    if json.exists(direct) && !json.is_null(direct) && !json.is_object(direct) { return false }
+    var entries = json.iter(direct)
+    var seen = intern.new()
+    while let Some(v) = json.next(&mut entries) {
+        let signal = json.key(v)
+        let name = match json.decode<h.Path>(signal) { Ok(k) => k, Err(_) => return false }
+        if intern.lookup(&seen, &name).is_some() { return false }
+        let _ = intern.intern(&mut seen, &name)
+        if json.is_array(v) {
+            var names = json.iter(v)
+            while let Some(rule) = json.next(&mut names) {
+                if !track_member(rows, signal, rule, false, origin) { return false }
+            }
+        } else if !track_member(rows, signal, v, false, origin) { return false }
+    }
+    // Move older class-local lists into the version 4 assignment object.
+    var classes = json.iter(json.get(obj, "classes"))
+    while let Some(rule) = json.next(&mut classes) {
+        let nets = json.get(rule, "nets")
+        if !json.exists(nets) || json.is_null(nets) { continue }
+        if !json.is_array(nets) { return false }
+        var values = json.iter(nets)
+        while let Some(name) = json.next(&mut values) {
+            if !track_member(rows, name, json.get(rule, "name"), false, origin) { return false }
+        }
+    }
+    let patterns = json.get(obj, "netclass_patterns")
+    if json.exists(patterns) && !json.is_array(patterns) && !json.is_null(patterns) { return false }
+    var items = json.iter(patterns)
+    while let Some(v) = json.next(&mut items) {
+        if !track_member(rows, json.get(v, "pattern"), json.get(v, "netclass"), true, origin) { return false }
+    }
+    true
+}
+
+fn changed_links(rows: &MemberChanges) -> bool {
+    for v in &rows.rows {
+        if ((v.origins & PRIOR) == 0) != ((v.origins & EDITED) == 0) { return true }
+    }
+    false
+}
+
+fn keep_link(v: MemberChange) -> bool {
+    (v.origins & EDITED) != 0 || (v.origins & (SOURCE | PRIOR)) == SOURCE
+}
+
+fn write_direct(w: &mut Writer, rows: &MemberChanges) {
+    var start: [usize; >..] = []
+    var next: [usize; >..] = []
+    for _i in 0..intern.len(&rows.names) { start.push(h.NONE) }
+    for _i in 0..rows.rows.len() { next.push(h.NONE) }
+    var k = rows.rows.len()
+    while k > 0 {
+        k -= 1
+        let v = rows.rows[k]
+        if v.key.pattern || !keep_link(v) { continue }
+        let id = v.key.signal as usize
+        next[k] = start[id]
+        start[id] = k
+    }
+    w.key("netclass_assignments").begin_object()
+    for i in 0..start.len() {
+        var j = start[i]
+        if j == h.NONE { continue }
+        w.key(intern.get(&rows.names, i as u32)).begin_array()
+        while j != h.NONE {
+            w.str(intern.get(&rows.names, rows.rows[j].key.rule))
+            j = next[j]
+        }
+        w.end()
+    }
+    w.end()
+}
+
+fn write_patterns(w: &mut Writer, rows: &MemberChanges, original: json.Value) -> bool {
+    w.key("netclass_patterns").begin_array()
+    var items = json.iter(json.get(original, "netclass_patterns"))
+    while let Some(v) = json.next(&mut items) {
+        let pattern = match json.decode<h.Path>(json.get(v, "pattern")) { Ok(k) => k, Err(_) => return false }
+        let name = match json.decode<h.Path>(json.get(v, "netclass")) { Ok(k) => k, Err(_) => return false }
+        let signal = match intern.lookup(&rows.names, &pattern) { Some(k) => k, None => return false }
+        let rule = match intern.lookup(&rows.names, &name) { Some(k) => k, None => return false }
+        let key = MemberKey { signal: signal, rule: rule, pattern: true }
+        let id = match map.get(&rows.by_key, key) { Some(k) => k, None => return false }
+        if keep_link(rows.rows[id]) { w.raw(json.raw(v)) }
+    }
+    for row in &rows.rows {
+        if !row.key.pattern || (row.origins & SOURCE) != 0 || !keep_link(row) { continue }
+        w.begin_object().key("netclass").str(intern.get(&rows.names, row.key.rule))
+        w.key("pattern").str(intern.get(&rows.names, row.key.signal)).end()
+    }
+    w.end()
+    true
+}

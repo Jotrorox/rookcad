@@ -75,10 +75,11 @@ fn erc_patch(w: &mut Writer, x: SettingsPatch) -> bool {
     true
 }
 
-fn settings_size(data: &mut [u8], x: SettingsPatch) -> usize {
+fn settings_size(data: &mut [u8], x: SettingsPatch, links: &MemberChanges, classes: &ClassVersions, revise: bool) -> usize {
     var w = json.pretty(data, 2)
     w.begin_object()
-    if !preserve_fields(&mut w, x.source, &["erc", "schematic"]) || !erc_patch(&mut w, member(x, "erc")) { return 0 }
+    if !preserve_fields(&mut w, x.source, &["erc", "schematic", "net_settings"]) || !erc_patch(&mut w, member(x, "erc")) { return 0 }
+    if !net_patch(&mut w, member(x, "net_settings"), links, classes, revise) { return 0 }
     let grid = member(x, "schematic")
     if changed(grid) {
         w.key("schematic").begin_object()
@@ -116,7 +117,17 @@ fn settings_copy(result: &mut Imported, original: &h.Project, p: &h.Project,
     let b = projected(p, &mut after)
     if a.is_none() || b.is_none() { return fail(result, "Cannot compare project rules") }
     let rules = SettingsPatch { source: json.at(a.unwrap(), h.NONE), prior: a.unwrap(), edited: b.unwrap() }
-    let edit = changed(member(rules, "erc")) || changed(member(rules, "schematic"))
+    let nets = member(rules, "net_settings")
+    var links = member_changes()
+    result.metadata = result.metadata || needs_metadata(p)
+    var revise = result.metadata && original.netlist_revision.unwrap_or(0) == 0
+    if changed(nets) || revise {
+        if !read_links(&mut links, nets.prior, PRIOR) || !read_links(&mut links, nets.edited, EDITED) {
+            return fail(result, "Cannot compare KiCad net class assignments")
+        }
+        revise = revise || changed(member(nets, "classes")) || changed_links(&links)
+    }
+    let edit = revise || changed(member(rules, "erc")) || changed(member(rules, "schematic"))
     if !edit && input.bytes.len() == 0 { return true }
     if !book.files.try_reserve(1) { return fail(result, "Cannot track KiCad settings file") }
     if edit {
@@ -125,11 +136,16 @@ fn settings_copy(result: &mut Imported, original: &h.Project, p: &h.Project,
             Some(v) => v, None => return fail(result, "Cannot merge invalid KiCad project settings"),
         }
         let patch = SettingsPatch { source: source, ..rules }
+        if revise && !read_links(&mut links, json.get(source, "net_settings"), SOURCE) {
+            return fail(result, "Cannot merge invalid KiCad net class assignments")
+        }
+        var classes = versions()
+        if revise && !plan_classes(result, &mut classes, member(member(patch, "net_settings"), "classes"), &links) { return false }
         var dry: [u8; 1] = undefined
-        let size = settings_size(&mut dry, patch)
+        let size = settings_size(&mut dry, patch, &links, &classes, revise)
         var data: [u8; >..] = []
         if size == 0 || size > SETTINGS_LIMIT || !storage.grow(&mut data, size) ||
-            settings_size(&mut data, patch) != size || !documents.create_new(&output, &data) {
+            settings_size(&mut data, patch, &links, &classes, revise) != size || !documents.create_new(&output, &data) {
             return fail(result, "Cannot merge KiCad project settings. Check the original or export a fresh project.")
         }
     } else if !documents.create_new(&output, &input.bytes) { return fail(result, "Could not preserve the original KiCad project settings") }

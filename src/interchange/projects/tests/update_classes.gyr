@@ -1,0 +1,183 @@
+use hierarchy as h
+use interchange.projects as kp
+use os.file
+use os.temp
+use os.dir
+use os.process
+use storage.documents
+use encoding.json
+use str
+use fmt
+
+fn confirm_class(folder: &[u8], text: &[u8]) {
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) { return }
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, folder)
+    process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "result.xml", "main.kicad_sch"])
+    var output: [u8; >..] = []
+    var err: [u8; >..] = []
+    assert(process.capture(&mut cmd, &mut output, &mut err).unwrap().code == 0)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&import_path(folder, "result.xml"), &mut data).unwrap()
+    if !str.contains(&data, text) { fmt.println("Missing net class {} in {}", text, folder) }
+    assert(str.contains(&data, text))
+}
+
+#[test]
+fn new_project_classes_pairs_and_companion_work_without_existing_settings() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-add-class-", &mut root).unwrap()
+    local_channels(&root)
+    file.remove(&import_path(&root, "main.kicad_pro")).unwrap()
+    let main = import_path(&root, "main.kicad_sch")
+    let target = import_path(&root, "copy")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    assert(h.set_class(&mut p, "Analog", "root:SENSOR_A", 185000, 225000))
+    assert(h.set_class(&mut p, "Slow", "pattern /SENSOR_?", 275000, 160000))
+    assert(h.set_pair(&mut p, "Left", "root:SENSOR_B", "root:SENSOR_A", 175000))
+    p.pairs[0].skew_nm = 440000
+    p.classes[0].impedance_ohms = 90
+    p.classes[1].max_length_nm = 33000000
+    let edit = import_path(&root, "revision.rookpro")
+    assert(h.write(&p, &edit))
+    update_source(&mut r, &edit, &main, &target)
+    assert(file.is_file(&import_path(&target, "main.net.json")))
+    assert(!file.exists(&import_path(&root, "main.kicad_pro")) && !file.exists(&import_path(&root, "main.net.json")))
+    var next = kp.empty()
+    assert(kp.convert(&mut next, &r.manifest, &import_path(&root, "reopen")))
+    assert(h.load(&mut p, &next.manifest) && h.compile(&mut p))
+    assert(p.pairs.len() == 1 && p.pairs[0].skew_nm == 440000 && p.pairs[0].gap_nm == 175000)
+    assert(p.classes.len() == 2 && p.assignments.len() == 2)
+    let up = h.find_net(&p, "R2.1").unwrap()
+    let down = h.find_net(&p, "R1.1").unwrap()
+    assert(p.nets[up].positive && !p.nets[down].positive && p.nets[down].class_count == 2)
+    let low = h.effective_class(&p, down)
+    let high = h.effective_class(&p, up)
+    assert(low.width_nm == 185000 && low.clearance_nm == 225000 && low.impedance_ohms == 90 && low.max_length_nm == 33000000)
+    assert(high.width_nm == 275000 && high.diff_pair_gap_nm == 175000)
+    confirm_class(&target, "name=\"/SENSOR_A\" class=\"RookPair_Left,Analog,Slow,Default\"")
+    dir.remove_all(&root).unwrap()
+}
+
+fn prior_classes(name: &[u8]) {
+    var text: [u8; >..] = []
+    text.extend("{\"board\":{\"zones\":[1,2]},\"net_settings\":{\"meta\":{\"version\":2,\"vendor\":54},")
+    text.extend("\"net_colors\":{\"/SENSOR_A\":\"red\"},\"classes\":[")
+    text.extend("{\"name\":\"Standard\",\"priority\":50,\"track_width\":0.2220,\"nets\":[\"GND\",\"/PCB_ONLY\"],\"extra\":[false, true]},")
+    text.extend("{\"name\":\"First\",\"priority\":1,\"clearance\":0.100,\"via_diameter\":0.6},")
+    text.extend("{\"name\":\"Default\",\"priority\":2147483647,\"track_width\":0.25}],")
+    text.extend("\"netclass_assignments\":{\"/SENSOR_A\":\"First\",\"/wrong\\/path\":[\"First\",\"Standard\"]},")
+    text.extend("\"netclass_patterns\":[{\"netclass\":\"Standard\",\"pattern\":\"/SENSOR_?\",\"vendor\":8},")
+    text.extend("{\"netclass\":\"First\",\"pattern\":\"^/SENSOR_A$\"}]}}")
+    file.write_all(name, &text).unwrap()
+}
+
+#[test]
+fn changed_priorities_dimensions_and_selectors_preserve_board_nets_and_legacy_settings() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-class-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_pro")
+    prior_classes(&main)
+    let target = import_path(&root, "copy")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest) && h.compile(&mut p))
+    assert(p.classes.len() == 3 && p.assignments.len() == 3)
+    assert(str.eq(&p.classes[0].name, "First"))
+    p.assignments.clear()
+    h.set_dimension(&mut p.classes[0], 1, 0)
+    p.classes[0].via_diameter_nm = 0
+    assert(h.set_class(&mut p, "Standard", "pattern /SENSOR_?", 222000, 150000))
+    assert(h.set_class(&mut p, "First", "root:SENSOR_B", 0, 0))
+    assert(h.set_class(&mut p, "Second", "root:SENSOR_A", 175000, 325000))
+    let edit = import_path(&root, "edited.rookpro")
+    assert(h.write(&p, &edit))
+    update_source(&mut r, &edit, &main, &target)
+    var d = documents.document()
+    assert(r.report.ignored == 3 && file.is_file(&import_path(&target, "update-report.json")))
+    let settings = documents.read_json(&mut d, &import_path(&target, "main.kicad_pro"), 16384, 4096).unwrap()
+    let nets = json.get(settings, "net_settings")
+    assert(str.eq(json.raw(json.get(settings, "board")), "{\"zones\":[1,2]}"))
+    assert(json.as_u8(json.get(json.get(nets, "meta"), "vendor")) == Some(54))
+    assert(json.as_u8(json.get(json.get(nets, "meta"), "version")) == Some(4))
+    assert(json.eq(json.get(json.get(nets, "net_colors"), "/SENSOR_A"), "red"))
+    let standard = json.at(json.get(nets, "classes"), 0)
+    assert(!json.has(standard, "nets") && str.eq(json.raw(json.get(standard, "extra")), "[false, true]"))
+    assert(str.eq(json.raw(json.get(standard, "track_width")), "0.2220"))
+    let assigned = json.get(nets, "netclass_assignments")
+    assert(!json.has(assigned, "GND") && json.eq(json.at(json.get(assigned, "/PCB_ONLY"), 0), "Standard"))
+    assert(json.len(json.get(assigned, "/wrong/path")) == 2)
+    assert(json.eq(json.at(json.get(assigned, "/SENSOR_A"), 0), "Second"))
+    assert(json.eq(json.at(json.get(assigned, "/SENSOR_B"), 0), "First"))
+    let patterns = json.get(nets, "netclass_patterns")
+    assert(json.len(patterns) == 3 && json.as_u8(json.get(json.at(patterns, 0), "vendor")) == Some(8))
+    var next = kp.empty()
+    assert(kp.convert(&mut next, &r.manifest, &import_path(&root, "reopen")))
+    assert(h.load(&mut p, &next.manifest) && h.compile(&mut p))
+    let a = h.effective_class(&p, h.find_net(&p, "R1.1").unwrap())
+    let b = h.effective_class(&p, h.find_net(&p, "R2.1").unwrap())
+    assert(a.width_nm == 222000 && a.clearance_nm == 150000)
+    assert(b.width_nm == 222000 && b.clearance_nm == 0 && h.specified(&b, 1) && !h.specified(&b, 2))
+    confirm_class(&target, "name=\"/SENSOR_A\" class=\"Standard,Second,Default\"")
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn removing_a_class_still_assigned_to_board_only_nets_rejects_the_copy() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-conflict-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_pro")
+    prior_classes(&main)
+    let target = import_path(&root, "copy")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    p.classes.clear()
+    p.assignments.clear()
+    let edit = import_path(&root, "edited.rookpro")
+    assert(h.write(&p, &edit))
+    assert(!kp.update(&mut r, &edit, &main, &target))
+    assert(!file.exists(&target) && str.contains(&r.report.message, "still assigned"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn dimensional_edits_do_not_invent_patterns_or_reorder_cached_assignments() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-width-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_pro")
+    let target = import_path(&root, "copy")
+    let direct = "{\"/SENSOR_B\":[\"Sensor\"], \"/SENSOR_A\":[\"Sensor\"]}"
+    var bytes: [u8; >..] = []
+    bytes.extend("{\"net_settings\":{\"classes\":[{\"name\":\"Sensor\",\"priority\":92,\"track_width\":0.125}],")
+    bytes.extend("\"netclass_assignments\":")
+    bytes.extend(direct)
+    bytes.extend(",\"netclass_patterns\":null}}")
+    file.write_all(&main, &bytes).unwrap()
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    assert(h.set_class(&mut p, "Sensor", "", 256000, 0))
+    let edit = import_path(&root, "edited.rookpro")
+    assert(h.write(&p, &edit))
+    update_source(&mut r, &edit, &main, &target)
+    var d = documents.document()
+    let settings = documents.read_json(&mut d, &import_path(&target, "main.kicad_pro"), 16384, 4096).unwrap()
+    let nets = json.get(settings, "net_settings")
+    assert(json.is_null(json.get(nets, "netclass_patterns")))
+    assert(str.eq(json.raw(json.get(nets, "netclass_assignments")), direct))
+    let first = json.at(json.get(nets, "classes"), 0)
+    assert(json.as_u8(json.get(first, "priority")) == Some(92))
+    assert(json.as_f64(json.get(first, "track_width")).unwrap() == 0.256)
+    dir.remove_all(&root).unwrap()
+}
