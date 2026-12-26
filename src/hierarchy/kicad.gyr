@@ -459,6 +459,28 @@ pub fn kicad_signals(p: &Project, out: &mut [Qualified; >..]) -> bool {
     true
 }
 
+// KiCad applies the root sheet's electrical settings to the whole tree.
+// Local waivers are keyed to native objects and cannot be translated.
+pub fn local_checks(p: &Project) -> (bool, bool, bool) {
+    var top: usize = 0
+    while top < p.sheets.len() && p.sheets[top].parent != NONE { top += 1 }
+    if top == p.sheets.len() { return (false, false, false) }
+    let root_page = &p.sheets[top]
+    var different = false
+    var native = false
+    var waivers = p.waivers.len() > 0
+    for v in &p.sheets {
+        if v.grid != root_page.grid || !c.same_settings(&v.policy, &root_page.policy) { different = true }
+        if v.policy.count > 0 { waivers = true }
+        for k in 0..c.RULES {
+            let code = k as u8 + 1
+            if v.policy.levels[k] != c.INHERIT && code != c.PAIR_LIMIT && code != c.DRIVERS && code != c.PIN_CONFLICT &&
+                handoff.kicad_erc_key(code).len() == 0 { native = true }
+        }
+    }
+    (different, native, waivers)
+}
+
 fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
     var w = json.pretty(data, 2)
     w.begin_object().key("meta").begin_object().key("filename").str("RookCAD.kicad_pro")
@@ -532,11 +554,22 @@ fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
     w.written()
 }
 
-fn write_rules(p: &Project, b: &Book, destination: &[u8], review: bool) -> bool {
-    var data: [u8; >..] = []
+fn rules_bytes(p: &Project, b: &Book, data: &mut [u8; >..], limit: usize) -> bool {
     var dry: [u8; 1] = undefined
     let size = rules_size(p, b, &mut dry)
-    if size > 128 * 1024 * 1024 || !storage.grow(&mut data, size) || rules_size(p, b, &mut data) != size { return false }
+    size <= limit && storage.grow(data, size) && rules_size(p, b, data) == size
+}
+
+// Use the same names, dimensions, rule mappings and priorities for an
+// update as a new export. The source project still owns its other settings.
+pub fn kicad_settings(p: &Project, data: &mut [u8; >..], limit: usize) -> bool {
+    var b = new_book()
+    p.compiled && data.len() == 0 && layout(p, &mut b) && rules_bytes(p, &b, data, limit)
+}
+
+fn write_rules(p: &Project, b: &Book, destination: &[u8], review: bool) -> bool {
+    var data: [u8; >..] = []
+    if !rules_bytes(p, b, &mut data, 128 * 1024 * 1024) { return false }
     if review { return create_file(destination, &data) }
     file.write_atomic_mode(destination, &data, 0x180).is_ok()
 }

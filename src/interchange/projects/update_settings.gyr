@@ -1,0 +1,138 @@
+use hierarchy as h
+use interchange as ix
+use encoding.json
+use encoding.json.write.Writer
+use storage
+use storage.documents
+use os.file
+use collections.intern
+use str
+
+const SETTINGS_LIMIT: usize = 16 * 1024 * 1024
+const SETTINGS_NODES: usize = 2000000
+
+// Compare the two native projections and change only what was edited.
+// The original file can contain board, library and tool-specific settings
+// which have no counterpart in a schematic.
+struct SettingsPatch { source: json.Value, prior: json.Value, edited: json.Value }
+
+fn member(x: SettingsPatch, key: &[u8]) -> SettingsPatch {
+    SettingsPatch { source: json.get(x.source, key), prior: json.get(x.prior, key), edited: json.get(x.edited, key) }
+}
+
+fn changed(x: SettingsPatch) -> bool { !str.eq(json.raw(x.prior), json.raw(x.edited)) }
+
+fn reserved(key: &[u8], omit: &[&[u8]]) -> bool {
+    for s in omit { if str.eq(key, s) { return true } }
+    false
+}
+
+// Missing and null are different. In particular removing a severity or
+// a class dimension restores inheritance. Keep the source's exact spelling
+// for untouched values, even when the import normalized a number or a name.
+fn merge_fields(w: &mut Writer, x: SettingsPatch, omit: &[&[u8]]) -> bool {
+    if json.exists(x.source) && !json.is_object(x.source) && !json.is_null(x.source) { return false }
+    var seen = intern.new()
+    var entries = json.iter(x.source)
+    while let Some(v) = json.next(&mut entries) {
+        let key = match json.decode<h.Path>(json.key(v)) { Ok(k) => k, Err(_) => return false }
+        if intern.lookup(&seen, &key).is_some() { return false }
+        let _ = intern.intern(&mut seen, &key)
+        if reserved(&key, omit) { continue }
+        let a = json.get(x.prior, &key)
+        let b = json.get(x.edited, &key)
+        if str.eq(json.raw(a), json.raw(b)) { w.key(&key).raw(json.raw(v)) } else if json.exists(b) { w.key(&key).raw(json.raw(b)) }
+    }
+    var next = json.iter(x.edited)
+    while let Some(v) = json.next(&mut next) {
+        let key = match json.decode<h.Path>(json.key(v)) { Ok(k) => k, Err(_) => return false }
+        if reserved(&key, omit) || intern.lookup(&seen, &key).is_some() { continue }
+        if !str.eq(json.raw(json.get(x.prior, &key)), json.raw(v)) { w.key(&key).raw(json.raw(v)) }
+    }
+    true
+}
+
+fn preserve_fields(w: &mut Writer, v: json.Value, omit: &[&[u8]]) -> bool {
+    let absent = json.at(v, h.NONE)
+    merge_fields(w, SettingsPatch { source: v, prior: absent, edited: absent }, omit)
+}
+
+fn erc_patch(w: &mut Writer, x: SettingsPatch) -> bool {
+    if !changed(x) {
+        if json.exists(x.source) { w.key("erc").raw(json.raw(x.source)) }
+        return true
+    }
+    w.key("erc").begin_object()
+    if !merge_fields(w, x, &["rule_severities", "meta"]) { return false }
+    if json.has(x.source, "meta") { w.key("meta").raw(json.raw(json.get(x.source, "meta"))) } else if json.has(x.edited, "meta") { w.key("meta").raw(json.raw(json.get(x.edited, "meta"))) }
+    let rules = member(x, "rule_severities")
+    if changed(rules) {
+        w.key("rule_severities").begin_object()
+        if !merge_fields(w, rules, &[]) { return false }
+        w.end()
+    } else if json.exists(rules.source) { w.key("rule_severities").raw(json.raw(rules.source)) }
+    w.end()
+    true
+}
+
+fn settings_size(data: &mut [u8], x: SettingsPatch) -> usize {
+    var w = json.pretty(data, 2)
+    w.begin_object()
+    if !preserve_fields(&mut w, x.source, &["erc", "schematic"]) || !erc_patch(&mut w, member(x, "erc")) { return 0 }
+    let grid = member(x, "schematic")
+    if changed(grid) {
+        w.key("schematic").begin_object()
+        if !merge_fields(&mut w, grid, &[]) { return 0 }
+        w.end()
+    } else if json.exists(grid.source) { w.key("schematic").raw(json.raw(grid.source)) }
+    w.end()
+    w.written()
+}
+
+fn projected(p: &h.Project, doc: &mut documents.Document) -> Option<json.Value> {
+    if !h.kicad_settings(p, &mut doc.bytes, SETTINGS_LIMIT) { return None }
+    documents.parse(doc, SETTINGS_NODES)
+}
+
+fn settings_copy(result: &mut Imported, original: &h.Project, p: &h.Project,
+    root: &[u8], next: &[u8], book: &mut Written) -> bool {
+    let (different, native, exclusions) = h.local_checks(p)
+    if different { ix.warning(&mut result.report, ix.ADVISORY, 0, "Electrical checks or grid differ across sheets. KiCad uses the root sheet settings.", "", "") }
+    if native { ix.warning(&mut result.report, ix.ADVISORY, 0, "Some electrical rule overrides only apply in RookCAD.", "", "") }
+    if exclusions { ix.warning(&mut result.report, ix.ADVISORY, 0, "Native electrical exclusions only apply in RookCAD.", "", "") }
+    let path_name = sibling(root, ".kicad_pro")
+    let output = sibling(next, ".kicad_pro")
+    var input = documents.document()
+    if file.is_file(&path_name) && !file.is_link(&path_name) &&
+        !documents.read_bytes(&mut input.bytes, &path_name, SETTINGS_LIMIT) {
+        return fail(result, "Could not read the original KiCad project settings")
+    }
+    if ix.sidecar_revision(&input.bytes) != original.settings_revision.unwrap_or(0) {
+        return fail(result, "KiCad project settings changed during update")
+    }
+    var before = documents.document()
+    var after = documents.document()
+    let a = projected(original, &mut before)
+    let b = projected(p, &mut after)
+    if a.is_none() || b.is_none() { return fail(result, "Cannot compare project rules") }
+    let rules = SettingsPatch { source: json.at(a.unwrap(), h.NONE), prior: a.unwrap(), edited: b.unwrap() }
+    let edit = changed(member(rules, "erc")) || changed(member(rules, "schematic"))
+    if !edit && input.bytes.len() == 0 { return true }
+    if !book.files.try_reserve(1) { return fail(result, "Cannot track KiCad settings file") }
+    if edit {
+        if input.bytes.len() == 0 { input.bytes.extend("{}") }
+        let source = match documents.parse(&mut input, SETTINGS_NODES) {
+            Some(v) => v, None => return fail(result, "Cannot merge invalid KiCad project settings"),
+        }
+        let patch = SettingsPatch { source: source, ..rules }
+        var dry: [u8; 1] = undefined
+        let size = settings_size(&mut dry, patch)
+        var data: [u8; >..] = []
+        if size == 0 || size > SETTINGS_LIMIT || !storage.grow(&mut data, size) ||
+            settings_size(&mut data, patch) != size || !documents.create_new(&output, &data) {
+            return fail(result, "Cannot merge KiCad project settings. Check the original or export a fresh project.")
+        }
+    } else if !documents.create_new(&output, &input.bytes) { return fail(result, "Could not preserve the original KiCad project settings") }
+    book.files.push(output)
+    true
+}

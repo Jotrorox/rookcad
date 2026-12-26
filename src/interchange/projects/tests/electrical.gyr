@@ -138,3 +138,53 @@ fn standalone_bundle_exports_the_active_rule_and_pair_overrides() {
     assert(json.as_u8(json.at(json.at(grid, 0), 11)).unwrap() == 2)
     dir.remove_all(&root).unwrap()
 }
+
+use str
+
+#[test]
+fn updating_root_electrical_settings_preserves_foreign_rules_and_board_data() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-erc-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_pro")
+    let target = import_path(&root, "copy")
+    var bytes: [u8; >..] = []
+    bytes.extend("{\"board\":{\"custom\":[1, 2.000]},\"schematic\":{\"connection_grid_size\":25,\"line\":0.20},")
+    bytes.extend("\"erc\":{\"meta\":{\"version\":5},\"erc_exclusions\":[\"test\"],\"rule_severities\":{")
+    bytes.extend("\"pin_not_connected\":\"ignore\",\"multiple_net_names\":\"warning\",\"unknown\":\"error\"}}}")
+    file.write_all(&main, &bytes).unwrap()
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    assert(s.grid == 635000 && c.severity(&s.policy, c.OPEN_PIN) == c.IGNORE)
+    s.grid = c.GRID
+    assert(c.configure(&mut s.policy, c.SHORT, c.INHERIT))
+    assert(c.configure(&mut s.policy, c.OPEN_PIN, c.ERROR))
+    assert(c.configure_pair(&mut s.policy, c.INPUT, c.OPEN_EMITTER, c.WARNING))
+    assert(project.write(&s, &p.sheets[0].file))
+    let edited = r.manifest
+    update_source(&mut r, &edited, &main, &target)
+    assert(r.report.warnings > 0)
+    var d = documents.document()
+    let settings = documents.read_json(&mut d, &import_path(&target, "main.kicad_pro"), 16384, 4096).unwrap()
+    let erc = json.get(settings, "erc")
+    let rules = json.get(erc, "rule_severities")
+    assert(!json.has(rules, "multiple_net_names") && json.eq(json.get(rules, "pin_not_connected"), "error"))
+    assert(json.eq(json.get(rules, "unknown"), "error") && json.len(json.get(erc, "erc_exclusions")) == 1)
+    assert(json.as_u8(json.get(json.get(erc, "meta"), "version")) == Some(5))
+    assert(!json.has(json.get(settings, "schematic"), "connection_grid_size"))
+    assert(str.eq(json.raw(json.get(json.get(settings, "schematic"), "line")), "0.20"))
+    assert(str.eq(json.raw(json.get(settings, "board")), "{\"custom\":[1, 2.000]}"))
+    let source = r.manifest
+    assert(kp.convert(&mut r, &source, &import_path(&root, "again")) && h.load(&mut p, &r.manifest))
+    for page in &p.sheets {
+        assert(project.load(&mut s, &page.file))
+        assert(s.grid == c.GRID && c.severity(&s.policy, c.OPEN_PIN) == c.ERROR)
+        assert(c.pair_level(&s.policy, c.OPEN_EMITTER, c.INPUT) == c.WARNING)
+        assert(s.policy.levels[c.SHORT as usize - 1] == c.INHERIT)
+    }
+    dir.remove_all(&root).unwrap()
+}
