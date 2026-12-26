@@ -7,7 +7,7 @@ use str
 // A drawing has no electrical pins. If we cannot represent its geometry
 // safely it remains in the source document and the import reports it.
 fn artwork(tag: &[u8]) -> bool {
-    str.eq(tag, "rule_area") || str.eq(tag, "polyline") || str.eq(tag, "rectangle") || str.eq(tag, "arc") ||
+    str.eq(tag, "image") || str.eq(tag, "rule_area") || str.eq(tag, "polyline") || str.eq(tag, "rectangle") || str.eq(tag, "arc") ||
         str.eq(tag, "circle") || str.eq(tag, "text_box") || str.eq(tag, "text")
 }
 
@@ -56,6 +56,7 @@ fn art_size(t: &sx.Tree, k: usize) -> c.Point {
 }
 
 fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Option<c.Part> {
+    if str.eq(sx.head(t, item), "image") { return import_image(s, t, item) }
     let area = str.eq(sx.head(t, item), "rule_area")
     let k = if area { sx.child(t, item, "polyline") } else { item }
     let id = item_id(t, k)
@@ -136,6 +137,11 @@ struct Drawing { at: c.Point, rotation: u8, data: dr.Spec }
 fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
     var v = match dr.read(s, p) { Some(v) => v, None => return None }
     if v.kind == dr.BITMAP || v.kind == dr.ARROW { return None }
+    if v.kind == dr.IMAGE {
+        v.delta = dr.image_extent(p, &v)
+        v.mid = c.nm(0, 0)
+        return Some(Drawing { at: p.at, rotation: 0, data: v })
+    }
     var at = p.at
     if !dr.outlined(&v.style) { v.style.width = 0 }
     var angle: u8 = 0
@@ -190,7 +196,8 @@ fn same_art(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
     let left = match art_geometry(s, a) { Some(v) => v, None => return false }
     let right = match art_geometry(t, b) { Some(v) => v, None => return false }
     left.data.kind == right.data.kind && !changed_art(drawing_change(0, &left, &right)) &&
-        (!dr.contour_kind(left.data.kind) || same_vertices(s, t, a, b))
+        (!dr.contour_kind(left.data.kind) || same_vertices(s, t, a, b)) &&
+        (left.data.kind != dr.IMAGE || same_image(s, t, a, b))
 }
 
 // Reuse the native KiCad writer as the source of edited geometry and style.
@@ -211,6 +218,10 @@ fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Doc
     let area = str.eq(sx.head(t, d.node), "rule_area")
     let k = if area { sx.child(t, d.node, "polyline") } else { d.node }
     let item = if area { sx.child(tree, encoded, "polyline") } else { encoded }
+    if str.eq(sx.head(t, k), "image") {
+        patch_image(edits, t, d, generated, encoded)
+        return
+    }
     if directive_label(sx.head(t, k)) {
         let field = property(t, k, "Netclass")
         let updated = property(tree, item, "Netclass")

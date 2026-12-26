@@ -1,0 +1,81 @@
+use drawing as dr
+use interchange as ix
+use circuit as c
+use str
+use os.temp
+use os.dir
+use os.file
+use encoding.base64
+use handoff
+
+#[test]
+fn kicad_images_preserve_source_bytes_and_update_geometry_data_and_extensions() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-image-update-", &mut root).unwrap()
+    let src = exchange_file(&root, "input.kicad_sch")
+    let copy = exchange_file(&root, "untouched.kicad_sch")
+    let moved = exchange_file(&root, "moved.kicad_sch")
+    let dst = exchange_file(&root, "edited.kicad_sch")
+    let fresh = exchange_file(&root, "fresh.kicad_sch")
+    var data: [u8; >..] = []
+    let pixels: [u8; 24] = [255, 32, 55, 255, 0, 14, 88, 0, 57, 67, 255, 64, 77, 41, 95, 88, 98, 100, 255, 255, 15, 59, 71, 128]
+    assert(dr.encode_pixels(3, 2, &pixels, &mut data))
+    var encoded: [u8; 2048] = undefined
+    let n = base64.encode(&data, &mut encoded).unwrap()
+    var body: [u8; >..] = []
+    body.extend("(image(at 12 13) (uuid \"cc110000-0000-0000-0000-000000000022\") (vendor note)(data \"")
+    body.extend(&encoded[0..17])
+    body.extend("\"   \"")
+    body.extend(&encoded[17..n])
+    body.extend("\"))")
+    exchange_write(&src, &body)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.warnings == 0 && s.parts.len() == 1)
+    let p = s.parts[0]
+    var v = dr.read(&s, &p).unwrap()
+    assert(dr.embedded(&p) && v.delta.x == 254000 && v.delta.y == 169333)
+    assert(ix.update(&s, &src, &copy, &mut r))
+    var in_data: [u8; >..] = []
+    var copy_data: [u8; >..] = []
+    let _ = file.read_to(&src, &mut in_data).unwrap()
+    let _ = file.read_to(&copy, &mut copy_data).unwrap()
+    assert(str.eq(&in_data, &copy_data))
+    s.parts[0].at.x += 1234567
+    assert(ix.update(&s, &src, &moved, &mut r))
+    var move_data: [u8; >..] = []
+    let _ = file.read_to(&moved, &mut move_data).unwrap()
+    assert(str.contains(&move_data, "\"   \"") && !str.contains(&move_data, "(scale"))
+    assert(dr.image_size(&mut v, 20701001, false) && dr.replace(&mut s, 0, &v))
+    s.parts[0].turn = 1
+    s.parts[0].mirror = true
+    let expected = s.parts[0].at
+    assert(ix.update(&s, &src, &dst, &mut r))
+    var edited: [u8; >..] = []
+    let _ = file.read_to(&dst, &mut edited).unwrap()
+    assert(str.contains(&edited, "(vendor note)") && str.contains(&edited, "(scale "))
+    assert(ix.read(&mut s, &dst, &mut r) && r.warnings == 0 && s.parts.len() == 1)
+    let q = s.parts[0]
+    assert(q.uid == p.uid && c.same(q.at, expected))
+    let changed = dr.read(&s, &q).unwrap()
+    assert(changed.delta.y == v.delta.x && changed.delta.x == v.delta.y)
+    assert(handoff.export_file(&s, &fresh, false))
+    assert(ix.read(&mut s, &fresh, &mut r) && r.warnings == 0 && s.parts.len() == 1)
+    var rotated: [u8; >..] = []
+    let (w, h) = dr.image_pixels(&s, &s.parts[0], &mut rotated).unwrap()
+    assert(w == 2 && h == 3 && str.eq(&rotated[0..4], &pixels[20..24]))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_corrupt_image_data_is_reported_without_dropping_other_shapes() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-image-invalid-", &mut root).unwrap()
+    let src = exchange_file(&root, "input.kicad_sch")
+    exchange_write(&src, "(image(at 0 0)(scale -2)(data \"bad\"))(image(at 8 9)(data \"####\"))(rectangle (start 0 0)(end 10 5)(uuid \"cc110000-0000-0000-0000-000000000023\"))")
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.warnings == 2 && r.ignored == 2 && s.parts.len() == 1)
+    assert(dr.read(&s, &s.parts[0]).unwrap().kind == dr.RECT)
+    dir.remove_all(&root).unwrap()
+}

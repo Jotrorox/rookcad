@@ -1,0 +1,62 @@
+use str
+use sexpr as sx
+use circuit as c
+use drawing as dr
+use encoding.base64
+
+// KiCad uses several adjacent strings. Older sheets have a single
+// unquoted atom and may lack a UUID. The ordinal is stable under edits
+// to unrelated objects and lets a later update keep the same image.
+fn image_id(s: &c.Sheet, t: &sx.Tree, k: usize) -> [u8; ..36] {
+    var id: [u8; ..36] = []
+    let uuid = item_id(t, k)
+    if uuid_ok(uuid) { id.extend(uuid)
+        return id }
+    if uuid.len() > 0 { return id }
+    var i = sx.child(t, sx.ROOT, "image")
+    var n: u64 = 1
+    while i != sx.NONE && i != k {
+        if str.eq(sx.head(t, i), "image") { n += 1 }
+        i = sx.next(t, i)
+    }
+    generated_id(s, n, 0x494D414745)
+}
+
+fn import_image(s: &mut c.Sheet, t: &sx.Tree, k: usize) -> Option<c.Part> {
+    let id = image_id(s, t, k)
+    if id.len() == 0 { return None }
+    let at = match origin(t, sx.child(t, k, "at")) { Some(v) => v, None => return None }
+    let node = sx.child(t, k, "scale")
+    let scale: f64 = if node == sx.NONE { 1.0 } else { sx.number(t, node, 1).unwrap_or(0.0) }
+    if !(scale > 0.0) { return None }
+    let text = sx.child(t, k, "data")
+    let max = base64.encoded_len(dr.IMAGE_LIMIT)
+    var data: [u8; >..] = []
+    var i = sx.nth(t, text, 1)
+    while i != sx.NONE {
+        if sx.list(t, i) { return None }
+        let row = sx.text(t, i)
+        if row.len() + data.len() > max || !data.try_reserve(row.len()) { return None }
+        data.extend(row)
+        i = sx.next(t, i)
+    }
+    if data.len() == 0 { return None }
+    let n = match base64.decode_in_place(&mut data) { Ok(n) => n, Err(_) => return None }
+    var p = match dr.image(s, local_id(&id), at, &data[0..n], scale) { Some(v) => v, None => return None }
+    p.kiid.extend(&id)
+    p.locked = str.eq(attribute(t, k, "locked"), "yes") || flag_node(t, k, "locked") != sx.NONE
+    Some(p)
+}
+
+fn same_image(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
+    var left: [u8; >..] = []
+    var right: [u8; >..] = []
+    dr.oriented_png(s, a, &mut left) && dr.oriented_png(t, b, &mut right) && str.eq(&left, &right)
+}
+
+fn patch_image(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, doc: &Document, item: usize) {
+    if d.geometry { art_copy(edits, t, d.node, doc, item, "at") }
+    if d.size || d.text { art_copy(edits, t, d.node, doc, item, "scale") }
+    if d.text { art_copy(edits, t, d.node, doc, item, "data") }
+    if item_id(t, d.node).len() == 0 { art_copy(edits, t, d.node, doc, item, "uuid") }
+}
