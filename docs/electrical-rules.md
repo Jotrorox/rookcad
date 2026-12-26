@@ -1,0 +1,93 @@
+# Electrical checks
+
+Press **I** to see a list of results. Choose a result to center the sheet on
+that object and highlight the net. **Review and configure** or **Tab** opens
+the full panel. You can also search **Commands** for *electrical rules*,
+*pin conflict matrix*, *review and exclude*, or *electrical exclusions*.
+
+## Review a design
+
+1. On **Issues**, select **All issues**, **Errors**, or **Warnings**. Select
+   a row and choose **Show on sheet** to inspect the component or wire.
+2. On **Rule severity**, select a row. The two right columns give the standard
+   and effective severities. Choose **Default**, **Ignore**, **Warning**, or
+   **Error**. A mint dot marks a local override.
+3. On **Pin types**, choose the intersection of two electrical roles. Changing
+   a cell changes both halves of the matrix. The two selected roles and the
+   effective result appear below the grid. A pair override takes precedence
+   over the general multiple-driver or pin-conflict setting.
+4. To record a specific exception, select an issue, choose **Exclude…**,
+   and enter a reason. **Exclusions** shows the component or wire ID,
+   the pad number or wire end, the rule and the reason. Choose **Restore
+   check** to remove that exception.
+
+Use the arrow keys to navigate, Enter to cycle a severity or apply the
+selected action, Tab to change section and Escape to close. In the issue
+list, **X** begins a new exclusion. All settings and exclusions are saved
+with the sheet and participate in undo and redo. **Reset all rules** leaves
+the exclusions intact. Import replaces both settings and exclusions.
+
+An exclusion is tied to the object's persistent ID and, for pin diagnostics,
+its physical pin number. Reannotation, movement and changing the order of
+pins leave it attached. A replacement with a different ID starts without that
+exception. Deleted objects may leave inactive exclusions in the list for
+review. Reasons are single-line UTF-8 text up to 256 bytes.
+
+## Defaults
+
+| Level | Rules |
+| --- | --- |
+| Error | Duplicate reference or pad, conflicting labels, connected no-connect pin, multiple strong drivers, unresolved symbol, missing footprint, inconsistent package units |
+| Warning | Dangling wire, open pin, unpowered supply, empty value, missing unit, undriven input, incompatible switched outputs, unattached power flag |
+| Ignored | Off-grid symbol origin, unattached label or port, unspecified electrical type |
+
+A lone input can have both an open-pin and an undriven-input result. Adding
+a label can resolve the first while the net still lacks a driver. A power
+flag declares an external power source at that connection. Separate flags
+do not create a shared net. Legacy hidden power inputs with a nonempty pin
+name other than `~` join the same named rail. The off-grid rule checks
+the current snap grid and ignores drawing annotations.
+
+The pin matrix covers 12 types. The default checks strong outputs against
+one another, flags a strong output paired with a switched output and warns
+on open collector against open emitter. Independent checks still apply to
+no-connect markers and power inputs. [Project checks](hierarchy.md) resolve
+drivers across sheet boundaries. Run them before releasing a design with
+sheet ports. A local sheet can legitimately depend on a source on another page.
+
+## Reports and reusable settings
+
+The **Report…** button writes the current issue list as JSON, with stable
+object IDs, coordinates in nanometres, references, pad numbers, explicit
+settings and exclusions. **Export…** includes every rule and matrix cell
+as a reusable JSON template. **Import…** validates the level names,
+rule IDs, roles, duplicate settings and exception targets before applying
+the file. Keep the `exclusions` array empty for a settings template intended
+for other designs.
+
+The CLI creates new outputs. It leaves existing files untouched.
+
+```sh
+./rookcad --erc-report examples/supply.rooksch
+./rookcad --erc-report examples/supply.rooksch results.json
+./rookcad --export-rules examples/supply.rooksch rules.json
+./rookcad --apply-rules examples/supply.rooksch rules.json configured.rooksch
+./rookcad --set-rule configured.rooksch open_pin Error strict.rooksch
+./rookcad --pin-rule strict.rooksch output tri_state Error reviewed.rooksch
+```
+
+With a sheet that has a reported issue, use the one-based issue number
+from the current report. When restoring, use the one-based *exclusion*
+number from the report on the modified sheet.
+
+```sh
+./rookcad --exclude-issue prototype.rooksch 1 "Powered by test fixture" fixture.rooksch
+./rookcad --erc-report fixture.rooksch
+./rookcad --restore-issue fixture.rooksch 1 restored.rooksch
+```
+
+Use `--check` as the pass/fail command in a build. It also checks assigned
+[footprint pads](footprints.md) when a footprint library is available.
+`--erc-report` succeeds when it can produce a report, even if the report
+contains errors. Rule settings and exclusions affect RookCAD's checks.
+KiCad runs its own checks on exported files.

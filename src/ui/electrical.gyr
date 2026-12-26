@@ -1,0 +1,210 @@
+use editor.{RulesFrame, erc_frame, ERC_ROW}
+use editor as ed
+use editor.Editor
+use circuit as c
+use fmt
+use gfx
+
+const ERC_RED: u32 = 0xFFA099
+const ERC_DEEP: u32 = 0x11161E
+fn erc_color(level: u8) -> u32 {
+    match level { c.WARNING => WARM, c.ERROR => ERC_RED, c.IGNORE => MUTED, _ => BLUE }
+}
+
+fn erc_button(d: &mut Draw, x: f32, y: f32, w: f32, title: &[u8], on: bool, ink: u32) {
+    rect(d, x, y, w, 30.0, 5.0, if on { ACTIVE } else { EDGE })
+    let width = run_width(d.face, 13.0 * d.scale, title) / d.scale
+    text(d, x + (w - width) * 0.5, y + 20.0, 13.0, title, if on { MINT } else { ink })
+}
+
+fn erc_clip(d: &mut Draw, x: f32, y: f32, width: f32, title: &[u8], ink: u32) {
+    work_clip(d, x, y, width, ERC_ROW)
+    text(d, x, y + 20.5, 13.0, title, ink)
+    gfx.pop_clip(d.r)
+}
+
+fn tab_label(i: usize) -> &[u8] {
+    match i { 0 => "Rule severity", 1 => "Pin types", 2 => "Issues", _ => "Exclusions" }
+}
+
+fn role_label(i: usize, short: bool) -> &[u8] {
+    if short {
+        return match i {
+            0 => "PAS", 1 => "IN", 2 => "OUT", 3 => "P.IN", 4 => "P.OUT", 5 => "I/O",
+            6 => "TRI", 7 => "OC", 8 => "OE", 9 => "?", 10 => "FREE", _ => "NC",
+        }
+    }
+    match i {
+        0 => "Passive", 1 => "Input", 2 => "Output", 3 => "Power input", 4 => "Power output",
+        5 => "Bidirectional", 6 => "Tri-state", 7 => "Open collector", 8 => "Open emitter",
+        9 => "Unspecified", 10 => "Free", _ => "No connect",
+    }
+}
+
+fn erc_matrix(d: &mut Draw, e: &Editor, f: RulesFrame) {
+    let cw = (f.w - 184.0) / c.ROLES as f32
+    let rh = (f.h - 226.0) / c.ROLES as f32
+    for i in 0..c.ROLES {
+        let x = f.x + 164.0 + cw * i as f32
+        let y = f.y + 130.0 + rh * i as f32
+        mono(d, x + cw * 0.5, f.y + 119.0, 12.0, role_label(i, true), if i == e.rules.side { MINT } else { MUTED }, true)
+        text(d, f.x + 24.0, y + rh * 0.5 + 4.5, 13.0, role_label(i, false), if i == e.row { MINT } else { FG })
+        for j in 0..c.ROLES {
+            let code = c.pair_index(i as u8, j as u8)
+            let level = c.pair_level(&e.sheet.policy, i as u8, j as u8)
+            let a = f.x + 164.0 + cw * j as f32
+            let active = i == e.row && j == e.rules.side
+            let linked = i == e.rules.side && j == e.row
+            let custom = e.sheet.policy.pairs[code] != 0
+            let color = match level {
+                c.ERROR => 0x492E34 as u32, c.WARNING => 0x463A26 as u32, _ => ERC_DEEP,
+            }
+            if active || linked { rect(d, a, y, cw - 2.0, rh - 2.0, 4.0, if active { MINT } else { BLUE }) }
+            rect(d, a + 1.5, y + 1.5, cw - 5.0, rh - 5.0, 3.0, color)
+            mono(d, a + cw * 0.5 - 1.0, y + rh * 0.5 + 3.5, 12.0,
+                if level == c.ERROR { "E" } else if level == c.WARNING { "W" } else { "·" }, erc_color(level), true)
+            if custom { rect(d, a + cw - 11.0, y + 5.0, 4.0, 4.0, 2.0, MINT) }
+        }
+    }
+}
+
+fn erc_row(d: &mut Draw, e: &Editor, i: usize, x: f32, y: f32, w: f32) {
+    let active = e.row == i
+    let hot = e.mx >= x && e.mx < x + w && e.my >= y && e.my < y + ERC_ROW
+    if active || hot { rect(d, x + 12.0, y, w - 24.0, ERC_ROW - 1.0, 4.0, if active { ACTIVE } else { HOVER }) }
+    var buf: [u8; 256] = undefined
+    if e.menu == ed.ERC_SETTINGS {
+        let k = i as u8 + 1
+        let level = c.severity(&e.sheet.policy, k)
+        text(d, x + 24.0, y + 20.5, 13.5, c.rule(k), if active { MINT } else { FG })
+        mono(d, x + w * 0.44, y + 20.0, 12.0, c.rule_key(k), MUTED, false)
+        text(d, x + w - 215.0, y + 20.0, 13.0, c.level_name(c.default_level(k)), MUTED)
+        text(d, x + w - 108.0, y + 20.0, 13.5, c.level_name(level), erc_color(level))
+        if e.sheet.policy.levels[i] != 0 { rect(d, x + w - 124.0, y + 13.0, 5.0, 5.0, 2.5, MINT) }
+    } else if e.menu == ed.ERC_REVIEW {
+        let j = ed.erc_index(e, i)
+        let issue = c.issue(j)
+        let level = if j < c.report().errors { c.ERROR } else { c.WARNING }
+        text(d, x + 24.0, y + 20.0, 13.0, c.level_name(level), erc_color(level))
+        erc_clip(d, x + 108.0, y, 132.0, &c.issue_target(&e.sheet, &issue), BLUE)
+        text(d, x + 244.0, y + 20.0, 13.0, c.rule(issue.code), FG)
+        if issue.pin_index != c.NONE && issue.id < e.sheet.parts.len() {
+            let p = &e.sheet.parts[issue.id]
+            let n = fmt.write(&mut buf, "{}   {}", c.terminal_number(&e.sheet, p, issue.pin_index),
+                c.terminal_name(&e.sheet, p, issue.pin_index)).unwrap()
+            erc_clip(d, x + w - 298.0, y, 273.0, &buf[0..n], MUTED)
+        }
+    } else {
+        let v = c.exclusion(&e.sheet, i)
+        let m = if v.pin.len() != 0 { fmt.write(&mut buf, "{}.{}", v.uid, &v.pin).unwrap() }
+            else if v.endpoint > 0 { fmt.write(&mut buf, "{} / end {}", v.uid, v.endpoint).unwrap() }
+            else { fmt.write(&mut buf, "{}", v.uid).unwrap() }
+        erc_clip(d, x + 23.0, y, 224.0, &buf[0..m], BLUE)
+        text(d, x + 264.0, y + 20.0, 13.0, c.rule(v.code), FG)
+        erc_clip(d, x + 490.0, y, w - 510.0, &v.reason, MUTED)
+    }
+}
+
+fn erc_rows(d: &mut Draw, e: &Editor, f: RulesFrame) {
+    let x = f.x
+    let y = f.y
+    let n = ed.erc_total(e)
+    if e.menu == ed.ERC_SETTINGS {
+        text(d, x + 24.0, y + 117.0, 12.0, "Electrical rule", MUTED)
+        text(d, x + f.w * 0.44, y + 117.0, 12.0, "Rule ID", MUTED)
+        text(d, x + f.w - 215.0, y + 117.0, 12.0, "Default", MUTED)
+        text(d, x + f.w - 108.0, y + 117.0, 12.0, "Effective", MUTED)
+    } else if e.menu == ed.ERC_REVIEW {
+        for i in 0..3 {
+            erc_button(d, x + 18.0 + i as f32 * 105.0, y + 94.0, 98.0,
+                if i == 0 { "All issues" } else if i == 1 { "Errors" } else { "Warnings" }, e.rules.filter == i as u8, FG)
+        }
+        let r = c.report()
+        var buf: [u8; 96] = undefined
+        let m = fmt.write(&mut buf, "{} errors      {} warnings", r.errors, r.warnings).unwrap()
+        if c.pending() { text(d, x + f.w - 230.0, y + 114.0, 13.0, "Rechecking…", MUTED) }
+        else { text(d, x + f.w - 230.0, y + 114.0, 13.0, &buf[0..m], MUTED) }
+    } else {
+        text(d, x + 24.0, y + 117.0, 12.0, "Object ID and pin", MUTED)
+        text(d, x + 264.0, y + 117.0, 12.0, "Excluded rule", MUTED)
+        text(d, x + 490.0, y + 117.0, 12.0, "Reason", MUTED)
+    }
+    if n == 0 {
+        text(d, x + 25.0, y + 171.0, 14.0, if e.menu == ed.ERC_EXCLUSIONS { "No exclusions recorded." }
+            else if c.pending() { "Checking the current revision…" } else { "No matching issues." }, FG)
+    }
+    for i in f.first..(f.first + f.page).min(n) {
+        erc_row(d, e, i, x, y + 130.0 + (i - f.first) as f32 * ERC_ROW, f.w)
+    }
+}
+
+fn erc_reason(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32) {
+    rect(d, x, y, w, 32.0, 5.0, MINT)
+    rect(d, x + 1.0, y + 1.0, w - 2.0, 30.0, 4.0, ERC_DEEP)
+    let size = 13.0 * d.scale
+    let pos = run_width(d.mono, size, &e.rules.reason[0..e.rules.caret]) / d.scale
+    let start = x + 9.0 - (pos - w + 23.0).max(0.0)
+    work_clip(d, x + 6.0, y, w - 12.0, 32.0)
+    if e.rules.reason.len() == 0 { text(d, start + 5.0, y + 20.0, 13.0, "Reason for excluding this issue", MUTED) }
+    else { mono(d, start, y + 20.0, 13.0, &e.rules.reason, FG, false) }
+    rect(d, start + pos, y + 7.0, 1.5, 18.0, 0.0, MINT)
+    gfx.pop_clip(d.r)
+}
+
+fn erc_panel(d: &mut Draw, e: &Editor) {
+    let f = erc_frame(e)
+    let x = f.x
+    let y = f.y
+    let w = f.w
+    let h = f.h
+    rect(d, x - 1.0, y - 1.0, w + 2.0, h + 2.0, 12.0, 0x4B596C)
+    rect(d, x, y, w, h, 11.0, BAR)
+    text(d, x + 20.0, y + 32.0, 18.0, "Electrical rules", FG)
+    erc_button(d, x + w - 373.0, y + 12.0, 95.0, "Import…", false, FG)
+    erc_button(d, x + w - 271.0, y + 12.0, 95.0, "Export…", false, FG)
+    erc_button(d, x + w - 169.0, y + 12.0, 104.0, "Report…", false, FG)
+    erc_button(d, x + w - 53.0, y + 12.0, 34.0, "×", false, FG)
+    for i in 0..4 {
+        erc_button(d, x + 18.0 + i as f32 * 154.0, y + 53.0, 147.0, tab_label(i), e.menu == ed.ERC_TABS[i], FG)
+    }
+    let n = ed.erc_total(e)
+    if n > 0 && e.menu != ed.ERC_PAIRS {
+        var count: [u8; 64] = undefined
+        let k = fmt.write(&mut count, "{} / {}", (e.row + 1).min(n), n).unwrap()
+        mono(d, x + w - 82.0, y + 73.0, 12.0, &count[0..k], MUTED, true)
+    }
+    if e.menu == ed.ERC_PAIRS { erc_matrix(d, e, f) } else { erc_rows(d, e, f) }
+    let fy = y + h - 78.0
+    rect(d, x + 18.0, fy - 12.0, w - 36.0, 1.0, 0.0, EDGE)
+    if e.menu == ed.ERC_SETTINGS || e.menu == ed.ERC_PAIRS {
+        let level = if e.menu == ed.ERC_PAIRS { e.sheet.policy.pairs[c.pair_index(e.row as u8, e.rules.side as u8)] }
+            else { e.sheet.policy.levels[e.row] }
+        for i in 0..4 {
+            erc_button(d, x + 18.0 + 108.0 * i as f32, fy, 101.0, c.level_name(i as u8), level == i as u8, erc_color(i as u8))
+        }
+        erc_button(d, x + w - 160.0, fy, 140.0, "Reset all rules", false, FG)
+    } else if e.rules.editing {
+        erc_reason(d, e, x + 18.0, fy, w - 253.0)
+        erc_button(d, x + w - 225.0, fy, 94.0, "Cancel", false, FG)
+        erc_button(d, x + w - 122.0, fy, 102.0, "Exclude", true, MINT)
+    } else if n > 0 {
+        if e.menu == ed.ERC_REVIEW {
+            erc_button(d, x + 18.0, fy, 142.0, "Show on sheet", true, MINT)
+            erc_button(d, x + 168.0, fy, 142.0, "Exclude…", false, FG)
+        } else { erc_button(d, x + 18.0, fy, 142.0, "Restore check", true, MINT) }
+    }
+    var detail: [u8; 512] = undefined
+    if e.rules.message.len() > 0 { erc_clip(d, x + 20.0, fy + 37.0, w - 40.0, &e.rules.message, BLUE) }
+    else if e.menu == ed.ERC_PAIRS {
+        let a = e.row
+        let b = e.rules.side
+        let k = fmt.write(&mut detail, "{} × {}     {}     ·   Ignore       W   Warning       E   Error       Green dots mark overrides",
+            role_label(a, false), role_label(b, false), c.level_name(c.pair_level(&e.sheet.policy, a as u8, b as u8))).unwrap()
+        erc_clip(d, x + 20.0, fy + 37.0, w - 40.0, &detail[0..k], MUTED)
+    } else if e.menu == ed.ERC_EXCLUSIONS && e.row < n {
+        erc_clip(d, x + 20.0, fy + 37.0, w - 40.0, &c.exclusion(&e.sheet, e.row).reason, FG)
+    } else {
+        text(d, x + 20.0, fy + 58.0, 12.5, if e.rules.editing { "Enter   Save exclusion         Esc   Cancel" }
+            else { "↑ ↓   Navigate         Enter   Apply         Tab   Next section         Esc   Close" }, MUTED)
+    }
+}

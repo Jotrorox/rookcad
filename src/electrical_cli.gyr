@@ -1,0 +1,83 @@
+use project
+use circuit as c
+use symbols as sy
+use fmt
+use str
+
+fn erc_help() {
+    fmt.println("rookcad --erc-report INPUT [NEW.json]")
+    fmt.println("rookcad --export-rules INPUT NEW.json")
+    fmt.println("rookcad --apply-rules INPUT RULES.json NEW.rooksch")
+    fmt.println("rookcad --set-rule INPUT RULE LEVEL NEW.rooksch")
+    fmt.println("rookcad --pin-rule INPUT TYPE_A TYPE_B LEVEL NEW.rooksch")
+    fmt.println("rookcad --exclude-issue INPUT NUMBER REASON NEW.rooksch")
+    fmt.println("rookcad --restore-issue INPUT NUMBER NEW.rooksch")
+}
+
+fn print_erc(s: &c.Sheet) {
+    var g = c.graph()
+    let r = c.analyze(&mut g, s)
+    for i in 0..r.errors + r.warnings {
+        let v = c.graph_issue(&g, i)
+        var target = c.issue_target(s, &v)
+        if v.pin_index != c.NONE && v.id < s.parts.len() {
+            target.extend(".")
+            target.extend(c.terminal_number(s, &s.parts[v.id], v.pin_index))
+        }
+        fmt.println("{}  {}  {}  {}  ({:.3}, {:.3}) mm", i + 1, if i < r.errors { "Error" } else { "Warning" },
+            &target, c.rule_key(v.code), v.at.x as f64 / 1000000.0, v.at.y as f64 / 1000000.0)
+    }
+    for i in 0..s.policy.count as usize {
+        let v = c.exclusion(s, i)
+        fmt.println("Exclusion {}  {}  {}  {}  {}", i + 1, c.rule_key(v.code), v.uid, &v.pin, &v.reason)
+    }
+    fmt.println("{} errors, {} warnings, {} exclusions", r.errors, r.warnings, s.policy.count)
+}
+
+fn apply_rule(s: &mut c.Sheet, op: &[u8]) -> bool {
+    let a = symbol_arg(3)
+    let b = symbol_arg(4)
+    if str.eq(op, "--apply-rules") {
+        return project.import_policy(s, &a) && project.write_new(s, &b)
+    }
+    if str.eq(op, "--pin-rule") {
+        let x = sy.role(&a).unwrap_or(255)
+        let y = sy.role(&b).unwrap_or(255)
+        let level = c.parse_level(&symbol_arg(5))
+        return c.configure_pair(&mut s.policy, x, y, level) && project.write_new(s, &symbol_arg(6))
+    }
+    if str.eq(op, "--set-rule") {
+        return c.configure(&mut s.policy, c.parse_rule(&a), c.parse_level(&b)) && project.write_new(s, &symbol_arg(5))
+    }
+    let i = str.parse_u32(&a).unwrap_or(0) as usize
+    if i == 0 { return false }
+    if str.eq(op, "--restore-issue") {
+        return c.restore_issue(s, i - 1) && project.write_new(s, &b)
+    }
+    var g = c.graph()
+    let r = c.analyze(&mut g, s)
+    i <= r.errors + r.warnings && c.waive(s, &c.graph_issue(&g, i - 1), &b) && project.write_new(s, &symbol_arg(5))
+}
+
+fn erc_cli(op: &[u8]) -> Option<u8> {
+    let report = str.eq(op, "--erc-report")
+    let save = str.eq(op, "--export-rules")
+    if !report && !save && !str.eq(op, "--apply-rules") && !str.eq(op, "--set-rule") &&
+        !str.eq(op, "--pin-rule") && !str.eq(op, "--exclude-issue") && !str.eq(op, "--restore-issue") { return None }
+    let path = symbol_arg(2)
+    var s = c.empty()
+    if str.eq(&path, "--demo") { c.demo(&mut s) } else if !project.load(&mut s, &path) {
+        fmt.println("Cannot read the input schematic.")
+        return Some(2)
+    }
+    if report {
+        let out = symbol_arg(3)
+        if out.len() == 0 { print_erc(&s)
+            return Some(0) }
+        if project.erc_report(&s, &out) { return Some(0) }
+    } else if save {
+        if project.export_policy(&s, &symbol_arg(3)) { return Some(0) }
+    } else if apply_rule(&mut s, op) { return Some(0) }
+    fmt.println("Check the rule, pin type, one-based issue number and destination. Use a new output file.")
+    Some(1)
+}

@@ -103,3 +103,47 @@ pub fn import_policy(s: &mut c.Sheet, path: &[u8]) -> bool {
     while tape.len() < count { tape.push(json.NODE) }
     match json.parse(&data, &mut tape) { Ok(v) => read_policy(s, v), Err(_) => false }
 }
+
+fn report_bytes(s: &c.Sheet, g: &c.Graph, r: c.Report, data: &mut [u8]) -> Result<usize, Full> {
+    var w = json.writer(data)
+    w.begin_object().key("version").uint(1).key("project").str(&decimal(s.project))
+    w.key("errors").uint(r.errors as u64).key("warnings").uint(r.warnings as u64)
+    w.key("electrical_settings")
+    write_policy(&mut w, s, false)
+    w.key("issues").begin_array()
+    for i in 0..r.errors + r.warnings {
+        let v = c.graph_issue(g, i)
+        w.begin_object().key("number").uint(i as u64 + 1).key("id").str(&decimal(v.uid))
+        w.key("rule").str(c.rule_key(v.code)).key("message").str(c.rule(v.code))
+        w.key("level").str(if i < r.errors { "Error" } else { "Warning" })
+        w.key("x_nm").int(v.at.x).key("y_nm").int(v.at.y)
+        if v.id < s.parts.len() {
+            let p = &s.parts[v.id]
+            w.key("reference").str(&c.issue_target(s, &v))
+            w.key("unit").uint(p.unit as u64)
+            if v.pin_index != c.NONE {
+                w.key("pin").str(c.terminal_number(s, p, v.pin_index))
+                w.key("name").str(c.terminal_name(s, p, v.pin_index))
+                w.key("type").str(c.role_name(c.terminal_role(s, p, v.pin_index)))
+            }
+        } else {
+            w.key("wire_end").uint(if c.same(v.at, s.wires[v.id - c.PARTS].a) { 1 } else { 2 })
+        }
+        w.end()
+    }
+    w.end()
+    w.finish()
+}
+
+pub fn erc_report(s: &c.Sheet, path: &[u8]) -> bool {
+    var g = c.graph()
+    let r = c.analyze(&mut g, s)
+    var bytes: [u8; >..] = []
+    var size: usize = 2048 + 160 * (r.errors + r.warnings)
+    loop {
+        if !storage.grow(&mut bytes, size.min(BYTES)) { return false }
+        if let Ok(n) = report_bytes(s, &g, r, &mut bytes) { return create_new(path, &bytes[0..n]) }
+        if size >= BYTES { return false }
+        size *= 2
+    }
+}
