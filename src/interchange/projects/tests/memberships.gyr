@@ -1,0 +1,74 @@
+use hierarchy as h
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use os.process
+use str
+
+fn verify_layers(p: &mut h.Project, manifest: &[u8]) {
+    assert(h.load(p, manifest) && h.compile(p) && p.errors == 0 && p.warnings == 0)
+    assert(p.priority_classes && p.classes.len() == 5 && p.assignments.len() == 5)
+    let i = h.find_net(p, "R1.1").unwrap()
+    let a = p.nets[i]
+    assert(a.class_count == 3 && a.explicit_class && a.pattern != h.NONE)
+    let j = a.class_start
+    assert(str.eq(&p.classes[p.memberships[j].class].name, "Sense"))
+    assert(str.eq(&p.classes[p.memberships[j + 1].class].name, "Wide"))
+    assert(str.eq(&p.classes[p.memberships[j + 2].class].name, "Fine"))
+    assert(p.memberships[j + 1].direct && p.memberships[j + 1].graphic)
+    let v = h.effective_class(p, i)
+    assert(v.width_nm == 350000 && v.clearance_nm == 0 && h.specified(&v, 1))
+    assert(v.via_diameter_nm == 750000 && v.via_drill_nm == 300000)
+    assert(v.wire_width_nm == 177800 && v.bus_width_nm == 355600 && v.line_style.unwrap() == 2)
+    assert(v.diff_pair_width_nm == 175000)
+    let other = h.effective_class(p, h.find_net(p, "R2.1").unwrap())
+    assert(other.width_nm == 160000 && other.clearance_nm == 210000 && other.diff_pair_width_nm == 175000)
+    let ground = h.effective_class(p, h.find_net(p, "GND").unwrap())
+    assert(ground.width_nm == 600000 && ground.clearance_nm == 170000)
+}
+
+#[test]
+fn explicit_and_pattern_and_graphical_classes_resolve_each_dimension_and_preserve_sources() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-layers-", &mut root).unwrap()
+    flag_project(&root)
+    let source = import_path(&root, "main.kicad_pro")
+    var data: [u8; >..] = []
+    data.extend("{\"net_settings\":{\"classes\":[{\"name\":\"Power\",\"priority\":0,\"track_width\":0.6},")
+    data.extend("{\"name\":\"Default\",\"priority\":2147483647,\"track_width\":0.2,\"diff_pair_width\":0.175,\"bus_width\":14,\"via_drill\":0.3,\"clearance\":0.17},")
+    data.extend("{\"name\":\"Fine\",\"priority\":3,\"track_width\":0.16,\"via_diameter\":0.75,\"clearance\":0.21,\"wire_width\":7},")
+    data.extend("{\"name\":\"Wide\",\"priority\":2,\"track_width\":0.35,\"clearance\":0.2,\"line_style\":2},")
+    data.extend("{\"name\":\"Sense\",\"priority\":1,\"clearance\":0}],")
+    data.extend("\"netclass_assignments\":{\"/SENSOR_A\":[\"Fine\",\"Wide\",\"Fine\"]},")
+    data.extend("\"netclass_patterns\":[{\"pattern\":\"/SENSOR_[A]\",\"netclass\":\"Sense\"},{\"pattern\":\"/SENSOR_*\",\"netclass\":\"Fine\"},{\"pattern\":\"/SENSOR_?\",\"netclass\":\"Fine\"}]}}")
+    file.write_all(&source, &data).unwrap()
+    var result = kp.empty()
+    let output = import_path(&root, "output")
+    assert(kp.convert(&mut result, &source, &import_path(&root, "native")) && result.report.warnings == 0)
+    var p = h.empty()
+    verify_layers(&mut p, &result.manifest)
+    assert(h.schematic_copy(&mut p, &output))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&import_path(&output, "RookCAD.net.json"), &mut bytes).unwrap()
+    assert(str.contains(&bytes, "\"effective\"") && str.contains(&bytes, "\"via_diameter_nm\": 750000"))
+    var cli: [u8; >..] = []
+    if process.find("kicad-cli", &mut cli) {
+        var cmd = process.command("kicad-cli")
+        process.current_dir(&mut cmd, &output)
+        process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "nets.xml", "RookCAD.kicad_sch"])
+        var out: [u8; >..] = []
+        var err: [u8; >..] = []
+        assert(process.capture(&mut cmd, &mut out, &mut err).unwrap().code == 0)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&import_path(&output, "nets.xml"), &mut xml).unwrap()
+        assert(str.contains(&xml, "name=\"/SENSOR_A\" class=\"Sense,Wide,Fine,Default\""))
+        assert(str.contains(&xml, "name=\"/SENSOR_B\" class=\"Fine,Default\""))
+    }
+    assert(kp.convert(&mut result, &import_path(&output, "RookCAD.kicad_pro"), &import_path(&root, "second")))
+    verify_layers(&mut p, &result.manifest)
+    let bad = h.find_net(&p, "R1.1").unwrap()
+    p.classes[p.nets[bad].class].via_drill_nm = 800000
+    assert(h.compile(&mut p) && p.errors == 1 && str.contains(&p.issues[0].message, "Inherited drill"))
+    dir.remove_all(&root).unwrap()
+}

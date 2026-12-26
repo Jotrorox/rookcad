@@ -181,13 +181,16 @@ fn selector(p: &Project, name: &[u8], index: &[map.Slot<&[u8], usize>; >..], nam
     map.get(index, name).unwrap_or(NONE)
 }
 
-fn class_net(p: &mut Project, class: usize, selector_text: &[u8], index: &[map.Slot<&[u8], usize>; >..], g: &Network) {
+fn class_net(p: &mut Project, seen: &mut ClassIndex, class: usize, selector_text: &[u8], index: &[map.Slot<&[u8], usize>; >..], g: &Network) {
     let n = selector(p, selector_text, index, g)
     if n == NONE {
         note(p, 0, 0, c.nm(0, 0), true, "Missing or ambiguous class member ", selector_text)
-    } else if p.nets[n].class != NONE && p.nets[n].class != class {
+    } else if !p.priority_classes && p.nets[n].class != NONE && p.nets[n].class != class {
         note(p, 0, 0, c.nm(0, 0), true, "Conflicting classes on ", selector_text)
-    } else { p.nets[n].class = class }
+    } else {
+        p.nets[n].class = class
+        contribute(p, seen, n, class, NONE, false)
+    }
 }
 
 fn constraints(p: &mut Project, g: &Network) {
@@ -195,6 +198,7 @@ fn constraints(p: &mut Project, g: &Network) {
     var index: [map.Slot<&[u8], usize>; >..] = []
     for i in 0..p.labels.len() { unique(&mut index, &p.labels[i].name, p.labels[i].net) }
     var members: [Name; >..<] = []
+    var seen = class_index()
     var patterns = false
     for a in &p.assignments {
         if a.pattern { patterns = true
@@ -202,7 +206,7 @@ fn constraints(p: &mut Project, g: &Network) {
         let text = &a.signal
         let single = selector(p, text, &index, g)
         if single != NONE {
-            class_net(p, a.class, text, &index, g)
+            class_net(p, &mut seen, a.class, text, &index, g)
             continue
         }
         let start = if let Some(n) = str.find(text, 58) { n + 1 } else { 0 }
@@ -218,11 +222,12 @@ fn constraints(p: &mut Project, g: &Network) {
             }
             name.extend(&text[0..start])
             name.extend(&member)
-            class_net(p, a.class, &name, &index, g)
+            class_net(p, &mut seen, a.class, &name, &index, g)
         }
     }
-    apply_directives(p)
-    if patterns { assign_patterns(p) }
+    apply_directives(p, &mut seen)
+    if patterns { assign_patterns(p, &mut seen) }
+    order_memberships(p)
     for i in 0..p.pairs.len() {
         let pair = &p.pairs[i]
         let a = selector(p, &pair.positive, &index, g)
@@ -237,7 +242,7 @@ fn constraints(p: &mut Project, g: &Network) {
             p.nets[a].pair = i
             p.nets[a].positive = true
             p.nets[b].pair = i
-            if p.nets[a].class != p.nets[b].class {
+            if !same_classes(p, &p.nets[a], p, &p.nets[b]) {
                 note(p, 0, 0, c.nm(0, 0), false, "Different net classes in differential pair ", &pair.name)
             }
         }

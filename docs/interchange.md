@@ -220,11 +220,19 @@ unresolved port bindings stop conversion. Updating a copy of the original
 KiCad schematic operates on one sheet at a time.
 
 When a sibling `.kicad_pro` is available, import reads the net classes and
-their metric dimensions. Explicit assignments use the full net path.
-Name patterns stay editable and keep their priority order. If a labelled
-net has several ordinary explicit classes, the importer chooses the
-highest-priority one and reports the simplification. Unresolved assignments
-and malformed dimensions also produce warnings. Check these before layout.
+their dimensions. Wire and bus widths are converted from mils, board
+dimensions from millimetres. A class can also specify a line style, PCB
+and schematic colors, or a tuning profile name. The profile definition
+stays in the original board project. Check import warnings about unresolved
+names and malformed dimensions before layout.
+
+A net can belong to several classes. An imported project sets
+`priority_classes` to true. Each setting comes from the first class in
+priority order that specifies it, including an explicit zero. The project
+report records the class list and effective dimensions. Rule areas and
+flags remain editable, and patterns match complete board net names.
+Export writes explicit members and pair gaps as exact-name patterns too,
+so rebuilding the KiCad assignment cache preserves them.
 
 [Net class flags](hierarchy.md#place-a-net-class-flag) preserve their
 attachment, shape, length, class name and field visibility. A `Netclass`

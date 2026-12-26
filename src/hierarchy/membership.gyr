@@ -1,0 +1,150 @@
+use collections.map
+use collections.vec
+use circuit as c
+use str
+use encoding.json.write.Writer
+
+// Net.class remains the first applicable class. Preserve the remaining
+// contributions and their origins for per-property inheritance, editing
+// and re-export. Repeated matches of one class share a single entry.
+pub struct Membership {
+    pub net: usize, pub class: usize, pub pattern: usize,
+    pub direct: bool, pub graphic: bool, priority: usize,
+}
+struct ClassIndex {
+    by_net: [map.Slot<(usize, usize), usize>; >..], overflow: bool,
+}
+fn class_index() -> ClassIndex { ClassIndex { by_net: [], overflow: false } }
+
+fn contribute(p: &mut Project, seen: &mut ClassIndex, n: usize, rule: usize, pattern: usize, graphic: bool) {
+    if seen.overflow { return }
+    let direct = !graphic && pattern == NONE
+    var rank = rule
+    if str.eq(&p.classes[rule].name, "Default") { rank = MAX_SHEETS * 2 } else if !p.priority_classes && pattern != NONE { rank += MAX_SHEETS }
+    let key = (n, rule)
+    if let Some(i) = map.get(&seen.by_net, key) {
+        let v = &mut p.memberships[i]
+        v.graphic = v.graphic || graphic
+        v.direct = v.direct || direct
+        v.priority = v.priority.min(rank)
+        if v.pattern == NONE { v.pattern = pattern }
+        return
+    }
+    if p.memberships.len() >= 2000000 {
+        seen.overflow = true
+        note(p, 0, 0, c.nm(0, 0), true, "Too many net class matches at ", &p.nets[n].name)
+        return
+    }
+    let _ = map.insert(&mut seen.by_net, key, p.memberships.len())
+    p.memberships.push(Membership { net: n, class: rule, pattern: pattern, direct: direct, graphic: graphic, priority: rank })
+}
+
+fn before_member(a: Membership, b: Membership) -> bool {
+    if a.net != b.net { a.net < b.net } else { a.priority < b.priority }
+}
+
+fn order_memberships(p: &mut Project) {
+    for k in 0..p.classes.len() { if str.eq(&p.classes[k].name, "Default") { p.default_class = k } }
+    vec.sort(&mut p.memberships, before_member)
+    for i in 0..p.memberships.len() {
+        let m = &p.memberships[i]
+        let n = &mut p.nets[m.net]
+        if n.class_count == 0 {
+            n.class_start = i
+            n.class = m.class
+            n.graphic = !m.direct && m.graphic
+            n.pattern = if n.graphic || m.direct { NONE } else { m.pattern }
+        }
+        n.class_count += 1
+        if m.direct { n.explicit_class = true }
+    }
+    for i in 0..p.nets.len() {
+        let n = &p.nets[i]
+        if n.class_count == 0 { continue }
+        let rule = effective_class(p, i)
+        if !valid_drills(&rule) {
+            note(p, 0, 0, c.nm(0, 0), true, "Inherited drill does not fit the via on ", &n.name)
+        }
+    }
+}
+
+fn inherit_settings(dest: &mut NetClass, src: &NetClass) {
+    if dest.name.len() == 0 { dest.name = src.name }
+    for k in 0..DIMENSIONS {
+        if !specified(dest, k) && specified(src, k) { set_dimension(dest, k, dimension(src, k)) }
+    }
+    if dest.line_style.is_none() { dest.line_style = src.line_style }
+    if dest.pcb_color.len() == 0 { dest.pcb_color = src.pcb_color }
+    if dest.schematic_color.len() == 0 { dest.schematic_color = src.schematic_color }
+    if dest.tuning_profile.len() == 0 { dest.tuning_profile = src.tuning_profile }
+    if dest.impedance_ohms == 0 { dest.impedance_ohms = src.impedance_ohms }
+    if dest.max_length_nm == 0 { dest.max_length_nm = src.max_length_nm }
+}
+
+fn assigned_settings(p: &Project, n: &Net) -> NetClass {
+    var rule = EMPTY_CLASS
+    for j in n.class_start..n.class_start + n.class_count {
+        inherit_settings(&mut rule, &p.classes[p.memberships[j].class])
+    }
+    rule
+}
+
+fn uses_default(p: &Project, n: &Net, rule: &NetClass) -> bool {
+    if n.class_count > 0 && p.memberships[n.class_start + n.class_count - 1].class == p.default_class { return false }
+    // A differential pair via gap is optional in KiCad.
+    for k in 0..DIMENSIONS { if k != VIA_GAP && !specified(rule, k) { return true } }
+    p.default_class != NONE && p.classes[p.default_class].tuning_profile.len() > 0 && rule.tuning_profile.len() == 0
+}
+
+fn apply_defaults(p: &Project, n: &Net, rule: &mut NetClass) {
+    if p.default_class != NONE { inherit_settings(rule, &p.classes[p.default_class]) }
+    if n.pair != NONE && p.pairs[n.pair].gap_nm > 0 { rule.diff_pair_gap_nm = p.pairs[n.pair].gap_nm }
+}
+
+pub fn effective_class(p: &Project, i: usize) -> NetClass {
+    if i >= p.nets.len() { return EMPTY_CLASS }
+    let net = &p.nets[i]
+    var rule = assigned_settings(p, net)
+    apply_defaults(p, net, &mut rule)
+    rule
+}
+
+fn same_classes(a: &Project, x: &Net, b: &Project, y: &Net) -> bool {
+    if x.class_count != y.class_count { return false }
+    for k in 0..x.class_count {
+        if a.memberships[x.class_start + k].class != b.memberships[y.class_start + k].class { return false }
+    }
+    true
+}
+
+pub fn class_names(p: &Project, i: usize) -> [u8; ..384] {
+    var names: [u8; ..384] = []
+    if i >= p.nets.len() { return names }
+    let net = &p.nets[i]
+    for j in net.class_start..net.class_start + net.class_count {
+        let name = &p.classes[p.memberships[j].class].name
+        if names.len() + name.len() + 6 > 384 {
+            names.extend(" …")
+            break
+        }
+        if names.len() != 0 { names.extend(", ") }
+        names.extend(name)
+    }
+    names
+}
+
+fn write_memberships(w: &mut Writer, p: &Project, n: &Net) {
+    var rule = assigned_settings(p, n)
+    w.key("classes").begin_array()
+    for j in n.class_start..n.class_start + n.class_count {
+        w.str(&p.classes[p.memberships[j].class].name)
+    }
+    if uses_default(p, n, &rule) { w.str("Default") }
+    w.end()
+    apply_defaults(p, n, &mut rule)
+    if class_has_settings(&rule) {
+        w.key("effective").begin_object()
+        write_class_settings(w, &rule, false)
+        w.end()
+    }
+}

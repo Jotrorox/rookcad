@@ -312,6 +312,20 @@ are literal. An explicit assignment wins. Among matching patterns the
 earliest class in the manifest wins, with `Default` last. KiCad export
 keeps patterns so newly named nets can match them later.
 
+Set the top-level `priority_classes` Boolean to `true` for KiCad ordering.
+KiCad imports already have it enabled. Explicit assignments, flags and
+pattern matches all contribute in manifest order, with `Default` last.
+Each setting takes the first specified value. Omit a dimension to inherit
+it and supply a zero to request zero. Patterns also accept full-name
+regular expressions in this mode. A matched class appears once even when
+several selectors apply. Project checks catch inherited via drills that no
+longer fit the diameter.
+
+Inspect a net with `--project-probe` to see its classes and effective
+dimensions. The JSON project report includes the primary `class`, ordered
+`classes` and the `effective` values available from the project. KiCad
+can supply additional built-in defaults for unspecified values.
+
 | Setting | Meaning |
 | --- | --- |
 | `width_nm`, `clearance_nm` | Trace width and spacing |
@@ -320,6 +334,9 @@ keeps patterns so newly named nets can match them later.
 | `diff_pair_width_nm`, `diff_pair_gap_nm` | Pair trace width and copper gap |
 | `diff_pair_via_gap_nm` | Gap between vias in a differential pair |
 | `impedance_ohms`, `max_length_nm` | Design targets for board layout |
+| `wire_width_nm`, `bus_width_nm` | Schematic stroke widths |
+| `line_style`, `schematic_color`, `pcb_color` | KiCad line style number from 0 to 4, and RGB or RGBA color strings |
+| `tuning_profile` | Name of the profile in the board project |
 
 ### Place a net class flag
 
