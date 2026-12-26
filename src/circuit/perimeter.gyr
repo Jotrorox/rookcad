@@ -1,0 +1,129 @@
+use str
+
+// A rule area's attachment to electrical objects follows the actual
+// polygon, including any turns and reflections of the drawing.
+pub const AREA_VERTICES: usize = 8192
+pub const AREA_TAG: &[u8] = "RookCAD:rule-area"
+pub fn rule_area(p: &Part) -> bool { p.kind == ART && str.eq(&p.value, AREA_TAG) }
+
+pub struct Perimeter {
+    pub low: Point, pub high: Point, pub vertices: [Point; >..<],
+}
+pub fn perimeter() -> Perimeter { Perimeter { low: nm(0, 0), high: nm(0, 0), vertices: [] } }
+
+pub fn outline(out: &mut Perimeter, s: &Sheet, p: &Part) -> bool {
+    out.vertices.clear()
+    if !rule_area(p) || p.symbol == 0 { return false }
+    let e = entry(s, p)
+    if e.texts < 3 || e.texts > AREA_VERTICES || !out.vertices.try_reserve(e.texts) { return false }
+    out.low = p.at
+    out.high = p.at
+    for i in e.text..e.text + e.texts {
+        let q = local_to_world(p, s.library.texts[i].at)
+        out.low = nm(out.low.x.min(q.x), out.low.y.min(q.y))
+        out.high = nm(out.high.x.max(q.x), out.high.y.max(q.y))
+        out.vertices.push(q)
+    }
+    true
+}
+
+pub const OUTSIDE: u8 = 0
+pub const BORDER: u8 = 1
+pub const INTERIOR: u8 = 2
+
+// Half-open ray crossings count a vertex once. Points on the perimeter
+// are included, and can host a directive without being a connection.
+pub fn location(area: &Perimeter, q: Point) -> u8 {
+    if q.x < area.low.x || q.x > area.high.x || q.y < area.low.y || q.y > area.high.y ||
+        area.vertices.len() < 3 { return OUTSIDE }
+    var a = area.vertices[area.vertices.len() - 1]
+    var contained = false
+    for b in &area.vertices {
+        if on(Wire { uid: 0, a: a, b: b }, q) { return BORDER }
+        if (a.y > q.y) != (b.y > q.y) && (side_of(a, b, q) > 0) == (b.y > a.y) { contained = !contained }
+        a = b
+    }
+    if contained { INTERIOR } else { OUTSIDE }
+}
+
+pub fn crosses(area: &Perimeter, w: Wire) -> bool {
+    if area.vertices.len() < 3 || w.a.x.min(w.b.x) > area.high.x || w.a.x.max(w.b.x) < area.low.x ||
+        w.a.y.min(w.b.y) > area.high.y || w.a.y.max(w.b.y) < area.low.y { return false }
+    if location(area, w.a) != OUTSIDE || location(area, w.b) != OUTSIDE { return true }
+    // A crossing need not have integer coordinates. The sign of each
+    // orientation test suffices, even at the outer limits of a sheet.
+    var a = area.vertices[area.vertices.len() - 1]
+    var first = side_of(w.a, w.b, a)
+    for b in &area.vertices {
+        let second = side_of(w.a, w.b, b)
+        if second == 0 && on(w, b) { return true }
+        if first != 0 && first == -second && side_of(a, b, w.a) * side_of(a, b, w.b) < 0 { return true }
+        a = b
+        first = second
+    }
+    false
+}
+
+pub struct Envelope { pub low: Point, pub high: Point }
+
+pub fn envelope(s: &Sheet, p: &Part) -> Envelope {
+    let (a, b) = symbol_bounds(s, p)
+    var low = a
+    var high = b
+    if p.symbol == 0 {
+        let lines = shape(p)
+        for seg in &lines {
+            let unit = GRID as f64
+            low.x = low.x.min((seg.x.min(seg.u) * unit).round() as i64)
+            low.y = low.y.min((seg.y.min(seg.v) * unit).round() as i64)
+            high.x = high.x.max((seg.x.max(seg.u) * unit).round() as i64)
+            high.y = high.y.max((seg.y.max(seg.v) * unit).round() as i64)
+        }
+    }
+    // The full selectable body includes the exposed pin connection
+    // circles (15 mil radius) and the outside half of outline strokes.
+    let radius: i64 = 381000
+    for i in 0..count(p) {
+        let q = pin_at(s, p, i)
+        low = nm(low.x.min(q.x - radius), low.y.min(q.y - radius))
+        high = nm(high.x.max(q.x + radius), high.y.max(q.y + radius))
+    }
+    if p.symbol != 0 {
+        let body = entry(s, p)
+        for i in body.stroke..body.stroke + body.meta.body_strokes {
+            let line = &s.library.strokes[i]
+            let extra = (line.width + 1) / 2
+            let start = local_to_world(p, line.a)
+            let end = local_to_world(p, line.b)
+            low = nm(low.x.min(start.x.min(end.x) - extra), low.y.min(start.y.min(end.y) - extra))
+            high = nm(high.x.max(start.x.max(end.x) + extra), high.y.max(start.y.max(end.y) + extra))
+        }
+    }
+    // A symbol includes visible fields. Moving an exposed caption across
+    // a perimeter can therefore change its physical class membership.
+    let (r, v) = caption_centers(s, p)
+    for j in 0..2 {
+        let hidden = if j == 0 { p.captions.reference.hidden } else { p.captions.value.hidden || p.value.len() == 0 }
+        if hidden { continue }
+        let q = if j == 0 { r } else { v }
+        let half = field_half_width(p, j == 0)
+        low = nm(low.x.min(q.x - half), low.y.min(q.y - GRID * 4 / 5))
+        high = nm(high.x.max(q.x + half), high.y.max(q.y + GRID * 4 / 5))
+    }
+    Envelope { low: low, high: high }
+}
+
+// Check both containment directions and edge crossings. An axis-aligned
+// bounding-box test alone accepts the empty notch in a concave region.
+pub fn intersects(area: &Perimeter, body: Envelope) -> bool {
+    let a = body.low
+    let b = body.high
+    if area.vertices.len() < 3 || a.x > area.high.x || a.y > area.high.y || b.x < area.low.x || b.y < area.low.y { return false }
+    let q = area.vertices[0]
+    if q.x >= a.x && q.x <= b.x && q.y >= a.y && q.y <= b.y { return true }
+    let corners = [a, nm(b.x, a.y), b, nm(a.x, b.y), a]
+    for i in 0..4 {
+        if crosses(area, Wire { uid: 0, a: corners[i], b: corners[i + 1] }) { return true }
+    }
+    false
+}
