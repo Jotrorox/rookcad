@@ -17,13 +17,14 @@ struct Page { rows: [Row; ..PAGE] }
 struct DefinitionPage { data: c.LibraryPage }
 struct WirePatch { index: usize, wire: c.Wire }
 struct Job {
+    source: [u8; ..2048], manifest: [u8; ..2048],
     policy: c.Policy, ticket: publish.Ticket, pages: usize, epoch: u64,
     kiid: [u8; ..36], kind: u8, path: [u8; ..2048], expected: DiskState,
     state: u64, session: u64, revision: u64, project: u64, grid: i64,
     parts: usize, wires: usize, rows: usize,
 }
 struct Reply { policy: c.Policy, pages: usize, epoch: u64, kiid: [u8; ..36], ok: bool, stamp: DiskState, parts: usize, project: u64, grid: i64 }
-const STOP: Job = Job { policy: c.DEFAULT_POLICY, pages: 0, epoch: 0, ticket: publish.DEFAULT_TICKET, kiid: [], kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
+const STOP: Job = Job { source: [], manifest: [], policy: c.DEFAULT_POLICY, pages: 0, epoch: 0, ticket: publish.DEFAULT_TICKET, kiid: [], kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
 const FAILED: Reply = Reply { policy: c.DEFAULT_POLICY, pages: 0, epoch: 0, kiid: [], ok: false, stamp: MISSING, parts: 0, project: 0, grid: 0 }
 
 struct Files {
@@ -101,12 +102,12 @@ fn receive_patch(s: &mut c.Sheet, job: &Job) {
     }
 }
 
-fn perform(s: &c.Sheet, kind: u8, path: &[u8], expected: DiskState, ticket: &publish.Ticket) -> bool {
-    if kind >= ed.PRINT_PDF && kind <= ed.PRINT_PACKAGE { return perform_publish(s, path, kind, ticket) }
+fn perform(s: &c.Sheet, kind: u8, path: &[u8], expected: DiskState, ticket: &publish.Ticket, manifest: &[u8], source: &[u8]) -> bool {
+    if kind >= ed.PRINT_PDF && kind <= ed.PRINT_PACKAGE { return perform_publish(s, path, kind, ticket, manifest, source) }
     match kind {
         ed.SAVE => write_if_current(s, path, expected),
-        ed.KICAD | ed.CSV => handoff.export_file(s, path, kind == ed.CSV),
-        ed.BUNDLE => handoff.bundle(s, path),
+        ed.KICAD | ed.CSV => handoff.export_for(s, path, kind == ed.CSV, manifest, source),
+        ed.BUNDLE => handoff.bundle_for(s, path, manifest, source),
         AUTOSAVE => save_copy(s, path, true, MISSING),
         _ => false,
     }
@@ -123,7 +124,7 @@ fn worker() {
             read_job(&mut sheet, &job.path)
         } else {
             receive_patch(&mut sheet, &job)
-            let ok = perform(&sheet, job.kind, &job.path, job.expected, &job.ticket)
+            let ok = perform(&sheet, job.kind, &job.path, job.expected, &job.ticket, &job.manifest, &job.source)
             thread.qput(Reply { ok: ok, stamp: disk_state(&job.path), ..FAILED })
         }
     }
@@ -169,7 +170,7 @@ fn submit(r: &mut Recovery, e: &Editor, path: &[u8], kind: u8, expected: DiskSta
     }
     let s = ed.committed(e)
     f.page = 0
-    f.job = Job { policy: s.policy, pages: 0, epoch: s.library.epoch, ticket: e.printing.ticket, kiid: s.kiid, kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
+    f.job = Job { source: e.path, manifest: e.hierarchy.manifest, policy: s.policy, pages: 0, epoch: s.library.epoch, ticket: e.printing.ticket, kiid: s.kiid, kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
         revision: e.revision, project: s.project, grid: s.grid, parts: s.parts.len(), wires: s.wires.len(), rows: 0 }
     f.job.path.extend(path)
     f.received = false
@@ -337,7 +338,7 @@ pub fn export_async(r: &mut Recovery, e: &mut Editor, path: &[u8], code: u8) {
     if submit(r, e, path, code, MISSING) {
         ed.note(e, "Exporting…")
     } else {
-        let ok = perform(ed.committed(e), code, path, MISSING, &e.printing.ticket)
+        let ok = perform(ed.committed(e), code, path, MISSING, &e.printing.ticket, &e.hierarchy.manifest, &e.path)
         ed.note(e, if ok { "Export complete" } else { "Export failed. Check electrical errors and choose a new destination." })
     }
 }

@@ -1,5 +1,6 @@
 use os.env
 use os.file
+use os.dir
 use os.path
 use os.sys
 use str
@@ -60,8 +61,8 @@ pub fn message(code: u8) -> &[u8] {
 struct Location { start: u16, middle: u16, end: u16 }
 const ROOT_LIMIT: usize = 256
 const ROOT_BYTES: usize = 32768
-pub struct Roots { entries: [Location; ..ROOT_LIMIT], text: [u8; ..ROOT_BYTES] }
-pub const EMPTY_ROOTS: Roots = Roots { entries: [], text: [] }
+pub struct Roots { local: usize, entries: [Location; ..ROOT_LIMIT], text: [u8; ..ROOT_BYTES] }
+pub const EMPTY_ROOTS: Roots = Roots { local: 0, entries: [], text: [] }
 pub fn roots() -> Roots { EMPTY_ROOTS }
 pub fn ready(r: &Roots) -> bool { r.entries.len() != 0 }
 pub fn root_count(r: &Roots) -> usize { r.entries.len() }
@@ -144,8 +145,49 @@ fn installation(index: usize) -> &[u8] {
     }
 }
 
-pub fn discover() -> Roots {
+// A document can carry a private fp-lib-table or standalone .pretty
+// directories. Do not treat every document directory as an installation.
+// This keeps missing-library diagnostics accurate on a standalone machine.
+fn add_document(r: &mut Roots, source: &[u8]) {
+    if source.len() == 0 || source.len() > 3400 || str.eq(source, "--demo") { return }
+    let base = path.dirname(source)
+    var folder: Path = []
+    if base.len() == 0 { folder.extend(".") } else { folder.extend(base) }
+    var table: [u8; >..] = []
+    path.join(&mut table, &folder, "fp-lib-table")
+    if !file.is_link(&table) { let _ = load_table(r, &table, true) }
+    var d = match dir.open(&folder) { Ok(d) => d, Err(_) => return }
+    var buf: [u8; 1024] = undefined
+    loop {
+        let entry = match dir.next(&mut d, &mut buf) {
+            Ok(Some(e)) => e,
+            _ => break,
+        }
+        if entry.kind == dir.Kind.File { continue }
+        let name = &buf[0..entry.len]
+        let lib = match str.strip_suffix(name, ".pretty") { Some(v) => v, None => continue }
+        if !component(lib) { continue }
+        var candidate: Path = []
+        candidate.extend(&folder)
+        candidate.extend("/")
+        candidate.extend(name)
+        if file.is_dir(&candidate) && !file.is_link(&candidate) {
+            let _ = append_location(r, &folder, "")
+            break
+        }
+    }
+    let _ = dir.close(d)
+}
+
+pub fn discover() -> Roots { libraries("", "") }
+
+// Resolve an explicit project first, then its sheet or board, then the
+// user's library configuration. Duplicate locations are collapsed.
+pub fn libraries(source: &[u8], fallback: &[u8]) -> Roots {
     var r = roots()
+    add_document(&mut r, source)
+    if source.len() == 0 || !str.eq(path.dirname(source), path.dirname(fallback)) { add_document(&mut r, fallback) }
+    r.local = r.entries.len()
     var buf: [u8; 8193] = undefined
     let n = env.get("ROOKCAD_FOOTPRINT_PATH", &mut buf).unwrap_or(0)
     if n > 0 && n < buf.len() {
@@ -173,13 +215,23 @@ pub fn discover() -> Roots {
 pub type Path = [u8; ..4096]
 
 pub fn locate(out: &mut Path, r: &Roots, id: &[u8]) -> u8 {
+    resolve(out, r, id, r.entries.len())
+}
+
+pub fn project_local(r: &Roots, id: &[u8]) -> bool {
+    if r.local == 0 { return false }
+    var name: Path = []
+    resolve(&mut name, r, id, r.local) == OK
+}
+
+fn resolve(out: &mut Path, r: &Roots, id: &[u8], end: usize) -> u8 {
     out.clear()
     if id.len() == 0 { return MISSING_ID }
     if !valid_id(id) { return INVALID_ID }
     if !ready(r) { return NO_LIBRARY }
     let split = str.find(id, b':').unwrap()
     let lib = &id[0..split]
-    for i in 0..r.entries.len() {
+    for i in 0..end {
         let alias = nickname(r, i)
         if alias.len() != 0 && !str.eq(alias, lib) { continue }
         out.clear()
@@ -187,10 +239,13 @@ pub fn locate(out: &mut Path, r: &Roots, id: &[u8]) -> u8 {
         out.extend("/")
         if alias.len() == 0 {
             out.extend(lib)
-            out.extend(".pretty/")
+            out.extend(".pretty")
+            if i < r.local && file.is_link(out) { continue }
+            out.extend("/")
         }
         out.extend(&id[split + 1..id.len()])
         out.extend(".kicad_mod")
+        if i < r.local && file.is_link(out) { continue }
         match file.stat(out) {
             Ok(m) => return if m.kind == file.Kind.File { OK } else { READ_ERROR },
             Err(e) => if e.code != sys.ENOENT && e.code != sys.ENOTDIR { return READ_ERROR },
