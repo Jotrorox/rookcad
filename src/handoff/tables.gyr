@@ -1,4 +1,6 @@
 use fmt.{Writer, add_str}
+use fmt
+use collections.map
 use circuit as c
 use drawing as dr
 
@@ -14,7 +16,41 @@ fn table_dimensions(w: &mut Writer, sizes: &[i64]) {
     }
 }
 
-fn table_cell(w: &mut Writer, g: &dr.Grid, index: usize, corner: c.Point, s: &c.Sheet, p: &c.Part) {
+// A duplicated table can share immutable records with its source. Only
+// the imported instance owns those IDs. A new row may occupy a position
+// previously used to generate a preserved ID, so reserve all of them first.
+fn table_identities(g: &mut dr.Grid, s: &c.Sheet, p: &c.Part) -> bool {
+    var ids: [map.Slot<u64, bool>; >..] = []
+    let keep = p.kiid.len() != 0
+    if keep {
+        let _ = map.insert(&mut ids, c.kiid_key(&p.kiid), true)
+        for cell in &g.cells {
+            if cell.kiid.len() != 0 && map.insert(&mut ids, c.kiid_key(&cell.kiid), true).is_some() { return false }
+        }
+    }
+    var next = g.cells.len()
+    for i in 0..g.cells.len() {
+        if keep && g.cells[i].kiid.len() != 0 { continue }
+        var k = i
+        loop {
+            var buf: [u8; 36] = undefined
+            var writer = fmt.writer(&mut buf)
+            uuid(&mut writer, s.project ^ k as u64, p.uid, 51)
+            if map.insert(&mut ids, c.kiid_key(&buf), true).is_none() {
+                var value: [u8; ..36] = []
+                value.extend(&buf)
+                g.cells[i].kiid = value
+                break
+            }
+            if next >= 3 * dr.MAX_CELLS { return false }
+            k = next
+            next += 1
+        }
+    }
+    true
+}
+
+fn table_cell(w: &mut Writer, g: &dr.Grid, index: usize, corner: c.Point) {
     let cell = &g.cells[index]
     let at = dr.grid_origin(g, index)
     let n = g.format.widths.len()
@@ -42,15 +78,13 @@ fn table_cell(w: &mut Writer, g: &dr.Grid, index: usize, corner: c.Point, s: &c.
         add_str(w, ")")
     } else { add_str(w, " (fill (type none))") }
     art_effects(w, &face, cell.size, dr.DEFAULT.color)
-    // A duplicated table can share all its immutable source records with
-    // the original. Only the imported instance owns the source cell UUIDs.
-    if p.kiid.len() != 0 && cell.kiid.len() != 0 { emit(w, " (uuid \"{}\")", &cell.kiid) } else { identity(w, s.project ^ index as u64, p.uid, 51) }
+    emit(w, " (uuid \"{}\")", &cell.kiid)
     add_str(w, ")")
 }
 
 fn write_table(w: &mut Writer, s: &c.Sheet, p: &c.Part) -> bool {
     var g = dr.grid()
-    if !dr.page_grid(&mut g, s, p) { return false }
+    if !dr.page_grid(&mut g, s, p) || !table_identities(&mut g, s, p) { return false }
     let spec = match dr.read(s, p) { Some(v) => v, None => return false }
     let corner = dr.table_corner(p, spec.delta)
     let f = &g.format
@@ -67,7 +101,7 @@ fn write_table(w: &mut Writer, s: &c.Sheet, p: &c.Part) -> bool {
     add_str(w, ") (row_heights")
     table_dimensions(w, &f.heights)
     emit(w, ") (uuid \"{}\") (cells", &symbol_uuid(s.project, p))
-    for i in 0..g.cells.len() { table_cell(w, &g, i, corner, s, p) }
+    for i in 0..g.cells.len() { table_cell(w, &g, i, corner) }
     add_str(w, "\n ))")
     true
 }
