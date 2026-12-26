@@ -1,6 +1,7 @@
 use circuit as c
 use hierarchy as h
 use collections.map
+use collections.intern
 use collections.vec
 use encoding.json
 use storage.documents
@@ -207,7 +208,7 @@ fn install(result: &mut Imported, s: &mut Settings, p: &mut h.Project) {
     }
 }
 
-fn read_settings(result: &mut Imported, p: &mut h.Project, root: &[u8]) -> bool {
+fn read_project_rules(result: &mut Imported, p: &mut h.Project, root: &[u8]) -> bool {
     let source = sibling(root, ".kicad_pro")
     if !file.is_file(&source) || file.is_link(&source) { return true }
     var d = documents.document()
@@ -237,6 +238,28 @@ fn read_settings(result: &mut Imported, p: &mut h.Project, root: &[u8]) -> bool 
     patterns(result, &mut s, rules)
     supplementary(result, p, &mut s, &index, root)
     install(result, &mut s, p)
+    true
+}
+
+// A standalone schematic can refer to a class defined in a missing project
+// file. Preserve its name, warn once and leave all dimensions unspecified.
+fn read_settings(result: &mut Imported, p: &mut h.Project, root: &[u8]) -> bool {
+    if !read_project_rules(result, p, root) { return false }
+    if p.directives.len() > 0 {
+        var known = intern.new()
+        for v in &p.classes { let _ = intern.intern(&mut known, &v.name) }
+        for i in 0..p.directives.len() {
+            let name = p.directives[i].name
+            if intern.lookup(&known, &name).is_some() { continue }
+            let _ = intern.intern(&mut known, &name)
+            if p.classes.len() >= h.MAX_SHEETS { return fail(result, "Too many net classes in schematic flags") }
+            p.classes.push(h.NetClass { name: name, ..h.EMPTY_CLASS })
+            if !str.eq(&name, "Default") {
+                result.report.warnings += 1
+                if result.report.message.len() == 0 { result.report.message.extend("A graphical net class has no project definition. Check the dimensions.") }
+            }
+        }
+    }
     if p.classes.len() == 0 && p.pairs.len() == 0 { return true }
     h.compile(p) || fail(result, &p.error)
 }

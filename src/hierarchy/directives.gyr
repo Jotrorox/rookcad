@@ -1,0 +1,154 @@
+use drawing as dr
+use circuit as c
+use str
+use symbols as sy
+use collections.map
+use collections.vec
+
+// Derived from live geometry at every compile. A flag never contributes
+// a terminal, joins crossing wires or creates a net on its own.
+pub struct Directive {
+    pub sheet: usize, pub uid: u64, pub at: c.Point, pub name: Name, pub net: usize,
+}
+
+struct Spot { at: c.Point, index: usize, node: usize, bus: u64, conflict: bool }
+
+fn preceding(a: c.Point, b: c.Point, vertical: bool) -> bool {
+    if vertical {
+        if a.x == b.x { a.y < b.y } else { a.x < b.x }
+    } else {
+        if a.y == b.y { a.x < b.x } else { a.y < b.y }
+    }
+}
+
+fn probe_span(sites: &mut [Spot], w: c.Wire, vertical: bool, node: usize, bus: u64) {
+    let flip = preceding(w.b, w.a, vertical)
+    let start = if flip { w.b } else { w.a }
+    let end = if flip { w.a } else { w.b }
+    var lo: usize = 0
+    var hi = sites.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if preceding(sites[mid].at, start, vertical) { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < sites.len() && !preceding(end, sites[lo].at, vertical) {
+        let site = &mut sites[lo]
+        if node != NONE {
+            if site.node != NONE && site.node != node { site.conflict = true }
+            site.node = node
+        }
+        if bus != 0 {
+            if site.bus != 0 && site.bus != bus { site.conflict = true }
+            site.bus = bus
+        }
+        lo += 1
+    }
+}
+
+fn bus_end(p: &c.Part, q: c.Point) -> c.Point {
+    c.local_to_world(p, sy.Point { x: q.x, y: q.y })
+}
+
+fn probe_sheet(p: &Project, first: usize, s: &c.Sheet, sites: &mut [Spot], v: bool) {
+    if v { vec.sort(sites, fn(a: Spot, b: Spot) -> bool { preceding(a.at, b.at, true) }) } else { vec.sort(sites, fn(a: Spot, b: Spot) -> bool { preceding(a.at, b.at, false) }) }
+    for i in first..p.wires.len() {
+        let w = &p.wires[i]
+        if (w.wire.a.x == w.wire.b.x) == v { probe_span(sites, w.wire, v, w.net, 0) }
+    }
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if part.group == 0 || dr.bus_item(part) != dr.BUS_RUN { continue }
+        let line = match dr.read(s, part) { Some(spec) => spec, None => continue }
+        let w = c.Wire { uid: part.uid, a: part.at, b: bus_end(part, line.delta) }
+        if v && w.a.x == w.b.x || !v && w.a.y == w.b.y {
+            probe_span(sites, w, v, NONE, part.group)
+        } else if !v && w.a.x != w.b.x && w.a.y != w.b.y {
+            for at in [w.a, w.b] {
+                probe_span(sites, c.Wire { a: at, b: at, ..w }, false, NONE, part.group)
+            }
+        }
+    }
+}
+
+fn bus_members(p: &mut Project, g: &Network, s: &c.Sheet, flag: &Directive, label: usize) -> bool {
+    let expression = match dr.read(s, &s.parts[label]) { Some(v) => v, None => return false }
+    var members: [Name; >..<] = []
+    if !expand(p, &expression.text, &mut members) { return false }
+    let before = p.directives.len()
+    if before + members.len() > 2000000 { return false }
+    for member in &members {
+        if let Some(i) = label_number(g, flag.sheet, &member) {
+            p.directives.push(Directive { net: p.labels[i].net, ..flag })
+        }
+    }
+    p.directives.len() > before
+}
+
+fn collect_directives(p: &mut Project, g: &Network, sheet: usize, s: &c.Sheet, graph: &mut c.Graph,
+    index: &[map.Slot<u32, usize>; >..], first_wire: usize) -> bool {
+    var sites: [Spot; >..] = []
+    var labels: [map.Slot<u64, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if dr.class_flag(part) {
+            let node = map.get(index, c.graph_net(graph, part.at)).unwrap_or(NONE)
+            sites.push(Spot { at: part.at, index: i, node: node, bus: 0, conflict: false })
+        } else if part.group != 0 && dr.bus_item(part) == dr.BUS_NAME {
+            let _ = map.insert(&mut labels, part.group, i)
+        }
+    }
+    if sites.len() == 0 { return true }
+    probe_sheet(p, first_wire, s, &mut sites, false)
+    probe_sheet(p, first_wire, s, &mut sites, true)
+    for site in &sites {
+        let part = &s.parts[site.index]
+        let spec = match dr.read(s, part) { Some(v) => v, None => return false }
+        if !dr.flag_kind(spec.kind) || p.directives.len() == 2000000 { return false }
+        var flag = Directive { sheet: sheet, uid: part.uid, at: site.at, name: [], net: site.node }
+        flag.name.extend(&spec.text)
+        if site.conflict || site.bus != 0 && site.node != NONE {
+            note(p, sheet, flag.uid, flag.at, true, "Ambiguous net class flag at crossing ", &flag.name)
+        } else if site.node != NONE {
+            p.directives.push(flag)
+            continue
+        } else if site.bus != 0 {
+            if let Some(label) = map.get(&labels, site.bus) {
+                if bus_members(p, g, s, &flag, label) { continue }
+            }
+            note(p, sheet, flag.uid, flag.at, true, "No labelled bus members for class ", &flag.name)
+        } else {
+            note(p, sheet, flag.uid, flag.at, true, "Detached net class flag ", &flag.name)
+        }
+        p.directives.push(Directive { net: NONE, ..flag })
+    }
+    true
+}
+
+fn apply_directives(p: &mut Project) {
+    if p.directives.len() == 0 { return }
+    var rules: [map.Slot<&[u8], usize>; >..] = []
+    for i in 0..p.classes.len() { let _ = map.insert(&mut rules, &p.classes[i].name, i) }
+    var prev: u64 = 0
+    var page = NONE
+    for i in 0..p.directives.len() {
+        let flag = &p.directives[i]
+        if flag.net == NONE { continue }
+        let rule = map.get(&rules, &flag.name).unwrap_or(NONE)
+        if rule == NONE {
+            if flag.uid != prev || flag.sheet != page {
+                note(p, flag.sheet, flag.uid, flag.at, true, "Unknown net class ", &flag.name)
+                prev = flag.uid
+                page = flag.sheet
+            }
+            continue
+        }
+        let net = &mut p.nets[flag.net]
+        if net.class == rule { continue }
+        if net.class != NONE {
+            note(p, flag.sheet, flag.uid, flag.at, false, "Several net classes, using the highest priority on ", &net.name)
+            if str.eq(&flag.name, "Default") || (net.class < rule && !str.eq(&p.classes[net.class].name, "Default")) { continue }
+        }
+        net.class = rule
+        net.graphic = true
+    }
+}

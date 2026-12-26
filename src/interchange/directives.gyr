@@ -1,0 +1,115 @@
+use drawing as dr
+use circuit as c
+use str
+use collections.map
+use sexpr as sx
+
+fn directive_label(tag: &[u8]) -> bool {
+    str.eq(tag, "directive_label") || str.eq(tag, "netclass_flag")
+}
+
+fn class_property(t: &sx.Tree, k: usize) -> bool {
+    str.eq(sx.head(t, k), "property") && str.eq_ignore_case(sx.arg(t, k, 1), "Netclass")
+}
+
+fn has_class(t: &sx.Tree, k: usize) -> bool {
+    var field = sx.child(t, k, "property")
+    while field != sx.NONE {
+        if class_property(t, field) { return true }
+        field = sx.next(t, field)
+    }
+    false
+}
+
+fn has_directives(t: &sx.Tree) -> bool {
+    var n = sx.first(t, sx.ROOT)
+    while n != sx.NONE {
+        let tag = sx.head(t, n)
+        if directive_label(tag) || (label_kind(tag) != 0 && has_class(t, n)) { return true }
+        n = sx.next(t, n)
+    }
+    false
+}
+
+fn flag_shape(t: &sx.Tree, k: usize) -> u8 {
+    let v = attribute(t, k, "shape")
+    if v.len() == 0 || str.eq(v, "dot") { dr.FLAG_DOT } else if str.eq(v, "diamond") { dr.FLAG_DIAMOND } else if str.eq(v, "rectangle") { dr.FLAG_BOX } else if str.eq(v, "round") { dr.FLAG_ROUND } else { 0 }
+}
+
+fn flag_spec(t: &sx.Tree, k: usize, class: &[u8], standalone: bool, at: c.Point, angle: u8, field: usize) -> Option<dr.Spec> {
+    let kind = if standalone { flag_shape(t, k) } else { dr.FLAG_DOT }
+    let raw = sx.child(t, k, "length")
+    var v = dr.directive(kind, class)
+    if standalone && raw != sx.NONE {
+        let length = sx.nm(t, raw, 1).unwrap_or(0)
+        if length < 10000 || length > c.LIMIT { return None }
+        v.delta.y = -length
+        v.mid.y = -length - 2 * c.GRID
+    }
+    let effects = sx.child(t, field, "effects")
+    let font = sx.child(t, effects, "font")
+    let size = art_size(t, font)
+    if size.y >= 10000 { v.style.size = size.y }
+    v.style.color = art_color(t, font).unwrap_or(v.style.color)
+    v.hidden = flag_node(t, effects, "hide") != sx.NONE || str.eq(attribute(t, effects, "hide"), "yes")
+    if let Some(q) = origin(t, sx.child(t, field, "at")) {
+        var offset = c.nm(q.x - at.x, q.y - at.y)
+        let justify = sx.child(t, effects, "justify")
+        let width = class.len() as i64 * v.style.size / 3
+        if flag_node(t, justify, "left") != sx.NONE { offset.x += width } else if flag_node(t, justify, "right") != sx.NONE { offset.x -= width }
+        v.mid = rotated(offset, (4 - angle) % 4)
+    }
+    if !dr.valid(&v) { None } else { Some(v) }
+}
+
+// Each recognized property becomes a live class flag. A property already
+// attached to a label gets a separate, stable ID to keep the label's UUID.
+// Free-standing flags retain their own ID. No marker joins a bus to a wire.
+fn read_directives(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, buses: &BusImport, r: &mut Report) -> bool {
+    var n = sx.first(t, sx.ROOT)
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, k)
+        let tag = sx.head(t, k)
+        let standalone = directive_label(tag)
+        if !standalone && label_kind(tag) == 0 { continue }
+        let uuid = item_id(t, k)
+        var field = sx.child(t, k, "property")
+        var count: u64 = 0
+        let first = s.parts.len()
+        while field != sx.NONE {
+            let item = field
+            field = sx.next(t, item)
+            if !class_property(t, item) {
+                if standalone {
+                    warn(r, "Additional directive fields are retained only in the KiCad source", uuid)
+                    r.ignored += 1
+                }
+                continue
+            }
+            let class = sx.arg(t, item, 2)
+            let at = match origin(t, sx.child(t, k, "at")) { Some(v) => v, None => return fail(r, "Invalid net class attachment", uuid) }
+            let angle = if standalone { turn(t, k).unwrap_or(4) } else { 0 }
+            if angle > 3 || !uuid_ok(uuid) { return fail(r, "Invalid net class marker", uuid) }
+            let v = match flag_spec(t, k, class, standalone, at, angle, item) {
+                Some(v) => v, None => return fail(r, "Invalid net class field, size or shape", uuid),
+            }
+            let original = standalone && count == 0
+            let uid = if original { local_id(uuid) } else { str.hash_seeded("Netclass", local_id(uuid) ^ count).max(1) }
+            var part = match dr.make(s, &v, uid, at) { Some(p) => p, None => return fail(r, "Cannot draw net class flag", uuid) }
+            if original { part.kiid.extend(uuid) }
+            part.turn = angle
+            part.locked = str.eq(attribute(t, k, "locked"), "yes") || flag_node(t, k, "locked") != sx.NONE
+            part.group = map.get(&buses.flag_groups, k).unwrap_or(0)
+            if !add_part(s, part, r) { return false }
+            info.part_source.push(if original { k } else { sx.NONE })
+            count += 1
+            if count > 1 { info.part_source[first] = sx.NONE }
+        }
+        if standalone && count == 0 {
+            warn(r, "A marker without a net class stays in the KiCad source", uuid)
+            r.ignored += 1
+        }
+    }
+    true
+}

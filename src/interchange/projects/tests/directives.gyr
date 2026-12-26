@@ -1,0 +1,177 @@
+use hierarchy as h
+use circuit as c
+use drawing as dr
+use project
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.process
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn flag_project(root: &[u8]) {
+    local_channels(root)
+    let main = import_path(root, "main.kicad_sch")
+    swap_bus_text(&main, "(paper \"A4\")", "(paper \"A4\")(directive_label \"\" (shape diamond)(at 76.2 50.8 0)(length 3.81)(uuid \"10000000-0000-4000-8000-000000000075\")(property \"Netclass\" \"Wide\" (at 76.2 44.45 0)(effects (font (size 1.27 1.27)))))")
+    let channel = import_path(root, "channel.kicad_sch")
+    swap_bus_text(&channel, "(global_label \"GND\"", "(global_label \"GND\" (property \"Netclass\" \"Power\"(at 108 70 0)(effects (font (size 1 1))(hide yes)))")
+    file.write_all(&import_path(root, "main.kicad_pro"), "{\"net_settings\":{\"classes\":[{\"name\":\"Power\",\"priority\":0,\"track_width\":0.6},{\"name\":\"Wide\",\"priority\":1,\"track_width\":0.35},{\"name\":\"Fine\",\"priority\":2,\"track_width\":0.16}],\"netclass_patterns\":[{\"netclass\":\"Fine\",\"pattern\":\"/SENSOR_*\"}]}}").unwrap()
+}
+
+fn verify_flags(p: &h.Project, moved: bool) {
+    let a = class_for(p, "R1.1")
+    let b = class_for(p, "R2.1")
+    assert(p.errors == 0 && p.warnings == 0 && p.directives.len() == 3 && p.assignments.len() == 1)
+    assert(a.width_nm == if moved { 160000 } else { 350000 })
+    assert(b.width_nm == if moved { 350000 } else { 160000 })
+    assert(class_for(p, "GND").width_nm == 600000)
+    assert(p.nets[h.find_net(p, "R1.1").unwrap()].graphic != moved)
+    assert(p.nets[h.find_net(p, "R2.1").unwrap()].graphic == moved)
+}
+
+fn check_class_export(folder: &[u8]) {
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) { return }
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, folder)
+    process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "nets.xml", "RookCAD.kicad_sch"])
+    var output: [u8; >..] = []
+    var err: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut output, &mut err).unwrap()
+    if result.code != 0 { fmt.println("KiCad flag export failed {} {}", &output, &err) }
+    assert(result.code == 0)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&import_path(folder, "nets.xml"), &mut data).unwrap()
+    assert(str.contains(&data, "name=\"/SENSOR_A\" class=\"Wide,Fine,Default\""))
+    assert(str.contains(&data, "name=\"/SENSOR_B\" class=\"Fine,Default\""))
+    assert(str.contains(&data, "name=\"GND\" class=\"Power,Default\""))
+}
+
+fn check_moving_flag(p: &mut h.Project) {
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    var index = c.NONE
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if dr.class_flag(v) {
+            assert(index == c.NONE && str.eq(&v.kiid, "10000000-0000-4000-8000-000000000075"))
+            let spec = dr.read(&s, v).unwrap()
+            assert(spec.kind == dr.FLAG_DIAMOND && spec.delta.y == -3810000 && !spec.hidden)
+            assert(str.eq(&spec.text, "Wide") && spec.mid.y == -6350000)
+            index = i
+        }
+    }
+    assert(index < s.parts.len())
+    s.parts[index].at.y += 45720000
+    assert(h.compile_active(p, 0, &s))
+    verify_flags(p, true)
+    s.parts[index].at.y += c.GRID
+    assert(h.compile_active(p, 0, &s) && p.errors == 1)
+    assert(str.contains(&p.issues[0].message, "Detached net class flag"))
+    assert(h.compile(p))
+    verify_flags(p, false)
+}
+
+#[test]
+fn kicad_class_flags_follow_wires_and_reused_sheet_labels_without_fixed_assignments() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-flag-", &mut root).unwrap()
+    flag_project(&root)
+    var result = kp.empty()
+    let ok = kp.convert(&mut result, &import_path(&root, "main.kicad_sch"), &import_path(&root, "native"))
+    if !ok { fmt.println("Flags: {}", &result.report.message) }
+    assert(ok && result.report.warnings == 0)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    verify_flags(&p, false)
+    check_moving_flag(&mut p)
+    let bundle = import_path(&root, "out")
+    assert(h.bundle(&mut p, &bundle))
+    check_class_export(&bundle)
+    let copy = import_path(&bundle, "RookCAD.kicad_sch")
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&copy, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "(directive_label \"\" (shape diamond) (at 76.200000 50.800000 0)"))
+    assert(str.contains(&bytes, "(property \"Netclass\" \"Wide\""))
+    assert(kp.convert(&mut result, &copy, &import_path(&root, "again")))
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    verify_flags(&p, false)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_bus_directive_applies_to_members_and_recovers_missing_class_name() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-bus-class-", &mut root).unwrap()
+    let source = import_path(&root, "bus.kicad_sch")
+    bus_source(&source, "(directive_label \"\" (shape round)(at 127 129 90)(length 2.54)(uuid \"10000000-0000-4000-8000-000000000081\")(property \"Netclass\" \"Data\"(at 124 128 0)(effects(font(size 1.0 1.0)))))")
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "native")))
+    assert(result.report.warnings == 1 && str.contains(&result.report.message, "project definition"))
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    assert(p.errors == 0 && p.nets.len() == 2 && p.assignments.len() == 0 && p.directives.len() == 2)
+    assert(str.eq(&class_for(&p, "D0").name, "Data") && str.eq(&class_for(&p, "D1").name, "Data"))
+    assert(h.set_class(&mut p, "Data", "", 200000, 160000) && h.compile(&mut p))
+    assert(class_for(&p, "D0").width_nm == 200000 && class_for(&p, "D1").clearance_nm == 160000)
+    assert(p.assignments.len() == 0 && h.bundle(&mut p, &import_path(&root, "out")))
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    let updated = import_path(&root, "same.kicad_sch")
+    assert(ix.update(&s, &source, &updated, &mut r))
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    let _ = file.read_to(&source, &mut a).unwrap()
+    let _ = file.read_to(&updated, &mut b).unwrap()
+    assert(str.eq(&a, &b))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_flag_edit_updates_a_copy_without_splitting_or_shorting_the_wires() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-flag-update-", &mut root).unwrap()
+    let source = import_path(&root, "cross.kicad_sch")
+    let target = import_path(&root, "edited.kicad_sch")
+    var src: [u8; >..] = []
+    src.extend("(kicad_sch(version 20260101)(uuid \"00000000-0000-4000-8000-000000000001\")(lib_symbols)")
+    src.extend("(wire(pts(xy 20 30)(xy 40 30))(uuid \"00000000-0000-4000-8000-000000000002\"))")
+    src.extend("(wire(pts(xy 30 20)(xy 30 40))(uuid \"00000000-0000-4000-8000-000000000003\"))")
+    src.extend("(label \"A\"(at 20 30 0)(uuid \"00000000-0000-4000-8000-000000000004\"))")
+    src.extend("(label \"B\"(at 30 20 0)(uuid \"00000000-0000-4000-8000-000000000005\"))")
+    src.extend("(directive_label \"\"(shape dot)(at 30 30 0)(length 3.81)(uuid \"00000000-0000-4000-8000-000000000006\")")
+    src.extend("(property \"Netclass\" \"Wide\"(at 30 25 0)(effects(font(size 1.27 1.27))))(property \"Detail\" \"keep me\")))")
+    file.write_all(&source, &src).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r) && s.wires.len() == 2 && dr.class_flag(&s.parts[0]))
+    let native = import_path(&root, "native.rooksch")
+    assert(project.write(&s, &native))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "root", &native, 0) && h.set_class(&mut p, "Wide", "", 0, 0))
+    assert(h.compile(&mut p) && p.nets.len() == 2)
+    var ambiguous = false
+    for v in &p.issues { if str.contains(&v.message, "Ambiguous net class flag") { ambiguous = true } }
+    assert(ambiguous)
+    var v = dr.directive(dr.FLAG_BOX, "Power")
+    v.hidden = true
+    s.parts[0].at.x += 5000000
+    s.parts[0].turn = 1
+    assert(dr.replace(&mut s, 0, &v))
+    let ok = ix.update(&s, &source, &target, &mut r)
+    if !ok { fmt.println("Flag update: {}", &r.message) }
+    assert(ok)
+    var out: [u8; >..] = []
+    let _ = file.read_to(&target, &mut out).unwrap()
+    assert(str.contains(&out, "(property \"Detail\" \"keep me\")"))
+    assert(ix.read(&mut s, &target, &mut r) && s.wires.len() == 2)
+    let changed = dr.read(&s, &s.parts[0]).unwrap()
+    assert(changed.kind == dr.FLAG_BOX && changed.hidden && str.eq(&changed.text, "Power"))
+    assert(h.set_class(&mut p, "Power", "", 450000, 0))
+    assert(h.compile_active(&mut p, 0, &s) && p.nets.len() == 2 && p.directives.len() == 1)
+    assert(class_for(&p, "A").width_nm == 450000 && p.nets[h.find_net(&p, "B").unwrap()].class == h.NONE)
+    dir.remove_all(&root).unwrap()
+}

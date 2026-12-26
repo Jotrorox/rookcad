@@ -130,7 +130,7 @@ fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
     if v.kind == dr.BITMAP || v.kind == dr.ARROW { return None }
     var at = p.at
     var angle: u8 = 0
-    if v.kind != dr.ARC { v.mid = c.nm(0, 0) }
+    if v.kind != dr.ARC && !dr.flag_kind(v.kind) && dr.bus_item(p) != dr.BUS_NAME { v.mid = c.nm(0, 0) }
     if v.kind == dr.TEXT { v.delta = c.nm(0, 0) }
     if v.kind == dr.CIRCLE {
         v.delta = c.nm(math.hypot_f64(v.delta.x as f64, v.delta.y as f64).round() as i64, 0)
@@ -158,13 +158,14 @@ struct DrawingChange {
 fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
     let f = &a.data.style
     let g = &b.data.style
-    let pen = a.data.kind != dr.TEXT
-    let text = a.data.kind == dr.TEXT || a.data.kind == dr.BOX
-    DrawingChange { node: node, geometry: !c.same(a.at, b.at) || a.rotation != b.rotation ||
+    let flag = dr.flag_kind(a.data.kind)
+    let pen = a.data.kind != dr.TEXT && !flag
+    let text = a.data.kind == dr.TEXT || a.data.kind == dr.BOX || flag
+    DrawingChange { node: node, geometry: a.data.kind != b.data.kind || !c.same(a.at, b.at) || a.rotation != b.rotation ||
         !c.same(a.data.delta, b.data.delta) || !c.same(a.data.mid, b.data.mid),
         text: text && !str.eq(&a.data.text, &b.data.text), width: pen && f.width != g.width,
         pattern: pen && f.pattern != g.pattern, color: f.color != g.color,
-        size: text && f.size != g.size, fill: f.fill != g.fill || (f.fill && f.color != g.color) }
+        size: text && f.size != g.size, fill: a.data.hidden != b.data.hidden || f.fill != g.fill || (f.fill && f.color != g.color) }
 }
 fn changed_art(v: DrawingChange) -> bool {
     v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill
@@ -192,6 +193,21 @@ fn art_copy(edits: &mut Patches, t: &sx.Tree, parent: usize, generated: &Documen
 fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Document, item: usize) {
     let k = d.node
     let tree = &generated.tree
+    if directive_label(sx.head(t, k)) {
+        let field = property(t, k, "Netclass")
+        let updated = property(tree, item, "Netclass")
+        if d.geometry {
+            for key in ["at", "length", "shape"] { art_copy(edits, t, k, generated, item, key) }
+        }
+        // The serialized field is centred. Keep the original justification,
+        // placement and styling for changes to just its class name.
+        if d.geometry || d.size || d.fill || d.color {
+            change(edits, t, field, raw(generated, updated))
+        } else if d.text {
+            set_string(edits, t, sx.nth(t, field, 2), sx.arg(tree, updated, 2))
+        }
+        return
+    }
     if d.geometry {
         for tag in ["at", "start", "end", "mid", "center", "radius", "size", "pts"] {
             art_copy(edits, t, k, generated, item, tag)
