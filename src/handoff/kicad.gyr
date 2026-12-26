@@ -138,7 +138,7 @@ fn definitions(w: &mut Writer, s: &Sheet, embedded: bool, gates: &mut [Gate; >..
     var model = sy.empty()
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
-        if gates[i].first != i || (!c.physical(p.kind) && p.kind != c.POWER_FLAG) { continue }
+        if gates[i].first != i || (!c.physical(p.kind) && p.kind != c.POWER_FLAG && !c.supply_label(p)) { continue }
         if p.symbol == 0 {
             legacy_definition(w, p, embedded)
         } else if let Some(first) = map.get(&book.positions, p.uid) {
@@ -154,9 +154,12 @@ fn legacy_definition(w: &mut Writer, original: Part, embedded: bool) {
     var p = original
     p.at = pt(0, 0)
     emit(w, "\n (symbol \"{}S{}\"", if embedded { "RookCAD:" } else { "" }, p.uid)
-    if p.kind == c.POWER_FLAG {
-        add_str(w, " (power) (pin_numbers (hide yes)) (pin_names (hide yes)) (in_bom no) (on_board no)")
-        field(w, "Reference", "#FLG", pt(-115, -80), true)
+    if p.kind == c.POWER_FLAG || c.supply_label(&p) {
+        p.turn = 0
+        p.mirror = false
+        add_str(w, if p.kind == c.LABEL { " (power local)" } else { " (power)" })
+        add_str(w, " (pin_numbers (hide yes)) (pin_names (hide yes)) (in_bom no) (on_board no)")
+        field(w, "Reference", if p.kind == c.POWER_FLAG { "#FLG" } else { "#PWR" }, pt(-115, -80), true)
     } else {
         add_str(w, " (pin_names (offset 0.6) (hide yes)) (in_bom yes) (on_board yes)")
         field(w, "Reference", c.ref_prefix(&p), pt(-115, -80), false)
@@ -195,7 +198,7 @@ fn terminal_id(w: &mut Writer, project: u64, uid: u64, index: usize, nc: bool) {
 
 fn instance(w: &mut Writer, s: &Sheet, p: &Part, key: u64) {
     let project = s.project
-    let flag = p.kind == c.POWER_FLAG
+    let flag = p.kind == c.POWER_FLAG || c.supply_label(p)
     if p.kind == c.OPEN_END {
         add_str(w, "\n (no_connect (at ")
         xy(w, p.at)
@@ -231,18 +234,19 @@ fn instance(w: &mut Writer, s: &Sheet, p: &Part, key: u64) {
     }
     emit(w, "\n (symbol (lib_id \"RookCAD:S{}\") (at ", key)
     xy(w, p.at)
-    let angle = if p.symbol == 0 { 0 } else if p.mirror { p.turn } else { (4 - p.turn) % 4 }
+    let angle = if p.symbol == 0 && !flag { 0 } else if p.mirror { p.turn } else { (4 - p.turn) % 4 }
     emit(w, " {})", angle as u16 * 90)
-    if p.mirror && p.symbol != 0 { add_str(w, " (mirror y)") }
+    if p.mirror && (p.symbol != 0 || flag) { add_str(w, " (mirror y)") }
     emit(w, " (unit {}) (in_bom {}) (on_board {}) (dnp {})", p.unit,
         if flag || p.exclude_bom { "no" } else { "yes" }, if flag || p.exclude_board { "no" } else { "yes" }, if p.dnp { "yes" } else { "no" })
     emit(w, " (uuid \"{}\")", &symbol_uuid(project, p))
     var buf: [u8; 40] = undefined
-    let n = if flag { fmt.write(&mut buf, "#FLG{}", p.uid).unwrap() }
+    let n = if c.supply_label(p) { fmt.write(&mut buf, "#PWR{}", p.uid).unwrap() }
+        else if flag { fmt.write(&mut buf, "#FLG{}", p.uid).unwrap() }
         else { fmt.write(&mut buf, "{}{}", c.ref_prefix(p), p.number).unwrap() }
     let (ref_at, value_at) = c.caption_centers(s, p)
     field(w, "Reference", &buf[0..n], ref_at, flag || p.captions.reference.hidden)
-    field(w, "Value", &p.value, if flag { c.world(p, 0, -2) } else { value_at }, p.captions.value.hidden)
+    field(w, "Value", &p.value, if flag { c.world(p, 0, if p.kind == c.GND { 3 } else { -2 }) } else { value_at }, p.captions.value.hidden)
     if !flag {
         field(w, "Footprint", &p.footprint, p.at, true)
         field(w, "MPN", &p.mpn, p.at, true)
@@ -328,7 +332,7 @@ fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph, labels: bool, assem
         junction(w, graph, s.project, line.b)
     }
     for i in 0..s.parts.len() {
-        if labels || !c.named(s.parts[i].kind) { instance(w, s, &s.parts[i], gates[gates[i].first].symbol) }
+        if labels || !c.named(s.parts[i].kind) || c.supply_label(&s.parts[i]) { instance(w, s, &s.parts[i], gates[gates[i].first].symbol) }
     }
     add_str(w, "\n (sheet_instances (path \"/\" (page \"1\"))))\n")
 }

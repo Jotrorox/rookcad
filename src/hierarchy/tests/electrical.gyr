@@ -58,3 +58,86 @@ fn global_alias_diagnostics_distinguish_local_labels_from_new_port_shorts() {
     assert(hierarch_mentions(&p, "Conflicting net names") && !hierarch_mentions(&p, "Port shorts"))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn a_supply_symbol_requires_power_even_on_a_net_with_only_labels_and_passives() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rail-demand-", &mut root).unwrap()
+    var p = h.empty()
+    var s = c.empty()
+    let a = hierarch_location(&root, "sink.rooksch")
+    let b = hierarch_location(&root, "supply.rooksch")
+    var label = c.make_part(11, c.POWER, 1, c.pt(0, 0))
+    label.value.clear()
+    label.value.extend("VCC")
+    label.label_source = c.RAIL_CONTACT
+    s.parts.push(label)
+    assert(c.configure(&mut s.policy, c.UNPOWERED, c.ERROR))
+    assert(project.write(&s, &a))
+    c.clear(&mut s)
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "VCC", c.INPUT)
+    assert(project.write(&s, &b))
+    assert(h.add_sheet(&mut p, "sink", &a, 0) && h.add_sheet(&mut p, "supply", &b, 0))
+    assert(h.compile(&mut p) && p.errors == 1 && p.warnings == 0)
+    assert(p.issues[0].uid == 11 && hierarch_mentions(&p, "No power source for VCC"))
+    s.parts[0].table[0].role = c.PASSIVE
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 1 && p.warnings == 0)
+    s.parts[0].table[0].role = c.SOURCE
+    assert(h.compile_active(&mut p, 1, &s) && p.errors == 0 && p.warnings == 0)
+    assert(project.load(&mut s, &a))
+    var g = c.graph()
+    assert(c.analyze(&mut g, &s).errors == 1 && c.waive(&mut s, &c.graph_issue(&g, 0), "Optional supply"))
+    assert(h.compile_active(&mut p, 0, &s) && p.errors == 0 && p.warnings == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+use symbols as sy
+use os.file
+use os.process
+use str
+
+#[test]
+fn an_internal_pad_name_never_overrides_an_explicit_supply_name_on_export() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rail-name-", &mut root).unwrap()
+    var p = h.empty()
+    var s = c.empty()
+    var model = sy.empty()
+    model.name.extend("Stack")
+    model.value.extend("Stack")
+    model.prefix.extend("U")
+    model.on_board = false
+    var pin = sy.Pin { at: sy.Point { x: -3 * c.GRID, y: 0 }, number: [], name: [],
+        length: c.GRID, angle: 0, role: sy.SUPPLY, shape: 0, hidden: true }
+    pin.number.extend("1")
+    pin.name.extend("VCC")
+    model.pins.push(pin)
+    pin.hidden = false
+    pin.number.clear()
+    pin.number.extend("2")
+    model.pins.push(pin)
+    assert(sy.redraw_pins(&mut model))
+    let ic = c.new_instance(&mut s, &model, "Local:Logic", 300, c.pt(10, 0)).unwrap()
+    assert(c.place(&mut s, ic))
+    let a = c.pt(0, 0)
+    var rail = c.make_part(23, c.POWER, 1, a)
+    rail.label_source = c.RAIL_CONTACT
+    assert(c.place(&mut s, rail) && c.route(&mut s, a, c.pin_at(&s, &ic, 0), false))
+    let src = hierarch_location(&root, "source.rooksch")
+    let folder = hierarch_location(&root, "export")
+    assert(project.write(&s, &src))
+    assert(h.add_sheet(&mut p, "root", &src, 0) && h.compile(&mut p))
+    assert(p.nets.len() == 1 && str.eq(&p.nets[0].name, "+3V3"))
+    assert(h.schematic_copy(&mut p, &folder))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(&folder, "RookCAD.kicad_sch"), &mut bytes).unwrap()
+    assert(!str.contains(&bytes, "(global_label \"VCC\"") && str.contains(&bytes, "\"#PWR"))
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) {
+        hierarch_kicad_cli(&folder, false)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&folder, "nets.xml"), &mut xml).unwrap()
+        assert(str.contains(&xml, "name=\"+3V3\""))
+    }
+    dir.remove_all(&root).unwrap()
+}

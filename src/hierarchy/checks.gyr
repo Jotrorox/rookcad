@@ -23,7 +23,7 @@ fn exclusions(s: &c.Sheet, i: usize, j: usize, at: c.Point) -> u32 {
 
 struct Drive {
     first: usize, roles: u16, input_source: bool, opens: usize, power_flag: bool,
-    undriven: usize, unpowered: usize,
+    undriven: usize, unpowered: usize, rail: usize, power_net: bool,
 }
 
 fn report_net(p: &mut Project, sheet: usize, uid: u64, at: c.Point, net: usize,
@@ -69,7 +69,7 @@ fn validate_nets(p: &mut Project) {
     var drive: [Drive; >..] = []
     var next: [usize; >..] = []
     for _i in 0..p.nets.len() {
-        drive.push(Drive { first: NONE, roles: 0, input_source: false, opens: 0, power_flag: false, undriven: NONE, unpowered: NONE })
+        drive.push(Drive { first: NONE, roles: 0, input_source: false, opens: 0, power_flag: false, undriven: NONE, unpowered: NONE, rail: NONE, power_net: false })
     }
     var flag: usize = 0
     for i in 0..p.pins.len() + 1 {
@@ -87,6 +87,7 @@ fn validate_nets(p: &mut Project) {
         let d = &mut drive[v.net]
         next.push(d.first)
         d.first = i
+        if v.role == c.SUPPLY && !v.nc { d.power_net = true }
         pair_check(p, d, owner.sheet, owner.uid, v.at, v.net, v.exempt, v.role)
     }
     // A label or wire stub in the parent can terminate a child pin.
@@ -100,13 +101,23 @@ fn validate_nets(p: &mut Project) {
                 c.severity(&p.sheets[f.sheet].policy, c.NC_USED)) }
         } else if n.pins == 1 && !f.reported { p.pins[n.first_pin].nc = true }
     }
+    for i in 0..p.labels.len() {
+        let v = &p.labels[i]
+        if v.source != c.RAIL_CONTACT { continue }
+        let d = &mut drive[v.net]
+        d.power_net = true
+        if p.nets[v.net].powered || d.opens != 0 || (v.exempt & (1 << c.UNPOWERED)) != 0 { continue }
+        let level = c.severity(&p.sheets[v.sheet].policy, c.UNPOWERED)
+        if level <= c.IGNORE { continue }
+        if d.rail == NONE || c.severity(&p.sheets[p.labels[d.rail].sheet].policy, c.UNPOWERED) < level { d.rail = i }
+    }
     // Pick the first unwaived terminal at the highest active severity
     // for each net and rule. Excluding one pin never hides another.
     for i in 0..p.pins.len() {
         let v = &p.pins[i]
         if v.nc { continue }
         let code = if v.role == c.SUPPLY && !p.nets[v.net].powered { c.UNPOWERED }
-            else if v.role == c.INPUT && !drive[v.net].input_source { c.INPUT_FLOATING } else { 0 }
+            else if v.role == c.INPUT && !drive[v.net].input_source && !drive[v.net].power_net { c.INPUT_FLOATING } else { 0 }
         if code == 0 { continue }
         let owner = &p.components[v.component]
         let level = c.severity(&p.sheets[owner.sheet].policy, code)
@@ -117,7 +128,16 @@ fn validate_nets(p: &mut Project) {
         if code == c.UNPOWERED { d.unpowered = i } else { d.undriven = i }
     }
     for d in &drive {
-        for i in [d.unpowered, d.undriven] {
+        var supply = d.unpowered
+        if d.rail != NONE {
+            let v = &p.labels[d.rail]
+            let level = c.severity(&p.sheets[v.sheet].policy, c.UNPOWERED)
+            if supply == NONE || c.severity(&p.sheets[p.components[p.pins[supply].component].sheet].policy, c.UNPOWERED) < level {
+                report_net(p, v.sheet, v.uid, v.at, v.net, v.exempt, c.UNPOWERED, level)
+                supply = NONE
+            }
+        }
+        for i in [supply, d.undriven] {
             if i == NONE { continue }
             let v = &p.pins[i]
             let code = if i == d.unpowered { c.UNPOWERED } else { c.INPUT_FLOATING }
