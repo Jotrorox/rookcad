@@ -1,0 +1,150 @@
+use simulation as sim
+use circuit as c
+use collections.map
+
+// The device editor needs references, fields and pin choices. Keeping just
+// these rows allows users to inspect another instance without replacing
+// the editable sheet, undo history, clipboard or the live ERC graph.
+pub struct SimDevice {
+    pub reference: [u8; ..64], pub value: [u8; ..192],
+    pub kind: u8, pub dnp: bool, simple: bool,
+    first: usize, last: usize, offsets: [usize; 6],
+}
+
+pub struct SimTerminal {
+    pub number: [u8; ..32], pub name: [u8; ..128],
+    pub hidden: bool, pub unit: u16, next: usize,
+}
+
+pub struct SimInput { pub path: [u8; ..2048], pub updated: u64, pub bytes: u64 }
+
+pub struct SimCircuit {
+    pub devices: [SimDevice; >..<], pins: [SimTerminal; >..<], fields: [u8; >..<],
+    // The local table is indexed by the open drawing's source part. It
+    // maps both component and label picks to their resolved project names.
+    local: [[u8; ..192]; >..<], pub inputs: [SimInput; >..<],
+    pub active: [u8; ..256], pub session: u64, pub revision: u64,
+}
+
+fn sim_circuit() -> SimCircuit {
+    SimCircuit { devices: [], pins: [], fields: [], local: [], inputs: [], active: [], session: 0, revision: 0 }
+}
+
+fn sim_clear(v: &mut SimCircuit) {
+    v.devices.clear()
+    v.pins.clear()
+    v.fields.clear()
+    v.local.clear()
+    v.inputs.clear()
+    v.active.clear()
+}
+
+pub fn sim_default(v: &SimCircuit, d: &SimDevice, i: usize) -> &[u8] {
+    &v.fields[d.offsets[i]..d.offsets[i + 1]]
+}
+
+fn sim_device(v: &mut SimCircuit, s: &c.Sheet, p: &c.Part) -> usize {
+    let n = v.devices.len()
+    var d = SimDevice { reference: sim.reference(p), value: p.value, kind: p.kind, dnp: p.dnp,
+        simple: p.units <= 1 && p.package == 0, first: c.TOTAL_PINS, last: c.TOTAL_PINS, offsets: [0; 6] }
+    d.offsets[0] = v.fields.len()
+    v.fields.extend(sim.default_device(s, p))
+    let keys: [&[u8]; 4] = ["Spice.Pins", "Spice.Value", "Spice.Model", "Spice.IC"]
+    for i in 0..4 {
+        d.offsets[i + 1] = v.fields.len()
+        v.fields.extend(sim.field(s, p, keys[i]))
+    }
+    d.offsets[5] = v.fields.len()
+    v.devices.push(d)
+    n
+}
+
+fn sim_unit(v: &mut SimCircuit, index: usize, s: &c.Sheet, part: &c.Part) {
+    for j in 0..c.count(part) {
+        let number = c.terminal_number(s, part, j)
+        if number.len() == 0 || number.len() > 32 { continue }
+        var pin = SimTerminal { number: [], name: [], hidden: c.implicit_supply(s, part, j),
+            unit: if part.units > 1 { part.unit } else { 0 }, next: c.TOTAL_PINS }
+        pin.number.extend(number)
+        pin.name.extend(c.terminal_name(s, part, j))
+        let prev = v.devices[index].last
+        let here = v.pins.len()
+        if prev == c.TOTAL_PINS { v.devices[index].first = here } else { v.pins[prev].next = here }
+        v.devices[index].last = here
+        v.pins.push(pin)
+    }
+}
+
+fn sim_packages(v: &mut SimCircuit, s: &c.Sheet, selected: usize) {
+    sim_clear(v)
+    editing.device = 0
+    var owners: [map.Slot<u64, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        let existing = map.get(&owners, p.package)
+        var index: usize = 0
+        if let Some(k) = existing { index = k } else {
+            index = sim_device(v, s, p)
+            if p.package != 0 { let _ = map.insert(&mut owners, p.package, index) }
+        }
+        if selected == i { editing.device = index }
+        sim_unit(v, index, s, p)
+    }
+    sim_package_count = v.devices.len()
+}
+
+pub fn sim_project(e: &Editor) -> bool {
+    e.sim_circuit.session == e.session && e.sim_circuit.inputs.len() > 0
+}
+
+fn sim_sheet_devices(e: &mut Editor) {
+    sim_packages(&mut e.sim_circuit, &e.sheet, e.selected)
+    e.sim_circuit.session = e.session
+    e.sim_circuit.revision = e.revision
+}
+
+pub fn sim_sheet_scope(e: &mut Editor) {
+    if simulation.running || !sim_apply() { return }
+    sim_sheet_devices(e)
+    sim_fresh_scope(e, "Using the active sheet and its local references.")
+}
+
+pub fn sim_project_scope(e: &mut Editor, combined: &c.Sheet, local: &[usize], inputs: &[SimInput]) {
+    if simulation.running || !sim_apply() { return }
+    let v = &mut e.sim_circuit
+    sim_packages(v, combined, if e.selected < local.len() { local[e.selected] } else { c.NONE })
+    for index in local {
+        let part = &combined.parts[index]
+        var key: [u8; ..192] = []
+        if c.physical(part.kind) { key.extend(&sim.reference(part)) } else if c.named(part.kind) { key = part.value }
+        v.local.push(key)
+    }
+    for input in inputs { v.inputs.push(input) }
+    v.active = e.hierarchy.active
+    v.session = e.session
+    v.revision = e.revision
+    sim_fresh_scope(e, "Using the saved project with resolved references, channel values and net names.")
+}
+
+fn sim_fresh_scope(e: &Editor, message: &[u8]) {
+    if form.tab == sim.DEVICES_TAB {
+        if editing.device < sim_package_count {
+            sim_select(e, sim.DEVICES_TAB, editing.device)
+        } else { let _ = sim_read(sim.ANALYSIS_TAB, 0, "") }
+    }
+    editing.picking = 0
+    editing.stale = sim.result_cases() > 0
+    editing.field = SIM_BLUR
+    sim_notice(true, message)
+}
+
+pub fn sim_failed(message: &[u8]) {
+    editing.stale = sim.result_cases() > 0
+    if simulation.pending {
+        simulation.pending = false
+        simulation.running = false
+        simulation.cancel = false
+    }
+    sim_notice(false, message)
+}

@@ -1,6 +1,10 @@
 use editor as ed
 use editor.Editor
 use simulation as sim
+use hierarchy as h
+use project
+use str
+use circuit as c
 use ui
 use win
 
@@ -8,10 +12,17 @@ fn sim_session() -> sim.Worker { sim.worker() }
 fn sim_gui(e: &mut Editor) {
     if e.blocked || e.verifying { return }
     ed.sim_open(e)
+    if ed.sim_project(e) && !ed.sim_state().running && !h.simulation_current(e) {
+        ed.sim_failed("Project changed. Switch to Sheet and back to Project to reload.")
+    }
 }
 
 fn sim_action(e: &mut Editor, code: u8) {
     if code == 0 || (ed.sim_state().running && code != ed.SIM_STOP && code != ed.SIM_CLOSE && code != ed.SIM_COPY) { return }
+    if code == ui.SIM_SCOPE {
+        let _ = h.simulation_scope(e)
+        return
+    }
     if (code == ed.SIM_LOAD || code == ed.SIM_AUTO) && ed.sim_dirty() &&
         !win.confirm("Replace simulation settings?", "The current simulation setup has unsaved changes.", "Replace", "Cancel") { return }
     if (code == ed.SIM_SAVE || code == ed.SIM_RUN || code == ed.SIM_EXPORT) && !ed.sim_apply() { return }
@@ -25,12 +36,12 @@ fn sim_action(e: &mut Editor, code: u8) {
     let n = match code {
         ed.SIM_LOAD => win.open_file_dialog_in("Open simulation setup", "", "json", &mut path),
         ed.SIM_SAVE => win.save_file_dialog("Save simulation setup as", "simulation.json", &mut path),
-        ed.SIM_TEMPLATE => win.save_file_dialog("Create a template for this sheet", "template.json", &mut path),
+        ed.SIM_TEMPLATE => win.save_file_dialog("Create a template for this circuit", "template.json", &mut path),
         ed.SIM_EXPORT => win.save_file_dialog("Export SPICE netlist", "circuit.cir", &mut path),
         ed.SIM_RUN => win.save_file_dialog("Name a new folder for simulation results", "waveforms", &mut path),
         _ => 0,
     }
-    ed.sim_command(e, code, &path[0..n])
+    h.simulation_command(e, code, &path[0..n])
 }
 
 fn sim_event(e: &mut Editor, event: win.Event) -> bool {
@@ -83,8 +94,40 @@ fn sim_event(e: &mut Editor, event: win.Event) -> bool {
 }
 
 fn sim_tick(worker: &mut sim.Worker, e: &mut Editor, now: u64, deadline: &mut u64) -> bool {
-    let changed = ed.sim_step(e, worker)
+    let changed = h.simulation_step(e, worker)
     if (sim.busy(worker) || ed.sim_state().pending) && (deadline == 0 || deadline > now + 25000) { deadline = now + 25000 }
     changed
 }
 fn sim_stop(worker: &mut sim.Worker) { sim.shutdown(worker) }
+
+fn sim_capture(e: &mut Editor, mode: &[u8], path: &[u8], page: &[u8], config: &[u8]) -> bool {
+    var p = h.empty()
+    let demo = path.len() == 0
+    if !h.load(&mut p, if demo { "examples/hierarchy/filters.rookpro" } else { path }) { return false }
+    var i: usize = 0
+    if page.len() != 0 { i = h.sheet_id(&p, page).unwrap_or(h.NONE) }
+    else if demo { i = h.sheet_id(&p, "headers/filter2").unwrap_or(h.NONE) }
+    if i >= p.sheets.len() { return false }
+    var r = project.recovery()
+    project.open_async(&mut r, e, &p.sheets[i].file)
+    project.flush(&mut r, e)
+    project.release(&mut r, None)
+    if !project.saved_source(e) { return false }
+    e.hierarchy.manifest = p.manifest
+    e.hierarchy.active = p.sheets[i].id
+    for j in 0..e.sheet.parts.len() {
+        if c.physical(e.sheet.parts[j].kind) { e.selected = j
+            break }
+    }
+    sim_gui(e)
+    if !h.simulation_scope(e) { return false }
+    if config.len() != 0 { ed.sim_load(config) }
+    else if demo { ed.sim_load("examples/hierarchy/filters-ac.json") }
+    if !ed.sim_state().ok { return false }
+    if str.eq(mode, "simulation-project") { return true }
+    ed.sim_tab(e, sim.DEVICES_TAB)
+    if ed.sim_form().tab != sim.DEVICES_TAB { return false }
+    if str.eq(mode, "simulation-devices") { return true }
+    ed.sim_map_open(e)
+    ed.sim_picker().mode == ed.SIM_MAPPING
+}

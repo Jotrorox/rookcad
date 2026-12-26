@@ -22,31 +22,14 @@ const SIM_EDIT: SimEdit = SimEdit { field: SIM_BLUR, cursor: 0, anchor: 0, picki
     first: 0, device: 0, changed: false, stale: false }
 static var editing: SimEdit = SIM_EDIT
 static var form: sim.Form = sim.NO_FORM
-static var sim_package_ids: [usize; ..c.PARTS] = []
+static var sim_package_count: usize = 0
 
 pub fn sim_edit() -> &SimEdit { &editing }
 pub fn sim_form() -> &sim.Form { &form }
 pub fn sim_dirty() -> bool { editing.changed || sim.dirty_form(&form) }
 pub fn sim_entries() -> usize {
-    if form.tab == sim.DEVICES_TAB { sim_package_ids.len() } else { form.names.len() }
+    if form.tab == sim.DEVICES_TAB { sim_package_count } else { form.names.len() }
 }
-pub fn sim_part(index: usize) -> usize {
-    if index < sim_package_ids.len() { sim_package_ids[index] } else { c.NONE }
-}
-
-fn sim_packages(e: &Editor) {
-    sim_package_ids.clear()
-    editing.device = 0
-    for i in 0..e.sheet.parts.len() {
-        let p = &e.sheet.parts[i]
-        if !c.physical(p.kind) || !c.first_unit(&e.sheet, i) { continue }
-        if e.selected < e.sheet.parts.len() && c.same_package(p, &e.sheet.parts[e.selected]) {
-            editing.device = sim_package_ids.len()
-        }
-        sim_package_ids.push(i).unwrap()
-    }
-}
-
 fn sim_read(tab: u8, index: usize, key: &[u8]) -> bool {
     let result = sim.inspect_form(&setup_bytes, tab, index, key, &mut form)
     if !result.ok { sim_notice(false, &result.message)
@@ -104,11 +87,11 @@ pub fn sim_select(e: &Editor, tab: u8, index: usize) {
     if !sim_apply() { return }
     if tab != form.tab { editing.first = 0 }
     if tab == sim.DEVICES_TAB {
-        if index >= sim_package_ids.len() {
-            if sim_package_ids.len() == 0 { sim_notice(false, "Place a component before assigning a device.") }
+        if index >= sim_package_count {
+            if sim_package_count == 0 { sim_notice(false, "Place a component before assigning a device.") }
             return
         }
-        let ref = sim.reference(&e.sheet.parts[sim_package_ids[index]])
+        let ref = e.sim_circuit.devices[index].reference
         let _ = sim_read(tab, index, &ref)
     } else {
         if tab == sim.PLOTS_TAB && sim.result_cases() == 0 { sim_notice(false, "Run a simulation to inspect its waveforms.")
@@ -265,25 +248,43 @@ pub fn sim_picking(kind: u8) {
     editing.picking = kind
     editing.field = SIM_BLUR
 }
+fn sim_reference(e: &Editor, index: usize) -> [u8; ..64] {
+    if !sim_project(e) { return sim.reference(&e.sheet.parts[index]) }
+    var key: [u8; ..64] = []
+    key.extend(&e.sim_circuit.local[index])
+    key
+}
+
 fn sim_probe_name(e: &Editor, amperes: bool, buf: &mut [u8]) -> usize {
     let s = &e.sheet
+    let whole = sim_project(e)
+    if whole && (e.revision != e.sim_circuit.revision || s.parts.len() != e.sim_circuit.local.len()) { return 0 }
     let snap = smart_snap(e)
     let part = if snap.kind == SNAP_PIN { snap.id } else { pick(e) }
     if amperes {
         if part < s.parts.len() && c.physical(s.parts[part].kind) {
-            return fmt.write(buf, "I({})", &sim.reference(&s.parts[part])).unwrap_or(0)
+            return fmt.write(buf, "I({})", &sim_reference(e, part)).unwrap_or(0)
         }
         return 0
     }
     let point = if snap.id >= c.PARTS && snap.id - c.PARTS < s.wires.len() { s.wires[snap.id - c.PARTS].a } else { snap.at }
     if part < s.parts.len() && c.named(s.parts[part].kind) {
+        if whole { return fmt.write(buf, "{}", &e.sim_circuit.local[part]).unwrap_or(0) }
         return fmt.write(buf, "{}", &s.parts[part].value).unwrap_or(0)
     }
     let named = c.net_name(s, point)
-    if named.len() > 0 { return fmt.write(buf, "{}", named).unwrap_or(0) }
+    if named.len() > 0 {
+        if !whole { return fmt.write(buf, "{}", named).unwrap_or(0) }
+        let local = c.net(point)
+        for i in 0..s.parts.len() {
+            if c.named(s.parts[i].kind) && c.net(s.parts[i].at) == local {
+                return fmt.write(buf, "{}", &e.sim_circuit.local[i]).unwrap_or(0)
+            }
+        }
+    }
     if snap.kind == SNAP_PIN && c.physical(s.parts[snap.id].kind) {
         let p = &s.parts[snap.id]
-        return fmt.write(buf, "{}.{}", &sim.reference(p), c.terminal_number(s, p, snap.pin)).unwrap_or(0)
+        return fmt.write(buf, "{}.{}", &sim_reference(e, snap.id), c.terminal_number(s, p, snap.pin)).unwrap_or(0)
     }
     let net = c.net(point)
     if net == 0 || snap.kind == SNAP_GRID { return 0 }
@@ -292,7 +293,7 @@ fn sim_probe_name(e: &Editor, amperes: bool, buf: &mut [u8]) -> usize {
         if !c.physical(p.kind) { continue }
         for j in 0..c.count(p) {
             if c.net(c.pin_at(s, p, j)) == net {
-                return fmt.write(buf, "{}.{}", &sim.reference(p), c.terminal_number(s, p, j)).unwrap_or(0)
+                return fmt.write(buf, "{}.{}", &sim_reference(e, i), c.terminal_number(s, p, j)).unwrap_or(0)
             }
         }
     }
@@ -344,11 +345,11 @@ fn sim_dc_default(e: &Editor) {
     if name.len() == 0 {
         // Use the first voltage/current device on small schematics. On a
         // large design the source reference remains directly editable.
-        for i in 0..sim_package_ids.len().min(64) {
-            let p = &e.sheet.parts[sim_package_ids[i]]
-            let id = sim.reference(p)
+        for i in 0..sim_package_count.min(64) {
+            let p = &e.sim_circuit.devices[i]
+            let id = p.reference
             if !sim.inspect_form(&setup_bytes, sim.DEVICES_TAB, i, &id, &mut source).ok { break }
-            let kind: &[u8] = if source.fields[0].text.len() > 0 { &source.fields[0].text } else { sim.default_device(&e.sheet, p) }
+            let kind: &[u8] = if source.fields[0].text.len() > 0 { &source.fields[0].text } else { sim_default(&e.sim_circuit, p, 0) }
             if str.eq_ignore_case(kind, "V") || str.eq_ignore_case(kind, "I") { name = id
                 break }
         }

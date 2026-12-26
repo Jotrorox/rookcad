@@ -11,7 +11,6 @@ pub struct SimPicker {
     pub mode: u8, pub query: [u8; ..64],
     pub first: usize, pub selected: usize, pub count: usize,
 }
-pub struct SimTerminal { pub part: usize, pub pin: usize, pub number: [u8; ..32] }
 pub struct SimMapping {
     pub order: [[u8; ..64]; ..256], pub mapped: [usize; 256],
     pub first: usize, pub port: usize, pub kind: u8, pub model: [u8; ..64],
@@ -132,24 +131,15 @@ fn sim_preferred(i: usize, fallback: &[u8]) -> &[u8] {
     if text.len() == 0 { fallback } else { text }
 }
 
-fn sim_pin_candidates(s: &c.Sheet, i: usize) -> bool {
-    let own = &s.parts[i]
-    let begin = if own.package == 0 { i } else { 0 }
-    let end = if own.package == 0 { i + 1 } else { s.parts.len() }
+fn sim_pin_candidates(v: &SimCircuit, d: &SimDevice) -> bool {
     sim_candidates.clear()
-    for part in begin..end {
-        let v = &s.parts[part]
-        if !c.same_package(own, v) { continue }
-        for j in 0..c.count(v) {
-            var terminal = SimTerminal { part: part, pin: j, number: [] }
-            let number = c.terminal_number(s, v, j)
-            if number.len() == 0 || number.len() > 32 { continue }
-            terminal.number.extend(number)
-            if sim_candidates.push(terminal).is_none() {
-                sim_notice(false, "This package has too many pins for the mapper. Enter physical numbers in Pin order.")
-                return false
-            }
+    var i = d.first
+    while i < v.pins.len() {
+        if sim_candidates.push(v.pins[i]).is_none() {
+            sim_notice(false, "This package has too many pins for the mapper. Enter physical numbers in Pin order.")
+            return false
         }
+        i = v.pins[i].next
     }
     if sim_candidates.len() == 0 { sim_notice(false, "This part has no numbered pins.")
         return false }
@@ -160,13 +150,13 @@ pub fn sim_map_open(e: &Editor) {
     if form.tab != sim.DEVICES_TAB || simulation.running { return }
     if form.fields[1].readonly { sim_notice(false, "Edit this long pin mapping in the setup file.")
         return }
-    let i = sim_part(form.index)
-    let s = &e.sheet
-    if i >= s.parts.len() || !sim_pin_candidates(s, i) { return }
-    let p = &s.parts[i]
-    let device = sim_preferred(0, sim.default_device(s, p))
-    let model = sim_preferred(3, sim.field(s, p, "Spice.Model"))
-    let order = sim_preferred(1, sim.field(s, p, "Spice.Pins"))
+    let v = &e.sim_circuit
+    if form.index >= v.devices.len() { return }
+    let p = &v.devices[form.index]
+    if !sim_pin_candidates(v, p) { return }
+    let device = sim_preferred(0, sim_default(v, p, 0))
+    let model = sim_preferred(3, sim_default(v, p, 3))
+    let order = sim_preferred(1, sim_default(v, p, 1))
     let chosen: &[u8] = if order.len() == 0 && p.kind == c.LED { "2 1" } else { order }
     sim_mapping_state = SIM_MAP
     let m = &mut sim_mapping_state
@@ -188,7 +178,7 @@ pub fn sim_map_open(e: &Editor) {
         return }
     // Never guess a subset of a larger package. An existing order or a
     // single-unit symbol with an exact number of pins is a useful starting point.
-    if k == 0 && p.units <= 1 && p.package == 0 && sim_candidates.len() == m.order.len() {
+    if k == 0 && p.simple && sim_candidates.len() == m.order.len() {
         for j in 0..m.order.len() { m.mapped[j] = j }
     }
     sim_picker_state = SIM_PICKER

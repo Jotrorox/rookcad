@@ -1,0 +1,91 @@
+use editor as ed
+use circuit as c
+use simulation as sim
+use project
+use collections.map
+use str
+
+fn simulation_error(message: &[u8]) -> bool {
+    ed.sim_failed(message)
+    false
+}
+
+pub fn simulation_current(e: &ed.Editor) -> bool {
+    let v = &e.sim_circuit
+    if !ed.sim_project(e) || e.revision != v.revision || !project.saved_source(e) ||
+        !str.eq(&v.active, &e.hierarchy.active) || !str.eq(&v.inputs[0].path, &e.hierarchy.manifest) { return false }
+    for entry in &v.inputs {
+        if !current(&entry.path, entry.updated, entry.bytes) { return false }
+    }
+    true
+}
+
+fn simulation_inputs(p: &Project, out: &mut [ed.SimInput; >..]) {
+    out.push(ed.SimInput { path: p.manifest, updated: p.changed, bytes: p.bytes })
+    for sheet in &p.sheets {
+        out.push(ed.SimInput { path: sheet.file, updated: sheet.updated, bytes: sheet.bytes })
+    }
+}
+
+// Saves can reorder objects. Look up the active page's identities in the
+// resolved drawing instead of treating its source indexes as project IDs.
+fn simulation_objects(source: &c.Sheet, combined: &c.Sheet, page: &Instance, out: &mut [usize; >..]) -> bool {
+    var parts: [map.Slot<u64, usize>; >..] = []
+    for i in 0..combined.parts.len() { let _ = map.insert(&mut parts, combined.parts[i].uid, i) }
+    for part in &source.parts {
+        let index = map.get(&parts, identity(page, part.uid)).unwrap_or(NONE)
+        if index == NONE { return false }
+        out.push(index)
+    }
+    true
+}
+
+pub fn simulation_scope(e: &mut ed.Editor) -> bool {
+    if ed.sim_state().running || !ed.sim_apply() { return false }
+    if ed.sim_project(e) { ed.sim_sheet_scope(e)
+        return true }
+    if !project.saved_source(e) { return simulation_error("Save the active sheet before simulating a project.") }
+    var p = empty()
+    if !load(&mut p, &e.hierarchy.manifest) { return simulation_error(&p.error) }
+    let i = active_page(&p, &e.path, &e.hierarchy.active)
+    if i == NONE || !str.eq(&p.sheets[i].id, &e.hierarchy.active) {
+        return simulation_error("Open a sheet instance in the project navigator first.")
+    }
+    var combined = c.empty()
+    if !simulation_sheet(&mut p, &mut combined) { return simulation_error(&p.error) }
+    var local: [usize; >..] = []
+    if !simulation_objects(&e.sheet, &combined, &p.sheets[i], &mut local) || !project.saved_source(e) || !current_project(&p) {
+        return simulation_error("The active project changed. Reload the sheet and try again.")
+    }
+    var inputs: [ed.SimInput; >..] = []
+    simulation_inputs(&p, &mut inputs)
+    ed.sim_project_scope(e, &combined, &local, &inputs)
+    ed.sim_project(e)
+}
+
+// Rebuild only for operations which consume the circuit. Both sides of
+// the read are checked so model assignments never move to new references
+// if another editor changes a sibling or the manifest while this is open.
+fn simulation_snapshot(e: &ed.Editor, out: &mut c.Sheet) -> bool {
+    if !simulation_current(e) { return simulation_error("Project changed. Switch to Sheet and back to Project to reload.") }
+    var p = empty()
+    if !load(&mut p, &e.hierarchy.manifest) || !simulation_sheet(&mut p, out) { return simulation_error(&p.error) }
+    simulation_current(e) || simulation_error("Project changed while preparing the circuit. Reload the project.")
+}
+
+pub fn simulation_command(e: &mut ed.Editor, code: u8, path: &[u8]) {
+    if !ed.sim_project(e) || (code != ed.SIM_TEMPLATE && code != ed.SIM_EXPORT) || path.len() == 0 {
+        ed.sim_command(e, code, path)
+        return
+    }
+    var combined = c.empty()
+    if simulation_snapshot(e, &mut combined) { ed.sim_command_source(e, code, path, Some(&combined)) }
+}
+
+pub fn simulation_step(e: &mut ed.Editor, worker: &mut sim.Worker) -> bool {
+    let v = ed.sim_state()
+    if !v.pending || v.cancel || v.session != e.session || !ed.sim_project(e) { return ed.sim_step(e, worker) }
+    var combined = c.empty()
+    if !simulation_snapshot(e, &mut combined) { return true }
+    ed.sim_step_source(e, worker, Some(&combined))
+}

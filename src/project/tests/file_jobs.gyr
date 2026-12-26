@@ -32,6 +32,18 @@ fn set_part_value(e: &mut ed.Editor, id: usize, value: &[u8]) {
     ed.finish_field(e)
 }
 
+fn verify_saved_resistor(path: &[u8]) {
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, path) && loaded.grid == 250000)
+    assert(str.eq(&loaded.parts[4].value, "33k"))
+}
+
+fn saved_wire_count(path: &[u8]) -> usize {
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, path))
+    loaded.wires.len()
+}
+
 #[test]
 fn file_worker_keeps_sparse_snapshot_across_saves_and_exports() {
     var root: [u8; >..] = []
@@ -64,20 +76,19 @@ fn file_worker_keeps_sparse_snapshot_across_saves_and_exports() {
     project.save_async(&mut r, &mut e, &path)
     assert(project.snapshot_records(&r) == 0)
     settle_file_job(&mut r, &mut e)
-    var loaded = c.empty()
-    assert(project.load(&mut loaded, &path) && loaded.grid == 250000)
-    assert(str.eq(&loaded.parts[4].value, "33k") && !ed.dirty(&e))
+    assert(!ed.dirty(&e))
+    verify_saved_resistor(&path)
 
     e.selected = c.PARTS + e.sheet.wires.len() - 1
     ed.action(&mut e, ed.REMOVE)
     project.save_async(&mut r, &mut e, &path)
     project.flush(&mut r, &mut e)
-    assert(project.load(&mut loaded, &path) && loaded.wires.len() < 20)
+    assert(saved_wire_count(&path) < 20)
     ed.undo(&mut e, false)
     project.save_async(&mut r, &mut e, &path)
     assert(project.snapshot_records(&r) < 20)
     project.flush(&mut r, &mut e)
-    assert(project.load(&mut loaded, &path) && loaded.wires.len() == 20)
+    assert(saved_wire_count(&path) == 20)
     e.sheet.parts[4].footprint.clear()
     ed.reset(&mut e)
     project.export_async(&mut r, &mut e, &schematic, ed.KICAD)
@@ -86,6 +97,21 @@ fn file_worker_keeps_sparse_snapshot_across_saves_and_exports() {
     assert(!file.exists(&schematic))
     project.release(&mut r, None)
     dir.remove_all(&root).unwrap()
+}
+
+fn create_many_notes(path: &[u8]) {
+    var next = c.empty()
+    next.grid = 317500
+    for i in 0..2500 {
+        next.parts.push(c.part(c.NOTE, i as u32 + 1, c.nm(i as i64, 42)))
+    }
+    assert(c.append(&mut next, c.nm(0, 0), c.nm(0, 200)))
+    assert(project.write(&next, path))
+}
+
+fn verify_last_note(path: &[u8], name: &[u8]) {
+    var next = c.empty()
+    assert(project.load(&mut next, path) && str.eq(&next.parts[2499].value, name))
 }
 
 #[test]
@@ -98,13 +124,7 @@ fn async_open_is_atomic_and_ignores_stale_replies() {
     var e = ed.init()
     ed.start(&mut e)
     let session = e.session
-    var next = c.empty()
-    next.grid = 317500
-    for i in 0..2500 {
-        next.parts.push(c.part(c.NOTE, i as u32 + 1, c.nm(i as i64, 42)))
-    }
-    assert(c.append(&mut next, c.nm(0, 0), c.nm(0, 200)))
-    assert(project.write(&next, &path))
+    create_many_notes(&path)
     file.write_all(&bad, "{").unwrap()
     project.open_async(&mut r, &mut e, &bad)
     assert(r.writing)
@@ -125,7 +145,7 @@ fn async_open_is_atomic_and_ignores_stale_replies() {
     project.save_async(&mut r, &mut e, &path)
     assert(project.snapshot_records(&r) == 1)
     project.flush(&mut r, &mut e)
-    assert(project.load(&mut next, &path) && str.eq(&next.parts[2499].value, "Last"))
+    verify_last_note(&path, "Last")
 
     // Exceed the delta journal. Even a page still waiting for queue space
     // must contain the requested revision when the user keeps editing.
@@ -136,7 +156,7 @@ fn async_open_is_atomic_and_ignores_stale_replies() {
     assert(project.snapshot_records(&r) == 2501)
     set_part_value(&mut e, 2499, "Newer")
     settle_file_job(&mut r, &mut e)
-    assert(project.load(&mut next, &path) && str.eq(&next.parts[2499].value, "Frozen"))
+    verify_last_note(&path, "Frozen")
     assert(ed.dirty(&e))
     ed.undo(&mut e, false)
     // Even an open with more pages than the queue can hold is drained on close.

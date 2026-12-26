@@ -56,7 +56,8 @@ pub fn sim_load(path: &[u8]) {
 pub fn sim_open(e: &mut Editor) {
     finish_field(e)
     cancel(e)
-    sim_packages(e)
+    let changed = sim_project(e) && e.sim_circuit.revision != e.revision
+    if !sim_project(e) || changed { sim_sheet_devices(e) }
     if simulation.session != e.session || setup_bytes.len() == 0 {
         simulation = SIM_EMPTY
         simulation.session = e.session
@@ -64,6 +65,10 @@ pub fn sim_open(e: &mut Editor) {
         sim_load("--auto")
     } else if form.tab == sim.DEVICES_TAB {
         if sim_apply() { sim_tab(e, sim.ANALYSIS_TAB) }
+    }
+    if changed && !simulation.running {
+        editing.stale = sim.result_cases() > 0
+        sim_notice(false, "The active drawing changed. Using Sheet scope. Save before switching back to Project.")
     }
     editing.picking = 0
     editing.field = SIM_BLUR
@@ -94,18 +99,26 @@ fn sim_perform(s: &c.Sheet, worker: &mut sim.Worker, code: u8, path: &[u8]) -> s
     }
 }
 
-fn sim_assembly(e: &Editor, worker: &mut sim.Worker, code: u8, path: &[u8]) -> sim.Status {
-    if simulation.variant.len() == 0 { return sim_perform(&e.sheet, worker, code, path) }
+fn sim_assembly(e: &Editor, snapshot: Option<&c.Sheet>, worker: &mut sim.Worker, code: u8, path: &[u8]) -> sim.Status {
+    if sim_project(e) != snapshot.is_some() {
+        return sim.Status { ok: false, message: "Refresh simulation scope before exporting or running." }
+    }
+    let source = snapshot.unwrap_or(&e.sheet)
+    if simulation.variant.len() == 0 { return sim_perform(source, worker, code, path) }
     var opt = books.settings()
     var assembly = c.empty()
     if !books.resolve_ticket(&mut opt, &e.printing.ticket) || !books.select_variant(&mut opt, &simulation.variant) ||
-        !books.effective_sheet(&mut assembly, &e.sheet, &opt) {
+        !books.effective_sheet(&mut assembly, source, &opt) {
         return sim.Status { ok: false, message: "Check the selected variant and reload its publishing settings." }
     }
     sim_perform(&assembly, worker, code, path)
 }
 
 pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
+    sim_command_source(e, code, path, None)
+}
+
+pub fn sim_command_source(e: &mut Editor, code: u8, path: &[u8], snapshot: Option<&c.Sheet>) {
     if code == SIM_CLOSE { editing.picking = 0
         sim_wave_release()
         e.menu = 0
@@ -139,7 +152,7 @@ pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
     var idle = sim.worker()
     let status = match code {
         SIM_SAVE => sim.save_settings(&setup_bytes, path),
-        SIM_TEMPLATE | SIM_EXPORT => sim_assembly(e, &mut idle, code, path),
+        SIM_TEMPLATE | SIM_EXPORT => sim_assembly(e, snapshot, &mut idle, code, path),
         _ => return,
     }
     if status.ok && code == SIM_SAVE {
@@ -170,6 +183,10 @@ fn sim_done(e: &mut Editor, status: sim.Status) {
 }
 
 pub fn sim_step(e: &mut Editor, worker: &mut sim.Worker) -> bool {
+    sim_step_source(e, worker, None)
+}
+
+pub fn sim_step_source(e: &mut Editor, worker: &mut sim.Worker, snapshot: Option<&c.Sheet>) -> bool {
     if sim.busy(worker) && worker_session != e.session {
         sim.stop(worker)
         if sim.poll(worker).is_some() { sim.clear_results() }
@@ -184,7 +201,7 @@ pub fn sim_step(e: &mut Editor, worker: &mut sim.Worker) -> bool {
             return true
         }
         worker_session = e.session
-        let status = sim_assembly(e, worker, SIM_RUN, &simulation.folder)
+        let status = sim_assembly(e, snapshot, worker, SIM_RUN, &simulation.folder)
         if !status.ok { sim_done(e, status)
             return true }
     }

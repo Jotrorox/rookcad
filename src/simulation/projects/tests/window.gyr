@@ -1,0 +1,134 @@
+use editor as ed
+use hierarchy as h
+use simulation as sim
+use circuit as c
+use project
+use os.file
+use os.temp
+use os.dir
+use os.clock
+use str
+use fmt
+
+fn copy_setup_file(root: &[u8], name: &[u8]) {
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&location("examples/hierarchy", name), &mut bytes).unwrap()
+    file.write_all(&location(root, name), &bytes).unwrap()
+}
+
+fn open_channel(e: &mut ed.Editor, root: &[u8]) {
+    copy_setup_file(root, "filters.rookpro")
+    copy_setup_file(root, "headers.rooksch")
+    copy_setup_file(root, "filter.rooksch")
+    var r = project.recovery()
+    ed.start(e)
+    ed.resize(e, 1280.0, 780.0, 1.0)
+    project.open_async(&mut r, e, &location(root, "filter.rooksch"))
+    project.flush(&mut r, e)
+    project.release(&mut r, None)
+    assert(project.saved_source(e))
+    e.hierarchy.manifest = location(root, "filters.rookpro")
+    e.hierarchy.active.extend("headers/filter2")
+    e.selected = 2
+    ed.fit(e)
+    c.rebuild(&e.sheet)
+    ed.sim_open(e)
+    ed.sim_load("--auto")
+    assert(!ed.sim_project(e) && e.sim_circuit.devices.len() == 2)
+    assert(h.simulation_scope(e) && h.simulation_current(e))
+    assert(e.sim_circuit.devices.len() > 2)
+}
+
+fn probe(e: &mut ed.Editor, at: c.Point, kind: u8) {
+    e.mx = ed.screen_x(e, at.x)
+    e.my = ed.screen_y(e, at.y)
+    ed.sim_picking(kind)
+    ed.sim_pick(e)
+}
+
+#[test]
+fn simulation_scope_resolves_picked_channel_devices_pins_and_voltage_probes() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sim-scope-", &mut root).unwrap()
+    var e = ed.init()
+    open_channel(&mut e, &root)
+    let stamp = e.revision
+    ed.sim_tab(&e, sim.DEVICES_TAB)
+    assert(str.eq(&ed.sim_form().key, "R201"))
+    let part = &e.sim_circuit.devices[ed.sim_form().index]
+    assert(str.eq(&part.value, "2k") && str.eq(ed.sim_default(&e.sim_circuit, part, 0), "R"))
+    ed.sim_map_open(&e)
+    assert(ed.sim_picker().mode == ed.SIM_MAPPING && ed.sim_mapping().order.len() == 2)
+    assert(str.eq(&ed.sim_mapped_pin(0).number, "1"))
+    ed.sim_picker_close()
+    ed.sim_tab(&e, sim.ANALYSIS_TAB)
+    ed.sim_set(1, "")
+    probe(&mut e, c.pin_at(&e.sheet, &e.sheet.parts[2], 0), ed.PICK_AMPS)
+    assert(str.eq(&ed.sim_form().fields[1].text, "I(R201)"))
+    probe(&mut e, e.sheet.parts[5].at, ed.PICK_VOLTS)
+    assert(str.eq(&ed.sim_form().fields[1].text, "I(R201) V(headers:OUT2)"))
+    let a = c.pin_at(&e.sheet, &e.sheet.parts[2], 0)
+    let b = c.pin_at(&e.sheet, &e.sheet.parts[2], 1)
+    probe(&mut e, if a.x < b.x { a } else { b }, ed.PICK_VOLTS)
+    assert(str.contains(&ed.sim_form().fields[1].text, "V(headers:IN2)"))
+    ed.sim_load("examples/hierarchy/filters-ac.json")
+    let deck = location(&root, "demo.cir")
+    h.simulation_command(&mut e, ed.SIM_EXPORT, &deck)
+    assert(ed.sim_state().ok)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&deck, &mut data).unwrap()
+    assert(str.contains(&data, "R201 sense2 ") && str.contains(&data, "R101 sense0 "))
+    if sim.available() {
+        var worker = sim.worker()
+        h.simulation_command(&mut e, ed.SIM_RUN, &location(&root, "results"))
+        let deadline = clock.monotonic_us() + 20000000
+        while ed.sim_state().running {
+            let _ = h.simulation_step(&mut e, &mut worker)
+            assert(clock.monotonic_us() < deadline)
+            clock.sleep(1.ms())
+        }
+        if !ed.sim_state().ok { fmt.eprintln("{}", &ed.sim_state().message) }
+        assert(ed.sim_state().ok && ed.sim_form().tab == sim.PLOTS_TAB)
+        assert(sim.result_channels() == 4 && sim.result_length(0) == 401)
+        assert((sim.reading(0, 1, 200).re - 0.387727).abs() < 0.00001)
+        sim.shutdown(&mut worker)
+    }
+    assert(h.simulation_scope(&mut e) && !ed.sim_project(&e))
+    ed.sim_tab(&e, sim.DEVICES_TAB)
+    assert(str.eq(&ed.sim_form().key, "R1"))
+    assert(str.eq(&e.sim_circuit.devices[0].value, "1k"))
+    assert(e.revision == stamp && !ed.dirty(&e) && e.sheet.parts[2].number == 1)
+    ed.sim_command(&mut e, ed.SIM_CLOSE, "")
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn simulation_rejects_stale_sibling_before_template_deck_or_worker_launch() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sim-watch-", &mut root).unwrap()
+    var e = ed.init()
+    open_channel(&mut e, &root)
+    ed.sim_load("examples/hierarchy/filters-ac.json")
+    let dest = location(&root, "invalid")
+    let old = location(&root, "headers.rooksch")
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&old, &mut bytes).unwrap()
+    bytes.push(10)
+    file.write_all(&old, &bytes).unwrap()
+    assert(!h.simulation_current(&e))
+    for code in [ed.SIM_TEMPLATE, ed.SIM_EXPORT] {
+        h.simulation_command(&mut e, code, &dest)
+        assert(!ed.sim_state().ok && !file.exists(&dest))
+    }
+    var worker = sim.worker()
+    h.simulation_command(&mut e, ed.SIM_RUN, &dest)
+    assert(h.simulation_step(&mut e, &mut worker))
+    assert(!ed.sim_state().ok && !ed.sim_state().running && !sim.busy(&worker) && !file.exists(&dest))
+    assert(h.simulation_scope(&mut e) && !ed.sim_project(&e))
+    assert(h.simulation_scope(&mut e) && h.simulation_current(&e))
+    assert(str.contains(ed.sim_data(), "V(headers:OUT1)"))
+    h.simulation_command(&mut e, ed.SIM_TEMPLATE, &dest)
+    assert(ed.sim_state().ok && file.exists(&dest))
+    ed.sim_command(&mut e, ed.SIM_CLOSE, "")
+    dir.remove_all(&root).unwrap()
+}

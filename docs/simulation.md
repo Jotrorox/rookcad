@@ -35,11 +35,29 @@ dropout, quiescent current and transient behavior. The LED model is an
 example. [led-dc.json](../examples/simulation/led-dc.json) sweeps U1's
 output and compares three series resistors.
 
+## Simulate a project
+
+Open [filters.rookpro](../examples/hierarchy/filters.rookpro) and select the
+second filter in the project navigator. Open **Simulation and waveforms**,
+click **Sheet** to change the scope to **Project**, and open
+[filters-ac.json](../examples/hierarchy/filters-ac.json). **Devices** shows
+both channels and their resolved values. Picking the second drawing's R1 on
+the canvas now yields `I(R201)`. Its OUTPUT label yields `V(headers:OUT2)`.
+Run the sweep and compare the two channels on **Waveforms**.
+
+**Sheet** uses the current drawing's references and values. **Project**
+requires a saved, unchanged drawing. It combines all saved instances and
+uses the same project graph as the command line. Switching scope keeps
+the setup. Check that its probes and overrides apply to the selected scope.
+If another drawing changes, switch to **Sheet** and back to **Project**
+to refresh before exporting a deck or starting a job. If the active drawing
+changed on disk, reopen it first.
+
 ## Edit a setup
 
 - **Analysis** sets the directive, probes, optional component sweep, ground,
   temperature in degrees Celsius and report title. Presets populate editable
-  values. **Use sheet** returns to the operating point using schematic fields.
+  values. **Use fields** returns to the operating point using schematic fields.
 - **Devices** changes a package's model, pin order, value, initial condition
   or population for this simulation. Empty fields inherit schematic values.
   **Choose model** lists the setup's semiconductor models and subcircuits.
@@ -58,7 +76,7 @@ output and compares three series resistors.
   `Enter` applies a focused field. `Cmd/Ctrl+R` runs, `Cmd/Ctrl+S` saves
   a copy and `Cmd/Ctrl+O` opens a setup.
 - **Save as** writes a new JSON file. **Template** creates a fresh list
-  of the sheet's packages, including explicit placeholders where models
+  of the selected scope's packages, including explicit placeholders where models
   or device assignments are needed. **SPICE deck** exports one runnable
   deck, using the first value of a sweep.
 - To use an assembly variant, load the publishing recipe in **Publish
