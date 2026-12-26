@@ -18,7 +18,7 @@ in Commands. The pointer shows a preview and measurements in millimetres.
 | Rectangle | Opposite corners. Hold Shift to draw a square. |
 | Circle | Center and any point on the circumference. |
 | Arc | Start, a point on the curve, then the end. Use three distinct points away from a straight line. |
-| Text | Center of the text. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
+| Text | Alignment point, initially the center. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
 | Text box | Two corners. The text scales down as needed to fit the box. |
 | Bitmap | Upper-left corner of the traced image. |
 | Rule area | Draw opposite corners or toggle **Shape** to draw a polygon. Press Enter to close a polygon of at least three corners. |
@@ -58,6 +58,31 @@ through the project navigator.
   when a shape rotates through a half turn. PDF and SVG expand variables
   such as `${PROJECT}`, `${VARIANT}` and `${PAGE}` in notes and text boxes.
   The editor keeps the source expressions for future releases.
+
+### Align and style text
+
+Select **Text** or **Text box**, then open **Text style**. Click the
+horizontal and vertical alignment buttons to cycle forward. Shift-click
+cycles backward. Alignment determines the anchor of a free note and the
+position inside a box. Rotating or mirroring the box moves its margins with it.
+
+- Use **Bold** and **Italic**, or press Ctrl+B and Ctrl+I while typing.
+  On macOS, use Cmd+B and Cmd+I. These apply to the entire annotation.
+- Set **Text color** independently of **Border color**. **Match border**
+  links the two again.
+- Enter a single margin for all four edges, or four numbers separated by
+  spaces in left, top, right, bottom order. Values are in millimetres.
+  **Auto margins** restores padding based on text size.
+- **Font width** sets horizontal scaling. Zero follows the text height.
+  **Font name for KiCad** and **Thickness** are preserved for interchange.
+  RookCAD uses its own screen and publication fonts. A named external font
+  can change line lengths in KiCad.
+- **Exclude from simulation** or **Skip simulation** keeps the note out of
+  the [analysis setup](simulation.md). The note still appears on the sheet.
+
+Return to **Content** to edit the wording and dimensions. Applying the
+dialog records all changes as one undo step. Esc exits a focused field
+first, then cancels the dialog.
 
 ## Trace a logo or diagram
 
@@ -120,6 +145,10 @@ null properties are rejected.
 | `shape`, `stem`, `hidden` | A `net_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
 | `through` | Absolute point on the arc, required for arcs only. |
 | `text`, `size` | Text and text boxes require text. The optional size is in mm. |
+| `align`, `valign` | Horizontal `left`, `center` or `right` and vertical `top`, `center` or `bottom`. Both default to `center`. |
+| `bold`, `italic`, `exclude_sim` | Boolean settings for text and text boxes. Each defaults to false. |
+| `font_width`, `thickness`, `face` | Font width and KiCad stroke thickness in mm from 0 to 20. A zero value selects the default. The optional KiCad font name accepts up to 128 UTF-8 bytes. |
+| `text_color`, `margins` | For text boxes, a separate `#RRGGBB` text color and an array of four nonnegative mm values in left, top, right, bottom order. |
 | `width` | Stroke width or bitmap pixel pitch in mm. Omit for plain text. |
 | `style` | `solid`, `dashed`, `dotted` or `dash_dot` on stroked paths and boxes. |
 | `color`, `fill` | Any object accepts `#RRGGBB`. Only rectangles and circles accept a Boolean fill. |

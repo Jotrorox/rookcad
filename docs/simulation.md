@@ -266,10 +266,12 @@ including numeric names. Load the subcircuit before reviewing **Map pins**.
   exponential, piecewise linear, white noise and uniform random sources.
   A raw `SPICE` source or passive value uses SPICE suffixes. The simulator
   rejects unrecognized parameters or requests a replacement assignment.
-- A single standalone `.op`, `.dc`, `.ac` or `.tran` text note can populate
-  **Use fields** or a new **Template** after validation. The explicit CLI
-  `--auto` setting always requests an operating point. Other annotations
-  cannot inject directives or a control script.
+- A single standalone `.op`, `.dc`, `.ac` or `.tran` directive in a note,
+  formatted text or a text box can populate **Use fields** or a new
+  **Template** after validation. A note marked **Exclude from simulation**
+  is skipped. Multiple analyses and control blocks disable the suggestion.
+  The explicit CLI `--auto` setting always requests an operating point.
+  An annotation cannot inject a control script.
 - A library path in a symbol stays descriptive. Choose **Import library**
   or supply the file explicitly with `--sim-import`. Check the import
   report for unsupported models before running a design.

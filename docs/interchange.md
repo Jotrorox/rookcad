@@ -338,10 +338,14 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   Project bundles put compatible aliases in the root KiCad schematic.
   The companion netlist preserves nested expressions and any native names
   that could change the meaning of a literal bus member in KiCad.
-- Two-point graphic lines, rectangles, circles, arcs, centred text and text
-  boxes become editable drawings where representable. Text with explicit
-  alignment can become native notes. Some font styles and fills are
-  simplified. Unsupported artwork stays in the source.
+- Graphic lines, polylines, rectangles, circles, arcs, text and text boxes
+  become [editable drawings](drawing.md) where representable. Formatted
+  text keeps its alignment, margins, font name, dimensions, emphasis,
+  simulation exclusion and independent text color. A multiline annotation
+  stays one object with the original UUID. Plain single-line notes can use
+  the simpler note tool. Oversized text may split into single-line notes.
+  Source updates preserve unknown font fields and links during edits.
+  Some fills are simplified. Unsupported artwork stays in the source.
 - **Update original KiCad schematic in a copy** requires the original sheet
   UUID. Keep the exact source used for import. The native document supplies
   the desired edits, so a separate edit made to the original after import
