@@ -1,0 +1,89 @@
+use drawing as dr
+use publish
+use circuit as c
+use str
+use os.temp
+use os.file
+use os.dir
+use encoding.base64
+use img.png
+
+fn posted_pixels(path: &[u8]) -> [u8; ..24] {
+    var svg: [u8; >..] = []
+    let _ = file.read_to(path, &mut svg).unwrap()
+    let prefix = "data:image/png;base64,"
+    let start = str.find_str(&svg, prefix).unwrap() + prefix.len()
+    let end = start + str.find(&svg[start..svg.len()], 34).unwrap()
+    var buf: [u8; 1024] = undefined
+    let size = base64.decode(&svg[start..end], &mut buf).unwrap()
+    var raw: [u8; >..] = []
+    let h = png.decode(&buf[0..size], &mut raw).unwrap()
+    assert(h.width == 2 && h.height == 3 && raw.len() == 24)
+    var pixels: [u8; ..24] = []
+    pixels.extend(&raw)
+    pixels
+}
+
+#[test]
+fn publications_embed_oriented_color_transparency_and_share_duplicate_objects() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-photo-print-", &mut root).unwrap()
+    let svg = printed_path(&root, "print.svg")
+    let gray = printed_path(&root, "gray.svg")
+    let pdf = printed_path(&root, "pages.pdf")
+    var s = c.empty()
+    let rgba: [u8; 24] = [255, 32, 55, 255, 0, 14, 88, 0, 57, 67, 255, 64, 77, 41, 95, 88, 98, 100, 255, 255, 15, 59, 71, 128]
+    var data: [u8; >..] = []
+    assert(dr.encode_pixels(3, 2, &rgba, &mut data))
+    var p = dr.image(&mut s, c.fresh(), c.pt(0, 0), &data, 25.0).unwrap()
+    p.turn = 1
+    assert(c.place(&mut s, p))
+    var opt = publish.settings()
+    opt.page.frame = false
+    assert(publish.write(&s, &svg, publish.SVG, &opt))
+    let colors = posted_pixels(&svg)
+    assert(str.eq(&colors[0..4], &rgba[12..16]))
+    let request = publish.ticket(&opt, "").unwrap()
+    var preview = publish.NO_PREVIEW
+    assert(publish.preview(&mut preview, &s, &request) && preview.valid && preview.pictures.len() == 1)
+    let pic = preview.pictures[0]
+    assert(pic.uid == p.uid && pic.height > pic.width && pic.x > 0.0 && pic.y > 0.0)
+    opt.page.monochrome = true
+    assert(publish.write(&s, &gray, publish.SVG, &opt))
+    let mono = posted_pixels(&gray)
+    for i in 0..6 {
+        let q = i * 4
+        assert(mono[q] == mono[q + 1] && mono[q] == mono[q + 2] && mono[q + 3] == colors[q + 3])
+    }
+    var d = publish.document()
+    opt.page.frame = true
+    opt.page.pages = 3
+    opt.page.monochrome = false
+    assert(publish.append(&mut d, &s, &opt, "First"))
+    opt.page.page = 2
+    assert(publish.append(&mut d, &s, &opt, "Second"))
+    var text = dr.spec(dr.TEXT)
+    text.text.extend("電源")
+    let title = dr.make(&mut s, &text, c.fresh(), c.pt(10, 10)).unwrap()
+    assert(c.place(&mut s, title))
+    opt.page.page = 3
+    opt.page.monochrome = true
+    assert(publish.append(&mut d, &s, &opt, "Gray"))
+    assert(publish.write_pdf(&d, &pdf))
+    var pages: [u8; >..] = []
+    let _ = file.read_to(&pdf, &mut pages).unwrap()
+    check_xref(&pages)
+    assert(str.contains(&pages, "/Im0 Do") && str.contains(&pages, "/Im1 Do") && str.contains(&pages, "/Im2 Do"))
+    let first = object_number(&pages, "/Im0 ")
+    let second = object_number(&pages, "/Im1 ")
+    let third = object_number(&pages, "/Im2 ")
+    assert(first == second && third == first + 2)
+    assert(str.contains(&pages, "/ColorSpace /DeviceRGB /SMask ") && str.contains(&pages, "/ColorSpace /DeviceGray /Filter /FlateDecode"))
+    dir.remove_all(&root).unwrap()
+}
+
+fn object_number(data: &[u8], name: &[u8]) -> u32 {
+    let a = str.find_str(data, name).unwrap() + name.len()
+    let b = a + str.find(&data[a..data.len()], 32).unwrap()
+    str.parse_u32(&data[a..b]).unwrap()
+}

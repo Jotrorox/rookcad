@@ -1,0 +1,77 @@
+use drawing as dr
+use circuit as c
+use str
+use fmt.{Writer, add_str}
+use img.png
+use encoding.base64
+
+// The source sheet is reused when assembling a multi-page publication.
+// Retain one lossless image per distinct payload across all its pages.
+struct Picture { x: f64, y: f64, width: f64, height: f64, source: usize, png: Span, uid: u64 }
+
+fn gray_picture(data: &[u8], out: &mut [u8; >..]) -> bool {
+    var rgba: [u8; >..] = []
+    let h = match png.decode(data, &mut rgba) { Ok(header) => header, Err(_) => return false }
+    for i in 0..rgba.len() / 4 {
+        let n = 4 * i
+        let luminance = ((54 * rgba[n] as u32 + 183 * rgba[n + 1] as u32 + 19 * rgba[n + 2] as u32 + 128) / 256) as u8
+        rgba[n] = luminance
+        rgba[n + 1] = luminance
+        rgba[n + 2] = luminance
+    }
+    dr.encode_pixels(h.width as usize, h.height as usize, &rgba, out)
+}
+
+fn retain_image(d: &mut Document, pic: &mut Picture, data: &[u8]) -> bool {
+    for i in 0..d.pictures.len() {
+        let other = &d.pictures[i]
+        if other.source == i && str.eq(bytes(d, other.png), data) {
+            pic.source = i
+            pic.png = other.png
+            return true
+        }
+    }
+    if data.len() > MAX_FILE || d.data.len() > MAX_FILE - data.len() { return false }
+    pic.png = store(d, data)
+    !d.failed
+}
+
+fn add_picture(d: &mut Document, s: &c.Sheet, p: &c.Part, v: &dr.Spec, gray: bool) -> bool {
+    if !d.pictures.try_reserve(1) { return false }
+    let extent = dr.image_extent(p, v)
+    let w = c.units(extent.x)
+    let h = c.units(extent.y)
+    var pic = Picture { x: c.units(p.at.x) - w * 0.5, y: c.units(p.at.y) - h * 0.5,
+        width: w, height: h, source: d.pictures.len(), png: EMPTY, uid: p.uid }
+    if !d.proof {
+        var data: [u8; >..] = []
+        if !dr.oriented_png(s, p, &mut data) { return false }
+        if gray {
+            var converted: [u8; >..] = []
+            if !gray_picture(&data, &mut converted) || !retain_image(d, &mut pic, &converted) { return false }
+        } else if !retain_image(d, &mut pic, &data) { return false }
+    }
+    d.pictures.push(pic)
+    true
+}
+
+fn image_end(d: &Document, page: usize) -> usize {
+    if page + 1 == d.pages.len() { d.pictures.len() } else { d.pages[page + 1].first_picture }
+}
+
+fn svg_pictures(w: &mut Writer, d: &Document, page: usize) {
+    var buffer: [u8; 4096] = undefined
+    for i in d.pages[page].first_picture..image_end(d, page) {
+        let p = &d.pictures[i]
+        emit(w, "<image x=\"{:.5}\" y=\"{:.5}\" width=\"{:.5}\" height=\"{:.5}\" preserveAspectRatio=\"none\" xlink:href=\"data:image/png;base64,", p.x, p.y, p.width, p.height)
+        let data = bytes(d, p.png)
+        var j: usize = 0
+        while j < data.len() {
+            let end = (j + 3072).min(data.len())
+            let n = base64.encode(&data[j..end], &mut buffer).unwrap()
+            add_str(w, &buffer[0..n])
+            j = end
+        }
+        add_str(w, "\"/>\n")
+    }
+}

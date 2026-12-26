@@ -1,0 +1,84 @@
+use fmt.{Writer, add_str}
+use img.png
+use encoding.flate
+
+// Embed one RGB XObject per distinct picture. A separate grayscale
+// soft mask preserves fractional coverage without whitening the edges.
+struct ImageStream { id: usize, width: u32, height: u32, rgb: Span, alpha: Span }
+struct Streams { images: [ImageStream; >..], data: [u8; >..], objects: usize }
+fn streams() -> Streams { Streams { images: [], data: [], objects: 0 } }
+
+fn pack_stream(out: &mut Streams, pixels: &[u8]) -> Option<Span> {
+    let n = out.data.len()
+    if n > MAX_FILE || !out.data.try_reserve(pixels.len() + pixels.len() / 8 + 4096) { return None }
+    var z: flate.Deflater<16384> = flate.Deflater.new()
+    let _ = flate.zlib_compress(&mut z, pixels, &mut out.data, 4)
+    if out.data.len() > MAX_FILE { return None }
+    Some(Span { start: n, end: out.data.len() })
+}
+
+fn prepare_image_streams(out: &mut Streams, d: &Document) -> bool {
+    if !out.images.try_reserve(d.pictures.len()) { return false }
+    for i in 0..d.pictures.len() {
+        let pic = &d.pictures[i]
+        if pic.source < i {
+            let existing = out.images[pic.source]
+            out.images.push(existing)
+            continue
+        }
+        var rgba: [u8; >..] = []
+        let info = match png.decode(bytes(d, pic.png), &mut rgba) { Ok(v) => v, Err(_) => return false }
+        let count = rgba.len() / 4
+        var alpha: [u8; >..] = []
+        if !alpha.try_reserve(count) { return false }
+        var opaque = true
+        for j in 0..count {
+            let a = rgba[j * 4 + 3]
+            if a != 255 { opaque = false }
+            alpha.push(a)
+            for k in 0..3 { rgba[j * 3 + k] = rgba[j * 4 + k] }
+        }
+        let rgb = match pack_stream(out, &rgba[0..count * 3]) { Some(span) => span, None => return false }
+        var mask = EMPTY
+        if !opaque { mask = match pack_stream(out, &alpha) { Some(span) => span, None => return false } }
+        out.images.push(ImageStream { id: out.objects, width: info.width, height: info.height, rgb: rgb, alpha: mask })
+        out.objects += if opaque { 1 } else { 2 }
+    }
+    true
+}
+
+fn pdf_picture_resources(w: &mut Writer, d: &Document, page: usize, images: &Streams, base: usize) {
+    let start = d.pages[page].first_picture
+    let end = image_end(d, page)
+    if end == start { return }
+    add_str(w, " /XObject <<")
+    for i in start..end { emit(w, " /Im{} {} 0 R", i, base + images.images[i].id) }
+    add_str(w, " >>")
+}
+
+fn pdf_pictures(w: &mut Writer, d: &Document, page: usize) {
+    // Paper coordinates already run downwards. Flip the image's unit
+    // square to draw its first sample row at the top of the placement.
+    for i in d.pages[page].first_picture..image_end(d, page) {
+        let pic = &d.pictures[i]
+        emit(w, "q {:.6} 0 0 {:.6} {:.6} {:.6} cm /Im{} Do Q\n", pic.width, -pic.height, pic.x, pic.y + pic.height, i)
+    }
+}
+
+fn pdf_picture_streams(w: &mut Writer, xref: &mut [usize; >..], d: &Document, images: &Streams) {
+    for i in 0..images.images.len() {
+        if d.pictures[i].source != i { continue }
+        let pic = &images.images[i]
+        for j in 0..2 {
+            let stream = if j == 0 { pic.rgb } else { pic.alpha }
+            if stream.start == stream.end { continue }
+            pdf_object(w, xref)
+            emit(w, "<< /Type /XObject /Subtype /Image /Width {} /Height {} /BitsPerComponent 8", pic.width, pic.height)
+            add_str(w, if j == 0 { " /ColorSpace /DeviceRGB" } else { " /ColorSpace /DeviceGray" })
+            if j == 0 && pic.alpha.start != pic.alpha.end { emit(w, " /SMask {} 0 R", xref.len() + 1) }
+            emit(w, " /Filter /FlateDecode /Length {} >>\nstream\n", stream.end - stream.start)
+            add_str(w, &images.data[stream.start..stream.end])
+            add_str(w, "\nendstream\nendobj\n")
+        }
+    }
+}

@@ -42,6 +42,7 @@ fn pdf_paint(w: &mut Writer, d: &Document, page: usize, last_text: usize, f: &Fa
     let p = &d.pages[page]
     let end = if page + 1 == d.pages.len() { d.lines.len() } else { d.pages[page + 1].first_line }
     emit(w, "q\n{:.7} 0 0 -{:.7} 0 {:.5} cm\n1 J 1 j\n", PT, PT, PT * p.height)
+    pdf_pictures(w, d, page)
     var color: u32 = 0xFFFFFFFF
     var width: f64 = -1.0
     for i in p.first_line..end {
@@ -135,7 +136,7 @@ fn pdf_links(w: &mut Writer, d: &Document, p: &PrintedPage, end: usize) {
 
 fn for_link(size: f64) -> f64 { (size * 8.0).max(18.0).min(60.0) }
 
-fn pdf_page(w: &mut Writer, xref: &mut [usize; >..], d: &Document, page: usize, f: &Face, font_id: usize) {
+fn pdf_page(w: &mut Writer, xref: &mut [usize; >..], d: &Document, page: usize, f: &Face, font_id: usize, images: &Streams) {
     let p = &d.pages[page]
     let end = if page + 1 == d.pages.len() { d.captions.len() } else { d.pages[page + 1].first_text }
     let id = page_id(page)
@@ -143,7 +144,9 @@ fn pdf_page(w: &mut Writer, xref: &mut [usize; >..], d: &Document, page: usize, 
     emit(w, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.5} {:.5}] /Contents {} 0 R\n", p.width * PT, p.height * PT, id + 1)
     add_str(w, "/Resources << /Font << /F1 4 0 R /F2 5 0 R")
     if f.used != 0 { emit(w, " /F3 {} 0 R", font_id) }
-    add_str(w, " >> >>\n")
+    add_str(w, " >>")
+    pdf_picture_resources(w, d, page, images, font_id + if f.used == 0 { 0 } else { 7 })
+    add_str(w, " >>\n")
     pdf_links(w, d, p, end)
     add_str(w, ">>\nendobj\n")
     pdf_object(w, xref)
@@ -169,14 +172,14 @@ fn pdf_outline(w: &mut Writer, xref: &mut [usize; >..], d: &Document, root: usiz
     }
 }
 
-fn pdf(d: &Document, f: &Face, buf: &mut [u8]) -> usize {
+fn pdf(d: &Document, f: &Face, images: &Streams, buf: &mut [u8]) -> usize {
     var out = fmt.writer(buf)
     let w = &mut out
     let n = d.pages.len()
     let outlines = page_id(n)
     let font_id = outlines + n + 1
     var offsets: [usize; >..] = []
-    if !offsets.try_reserve(font_id + 7) { return 0 }
+    if !offsets.try_reserve(font_id + 7 + images.objects) { return 0 }
     add_str(w, "%PDF-1.4\n%âãÏÓ\n")
     pdf_object(w, &mut offsets)
     emit(w, "<< /Type /Catalog /Pages 2 0 R /Outlines {} 0 R", outlines)
@@ -196,9 +199,10 @@ fn pdf(d: &Document, f: &Face, buf: &mut [u8]) -> usize {
         pdf_object(w, &mut offsets)
         emit(w, "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>\nendobj\n", name)
     }
-    for i in 0..n { pdf_page(w, &mut offsets, d, i, f, font_id) }
+    for i in 0..n { pdf_page(w, &mut offsets, d, i, f, font_id, images) }
     pdf_outline(w, &mut offsets, d, outlines)
     if f.used != 0 { pdf_face(w, &mut offsets, f) }
+    pdf_picture_streams(w, &mut offsets, d, images)
     let start = fmt.written(w)
     emit(w, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1)
     for pos in &offsets { emit(w, "{:010} 00000 n \n", pos) }
@@ -210,5 +214,7 @@ pub fn write_pdf(d: &Document, path: &[u8]) -> bool {
     if d.failed || d.pages.len() == 0 { return false }
     var f = face()
     if !prepare_face(&mut f, d) { return false }
-    save(path, fn(buf: &mut [u8]) -> usize { pdf(d, &f, buf) })
+    var images = streams()
+    if !prepare_image_streams(&mut images, d) { return false }
+    save(path, fn(buf: &mut [u8]) -> usize { pdf(d, &f, &images, buf) })
 }
