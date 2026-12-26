@@ -1,0 +1,148 @@
+use circuit as c
+use symbols as sy
+use str
+
+pub const RULE_AREA: u8 = 13
+pub const POLYLINE: u8 = 14
+pub const MAX_VERTICES: usize = 8192
+pub const AREA_TAG: &[u8] = "RookCAD:rule-area"
+
+pub fn rule_area(p: &c.Part) -> bool { p.kind == c.ART && str.eq(&p.value, AREA_TAG) }
+pub fn contour_kind(kind: u8) -> bool { kind == RULE_AREA || kind == POLYLINE }
+
+pub fn rectangle_area(delta: c.Point) -> Spec {
+    var v = spec(RULE_AREA)
+    v.delta = delta
+    v.style.pattern = DASH
+    v.style.color = 0xD18B45
+    v
+}
+
+// Preserve the exact path separately from the rendered dashes. Empty
+// text anchors in this drawing definition store the local control points.
+// They participate in transforms, native copies and undo, never in nets.
+fn trace_path(out: &mut sy.Symbol, v: &Spec, points: &[c.Point]) -> bool {
+    let area = v.kind == RULE_AREA
+    if !contour_kind(v.kind) || points.len() < (if area { 3 } else { 2 }) ||
+        points.len() > MAX_VERTICES || !c.same(points[0], c.nm(0, 0)) { return false }
+    var path = sy.empty()
+    var noncollinear = false
+    var prev = points[0]
+    for i in 0..points.len() {
+        let q = points[i]
+        if !c.inside(q) || !text_line(out, "", q.x, q.y, 10000) { return false }
+        if i > 0 && !c.same(prev, q) {
+            if !stroke(&mut path, local(prev), local(q), width(&v.style)) { return false }
+            if c.side_of(points[0], prev, q) != 0 { noncollinear = true }
+        }
+        prev = q
+    }
+    if path.strokes.len() == 0 || (area && !noncollinear) { return false }
+    if area && !c.same(prev, points[0]) &&
+        !stroke(&mut path, local(prev), local(points[0]), width(&v.style)) { return false }
+    if !patterned(out, &path, &v.style) { return false }
+    out.body_strokes = out.strokes.len()
+    true
+}
+
+fn trace_box(out: &mut sy.Symbol, v: &Spec) -> bool {
+    trace_path(out, v, &[c.nm(0, 0), c.nm(v.delta.x, 0), v.delta, c.nm(0, v.delta.y)])
+}
+
+// The first vertex stays fixed when editing dimensions. Width and height
+// in the properties dialog measure the original bounding rectangle.
+pub fn make_contour(s: &mut c.Sheet, kind: u8, style: Style, uid: u64, world: &[c.Point]) -> Option<c.Part> {
+    if !contour_kind(kind) || world.len() < 2 || world.len() > MAX_VERTICES { return None }
+    let at = world[0]
+    var points: [c.Point; >..] = []
+    var lo = at
+    var hi = at
+    for q in world {
+        if !c.inside(q) { return None }
+        lo = c.nm(lo.x.min(q.x), lo.y.min(q.y))
+        hi = c.nm(hi.x.max(q.x), hi.y.max(q.y))
+        points.push(c.nm(q.x - at.x, q.y - at.y))
+    }
+    var v = spec(kind)
+    v.style = style
+    v.delta = c.nm(hi.x - lo.x, hi.y - lo.y)
+    var body = sy.empty()
+    if !valid(&v) || !trace_path(&mut body, &v, &points) { return None }
+    instance(s, &mut body, &v, uid, at)
+}
+
+pub fn scale_contour(out: &mut sy.Symbol, s: &c.Sheet, p: &c.Part, v: &Spec) -> bool {
+    let old = match read(s, p) { Some(old) => old, None => return false }
+    if !contour_kind(old.kind) || old.kind != v.kind || !valid(v) { return false }
+    let e = c.entry(s, p)
+    if e.texts > MAX_VERTICES || (old.delta.x == 0 && v.delta.x != 0) || (old.delta.y == 0 && v.delta.y != 0) { return false }
+    let sx: f64 = if old.delta.x == 0 { 1.0 } else { v.delta.x as f64 / old.delta.x as f64 }
+    let sy_delta: f64 = if old.delta.y == 0 { 1.0 } else { v.delta.y as f64 / old.delta.y as f64 }
+    var points: [c.Point; >..] = []
+    for i in e.text..e.text + e.texts {
+        let q = s.library.texts[i].at
+        let x = q.x as f64 * sx
+        let y = q.y as f64 * sy_delta
+        if x.abs() > c.LIMIT as f64 || y.abs() > c.LIMIT as f64 { return false }
+        points.push(c.nm(x.round() as i64, y.round() as i64))
+    }
+    trace_path(out, v, &points)
+}
+
+pub struct Region {
+    pub low: c.Point, pub high: c.Point, pub vertices: [c.Point; >..<],
+}
+pub fn region() -> Region { Region { low: c.nm(0, 0), high: c.nm(0, 0), vertices: [] } }
+
+pub fn outline(out: &mut Region, s: &c.Sheet, p: &c.Part) -> bool {
+    out.vertices.clear()
+    if !rule_area(p) || p.symbol == 0 { return false }
+    let e = c.entry(s, p)
+    if e.texts < 3 || e.texts > MAX_VERTICES || !out.vertices.try_reserve(e.texts) { return false }
+    out.low = p.at
+    out.high = p.at
+    for i in e.text..e.text + e.texts {
+        let q = c.local_to_world(p, s.library.texts[i].at)
+        out.low = c.nm(out.low.x.min(q.x), out.low.y.min(q.y))
+        out.high = c.nm(out.high.x.max(q.x), out.high.y.max(q.y))
+        out.vertices.push(q)
+    }
+    true
+}
+
+pub const OUTSIDE: u8 = 0
+pub const BORDER: u8 = 1
+pub const INTERIOR: u8 = 2
+
+// Half-open ray crossings count a vertex once. Points on the perimeter
+// are included, and can host a directive without being a connection.
+pub fn location(area: &Region, q: c.Point) -> u8 {
+    if q.x < area.low.x || q.x > area.high.x || q.y < area.low.y || q.y > area.high.y ||
+        area.vertices.len() < 3 { return OUTSIDE }
+    var a = area.vertices[area.vertices.len() - 1]
+    var inside = false
+    for b in &area.vertices {
+        if c.on(c.Wire { uid: 0, a: a, b: b }, q) { return BORDER }
+        if (a.y > q.y) != (b.y > q.y) && (c.side_of(a, b, q) > 0) == (b.y > a.y) { inside = !inside }
+        a = b
+    }
+    if inside { INTERIOR } else { OUTSIDE }
+}
+
+pub fn crosses(area: &Region, w: c.Wire) -> bool {
+    if area.vertices.len() < 3 || w.a.x.min(w.b.x) > area.high.x || w.a.x.max(w.b.x) < area.low.x ||
+        w.a.y.min(w.b.y) > area.high.y || w.a.y.max(w.b.y) < area.low.y { return false }
+    if location(area, w.a) != OUTSIDE || location(area, w.b) != OUTSIDE { return true }
+    // A crossing need not have integer coordinates. The sign of each
+    // orientation test suffices, even at the outer limits of a sheet.
+    var a = area.vertices[area.vertices.len() - 1]
+    var first = c.side_of(w.a, w.b, a)
+    for b in &area.vertices {
+        let second = c.side_of(w.a, w.b, b)
+        if second == 0 && c.on(w, b) { return true }
+        if first != 0 && first == -second && c.side_of(a, b, w.a) * c.side_of(a, b, w.b) < 0 { return true }
+        a = b
+        first = second
+    }
+    false
+}

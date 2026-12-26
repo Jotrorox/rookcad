@@ -7,7 +7,7 @@ use str
 // A drawing has no electrical pins. If we cannot represent its geometry
 // safely it remains in the source document and the import reports it.
 fn artwork(tag: &[u8]) -> bool {
-    str.eq(tag, "polyline") || str.eq(tag, "rectangle") || str.eq(tag, "arc") ||
+    str.eq(tag, "rule_area") || str.eq(tag, "polyline") || str.eq(tag, "rectangle") || str.eq(tag, "arc") ||
         str.eq(tag, "circle") || str.eq(tag, "text_box") || str.eq(tag, "text")
 }
 
@@ -34,10 +34,15 @@ fn art_size(t: &sx.Tree, k: usize) -> c.Point {
     c.nm(sx.nm(t, v, 1).unwrap_or(0), sx.nm(t, v, 2).unwrap_or(0))
 }
 
-fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, k: usize, r: &mut Report) -> Option<c.Part> {
+fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Option<c.Part> {
+    let area = str.eq(sx.head(t, item), "rule_area")
+    let k = if area { sx.child(t, item, "polyline") } else { item }
     let id = item_id(t, k)
     if !uuid_ok(id) { return None }
     let tag = sx.head(t, k)
+    if area || (str.eq(tag, "polyline") && sx.nth(t, sx.child(t, k, "pts"), 3) != sx.NONE) {
+        return import_contour(s, t, k, area, r)
+    }
     let kind = if str.eq(tag, "polyline") { dr.LINE } else if str.eq(tag, "rectangle") { dr.RECT }
         else if str.eq(tag, "circle") { dr.CIRCLE } else if str.eq(tag, "arc") { dr.ARC }
         else if str.eq(tag, "text_box") { dr.BOX } else { dr.TEXT }
@@ -138,6 +143,7 @@ fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
         v.delta = world_delta(p, v.delta)
         v.mid = world_delta(p, v.mid)
     }
+    if dr.contour_kind(v.kind) { v.delta = c.nm(v.delta.x.abs(), v.delta.y.abs()) }
     if v.kind == dr.TEXT || v.kind == dr.BOX {
         let entry = c.entry(s, p)
         if entry.texts == 0 { return None }
@@ -174,7 +180,8 @@ fn same_art(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
     if b.kind != c.ART { return false }
     let left = match art_geometry(s, a) { Some(v) => v, None => return false }
     let right = match art_geometry(t, b) { Some(v) => v, None => return false }
-    left.data.kind == right.data.kind && !changed_art(drawing_change(0, &left, &right))
+    left.data.kind == right.data.kind && !changed_art(drawing_change(0, &left, &right)) &&
+        (!dr.contour_kind(left.data.kind) || same_vertices(s, t, a, b))
 }
 
 // Reuse the native KiCad writer as the source of edited geometry and style.
@@ -190,9 +197,11 @@ fn art_copy(edits: &mut Patches, t: &sx.Tree, parent: usize, generated: &Documen
     } else { change(edits, t, old, raw(generated, source)) }
 }
 
-fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Document, item: usize) {
-    let k = d.node
+fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Document, encoded: usize) {
     let tree = &generated.tree
+    let area = str.eq(sx.head(t, d.node), "rule_area")
+    let k = if area { sx.child(t, d.node, "polyline") } else { d.node }
+    let item = if area { sx.child(tree, encoded, "polyline") } else { encoded }
     if directive_label(sx.head(t, k)) {
         let field = property(t, k, "Netclass")
         let updated = property(tree, item, "Netclass")

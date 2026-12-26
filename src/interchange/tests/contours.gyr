@@ -1,0 +1,52 @@
+use circuit as c
+use drawing as dr
+use interchange as ix
+use handoff
+use os.temp
+use os.dir
+use os.file
+use str
+
+#[test]
+fn rule_area_and_path_keep_each_vertex_uuid_and_unedited_source_property() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-art-area-", &mut root).unwrap()
+    let source = exchange_file(&root, "area.kicad_sch")
+    let fresh = exchange_file(&root, "unchanged.kicad_sch")
+    let out = exchange_file(&root, "patched.kicad_sch")
+    var data: [u8; >..] = []
+    data.extend("(rule_area (polyline (pts (xy 10 5)(xy 20 5)(xy 20 15)(xy 10 15))")
+    data.extend("(stroke(width 0)(type dash)(vendor untouched))(fill(type none))")
+    data.extend("(uuid a9500000-0000-0000-0000-000000000001)))")
+    data.extend("(polyline(pts(xy 0 0)(xy 20 0)(xy 20 20)(xy 15 15)(xy 0 0))(stroke(width 0.1)(type dot))")
+    data.extend("(uuid \"a9500000-0000-0000-0000-000000000002\"))")
+    exchange_write(&source, &data)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r) && r.warnings == 0 && s.parts.len() == 2)
+    assert(dr.rule_area(&s.parts[0]) && dr.read(&s, &s.parts[1]).unwrap().kind == dr.POLYLINE)
+    assert(c.entry(&s, &s.parts[0]).texts == 4 && c.entry(&s, &s.parts[1]).texts == 5)
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var old: [u8; >..] = []
+    var same: [u8; >..] = []
+    let _ = file.read_to(&source, &mut old).unwrap()
+    let _ = file.read_to(&fresh, &mut same).unwrap()
+    assert(str.eq(&old, &same))
+    var shape = dr.read(&s, &s.parts[0]).unwrap()
+    shape.delta.x *= 2
+    shape.style.pattern = dr.DASH_DOT
+    assert(dr.replace(&mut s, 0, &shape))
+    s.parts[0].turn = 1
+    s.parts[1].mirror = true
+    let uid = s.parts[0].uid
+    assert(ix.update(&s, &source, &out, &mut r))
+    var after: [u8; >..] = []
+    let _ = file.read_to(&out, &mut after).unwrap()
+    assert(str.contains(&after, "(vendor untouched)") && str.contains(&after, "(type dash_dot)"))
+    assert(ix.read(&mut s, &out, &mut r) && s.parts[0].uid == uid)
+    assert(dr.read(&s, &s.parts[0]).unwrap().delta.y == 20000000)
+    var raw: [u8; >..] = []
+    assert(handoff.schematic_bytes(&s, &mut raw))
+    assert(str.contains(&raw, "(rule_area") && str.contains(&raw, "(uuid \"a9500000-0000-0000-0000-000000000001\")"))
+    dir.remove_all(&root).unwrap()
+}

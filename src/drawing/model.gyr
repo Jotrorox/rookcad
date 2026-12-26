@@ -45,6 +45,7 @@ pub fn name(kind: u8) -> &[u8] {
         LINE => "Line", ARROW => "Arrow", RECT => "Rectangle", CIRCLE => "Circle",
         ARC => "Arc", TEXT => "Text", BOX => "Text box", BITMAP => "Bitmap",
         FLAG_DOT => "Class dot", FLAG_ROUND => "Class circle", FLAG_DIAMOND => "Class diamond", FLAG_BOX => "Class rectangle",
+        RULE_AREA => "Rule area", POLYLINE => "Polyline",
         _ => "Drawing",
     }
 }
@@ -84,8 +85,8 @@ pub fn valid(v: &Spec) -> bool {
         if rows > MAX_LINES { return false }
     } else if v.text.len() != 0 { return false }
     match v.kind {
-        LINE | ARROW | CIRCLE => v.delta.x != 0 || v.delta.y != 0,
-        RECT | BOX => v.delta.x != 0 && v.delta.y != 0,
+        LINE | ARROW | CIRCLE | POLYLINE => v.delta.x != 0 || v.delta.y != 0,
+        RECT | BOX | RULE_AREA => v.delta.x != 0 && v.delta.y != 0,
         ARC => v.delta.x as f64 * v.mid.y as f64 != v.delta.y as f64 * v.mid.x as f64,
         TEXT => true,
         BITMAP => v.delta.x > 0 && v.delta.y > 0,
@@ -162,7 +163,9 @@ pub fn read(s: &c.Sheet, p: &c.Part) -> Option<Spec> {
     let raw = match json.decode<Drawing>(object) { Ok(v) => v, Err(_) => return None }
     if raw.version != 1 { return None }
     var v = Spec { kind: raw.kind, delta: raw.delta, mid: raw.mid, style: raw.style, text: [], hidden: false }
-    if flag_kind(v.kind) {
+    if contour_kind(v.kind) {
+        if entry.texts < (if v.kind == RULE_AREA { 3 } else { 2 }) || entry.texts > MAX_VERTICES { return None }
+    } else if flag_kind(v.kind) {
         v.hidden = entry.texts == 0
         v.text.extend(&entry.meta.value)
     } else if v.kind == TEXT || v.kind == BOX {
@@ -192,7 +195,10 @@ fn instance(s: &mut c.Sheet, sym: &mut sy.Symbol, v: &Spec, uid: u64, at: c.Poin
     let id = fmt.text(n = 96, "{}{}", ID, name(v.kind))
     var part = match c.from_symbol(s, sym, fmt.bytes(&id), uid, 1, at) { Some(p) => p, None => return None }
     part.kind = c.ART
-    if flag_kind(v.kind) {
+    if v.kind == RULE_AREA {
+        part.value.clear()
+        part.value.extend(AREA_TAG)
+    } else if flag_kind(v.kind) {
         part.value.clear()
         part.value.extend(CLASS_TAG)
     }
@@ -215,7 +221,9 @@ pub fn replace(s: &mut c.Sheet, i: usize, v: &Spec) -> bool {
     if v.kind == BITMAP {
         let old = match read(s, &original) { Some(v) => v, None => return false }
         if old.kind != BITMAP || !scale_bitmap(&mut sym, s, &original, &old, v) { return false }
-    } else if !geometry(&mut sym, v) { return false }
+    } else if contour_kind(v.kind) {
+        if !scale_contour(&mut sym, s, &original, v) { return false }
+    } else if rule_area(&original) || !geometry(&mut sym, v) { return false }
     let next = match instance(s, &mut sym, v, original.uid, original.at) { Some(p) => p, None => return false }
     var updated = original
     updated.symbol = next.symbol
@@ -233,7 +241,7 @@ pub fn hit(s: &c.Sheet, p: &c.Part, x: f64, y: f64) -> bool {
     if x < c.units(lo.x) - 1.3 || y < c.units(lo.y) - 1.3 ||
         x > c.units(hi.x) + 1.3 || y > c.units(hi.y) + 1.3 { return false }
     let e = c.entry(s, p)
-    if e.texts > 0 && x >= c.units(lo.x) - 0.18 && x <= c.units(hi.x) + 0.18 &&
+    if e.texts > 0 && !rule_area(p) && !str.eq(&e.meta.name, name(POLYLINE)) && x >= c.units(lo.x) - 0.18 && x <= c.units(hi.x) + 0.18 &&
         y >= c.units(lo.y) - 0.18 && y <= c.units(hi.y) + 0.18 { return true }
     // A hollow box or circle shouldn't intercept a click on the circuit
     // inside it. Test the distance to the finite, transformed strokes.
