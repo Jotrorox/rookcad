@@ -1,0 +1,202 @@
+use math.scalar64 as math
+use sexpr as sx
+use str
+
+// Keep room for additions and mirrors even on malformed inputs.
+const LIMIT: i64 = 41615360000
+const NORMAL: i64 = 152400
+
+fn point(x: i64, y: i64) -> Point { Point { x: x, y: y } }
+fn in_range(p: Point) -> bool {
+    p.x >= -LIMIT && p.x <= LIMIT && p.y >= -LIMIT && p.y <= LIMIT
+}
+
+fn read_point(t: &sx.Tree, id: usize) -> Option<Point> {
+    let x = match sx.nm(t, id, 1) { Some(v) => v, None => return None }
+    let y = match sx.nm(t, id, 2) { Some(v) => v, None => return None }
+    let p = point(x, -y)
+    if in_range(p) { Some(p) } else { None }
+}
+
+fn line(s: &mut Symbol, a: Point, b: Point, width: i64) -> bool {
+    if a.x == b.x && a.y == b.y { return true }
+    if !in_range(a) || !in_range(b) || !s.strokes.try_reserve(1) { return false }
+    s.strokes.push(Stroke { a: a, b: b, width: width })
+    true
+}
+
+fn rectangle(s: &mut Symbol, a: Point, b: Point, width: i64) -> bool {
+    let u = point(b.x, a.y)
+    let v = point(a.x, b.y)
+    line(s, a, u, width) && line(s, u, b, width) && line(s, b, v, width) && line(s, v, a, width)
+}
+
+// Limit chord error to a few micrometres for ordinary library symbols.
+// The start and end always use the source's exact integer positions.
+fn sweep(s: &mut Symbol, a: Point, b: Point, cx: f64, cy: f64, radius: f64, start: f64, angle: f64, width: i64) -> bool {
+    let n = (angle.abs() * (radius / 40000.0).sqrt()).ceil().max(4.0).min(256.0) as usize
+    var prev = a
+    for i in 1..n {
+        let (sn, cs) = math.sincos_f64(start + angle * i as f64 / n as f64)
+        let q = point((cx + radius * cs).round() as i64, (cy + radius * sn).round() as i64)
+        if !line(s, prev, q, width) { return false }
+        prev = q
+    }
+    line(s, prev, b, width)
+}
+
+fn circle(s: &mut Symbol, c: Point, r: i64, width: i64) -> bool {
+    if r <= 0 || r > LIMIT { return false }
+    let a = point(c.x + r, c.y)
+    sweep(s, a, a, c.x as f64, c.y as f64, r as f64, 0.0, math.TAU_F64, width)
+}
+
+fn arc(s: &mut Symbol, a: Point, mid: Point, b: Point, width: i64) -> bool {
+    // Use the signed area to select the arc that passes through mid,
+    // including the larger arc when the start and end are nearby.
+    let x = (mid.x - a.x) as f64
+    let y = (mid.y - a.y) as f64
+    let u = (b.x - a.x) as f64
+    let v = (b.y - a.y) as f64
+    let d = 2.0 * (x * v - y * u)
+    if d == 0.0 { return line(s, a, mid, width) && line(s, mid, b, width) }
+    let r = x * x + y * y
+    let h = u * u + v * v
+    let cx = (r * v - h * y) / d
+    let cy = (h * x - r * u) / d
+    let radius = math.hypot_f64(cx, cy)
+    // An almost straight segment may have a centre far beyond the model.
+    if radius > 10000000000000.0 { return line(s, a, mid, width) && line(s, mid, b, width) }
+    let start = math.atan2_f64(-cy, -cx)
+    var angle = math.atan2_f64(v - cy, u - cx) - start
+    if d > 0.0 && angle <= 0.0 { angle += math.TAU_F64 }
+    if d < 0.0 && angle >= 0.0 { angle -= math.TAU_F64 }
+    sweep(s, a, b, a.x as f64 + cx, a.y as f64 + cy, radius, start, angle, width)
+}
+
+fn cubic(a: i64, b: i64, c: i64, d: i64, t: f64) -> i64 {
+    let u = 1.0 - t
+    (u * u * u * a as f64 + 3.0 * u * t * (u * b as f64 + t * c as f64) + t * t * t * d as f64).round() as i64
+}
+
+fn path(s: &mut Symbol, t: &sx.Tree, id: usize, bezier: bool, width: i64) -> bool {
+    let pts = sx.child(t, id, "pts")
+    var k = sx.child(t, pts, "xy")
+    var q: [Point; ..4] = []
+    var prev = point(0, 0)
+    var count: usize = 0
+    while k != sx.NONE {
+        if !str.eq(sx.head(t, k), "xy") { return false }
+        let p = match read_point(t, k) { Some(p) => p, None => return false }
+        if bezier {
+            if q.len() >= 4 { return false }
+            q.push(p).unwrap()
+        } else if count > 0 && !line(s, prev, p, width) { return false }
+        count += 1
+        prev = p
+        k = sx.next(t, k)
+    }
+    if !bezier { return count >= 2 }
+    if q.len() != 4 { return false }
+    prev = q[0]
+    for i in 1..33 {
+        let f = i as f64 / 32.0
+        let p = point(cubic(q[0].x, q[1].x, q[2].x, q[3].x, f), cubic(q[0].y, q[1].y, q[2].y, q[3].y, f))
+        if !line(s, prev, p, width) { return false }
+        prev = p
+    }
+    true
+}
+
+fn graphic(s: &mut Symbol, t: &sx.Tree, id: usize) -> bool {
+    let kind = sx.head(t, id)
+    let width_id = sx.child(t, sx.child(t, id, "stroke"), "width")
+    let stroke = if width_id == sx.NONE { 0 } else { sx.nm(t, width_id, 1).unwrap_or(-1) }
+    if stroke < 0 || stroke > LIMIT { return false }
+    let width = if stroke == 0 { NORMAL } else { stroke }
+    if str.eq(kind, "rectangle") || str.eq(kind, "arc") {
+        let a = match read_point(t, sx.child(t, id, "start")) { Some(v) => v, None => return false }
+        let b = match read_point(t, sx.child(t, id, "end")) { Some(v) => v, None => return false }
+        if str.eq(kind, "rectangle") { return rectangle(s, a, b, width) }
+        let mid = match read_point(t, sx.child(t, id, "mid")) { Some(v) => v, None => return false }
+        return arc(s, a, mid, b, width)
+    }
+    if str.eq(kind, "circle") {
+        let c = match read_point(t, sx.child(t, id, "center")) { Some(v) => v, None => return false }
+        let r = sx.nm(t, sx.child(t, id, "radius"), 1).unwrap_or(0)
+        return circle(s, c, r, width)
+    }
+    if str.eq(kind, "polyline") || str.eq(kind, "bezier") {
+        return path(s, t, id, str.eq(kind, "bezier"), width)
+    }
+    if str.eq(kind, "text") || str.eq(kind, "text_box") {
+        let value = sx.arg(t, id, 1)
+        let at = sx.child(t, id, "at")
+        var p = match read_point(t, at) { Some(v) => v, None => return false }
+        let size_id = sx.child(t, sx.child(t, sx.child(t, id, "effects"), "font"), "size")
+        let size = sx.nm(t, size_id, 1).unwrap_or(1270000)
+        if size <= 0 || size > LIMIT || value.len() > 256 || !s.texts.try_reserve(1) { return false }
+        var angle = sx.number(t, at, 3).unwrap_or(0.0)
+        if str.eq(kind, "text_box") {
+            let d = match read_point(t, sx.child(t, id, "size")) { Some(v) => v, None => return false }
+            if !rectangle(s, p, point(p.x + d.x, p.y + d.y), width) { return false }
+            p = point(p.x + d.x / 2, p.y + d.y / 2)
+        } else { angle /= 10.0 }
+        if angle < -360.0 || angle > 360.0 { return false }
+        var label = Text { at: p, value: [], size: size, angle: ((angle + 360.0).round() as u16) % 360 }
+        label.value.extend(value)
+        s.texts.push(label)
+    }
+    true
+}
+
+// Distance along the lead, followed by its perpendicular offset.
+fn relative(p: &Pin, u: i64, v: i64) -> Point {
+    let (x, y) = match p.angle {
+        90 => (v, -u), 180 => (-u, -v), 270 => (-v, u), _ => (u, v),
+    }
+    point(p.at.x + x, p.at.y + y)
+}
+
+pub fn tip(p: &Pin) -> Point { relative(p, p.length, 0) }
+
+fn lead(s: &mut Symbol, p: &Pin) -> bool {
+    if p.hidden || p.length == 0 { return true }
+    let n = p.length
+    var end = n
+    let radius = n.min(1270000) / 2
+    if p.shape == INVERTED || p.shape == INVERTED_CLOCK {
+        end -= radius * 2
+        if radius > 0 && !circle(s, relative(p, n - radius, 0), radius, NORMAL) { return false }
+    }
+    if !line(s, p.at, relative(p, end, 0), NORMAL) { return false }
+    if p.shape == CLOCK || p.shape == INVERTED_CLOCK || p.shape == CLOCK_LOW || p.shape == EDGE_CLOCK_HIGH {
+        let q = relative(p, n + radius * 2, 0)
+        if !line(s, relative(p, n, -radius), q, NORMAL) || !line(s, relative(p, n, radius), q, NORMAL) { return false }
+    }
+    if p.shape == INPUT_LOW || p.shape == CLOCK_LOW || p.shape == OUTPUT_LOW {
+        let q = relative(p, n - radius * 2, -radius * 2)
+        if !line(s, relative(p, n - radius * 2, 0), q, NORMAL) || !line(s, q, tip(p), NORMAL) { return false }
+    }
+    if p.shape == NON_LOGIC {
+        return line(s, relative(p, n - radius, radius), relative(p, n + radius, -radius), NORMAL) &&
+            line(s, relative(p, n - radius, -radius), relative(p, n + radius, radius), NORMAL)
+    }
+    true
+}
+
+// The body is a stable prefix. Generated leads can be replaced without
+// touching independently drawn graphics, including on hidden/alternate pins.
+pub fn redraw_pins(s: &mut Symbol) -> bool {
+    if s.body_strokes > s.strokes.len() { return false }
+    var geometry = empty()
+    for p in &s.pins {
+        if p.angle >= 360 || p.angle % 90 != 0 || p.length < 0 || p.length > LIMIT || !in_range(p.at) ||
+            p.role > UNCONNECTED || p.shape > NON_LOGIC || !lead(&mut geometry, &p) { return false }
+    }
+    let count = s.body_strokes + geometry.strokes.len()
+    if count > s.strokes.len() && !s.strokes.try_reserve(count - s.strokes.len()) { return false }
+    while s.strokes.len() > s.body_strokes { let _ = s.strokes.pop() }
+    for l in &geometry.strokes { s.strokes.push(l) }
+    true
+}

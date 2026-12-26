@@ -1,0 +1,208 @@
+use sexpr as sx
+use str
+
+fn hidden(t: &sx.Tree, id: usize) -> bool {
+    let v = sx.child(t, id, "hide")
+    if v != sx.NONE { return !str.eq(sx.arg(t, v, 1), "no") }
+    // Older files put a bare hide atom among the children of the pin.
+    var k = sx.first(t, id)
+    while k != sx.NONE {
+        if str.eq(sx.text(t, k), "hide") { return true }
+        k = sx.next(t, k)
+    }
+    false
+}
+
+fn read_pin(s: &mut Symbol, t: &sx.Tree, id: usize) -> bool {
+    let at = sx.child(t, id, "at")
+    let p = match read_point(t, at) { Some(p) => p, None => return false }
+    let angle: f64 = if sx.nth(t, at, 3) == sx.NONE { 0.0 } else { sx.number(t, at, 3).unwrap_or(-1.0) }
+    if angle != 0.0 && angle != 90.0 && angle != 180.0 && angle != 270.0 { return false }
+    let length = sx.nm(t, sx.child(t, id, "length"), 1).unwrap_or(-1)
+    let name = sx.arg(t, sx.child(t, id, "name"), 1)
+    let number = sx.arg(t, sx.child(t, id, "number"), 1)
+    let kind = role(sx.arg(t, id, 1)).unwrap_or(255)
+    let style = shape(sx.arg(t, id, 2)).unwrap_or(255)
+    if kind == 255 || style == 255 || length < 0 || length > LIMIT || name.len() > 128 ||
+        number.len() == 0 || number.len() > 32 || !s.pins.try_reserve(1) { return false }
+    var pin = Pin { at: p, angle: angle as u16, length: length, number: [], name: [], role: kind, shape: style, hidden: hidden(t, id) }
+    pin.number.extend(number)
+    pin.name.extend(name)
+    var k = sx.child(t, id, "alternate")
+    while k != sx.NONE {
+        if str.eq(sx.head(t, k), "alternate") {
+            let label = sx.arg(t, k, 1)
+            let r = role(sx.arg(t, k, 2)).unwrap_or(255)
+            let a = shape(sx.arg(t, k, 3)).unwrap_or(255)
+            if label.len() == 0 || label.len() > 128 || r == 255 || a == 255 || !s.alternates.try_reserve(1) { return false }
+            var alt = Alternate { pin: s.pins.len(), name: [], role: r, shape: a }
+            alt.name.extend(label)
+            s.alternates.push(alt)
+        }
+        k = sx.next(t, k)
+    }
+    s.pins.push(pin)
+    true
+}
+
+fn property(s: &mut Symbol, key: &[u8], value: &[u8]) -> bool {
+    if str.eq(key, "Reference") {
+        if value.len() > 16 { return false }
+        s.prefix.clear()
+        s.prefix.extend(value)
+    } else if str.eq(key, "Value") {
+        if value.len() > 192 { return false }
+        s.value.clear()
+        s.value.extend(value)
+    } else if str.eq(key, "Footprint") {
+        if value.len() > 256 { return false }
+        s.footprint.clear()
+        s.footprint.extend(value)
+    } else if str.eq(key, "Datasheet") {
+        if value.len() > 1024 { return false }
+        s.datasheet.clear()
+        s.datasheet.extend(value)
+    } else if str.eq(key, "Description") || str.eq(key, "ki_description") {
+        if value.len() > 1024 { return false }
+        s.description.clear()
+        s.description.extend(value)
+    } else if str.eq(key, "ki_keywords") {
+        if value.len() > 512 { return false }
+        s.keywords.clear()
+        s.keywords.extend(value)
+    } else if str.eq(key, "ki_fp_filters") {
+        if value.len() > 512 { return false }
+        s.filters.clear()
+        s.filters.extend(value)
+    } else {
+        if key.len() == 0 || key.len() > 64 || value.len() > 512 { return false }
+        var field = Property { name: [], value: [] }
+        field.name.extend(key)
+        field.value.extend(value)
+        for i in 0..s.fields.len() {
+            if str.eq(&s.fields[i].name, key) {
+                s.fields[i] = field
+                return true
+            }
+        }
+        if !s.fields.try_reserve(1) { return false }
+        s.fields.push(field)
+    }
+    true
+}
+
+// Read the two numeric suffixes only. The base name itself can contain
+// underscores, a library nickname, or the name of the symbol being extended.
+fn body_id(name: &[u8]) -> Option<(u16, u16)> {
+    let end = match str.rfind(name, b'_') { Some(v) => v, None => return None }
+    let start = match str.rfind(&name[0..end], b'_') { Some(v) => v, None => return None }
+    let unit = match str.parse_u32(&name[start + 1..end]) { Some(v) => v, None => return None }
+    let style = match str.parse_u32(&name[end + 1..name.len()]) { Some(v) => v, None => return None }
+    if unit > 65535 || style > 65535 { return None }
+    Some((unit as u16, style as u16))
+}
+
+fn read_body(s: &mut Symbol, t: &sx.Tree, id: usize) -> bool {
+    var k = sx.first(t, id)
+    while k != sx.NONE {
+        if sx.list(t, k) {
+            if str.eq(sx.head(t, k), "pin") {
+                if !read_pin(s, t, k) { return false }
+            } else if !graphic(s, t, k) { return false }
+        }
+        k = sx.next(t, k)
+    }
+    true
+}
+
+fn read_definition(s: &mut Symbol, t: &sx.Tree, id: usize, bodies: bool) -> bool {
+    var k = sx.first(t, id)
+    while k != sx.NONE {
+        let kind = sx.head(t, k)
+        if str.eq(kind, "symbol") {
+            let (unit, style) = match body_id(sx.arg(t, k, 1)) { Some(v) => v, None => return false }
+            s.units = s.units.max(unit)
+            s.styles = s.styles.max(style)
+            // Unit or style zero contributes to every variant.
+            if bodies && (unit == 0 || unit == s.unit) && (style == 0 || style == s.style) && !read_body(s, t, k) { return false }
+        } else if str.eq(kind, "property") {
+            if !property(s, sx.arg(t, k, 1), sx.arg(t, k, 2)) { return false }
+        } else if str.eq(kind, "pin_names") {
+            s.show_names = !hidden(t, k)
+        } else if str.eq(kind, "pin_numbers") {
+            s.show_numbers = !hidden(t, k)
+        } else if str.eq(kind, "power") {
+            s.power = true
+            s.global = !str.eq(sx.arg(t, k, 1), "local")
+        } else if str.eq(kind, "in_bom") {
+            s.in_bom = !str.eq(sx.arg(t, k, 1), "no")
+        } else if str.eq(kind, "on_board") {
+            s.on_board = !str.eq(sx.arg(t, k, 1), "no")
+        }
+        k = sx.next(t, k)
+    }
+    true
+}
+
+fn find(t: &sx.Tree, parent: usize, name: &[u8]) -> usize {
+    var item = sx.NONE
+    var k = sx.first(t, parent)
+    while k != sx.NONE {
+        if str.eq(sx.head(t, k), "symbol") && str.eq(sx.arg(t, k, 1), name) {
+            if item != sx.NONE { return sx.NONE }
+            item = k
+        }
+        k = sx.next(t, k)
+    }
+    item
+}
+
+const INHERITANCE: usize = 64
+type Chain = [usize; ..INHERITANCE]
+
+fn resolve(s: &mut Symbol, t: &sx.Tree, parent: usize, id: usize, bodies: bool) -> bool {
+    var chain: Chain = []
+    var current = id
+    while current != sx.NONE {
+        if chain.len() == INHERITANCE { return false }
+        for i in &chain { if i == current { return false } }
+        chain.push(current).unwrap()
+        let node = sx.child(t, current, "extends")
+        if node == sx.NONE { break }
+        let base = sx.arg(t, node, 1)
+        if base.len() == 0 { return false }
+        current = find(t, parent, base)
+        if current == sx.NONE { return false }
+    }
+    if chain.len() == 0 { return false }
+    while let Some(k) = chain.pop() {
+        if !read_definition(s, t, k, bodies) { return false }
+    }
+    true
+}
+
+fn finish(s: &mut Symbol) -> bool {
+    if s.unit == 0 || s.style == 0 || s.unit > s.units || s.style > s.styles { return false }
+    if s.value.len() == 0 { s.value.extend(&s.name) }
+    if s.prefix.len() == 0 { s.prefix.extend("U") }
+    s.body_strokes = s.strokes.len()
+    redraw_pins(s)
+}
+
+// Resolve one unit and body style from a .kicad_sym root or a
+// .kicad_sch lib_symbols node. Errors leave the caller's symbol intact.
+pub fn embedded(dst: &mut Symbol, t: &sx.Tree, parent: usize, name: &[u8], unit: u16, style: u16) -> bool {
+    parse_node(dst, t, parent, find(t, parent, name), unit, style)
+}
+
+// A schematic reader already indexing library identifiers can skip the
+// sibling scan on every import. Only extends links need further lookups.
+pub fn parse_node(dst: &mut Symbol, t: &sx.Tree, parent: usize, k: usize, unit: u16, style: u16) -> bool {
+    let name = sx.arg(t, k, 1)
+    if name.len() == 0 || name.len() > 192 || !str.eq(sx.head(t, k), "symbol") { return false }
+    var s = empty()
+    s.name.extend(name)
+    s.unit = unit
+    s.style = style
+    resolve(&mut s, t, parent, k, true) && finish(&mut s) && copy(dst, &s)
+}
