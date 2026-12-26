@@ -434,7 +434,8 @@ can supply additional built-in defaults for unspecified values.
 1. Open **Nets → Actions → Assign net class** in the project navigator.
    Set a class name, width and clearance. Leave the target empty to define
    dimensions without permanently assigning any signal.
-2. Run **Place net class flag** from Commands. Enter the same class name,
+2. Run **Place net or component class flag** from Commands. Choose
+   **Nets** and enter the same class name,
    pick a shape and choose **Place on sheet**. Place its stem on a wire,
    label, pin, an imported bus or the border of a rule area. Rotate the
    flag with **R**.
@@ -459,6 +460,27 @@ independently of dash style, rotation and reflection. Group an area with
 its flag to move them together. A flag left behind with no other
 attachment raises a project error. A flagged area without nets raises a
 warning.
+
+### Component classes
+
+To group packages for placement or PCB rules, add a `Component Class`
+property on a symbol or choose **Components** in the **Class flag** tool.
+Place the flag's stem on a rule area border. The project includes symbols
+whose bounds touch or overlap the area, including pins and visible reference
+and value fields. Caption widths are estimated, so check the membership
+when a field just grazes a border. A detached flag raises an error and an
+empty area raises a warning.
+
+Every gate of one package shares its classes. Multiple flags, overlapping
+areas and explicit fields contribute to one set. A flag can apply several
+times to a repeated drawing without joining those instances electrically.
+Use the **Components** tab to search by class. The sheet netlist, project
+netlist and check report list the resolved names in `component_classes`.
+Names come from the sheet after instance overrides. Editing a flag or
+moving a part recomputes membership without writing new symbol fields.
+
+See the [divider example](drawing.md#add-a-set-of-graphics-from-json) and
+[KiCad's component class documentation](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#component-classes).
 
 ### Differential pairs
 

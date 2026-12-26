@@ -23,7 +23,7 @@ in Commands. The pointer shows a preview and measurements in millimetres.
 | Table | Edit the [table](#drawing-tables), then choose the upper-left corner. |
 | Image | Center of a full-color image or upper-left corner of a monochrome trace. |
 | Rule area | Draw opposite corners or toggle **Shape** to draw a polygon. Press Enter to close a polygon of at least three corners. |
-| Net class flag | Attach the stem to a signal. A project can use that signal's [net class](hierarchy.md#place-a-net-class-flag) for the PCB handoff. |
+| Class flag | Choose **Nets** to [assign signals](hierarchy.md#place-a-net-class-flag) or **Components** to [group physical packages](hierarchy.md#component-classes). |
 
 Press **Tab** while drawing to adjust the pen. **Backspace** retracts a
 point. **Esc** or right-click cancels a placement. Turn on **Repeat
@@ -33,8 +33,8 @@ components inside its border.
 
 A polyline or polygon is one object with up to 8192 points. The editor
 keeps the original corners when you restyle or resize it. Scaling uses
-the first corner as its origin. A rule area applies a net class when a
-flag is on its border. An ordinary rectangle has no electrical effect.
+the first corner as its origin. A rule area can apply both net and
+component classes when flags are on its border. An ordinary rectangle has no electrical effect.
 
 To enter an exact size, edit the offsets or toggle **Set size on the
 canvas** to **Use exact dimensions**. The second point and arc point are
@@ -228,10 +228,10 @@ null properties are rejected.
 
 | Property | Meaning |
 | --- | --- |
-| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `table`, `image`, `bitmap`, `polyline`, `rule_area` or `net_class` |
+| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `table`, `image`, `bitmap`, `polyline`, `rule_area`, `net_class` or `component_class` |
 | `end` | Second absolute point for two-point shapes, arcs and rectangular rule areas. |
 | `vertices` | Absolute points after `at` for a polyline or polygonal rule area. Omit `end`. |
-| `shape`, `stem`, `hidden` | A `net_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
+| `shape`, `stem`, `hidden` | A `net_class` or `component_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
 | `through` | Absolute point on the arc, required for arcs only. |
 | `text`, `size` | Text and text boxes require text. The optional size is in mm. |
 | `align`, `valign` | Horizontal `left`, `center` or `right` and vertical `top`, `center` or `bottom`. Both default to `center`. |
@@ -254,6 +254,19 @@ to compare full color with a recolored trace at the same physical size.
   { "kind": "bitmap", "at": [2.5, -5], "image": "rook.ppm", "width": 1, "color": "#208C74" }
 ]
 ```
+
+To try a component class, import the divider and apply the example
+[drawing plan](../examples/drawing/classes.json) in a new directory.
+
+```sh
+work=$(mktemp -d)
+./rookcad --import-kicad examples/exchange/divider.kicad_sch "$work/base.rooksch"
+./rookcad --draw "$work/base.rooksch" "$work/grouped.rooksch" examples/drawing/classes.json
+./rookcad --netlist "$work/grouped.rooksch" "$work/netlist.json"
+```
+
+Open `grouped.rooksch` and move a resistor across the border. The
+`Sensor divider` class initially covers R1 and R2. J1 stays outside.
 
 The following plan adds a polygonal rule area and a
 leader. Grouping keeps the class flag and border together. Define

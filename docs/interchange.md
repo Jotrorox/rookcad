@@ -100,7 +100,8 @@ library inputs before applying.
 | --- | --- | --- |
 | Reference, value, DNP, BOM exclusion | Update linked package | Update unlocked units together |
 | Manufacturer part number | Transfer a nonempty MPN | Import an existing PCB MPN |
-| Custom property already present on both sides | Update value | Update an unlocked single-unit part |
+| Custom property already present on both sides | Update value | Update unlocked gates if all share the source value |
+| Component class | Add or remove a static class on a footprint | Edit the source field or rule area |
 | One-to-one net rename | Rename all references including tracks, vias and zones together | Rename editable labels if scope and pin connectivity stay intact |
 | Changed pad assignment | Update unrouted pads when safe | Review manually |
 | Unlinked matching reference | Attach the schematic UUID | Review manually |
@@ -128,6 +129,9 @@ The example includes local symbol and footprint libraries. RookCAD checks
 the actual pad numbers, copies the assigned footprints, gives each new
 placement its own UUID, links it to the schematic and assigns its pad nets.
 A new board requires every footprint and every conflict to be resolved.
+For a `.rooksch` or `.rookpro` input, new footprints include the hidden
+library ID and MPN fields used by the matching RookCAD schematic export.
+Creating a board directly from a KiCad schematic keeps its property set.
 The KiCad 10 draft uses a two-layer, 1.6 mm board setup. Define the outline,
 place the components and route the board in KiCad before manufacturing.
 
@@ -243,6 +247,16 @@ flags remain graphical directives, including flags on a bus. A missing
 class definition creates a named class with unspecified dimensions and
 a warning. A source update can edit a standalone flag in place. Export
 a fresh bundle to edit flags derived from label properties.
+
+[Component classes](hierarchy.md#component-classes) remain editable as
+`Component Class` fields or directives. A mixed directive becomes a separate
+flag for each assignment. A source update preserves unchanged mixed markers.
+Use a fresh export after editing a mixed marker. PCB creation writes the
+resolved set on each footprint. Each static class addition or removal has
+its own ECO row. Uncheck any board-specific class you want to keep. Dynamic
+assignment rules stay in the original project. Boards that predate
+[KiCad's 20240928 file revision](https://docs.kicad.org/doxygen/pcb__io__kicad__sexpr_8h_source.html)
+require an upgrade in KiCad before assigning classes.
 
 A RookCAD project bundle includes a `.net.json` with the root document UUID.
 When that UUID matches, import can recover aliases, pair polarity, skew,
