@@ -1,0 +1,200 @@
+use circuit as c
+use str
+use project
+use collections.map
+use os.file
+use os.sys
+
+// Derive instance-specific identities from the path and the immutable object
+// id. Reference edits and page reorderings never change an existing symbol's
+// identity. A collision, however unlikely, is rejected by circuit.valid.
+fn identity(instance: &Instance, id: u64) -> u64 {
+    str.hash_seeded(&instance.id, id ^ 0xD6E8FEB86659FD93).max(1)
+}
+
+fn project_identity(p: &Project) -> u64 {
+    var first: usize = 0
+    for i in 1..p.sheets.len() {
+        if str.less(&p.sheets[i].id, &p.sheets[first].id) { first = i }
+    }
+    identity(&p.sheets[first], 0)
+}
+
+fn remap_ids(instance: &Instance, s: &mut c.Sheet) {
+    s.kiid.clear()
+    s.project = identity(instance, s.project)
+    for i in 0..s.parts.len() {
+        let v = &mut s.parts[i]
+        v.uid = identity(instance, v.uid)
+        v.kiid = []
+        if v.package != 0 { v.package = identity(instance, v.package) }
+        if v.group != 0 { v.group = identity(instance, v.group) }
+    }
+    for i in 0..s.wires.len() { s.wires[i].uid = identity(instance, s.wires[i].uid) }
+}
+
+// Each row's height follows its largest drawing. Translation uses whole
+// grid steps to preserve the original snap lattice. Geometry stays exact.
+fn positions(p: &Project, out: &mut [c.Point; >..]) -> bool {
+    if p.sheets.len() == 1 { out.push(c.nm(0, 0))
+        return true }
+    let margin = 20 * c.GRID
+    var columns: usize = 1
+    while columns * columns < p.sheets.len() { columns += 1 }
+    var x: i64 = 0
+    var y: i64 = 0
+    var bottom: i64 = 0
+    var right: i64 = 0
+    for i in 0..p.sheets.len() {
+        let page = &p.sheets[i]
+        let delta = c.nm((x - page.low.x) / c.GRID * c.GRID, (y - page.low.y) / c.GRID * c.GRID)
+        out.push(delta)
+        x = page.high.x + delta.x
+        right = right.max(x)
+        bottom = bottom.max(page.high.y + delta.y)
+        if right > 2 * c.LIMIT - margin || bottom > 2 * c.LIMIT - margin { return false }
+        x += margin
+        if (i + 1) % columns == 0 { x = 0
+            y = bottom + margin }
+    }
+    for i in 0..out.len() {
+        out[i].x -= right / (2 * c.GRID) * c.GRID
+        out[i].y -= bottom / (2 * c.GRID) * c.GRID
+    }
+    true
+}
+
+fn translated(q: c.Point, shift: c.Point) -> c.Point { c.nm(q.x + shift.x, q.y + shift.y) }
+
+fn reload(p: &mut Project, index: usize, s: &mut c.Sheet) -> bool {
+    let v = &p.sheets[index]
+    let name = &v.file
+    if !current(name, v.updated, v.bytes) || !project.load(s, name) || !current(name, v.updated, v.bytes) {
+        return problem(p, "Sheet changed after project check ", name)
+    }
+    var local: [Reference; >..<] = []
+    apply_instance(p, index, s, &mut local)
+}
+
+fn append_page(p: &mut Project, i: usize, src: &mut c.Sheet, dest: &mut c.Sheet, shift: c.Point) -> bool {
+    let instance = &p.sheets[i]
+    if src.parts.len() > c.PARTS - dest.parts.len() || src.wires.len() > c.WIRES - dest.wires.len() {
+        return fail(p, "Combined sheets exceed single-sheet limits")
+    }
+    var n = instance.first_label
+    for j in 0..src.parts.len() {
+        let v = &mut src.parts[j]
+        if !c.named(v.kind) { continue }
+        if n >= instance.end_label || p.labels[n].uid != v.uid { return fail(p, "Sheet labels changed during export") }
+        let name = &p.nets[p.labels[n].net].name
+        if !assign(&mut v.value, name) { return problem(p, "Qualified net name exceeds single-sheet limit ", name) }
+        // Every name is now explicit, including local names qualified by
+        // their original page. No scope is inferred from paper coordinates.
+        if v.kind == c.PORT || v.kind == c.LABEL { v.kind = c.GLOBAL_LABEL }
+        n += 1
+    }
+    if n != instance.end_label { return fail(p, "Sheet changed during export") }
+    remap_ids(instance, src)
+    for j in 0..src.parts.len() {
+        let part = &src.parts[j]
+        var copy = c.copy_part(dest, src, part)
+        if part.symbol != 0 && copy.symbol == 0 { return fail(p, "Cannot copy embedded symbol definition") }
+        copy.at = translated(part.at, shift)
+        dest.parts.push(copy)
+    }
+    for line in &src.wires {
+        dest.wires.push(c.Wire { uid: line.uid, a: translated(line.a, shift), b: translated(line.b, shift) })
+    }
+    true
+}
+
+// Require a bijection between the project net partition and the result.
+// This catches both lost connections and extra joins from name collisions.
+fn same_partition(p: &Project, s: &c.Sheet) -> bool {
+    var graph = c.graph()
+    c.update_graph(&mut graph, s)
+    var forward: [map.Slot<usize, u32>; >..] = []
+    var reverse: [map.Slot<u32, usize>; >..] = []
+    var component: usize = 0
+    var label_index: usize = 0
+    for j in 0..s.parts.len() {
+        let part = &s.parts[j]
+        if c.named(part.kind) {
+            if label_index >= p.labels.len() { return false }
+            let net = p.labels[label_index].net
+            let local = c.graph_net(&mut graph, part.at)
+            if local == 0 || !bind(&mut forward, &mut reverse, net, local) { return false }
+            label_index += 1
+            continue
+        }
+        if !c.physical(part.kind) { continue }
+        if component >= p.components.len() { return false }
+        let v = &p.components[component]
+        if !str.eq(&reference(part), &v.reference) || v.end_pin - v.first_pin != c.count(part) { return false }
+        for k in 0..c.count(part) {
+            let item = &p.pins[v.first_pin + k]
+            let local = c.graph_net(&mut graph, c.pin_at(s, part, k))
+            if local == 0 || !str.eq(&item.number, c.terminal_number(s, part, k)) ||
+                !bind(&mut forward, &mut reverse, item.net, local) { return false }
+        }
+        component += 1
+    }
+    if s.wires.len() != p.wires.len() { return false }
+    for i in 0..s.wires.len() {
+        let local = c.graph_net(&mut graph, s.wires[i].a)
+        if local == 0 || !bind(&mut forward, &mut reverse, p.wires[i].net, local) { return false }
+    }
+    component == p.components.len() && label_index == p.labels.len()
+}
+
+fn bind(forward: &mut [map.Slot<usize, u32>; >..], reverse: &mut [map.Slot<u32, usize>; >..],
+    net: usize, local: u32) -> bool {
+    if let Some(n) = map.insert(forward, net, local) { if n != local { return false } }
+    if let Some(k) = map.insert(reverse, local, net) { if k != net { return false } }
+    true
+}
+
+fn assemble(p: &mut Project, dest: &mut c.Sheet) -> bool {
+    if p.overlay { return fail(p, "Save the active sheet before project export") }
+    if !compile(p) { return false }
+    if p.errors != 0 { return fail(p, "Fix project errors before export") }
+    if p.pins.len() + p.labels.len() > c.TOTAL_PINS { return fail(p, "Too many pins for one sheet") }
+    var shifts: [c.Point; >..] = []
+    if !positions(p, &mut shifts) { return fail(p, "Combined drawings exceed the coordinate range") }
+    dest.project = project_identity(p)
+    var page = c.empty()
+    for i in 0..p.sheets.len() {
+        if !reload(p, i, &mut page) { return false }
+        if i == 0 { dest.grid = page.grid }
+        if !append_page(p, i, &mut page, dest, shifts[i]) { return false }
+    }
+    if !c.valid(dest) || !same_partition(p, dest) { return fail(p, "Flattening would change project connectivity") }
+    true
+}
+
+pub fn flatten(p: &mut Project, out: &mut c.Sheet) -> bool {
+    var staged = c.empty()
+    if !assemble(p, &mut staged) { return false }
+    c.copy(out, &staged)
+    true
+}
+
+fn new_sheet(s: &c.Sheet, path: &[u8]) -> bool {
+    // Reserve the name before using the same atomic replacement as Save.
+    let f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(f) => f, Err(_) => return false,
+    }
+    let closed = file.close(f).is_ok()
+    let stamp = project.disk_state(path)
+    if closed && project.write_if_current(s, path, stamp) { return true }
+    if let Ok(stat) = file.stat(path) {
+        if stat.size == 0 { let _ = file.remove(path) }
+    }
+    false
+}
+
+pub fn write_flat(p: &mut Project, path: &[u8]) -> bool {
+    var dest = c.empty()
+    if !assemble(p, &mut dest) { return false }
+    new_sheet(&dest, path) || fail(p, "Choose a new writable .rooksch path")
+}
