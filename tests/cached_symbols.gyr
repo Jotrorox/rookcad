@@ -1,0 +1,111 @@
+use circuit as c
+use symbols as sy
+use interchange as ix
+use handoff
+use os.temp
+use os.dir
+use os.file
+use collections.map
+use str
+use fmt
+
+fn cached_path(root: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(root)
+    p.extend("/Test.kicad_sch")
+    p
+}
+
+fn cached_check(s: &c.Sheet, imported: &mut c.Sheet) {
+    var bytes: [u8; >..] = []
+    assert(handoff.schematic_bytes(s, &mut bytes))
+    var ids: [map.Slot<&[u8], bool>; >..] = []
+    var it = str.split_str(&bytes, "(uuid \"")
+    let _ = it.next()
+    while let Some(row) = it.next() {
+        assert(row.len() > 36 && row[36] == 34)
+        assert(map.insert(&mut ids, &row[0..36], true).is_none())
+    }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-cache-", &mut root).unwrap()
+    let path = cached_path(&root)
+    file.write_all(&path, &bytes).unwrap()
+    var report = ix.report()
+    assert(ix.read(imported, &path, &mut report))
+    dir.remove_all(&root).unwrap()
+}
+
+fn contact(index: usize) -> sy.Pin {
+    var t = sy.Pin { at: sy.Point { x: -5 * c.GRID, y: (index as i64 - 150) * c.GRID }, number: [], name: [],
+        length: c.GRID, angle: 0, role: sy.PASSIVE, shape: 0, hidden: false }
+    var buf: [u8; 20] = undefined
+    let n = fmt.write(&mut buf, "{}", index + 1).unwrap()
+    t.number.extend(&buf[0..n])
+    t.name.extend("GPIO")
+    t.name.extend(&buf[0..n])
+    t
+}
+
+#[test]
+fn export_preserves_three_hundred_mirrored_pins_alternates_and_no_connects() {
+    var sym = sy.empty()
+    sym.name.extend("SoC")
+    sym.value.extend("SOC300")
+    sym.prefix.extend("U")
+    for j in 0..300 { sym.pins.push(contact(j)) }
+    var a = sy.Alternate { pin: 298, name: [], role: sy.INPUT, shape: sy.CLOCK }
+    a.name.extend("SPI_CLK")
+    sym.alternates.push(a)
+    assert(sy.redraw_pins(&mut sym))
+    var s = c.empty()
+    var p = c.from_symbol(&mut s, &sym, "Local:SoC", 100, 1, c.pt(10, -5)).unwrap()
+    p.mirror = true
+    p.turn = 1
+    assert(c.place(&mut s, p))
+    assert(c.set_alternate(&mut s, 0, 298, 1))
+    for j in [0 as usize, 9, 10, 178, 299] { assert(c.set_marked(&mut s, 0, j, true)) }
+    var result = c.empty()
+    cached_check(&s, &mut result)
+    assert(result.parts.len() == 1)
+    let v = &result.parts[0]
+    assert(v.turn == p.turn && v.mirror && v.pin_count == 300)
+    assert(str.eq(&c.entry(&result, v).meta.id, "Local:SoC"))
+    assert(str.eq(c.terminal_name(&result, v, 298), "SPI_CLK"))
+    assert(c.terminal_role(&result, v, 298) == c.INPUT)
+    for j in 0..300 {
+        assert(c.same(c.pin_at(&s, &p, j), c.pin_at(&result, v, j)))
+        assert(c.terminal_marked(&s, &s.parts[0], j) == c.terminal_marked(&result, v, j))
+    }
+}
+
+#[test]
+fn exported_gates_reconstitute_one_package_and_power_flags_are_independent() {
+    var s = c.empty()
+    for i in [2 as usize, 1, 3] {
+        var sym = sy.empty()
+        sym.name.extend("Gates")
+        sym.value.extend("Triple")
+        sym.prefix.extend("U")
+        sym.unit = i as u16
+        sym.units = 3
+        sym.pins.push(contact(i as usize))
+        assert(sy.redraw_pins(&mut sym))
+        let p = c.new_instance(&mut s, &sym, "Local:Gates", i as u64, c.pt(i as i32 * 24, 0)).unwrap()
+        assert(c.place(&mut s, p))
+    }
+    assert(c.place(&mut s, c.make_part(50, c.POWER_FLAG, 1, c.pt(-22, 0))))
+    assert(c.place(&mut s, c.make_part(51, c.POWER_FLAG, 2, c.pt(-25, 0))))
+    var result = c.empty()
+    cached_check(&s, &mut result)
+    assert(result.parts.len() == 5)
+    for i in 0..3 {
+        let v = &result.parts[i]
+        assert(v.number == 1 && v.unit == s.parts[i].unit && v.units == 3)
+        assert(c.same_package(&result.parts[0], v))
+        assert(str.eq(c.terminal_number(&result, v, 0), c.terminal_number(&s, &s.parts[i], 0)))
+    }
+    assert(result.parts[3].kind == c.POWER_FLAG && result.parts[4].kind == c.POWER_FLAG)
+    var g = c.graph()
+    c.update_graph(&mut g, &result)
+    assert(c.graph_net(&mut g, result.parts[3].at) != c.graph_net(&mut g, result.parts[4].at))
+}

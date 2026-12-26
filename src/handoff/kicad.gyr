@@ -1,4 +1,6 @@
 use circuit as c
+use symbols as sy
+use collections.map
 use circuit.{Point, Part, Sheet, pt}
 use fmt
 use fmt.{Writer, add_str}
@@ -66,13 +68,69 @@ fn field(w: &mut Writer, key: &[u8], val: &[u8], at: Point, hide: bool) {
     add_str(w, "))")
 }
 
-// Bake each transform into the local library symbol. Both renderers use
-// the same lines and anchors. Library Y points up, sheet Y points down.
-fn definition(w: &mut Writer, original: Part, embedded: bool) {
+// A library symbol stores all the gates of a physical package. Each placed
+// gate still has its own identity, orientation and selected pin functions.
+struct Gate { first: usize, next: usize }
+fn definitions(w: &mut Writer, s: &Sheet, embedded: bool, gates: &mut [Gate; >..<]) {
+    var packages: [map.Slot<u64, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        var first = i
+        var next = c.NONE
+        if p.package != 0 {
+            if let Some(j) = map.get(&packages, p.package) {
+                first = j
+                next = gates[j].next
+                gates[j].next = i
+            } else { let _ = map.insert(&mut packages, p.package, i) }
+        }
+        gates.push(Gate { first: first, next: next })
+    }
+    var model = sy.empty()
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if gates[i].first != i || (!c.physical(p.kind) && p.kind != c.POWER_FLAG) { continue }
+        if p.symbol == 0 {
+            legacy_definition(w, p, embedded)
+            continue
+        }
+        assert(c.extract(&mut model, &s.library, p.symbol))
+        var buf: [u8; 64] = undefined
+        let n = fmt.write(&mut buf, "{}S{}", if embedded { "RookCAD:" } else { "" }, p.uid).unwrap()
+        model.name.clear()
+        model.name.extend(&buf[0..n])
+        add_str(w, "\n ")
+        sy.cache_header(w, &model)
+        var j = i
+        var last: u16 = 0
+        while j != c.NONE {
+            let v = &s.parts[j]
+            if j != i && v.symbol != 0 { assert(c.extract(&mut model, &s.library, v.symbol)) }
+            emit(w, "\n  (symbol \"S{}_{}_1\"", p.uid, v.unit)
+            sy.cache_body(w, &model)
+            add_str(w, ")")
+            last = last.max(v.unit)
+            j = gates[j].next
+        }
+        // Keep the correct gate count even in a partially placed package.
+        if last < p.units { emit(w, "\n  (symbol \"S{}_{}_1\")", p.uid, p.units) }
+        add_str(w, ")")
+    }
+}
+
+// Use the original local drawing for the parametric built-ins. Their
+// transformation is already applied in shape() and pin().
+fn legacy_definition(w: &mut Writer, original: Part, embedded: bool) {
     var p = original
     p.at = pt(0, 0)
-    emit(w, "\n (symbol \"{}S{}\" (pin_names (offset 0.6) (hide yes)) (in_bom yes) (on_board yes)", if embedded { "RookCAD:" } else { "" }, p.uid)
-    field(w, "Reference", c.ref_prefix(&p), pt(-115, -80), false)
+    emit(w, "\n (symbol \"{}S{}\"", if embedded { "RookCAD:" } else { "" }, p.uid)
+    if p.kind == c.POWER_FLAG {
+        add_str(w, " (power) (pin_numbers (hide yes)) (pin_names (hide yes)) (in_bom no) (on_board no)")
+        field(w, "Reference", "#FLG", pt(-115, -80), true)
+    } else {
+        add_str(w, " (pin_names (offset 0.6) (hide yes)) (in_bom yes) (on_board yes)")
+        field(w, "Reference", c.ref_prefix(&p), pt(-115, -80), false)
+    }
     field(w, "Value", &p.value, pt(-115, -80), false)
     emit(w, "\n  (symbol \"S{}_1_1\"", p.uid)
     let shape = c.shape(&p)
@@ -95,48 +153,79 @@ fn definition(w: &mut Writer, original: Part, embedded: bool) {
     add_str(w, "))")
 }
 
-fn instance(w: &mut Writer, s: &Sheet, p: &Part) {
+// The per-pin discriminator lives in the retained upper UUID bits. Keep
+// tag ranges used by the original small symbols stable and disjoint.
+fn terminal_id(w: &mut Writer, project: u64, uid: u64, index: usize, nc: bool) {
+    if index < 10 {
+        identity(w, project, uid, (if nc { 20 } else { 10 }) + index as u8)
+    } else {
+        identity(w, project ^ ((index as u64) << 16), uid, if nc { 5 } else { 4 })
+    }
+}
+
+fn instance(w: &mut Writer, s: &Sheet, p: &Part, key: u64) {
     let project = s.project
-    if !c.physical(p.kind) {
-        add_str(w, if p.kind == c.NOTE { "\n (text " } else { "\n (global_label " })
+    let flag = p.kind == c.POWER_FLAG
+    if p.kind == c.ART { return }
+    if !c.physical(p.kind) && !flag {
+        add_str(w, if p.kind == c.NOTE { "\n (text " } else if p.kind == c.PORT { "\n (hierarchical_label " } else { "\n (global_label " })
         quoted(w, &p.value, false)
         if p.kind != c.NOTE { add_str(w, " (shape bidirectional)") }
         add_str(w, " (at ")
         xy(w, p.at)
-        add_str(w, " 0) (effects (font (size 1.27 1.27)) (justify left))")
+        emit(w, " {}) (effects (font (size 1.27 1.27)) (justify left))", ((4 - p.turn) % 4) as u16 * 90)
         emit(w, " (uuid \"{}\")", &symbol_uuid(project, p))
         add_str(w, ")")
         return
     }
-    emit(w, "\n (symbol (lib_id \"RookCAD:S{}\") (at ", p.uid)
+    emit(w, "\n (symbol (lib_id \"RookCAD:S{}\") (at ", key)
     xy(w, p.at)
-    emit(w, " 0) (unit 1) (in_bom {}) (on_board {}) (dnp {})",
-        if p.exclude_bom { "no" } else { "yes" }, if p.exclude_board { "no" } else { "yes" }, if p.dnp { "yes" } else { "no" })
+    let angle = if p.symbol == 0 { 0 } else if p.mirror { p.turn } else { (4 - p.turn) % 4 }
+    emit(w, " {})", angle as u16 * 90)
+    if p.mirror && p.symbol != 0 { add_str(w, " (mirror y)") }
+    emit(w, " (unit {}) (in_bom {}) (on_board {}) (dnp {})", p.unit,
+        if flag || p.exclude_bom { "no" } else { "yes" }, if flag || p.exclude_board { "no" } else { "yes" }, if p.dnp { "yes" } else { "no" })
     emit(w, " (uuid \"{}\")", &symbol_uuid(project, p))
     var buf: [u8; 40] = undefined
-    let n = fmt.write(&mut buf, "{}{}", c.ref_prefix(p), p.number).unwrap()
+    let n = if flag { fmt.write(&mut buf, "#FLG{}", p.uid).unwrap() }
+        else { fmt.write(&mut buf, "{}{}", c.ref_prefix(p), p.number).unwrap() }
     let dx: i64 = if p.kind == c.REG { 6 } else if p.kind == c.IC { 5 } else { 4 }
-    let x = p.at.x + dx * c.GRID
-    field(w, "Reference", &buf[0..n], c.nm(x, p.at.y - 2 * c.GRID), false)
-    field(w, "Value", &p.value, c.nm(x, p.at.y - c.GRID), false)
-    field(w, "Footprint", &p.footprint, p.at, true)
-    field(w, "MPN", &p.mpn, p.at, true)
-    for f in &p.fields { field(w, &f.name, &f.value, p.at, true) }
+    let (a, b) = c.symbol_bounds(s, p)
+    let x = if p.symbol == 0 { p.at.x + dx * c.GRID } else { a.x + (b.x - a.x) / 2 }
+    let y = if p.symbol == 0 { p.at.y } else { a.y - c.GRID }
+    field(w, "Reference", &buf[0..n], c.nm(x, y - 3 * c.GRID), flag)
+    field(w, "Value", &p.value, c.nm(x, y - c.GRID), false)
+    if !flag {
+        field(w, "Footprint", &p.footprint, p.at, true)
+        field(w, "MPN", &p.mpn, p.at, true)
+        if p.symbol != 0 {
+            let m = &c.entry(s, p).meta
+            field(w, "RookCAD_Library", &m.id, p.at, true)
+            if m.datasheet.len() != 0 { field(w, "Datasheet", &m.datasheet, p.at, true) }
+            if m.description.len() != 0 { field(w, "Description", &m.description, p.at, true) }
+        }
+        for f in &p.fields { field(w, &f.name, &f.value, p.at, true) }
+    }
     for j in 0..c.count(p) {
         add_str(w, "\n  (pin ")
-        quoted(w, c.pin_number(p, j), false)
-        identity(w, project, p.uid, 10 + j as u8)
+        quoted(w, c.terminal_number(s, p, j), false)
+        if c.pin_choice(s, p, j).alternate != 0 {
+            add_str(w, " (alternate ")
+            quoted(w, c.terminal_name(s, p, j), false)
+            add_str(w, ")")
+        }
+        terminal_id(w, project, p.uid, j, false)
         add_str(w, ")")
     }
     add_str(w, "\n  (instances (project \"RookCAD\" (path \"/")
     root_id(w, s)
-    emit(w, "\" (reference \"{}\") (unit 1)))))", &buf[0..n])
+    emit(w, "\" (reference \"{}\") (unit {})))))", &buf[0..n], p.unit)
     for j in 0..c.count(p) {
-        if c.marked(p, j) {
+        if c.terminal_marked(s, p, j) {
             add_str(w, "\n (no_connect (at ")
-            xy(w, c.pin(p, j))
+            xy(w, c.pin_at(s, p, j))
             add_str(w, ")")
-            identity(w, project, p.uid, 20 + j as u8)
+            terminal_id(w, project, p.uid, j, true)
             add_str(w, ")")
         }
     }
@@ -169,9 +258,8 @@ fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph) {
     root_id(w, s)
     add_str(w, "\")")
     add_str(w, " (paper \"A4\")\n (lib_symbols")
-    for p in &s.parts {
-        if c.physical(p.kind) { definition(w, p, true) }
-    }
+    var gates: [Gate; >..<] = []
+    definitions(w, s, true, &mut gates)
     add_str(w, ")")
     for i in 0..s.wires.len() {
         let line = s.wires[i]
@@ -185,6 +273,6 @@ fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph) {
         junction(w, graph, s.project, line.a)
         junction(w, graph, s.project, line.b)
     }
-    for p in &s.parts { instance(w, s, &p) }
+    for i in 0..s.parts.len() { instance(w, s, &s.parts[i], s.parts[gates[i].first].uid) }
     add_str(w, "\n (sheet_instances (path \"/\" (page \"1\"))))\n")
 }
