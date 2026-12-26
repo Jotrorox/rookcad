@@ -1,0 +1,59 @@
+use fmt.{Writer, add_str}
+use str
+use collections.map
+
+// The KiCad definition syntax accepts a list of signal names and
+// vectors. Keep those compact. Richer nested expressions can still use
+// their scalar expansion, with the original retained in the sidecar.
+fn alias_body(p: &Project, a: &Alias) -> Option<Expression> {
+    let v = &a.members
+    if v.len() == 0 { return None }
+    let braces = v[0] == 123 && v[v.len() - 1] == 125
+    let body = if braces { &v[1..v.len() - 1] } else { &v[0..v.len()] }
+    var compact = body.len() > 0 && body.len() <= 510
+    for ch in body {
+        if ch == 123 || ch == 125 || ch == 64 || ch == 96 || ch == 44 { compact = false }
+    }
+    var text: Expression = []
+    if compact {
+        var words = str.split(body, 32)
+        while let Some(word) = words.next() {
+            if word.len() == 0 { continue }
+            if word.len() > 192 { return None }
+            if text.len() != 0 { text.extend(" ") }
+            text.extend(word)
+        }
+    } else {
+        var names: [Name; >..<] = []
+        if !expand(p, v, &mut names) { return None }
+        for item in &names {
+            if !literal_member(&item) { return None }
+            if text.len() > 0 { text.extend(" ") }
+            if text.len() + item.len() > 510 { return None }
+            text.extend(&item)
+        }
+    }
+    if text.len() == 0 { None } else { Some(text) }
+}
+
+fn write_aliases(w: &mut Writer, p: &Project) {
+    if p.aliases.len() == 0 { return }
+    // A name used literally in a group must never become an alias by
+    // accident when KiCad unfolds that group.
+    var names: [map.Slot<&[u8], bool>; >..] = []
+    for i in 0..p.labels.len() { let _ = map.insert(&mut names, &p.labels[i].name, true) }
+    for i in 0..p.aliases.len() {
+        let a = &p.aliases[i]
+        if map.contains(&names, &a.name) || !literal_member(&a.name) { continue }
+        let body = match alias_body(p, a) { Some(v) => v, None => continue }
+        add_str(w, "\n (bus_alias ")
+        quoted(w, &a.name)
+        add_str(w, " (members")
+        var items = str.split(&body, 32)
+        while let Some(name) = items.next() {
+            add_str(w, " ")
+            quoted(w, name)
+        }
+        add_str(w, "))")
+    }
+}

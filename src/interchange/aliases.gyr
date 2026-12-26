@@ -1,0 +1,108 @@
+use hierarchy as h
+use sexpr as sx
+use str
+
+// KiCad aliases are available throughout a schematic hierarchy, even
+// on sheets read before the file that contains the declaration.
+fn read_bus_aliases(t: &sx.Tree, aliases: &mut [h.Alias; >..<], r: &mut Report) -> bool {
+    var node = sx.child(t, sx.ROOT, "bus_alias")
+    while node != sx.NONE {
+        let k = node
+        node = sx.next(t, k)
+        if !str.eq(sx.head(t, k), "bus_alias") { continue }
+        let name = sx.arg(t, k, 1)
+        let members = sx.nth(t, k, 2)
+        if name.len() == 0 || name.len() > 192 || !str.eq(sx.head(t, members), "members") || sx.next(t, members) != sx.NONE {
+            return fail(r, "Invalid KiCad bus alias", name)
+        }
+        var a = h.Alias { name: [], members: [] }
+        a.name.extend(name)
+        a.members.extend("{")
+        var cursor = sx.nth(t, members, 1)
+        while cursor != sx.NONE {
+            let item = sx.text(t, cursor)
+            if item.len() == 0 || item.len() > 192 || a.members.len() + item.len() + 2 > 512 ||
+                str.find(item, 64).is_some() || str.find(item, 96).is_some() || str.find(item, 44).is_some() ||
+                str.find(item, 32).is_some() || !one_line(item) {
+                return fail(r, "Invalid or oversized bus alias member", name)
+            }
+            if a.members.len() > 1 { a.members.extend(" ") }
+            a.members.extend(item)
+            cursor = sx.next(t, cursor)
+        }
+        a.members.extend("}")
+        var seen = false
+        for other in aliases {
+            if str.eq(&other.name, name) {
+                if !str.eq(&other.members, &a.members) { return fail(r, "Conflicting bus alias definitions", name) }
+                seen = true
+                break
+            }
+        }
+        if seen { continue }
+        if aliases.len() >= h.MAX_SHEETS || !aliases.try_reserve(1) { return fail(r, "Too many bus alias definitions", name) }
+        aliases.push(a)
+    }
+    true
+}
+
+pub fn survey_sheet(path: &[u8], aliases: &mut [h.Alias; >..<], children: &mut [h.Path; >..<], r: &mut Report) -> Option<u64> {
+    children.clear()
+    var d = document()
+    if !read_doc(&mut d, path, "kicad_sch", r) || !read_bus_aliases(&d.tree, aliases, r) { return None }
+    let t = &d.tree
+    var child = sx.child(t, sx.ROOT, "sheet")
+    while child != sx.NONE {
+        let k = child
+        child = sx.next(t, child)
+        if !str.eq(sx.head(t, k), "sheet") { continue }
+        let name = if property(t, k, "Sheetfile") != sx.NONE { value(t, k, "Sheetfile") } else { value(t, k, "Sheet file") }
+        if name.len() == 0 || name.len() > 2048 || !one_line(name) || children.len() >= h.MAX_SHEETS || !children.try_reserve(1) {
+            let _ = fail(r, "Invalid child sheet path or excessive sheet count", name)
+            return None
+        }
+        var file: h.Path = []
+        file.extend(name)
+        children.push(file)
+    }
+    Some(bytes(1, &d.data))
+}
+
+// Only an entire token inside a group can be an alias. Expand it without
+// its braces to retain prefixes and preserve vector ranges when possible.
+fn kicad_expression(aliases: &[h.Alias], name: &[u8], out: &mut h.Expression) -> bool {
+    out.clear()
+    if name.len() == 0 || name.len() > 512 { return false }
+    var start: usize = 0
+    var depth: usize = 0
+    for i in 0..name.len() + 1 {
+        let ch = if i < name.len() { name[i] } else { 0 }
+        if i < name.len() && ch != 123 && ch != 125 && ch != 32 { continue }
+        if start < i {
+            let word = &name[start..i]
+            var bound = false
+            if depth > 0 && ch != 123 {
+                for a in aliases {
+                    if !str.eq(&a.name, word) { continue }
+                    if a.members.len() < 3 || a.members.len() - 2 + out.len() > 512 { return false }
+                    out.extend(&a.members[1..a.members.len() - 1])
+                    bound = true
+                    break
+                }
+            }
+            if !bound {
+                if out.len() + word.len() > 512 { return false }
+                out.extend(word)
+            }
+        }
+        if i == name.len() { break }
+        if ch == 123 { depth += 1 }
+        if ch == 125 {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        if out.push(ch).is_none() { return false }
+        start = i + 1
+    }
+    depth == 0
+}

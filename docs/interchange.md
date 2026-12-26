@@ -260,9 +260,16 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   exporter, including rotated groups and either side of the spine. It
   checks each bus entry, connecting wire and scalar label before rebuilding
   the group. A feeder with another electrical connection cannot be collapsed.
-  Other bus geometries and KiCad bus aliases currently stop import.
+  Other bus geometries currently stop import.
   An unchanged group stays intact in a source update. Export a fresh
   project after editing a bus.
+- [KiCad bus aliases](https://docs.kicad.org/10.0/en/eeschema/eeschema.html#bus-aliases)
+  are available across the whole hierarchy. A group such as
+  `PORT{USB}` uses the alias named `USB` and prefixes each expanded
+  member with `PORT.`. Conflicting definitions stop the import.
+  Project bundles put compatible aliases in the root KiCad schematic.
+  The companion netlist preserves nested expressions and any native names
+  that could change the meaning of a literal bus member in KiCad.
 - Two-point graphic lines, rectangles, circles, arcs, centred text and text
   boxes become editable drawings where representable. Text with explicit
   alignment can become native notes. Some font styles and fills are

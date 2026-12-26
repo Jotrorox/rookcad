@@ -1,4 +1,5 @@
 use sexpr as sx
+use hierarchy as h
 use circuit as c
 use str
 use collections.map
@@ -14,12 +15,13 @@ pub struct Link {
 }
 pub struct Mapping { pub old: [u8; ..32], pub new_ref: [u8; ..32] }
 pub struct Structure {
+    pub bus_aliases: [h.Alias; >..<],
     pub children: [Child; >..<], pub links: [Link; >..<], pub refs: [Mapping; >..<], pub fingerprint: u64,
     // More than one native row or segment can originate at one KiCad
     // object. Track its source node for differential updates.
     part_source: [usize; >..<], wire_source: [usize; >..<],
 }
-pub fn structure() -> Structure { Structure { children: [], links: [], refs: [], fingerprint: 0, part_source: [], wire_source: [] } }
+pub fn structure() -> Structure { Structure { bus_aliases: [], children: [], links: [], refs: [], fingerprint: 0, part_source: [], wire_source: [] } }
 
 // Each instance can annotate the same symbol differently. Keep that mapping
 // in the project manifest so reused sheets still have one editable source.
@@ -195,7 +197,9 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
     }
 
     var buses = empty_buses()
-    if !collect_buses(&mut buses, t, s, r) { return false }
+    if !read_bus_aliases(t, &mut info.bus_aliases, r) { return false }
+    if !h.valid_aliases(&info.bus_aliases) { return fail(r, "Invalid KiCad bus aliases", "") }
+    if !collect_buses(&mut buses, t, s, &info.bus_aliases, r) { return false }
     while info.part_source.len() < s.parts.len() { info.part_source.push(sx.NONE) }
     var g = geometry()
     var ids: [map.Slot<u64, bool>; >..] = []
@@ -207,7 +211,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
         let k = n
         n = sx.next(t, k)
         let tag = sx.head(t, k)
-        if metadata(tag) { continue }
+        if metadata(tag) || str.eq(tag, "bus_alias") { continue }
         if tag.len() == 0 { return fail(r, "Invalid top-level schematic item", "") }
         if object_id_required(tag) || (artwork(tag) && uuid_ok(item_id(t, k))) {
             let key = item_id(t, k)
@@ -244,7 +248,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
             if !import_marker(t, k, &mut g, str.eq(tag, "junction"), r) { return false }
         } else if str.eq(tag, "sheet") {
             if !read_child(info, t, k, &mut g, r) { return false }
-        } else if str.eq(tag, "bus") || str.eq(tag, "bus_alias") || str.eq(tag, "bus_entry") ||
+        } else if str.eq(tag, "bus") || str.eq(tag, "bus_entry") ||
             str.eq(tag, "symbol_instances") || str.eq(tag, "netclass_flag") {
             return fail(r, "Unsupported electrical item in KiCad source", tag)
         } else {

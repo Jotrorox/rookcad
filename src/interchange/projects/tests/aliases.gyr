@@ -1,0 +1,107 @@
+use hierarchy as h
+use circuit as c
+use project
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn swap_bus_text(file_name: &[u8], old: &[u8], replacement: &[u8]) {
+    var data: [u8; >..] = []
+    let _ = file.read_to(file_name, &mut data).unwrap()
+    let a = str.find_str(&data, old).unwrap()
+    var next: [u8; >..] = []
+    next.extend(&data[0..a])
+    next.extend(replacement)
+    next.extend(&data[a + old.len()..data.len()])
+    file.write_all(file_name, &next).unwrap()
+}
+
+#[test]
+fn kicad_alias_group_with_prefix_rebuilds_an_editable_linear_bus() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-alias-", &mut root).unwrap()
+    let source = import_path(&root, "bus.kicad_sch")
+    let target = import_path(&root, "update.kicad_sch")
+    bus_source(&source, "(bus_alias \"Pins\" (members \"D[0..1]\"))")
+    swap_bus_text(&source, "\"D[0..1]\"", "\"MEM{Pins}\"")
+    swap_bus_text(&source, "\"D0\"", "\"MEM.D0\"")
+    swap_bus_text(&source, "\"D1\"", "\"MEM.D1\"")
+    // Longer names use a longer feeder on this grid.
+    for _i in 0..4 { swap_bus_text(&source, "116.84", "114.30") }
+    var r = ix.report()
+    var s = c.empty()
+    let ok = ix.read(&mut s, &source, &mut r)
+    if !ok { fmt.println("Alias bus: {}", &r.message) }
+    assert(ok && s.parts.len() == 8 && s.wires.len() == 0)
+    var labels: usize = 0
+    for v in &s.parts {
+        assert(v.group != 0 && v.group == s.parts[0].group)
+        if c.named(v.kind) {
+            assert(str.eq(&v.value, "MEM.D0") || str.eq(&v.value, "MEM.D1"))
+            labels += 1
+        }
+    }
+    assert(labels == 2 && ix.update(&s, &source, &target, &mut r))
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    let _ = file.read_to(&source, &mut before).unwrap()
+    let _ = file.read_to(&target, &mut after).unwrap()
+    assert(str.eq(&before, &after))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_bus_aliases_resolve_across_sheet_files_and_reject_conflicts() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-busbook-", &mut root).unwrap()
+    let source = import_path(&root, "root.kicad_sch")
+    let child = import_path(&root, "child.kicad_sch")
+    let folder = import_path(&root, "native")
+    let bad = import_path(&root, "bad")
+    bus_source(&source, "(sheet (uuid \"00000000-0000-0000-0000-000000000022\")(property \"Sheetname\" \"Child\")(property \"Sheetfile\" \"child.kicad_sch\"))")
+    swap_bus_text(&source, "\"D[0..1]\"", "\"{Pair}\"")
+    file.write_all(&child, "(kicad_sch(version 20260101)(uuid \"00000000-0000-0000-0000-000000000020\")(lib_symbols)(bus_alias \"Pair\" (members \"D[0..1]\")))").unwrap()
+    var result = kp.empty()
+    let ok = kp.convert(&mut result, &source, &folder)
+    if !ok { fmt.println("Alias hierarchy: {}", &result.report.message) }
+    assert(ok)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p) && p.aliases.len() == 1)
+    assert(p.nets.len() == 2 && h.find_net(&p, "D0").unwrap() != h.find_net(&p, "D1").unwrap())
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file) && s.parts[0].group != 0)
+    var names: [h.Name; >..<] = []
+    assert(h.expand(&p, "@Pair", &mut names) && names.len() == 2 && str.eq(&names[1], "D1"))
+    swap_bus_text(&source, "(lib_symbols)", "(lib_symbols)(bus_alias \"Pair\"(members \"D[1..0]\"))")
+    assert(!kp.convert(&mut result, &source, &bad))
+    assert(!file.exists(&bad) && str.contains(&result.report.message, "Conflicting bus alias"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_exports_bus_alias_definitions_without_requiring_sidecar_files() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-alias-export-", &mut root).unwrap()
+    let target = import_path(&root, "board")
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    assert(h.add_alias(&mut p, "MODULE", "PAIR{@IO EN}") && h.bundle(&mut p, &target))
+    let source = import_path(&target, "RookCAD.kicad_sch")
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&source, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "(bus_alias \"IO\" (members \"IN[1..2]\" \"OUT[1..2]\"))"))
+    assert(str.contains(&bytes, "(bus_alias \"MODULE\" (members \"PAIR.IN1\""))
+    file.remove(&import_path(&target, "RookCAD.net.json")).unwrap()
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "native")))
+    var q = h.empty()
+    assert(h.load(&mut q, &result.manifest) && h.compile(&mut q) && q.aliases.len() == 2)
+    var members: [h.Name; >..<] = []
+    assert(h.expand(&q, "@MODULE", &mut members))
+    assert(members.len() == 5 && str.eq(&members[2], "PAIR.OUT1") && str.eq(&members[4], "PAIR.EN"))
+    dir.remove_all(&root).unwrap()
+}
