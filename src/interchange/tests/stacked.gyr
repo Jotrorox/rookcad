@@ -1,0 +1,59 @@
+use circuit as c
+use symbols as sy
+use interchange as ix
+use handoff
+use os.file
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn isolated_pin_stack_toggles_atomically_and_writes_one_cross_per_attachment() {
+    var sym = sy.empty()
+    sym.name.extend("Stack")
+    sym.prefix.extend("J")
+    sym.value.extend("Stack")
+    sym.footprint.extend("Local:Triple")
+    for number in ["1", "2", "3"] {
+        var pin = sy.Pin { at: sy.Point { x: 0, y: if number[0] == 51 { c.GRID * 2 } else { 0 } },
+            number: [], name: [], length: c.GRID, angle: 0, role: c.PASSIVE, shape: 0, hidden: false }
+        pin.number.extend(number)
+        pin.name.extend("A")
+        sym.pins.push(pin)
+    }
+    var mode = sy.Alternate { pin: 1, name: [], role: sy.PASSIVE, shape: 0 }
+    mode.name.extend("B")
+    sym.alternates.push(mode)
+    assert(sy.redraw_pins(&mut sym))
+    var s = c.empty()
+    let p = c.from_symbol(&mut s, &sym, "Local:Stack", c.fresh(), 1, c.pt(0, 0)).unwrap()
+    assert(c.place(&mut s, p))
+    assert(c.set_alternate(&mut s, 0, 1, 1) && c.set_marked(&mut s, 0, 2, true))
+    assert(c.set_stack_marked(&mut s, 0, 0, true))
+    var g = c.graph()
+    assert(c.analyze(&mut g, &s).errors == 0)
+    for j in 0..3 { assert(c.terminal_marked(&s, &s.parts[0], j)) }
+    assert(c.pin_choice(&s, &s.parts[0], 1).alternate == 1)
+    var data: [u8; >..] = []
+    assert(handoff.schematic_bytes(&s, &mut data))
+    var rows = str.split_str(&data, "(no_connect ")
+    var count: usize = 0
+    while rows.next().is_some() { count += 1 }
+    assert(count == 3)
+    var root: [u8; >..] = []
+    temp.create_dir("rook-stack-", &mut root).unwrap()
+    let output = exchange_file(&root, "stack.kicad_sch")
+    file.write_all(&output, &data).unwrap()
+    var r = ix.report()
+    assert(ix.read(&mut s, &output, &mut r))
+    for j in 0..3 { assert(c.terminal_marked(&s, &s.parts[0], j)) }
+    assert(c.analyze(&mut g, &s).errors == 0)
+    let at = c.pin_at(&s, &s.parts[0], 0)
+    assert(c.route(&mut s, at, c.nm(at.x - 3 * c.GRID, at.y), false))
+    assert(c.analyze(&mut g, &s).errors == 2 && c.graph_issue(&g, 0).code == c.NC_USED)
+    assert(c.set_stack_marked(&mut s, 0, 1, false))
+    assert(c.analyze(&mut g, &s).errors == 0)
+    assert(c.pin_choice(&s, &s.parts[0], 1).alternate == 1)
+    assert(!c.terminal_marked(&s, &s.parts[0], 0) && c.terminal_marked(&s, &s.parts[0], 2))
+    dir.remove_all(&root).unwrap()
+}

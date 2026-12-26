@@ -362,6 +362,7 @@ fn conflict(rules: &Policy, seen: u16, role: u8) -> (u8, u8) {
 // IDs, anchors and generation against this snapshot even for reused checks.
 fn collect_errors(g: &mut Graph, s: &Sheet) {
     let c = &mut g.erc
+    var stacks: [map.Slot<(usize, usize), u32>; >..] = []
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
         let v = &mut c.parts[i]
@@ -406,10 +407,25 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
         if v.missing { add_issue(g, s, MISSING, i, p.at, NONE) }
         if v.duplicate { add_issue(g, s, DUP_REF, i, p.at, NONE) }
         if v.inconsistent { add_issue(g, s, UNIT_CONFLICT, i, p.at, NONE) }
+        // One cross can cover a stack of pads belonging to this symbol.
+        // Count only explicitly marked pins. Any wire, label, unmarked
+        // pad or pin on a different symbol still counts as a connection.
+        if p.choice_count > 1 {
+            for j in 0..v.len {
+                let x = &c.pins[v.start + j]
+                if x.nc && c.anchors[x.slot].degree > 1 && c.anchors[x.net].pass == c.pass && terminal_marked(s, p, j) {
+                    let key = (i, x.slot)
+                    let count = map.get(&stacks, key).unwrap_or(0)
+                    let _ = map.insert(&mut stacks, key, count + 1)
+                }
+            }
+        }
         for j in 0..v.len {
             let x = &mut c.pins[v.start + j]
             if affected(c, x.net) {
-                x.used = x.nc && (c.anchors[x.slot].degree != 1 || implicit_supply(s, p, j))
+                let attached = c.anchors[x.slot].degree
+                let isolated_stack = x.nc && attached > 1 && map.get(&stacks, (i, x.slot)).unwrap_or(0) == attached
+                x.used = x.nc && ((attached != 1 && !isolated_stack) || implicit_supply(s, p, j))
                 let n = &mut c.anchors[x.net]
                 n.terminals += 1
                 let (code, level) = conflict(&s.policy, n.roles, x.role)
@@ -439,7 +455,7 @@ fn collect_warnings(g: &mut Graph, s: &Sheet) {
             // net, including remote ends joined by a label.
             let x = &c.pins[v.start]
             let n = &c.anchors[x.net]
-            if n.ends > 1 || n.terminals > 1 || c.anchors[x.slot].degree > 2 {
+            if n.ends > 1 || n.terminals > 1 {
                 add_issue(g, s, NC_USED, i, p.at, NONE)
             } else if c.anchors[x.slot].degree < 2 || (n.terminals == 0 && g.table[x.net].label >= s.parts.len()) {
                 add_issue(g, s, DETACHED_NC, i, p.at, NONE)

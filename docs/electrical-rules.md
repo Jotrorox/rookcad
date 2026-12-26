@@ -59,7 +59,10 @@ sheet ports. A local sheet can legitimately depend on a source on another page.
 ## Intentional open ends
 
 Press **Q** and click a pin, wire end or label to toggle its no-connect
-mark. A mark on a pin follows that pin. The cross at the far end of a stub
+mark. When several pads of one symbol share a point, clicking it toggles
+all of them together. An isolated stack exports as a single cross. A wire
+or another symbol at the same point still counts as a connection.
+A mark on a pin follows that pin. The cross at the far end of a stub
 is independently selectable. Dragging it with the wire attached keeps the
 stub connected. Erasing it leaves the wire in place. Undo restores its
 original position and identity.
