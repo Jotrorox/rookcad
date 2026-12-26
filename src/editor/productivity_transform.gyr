@@ -1,0 +1,109 @@
+use circuit as c
+use circuit.{Point, PARTS, NONE}
+use collections.map
+
+// The active symbol (or the selected endpoint on a wire) is a stable
+// on-grid pivot. Repeating four turns restores exact integer coordinates.
+fn transform_point(q: Point, pivot: Point, code: u8) -> Point {
+    let x = q.x - pivot.x
+    let y = q.y - pivot.y
+    if code == MIRROR { return c.nm(pivot.x - x, q.y) }
+    if code == MIRROR_Y { return c.nm(q.x, pivot.y - y) }
+    c.nm(pivot.x - y, pivot.y + x)
+}
+
+fn orient_part(p: &mut c.Part, code: u8) {
+    if code == TURN { p.turn = (p.turn + 1) % 4 }
+    else {
+        p.mirror = !p.mirror
+        p.turn = if code == MIRROR_Y { (6 - p.turn) % 4 } else { (4 - p.turn) % 4 }
+    }
+}
+
+fn transform_group(e: &mut Editor, code: u8, pivot: Point) -> bool {
+    let source = &e.base
+    // Record the old contact set before transforming any symbol. An entry
+    // is true when an unselected pin or span must stay connected there.
+    var anchors: [map.Slot<Point, bool>; >..] = []
+    for i in 0..source.parts.len() {
+        if !selected(e, i) { continue }
+        let p = &source.parts[i]
+        for j in 0..c.count(p) { let _ = map.insert(&mut anchors, c.pin_at(source, p, j), false) }
+        let changed = &mut e.sheet.parts[i]
+        changed.at = transform_point(p.at, pivot, code)
+        if !c.inside(changed.at) { return false }
+        orient_part(changed, code)
+    }
+    for i in 0..source.wires.len() {
+        if !selected(e, PARTS + i) { continue }
+        let w = source.wires[i]
+        let _ = map.insert(&mut anchors, w.a, false)
+        let _ = map.insert(&mut anchors, w.b, false)
+    }
+    for i in 0..source.parts.len() {
+        if selected(e, i) { continue }
+        let p = &source.parts[i]
+        for j in 0..c.count(p) {
+            if let Some(k) = map.find(&anchors, c.pin_at(source, p, j)) { anchors[k].val = true }
+        }
+    }
+    // A span whose two ends move is internal, even when it was not
+    // explicitly selected. External branches stay in place and get leads.
+    for i in 0..source.wires.len() {
+        let w = source.wires[i]
+        let a = map.find(&anchors, w.a)
+        let b = map.find(&anchors, w.b)
+        if a.is_some() && b.is_some() {
+            e.sheet.wires[i].a = transform_point(w.a, pivot, code)
+            e.sheet.wires[i].b = transform_point(w.b, pivot, code)
+        } else {
+            if let Some(k) = a { anchors[k].val = true }
+            if let Some(k) = b { anchors[k].val = true }
+        }
+    }
+    for i in 0..map.len(&anchors) {
+        let old = anchors[i].key
+        let dest = transform_point(old, pivot, code)
+        if !c.inside(dest) { return false }
+        if anchors[i].val && !c.same(old, dest) && !c.route(&mut e.sheet, old, dest, false) { return false }
+    }
+    c.valid(&e.sheet)
+}
+
+fn orient_selection(e: &mut Editor, code: u8) {
+    if e.selected == NONE || (e.selected < PARTS && e.selected >= e.sheet.parts.len()) ||
+        (e.selected >= PARTS && e.selected - PARTS >= e.sheet.wires.len()) {
+        note(e, "Select a symbol or wire first")
+        return }
+    if e.grouped <= 1 && e.selected < e.sheet.parts.len() {
+        var p = e.sheet.parts[e.selected]
+        orient_part(&mut p, code)
+        let ok = c.move_part(&mut e.sheet, e.selected, p, false)
+        finish_move(e, ok, false)
+        return
+    }
+    let pivot = if e.selected < e.sheet.parts.len() { e.sheet.parts[e.selected].at }
+        else { e.sheet.wires[e.selected - PARTS].a }
+    var selected_wires: [map.Slot<u64, bool>; >..] = []
+    for i in 0..e.base.wires.len() {
+        if selected(e, PARTS + i) { let _ = map.insert(&mut selected_wires, e.base.wires[i].uid, true) }
+    }
+    let ok = transform_group(e, code, pivot)
+    finish_move(e, ok, false)
+    if map.is_empty(&selected_wires) { return }
+    // Simplification can renumber the wire slots. Preserve selection only
+    // by wire identity, and avoid stale indices during worker verification.
+    var symbols: [usize; >..] = []
+    for i in 0..e.sheet.parts.len() { if selected(e, i) { symbols.push(i) } }
+    let active = e.selected
+    clear_group(e)
+    e.selected = NONE
+    for i in &symbols { include(e, i) }
+    for i in 0..e.sheet.wires.len() {
+        if !map.contains(&selected_wires, e.sheet.wires[i].uid) { continue }
+        if !e.verifying || (i < e.base.wires.len() && e.base.wires[i].uid == e.sheet.wires[i].uid) {
+            include(e, PARTS + i)
+        }
+    }
+    if active < PARTS && selected(e, active) { e.selected = active }
+}

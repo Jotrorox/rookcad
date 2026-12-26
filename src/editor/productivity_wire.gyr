@@ -103,7 +103,9 @@ fn drag_wire(e: &mut Editor) -> bool {
     slide_end(&mut e.sheet, b, b1, b_next) && c.valid(&e.sheet)
 }
 
-pub fn wire_jog(e: &mut Editor) -> bool {
+pub fn wire_jog(e: &mut Editor) -> bool { offset_wire(e, false) }
+
+fn offset_wire(e: &mut Editor, reverse: bool) -> bool {
     let id = if e.selected != NONE { e.selected } else { pick(e) }
     if id < PARTS || id - PARTS >= e.sheet.wires.len() {
         note(e, "Select a wire to insert a jog")
@@ -120,7 +122,8 @@ pub fn wire_jog(e: &mut Editor) -> bool {
         return false
     }
     let along = if horizontal { c.nm(third, 0) } else { c.nm(0, third) }
-    let jog = if horizontal { c.nm(0, 2 * step) } else { c.nm(2 * step, 0) }
+    let offset = if reverse { -2 * step } else { 2 * step }
+    let jog = if horizontal { c.nm(0, offset) } else { c.nm(offset, 0) }
     let left = shift(w.a, along)
     let right = c.nm(w.b.x - along.x, w.b.y - along.y)
     let a = shift(left, jog)
@@ -132,4 +135,53 @@ pub fn wire_jog(e: &mut Editor) -> bool {
     let before = e.current
     finish_move(e, ok, false)
     e.verifying || e.current != before
+}
+
+// Replace an isolated right-angle corner with the other orthogonal path
+// between the same endpoints. Pins, branches and collinear splits are fixed.
+fn flip_wire_bend(e: &mut Editor, i: usize) -> bool {
+    let wire = e.base.wires[i]
+    let nearer_a = squared(e, wire.a) <= squared(e, wire.b)
+    for endpoint in 0..2 {
+        let q = if nearer_a == (endpoint == 0) { wire.a } else { wire.b }
+        let j = neighbor(&e.base, i, q)
+        if j >= FIXED { continue }
+        let a = other_end(wire, q)
+        let b = other_end(e.base.wires[j], q)
+        let moved = c.elbow(a, b, q.x != a.x)
+        return replace_span(&mut e.sheet, i, q, moved, a) &&
+            replace_span(&mut e.sheet, j, q, moved, b) && c.valid(&e.sheet)
+    }
+    false
+}
+
+fn remove_wire_jog(e: &mut Editor, i: usize) -> bool {
+    let wire = e.base.wires[i]
+    let left = neighbor(&e.base, i, wire.a)
+    let right = neighbor(&e.base, i, wire.b)
+    if left >= FIXED || right >= FIXED || left == right { return false }
+    let a = other_end(e.base.wires[left], wire.a)
+    let b = other_end(e.base.wires[right], wire.b)
+    if (a.x == b.x) == (a.y == b.y) || !replace_span(&mut e.sheet, i, wire.a, a, b) { return false }
+    c.erase(&mut e.sheet, PARTS + left.max(right))
+    c.erase(&mut e.sheet, PARTS + left.min(right))
+    c.valid(&e.sheet)
+}
+
+fn reshape_wire(e: &mut Editor, code: u8) {
+    let id = if e.selected == NONE { pick(e) } else { e.selected }
+    if id < PARTS || id - PARTS >= e.base.wires.len() {
+        note(e, "Select a wire segment first")
+        return
+    }
+    let ok = if code == FLIP_BEND { flip_wire_bend(e, id - PARTS) } else { remove_wire_jog(e, id - PARTS) }
+    if !ok {
+        rollback(e)
+        note(e, if code == FLIP_BEND { "Select a segment beside a movable right-angle bend." }
+            else { "Select the middle of a jog with two unbranched sides." })
+        return
+    }
+    finish_move(e, true, false)
+    clear_group(e)
+    e.selected = NONE
 }
