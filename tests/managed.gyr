@@ -174,3 +174,47 @@ fn managed_sourcing_report() {
     assert(!m.source(&s, &db, &work(&root, "duplicates.csv"), 1))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn managed_script_commits_only_valid_results() {
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    var s = c.empty()
+    c.demo(&mut s)
+    let result = m.run(&mut s, &db, "examples/managed/assign.json")
+    if !result.ok { fmt.println("Step {}  {}", result.step, &result.reason) }
+    assert(result.ok)
+    assert(str.eq(&s.parts[1].mpn, "C10U"))
+    assert(str.eq(&s.parts[4].mpn, "R1K-A"))
+    assert(s.parts[4].fields.len() == 4)
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-script-", &mut root).unwrap()
+    let script = work(&root, "script.json")
+    let bad: [&[u8]; 8] = [
+        "{\"select\":{\"prefix\":\"C\"},\"set\":{\"value\":\"1uF\"}}",
+        "{\"select\":{\"id\":\"4\",\"typo\":1},\"set\":{\"dnp\":true}}",
+        "{\"select\":{\"id\":\"4\"},\"set\":{\"number\":1}}",
+        "{\"select\":{\"id\":\"4\"},\"move\":{\"dx_nm\":9223372036854775807}}",
+        "{\"select\":{\"ref\":\"J1\"},\"assign\":{\"id\":\"RES-003\",\"revision\":1}}",
+        "{\"select\":{\"ref\":\"R1\"},\"set\":{\"mpn\":\"XXX\"}}",
+        "{\"select\":{\"ref\":\"R1\"},\"set\":{\"fields\":{\"Manufacturer\":null}}}",
+        "{\"assert\":\"approved\"}",
+    ]
+    for action in bad {
+        var content: [u8; ..1024] = []
+        content.extend("{\"version\":1,\"steps\":[{\"select\":{\"ref\":\"D1\"},\"set\":{\"dnp\":true}},")
+        content.extend(action)
+        content.extend("]}")
+        file.write_atomic(&script, &content).unwrap()
+        assert(!m.apply(&mut s, &db, &script))
+        assert(!s.parts[5].dnp && s.parts[3].number == 2)
+    }
+    file.write_atomic(&script, "{\"version\":1,\"steps\":[{\"select\":{\"ref\":\"R1\"},\"move\":{\"dx_nm\":2540000}}]}").unwrap()
+    assert(m.apply(&mut s, &db, &script))
+    assert(s.parts[4].at.x == 22 * c.GRID)
+    assert(c.check(&s).errors == 0)
+    file.write_atomic(&script, "{\"version\":1,\"steps\":[{\"select\":{\"ref\":\"R1\"},\"set\":{\"unlink\":true,\"mpn\":\"XXX\"}}]}").unwrap()
+    assert(m.apply(&mut s, &db, &script))
+    assert(m.resolve(&db, &s.parts[4]).code == m.NO_ITEM)
+    dir.remove_all(&root).unwrap()
+}

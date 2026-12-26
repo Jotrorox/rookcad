@@ -1,0 +1,249 @@
+use circuit as c
+use collections.map
+use encoding.json
+use str
+
+// A script is a sequence of typed operations, not a command interpreter.
+// Resolve each selection against the result of the preceding operation.
+// Publish only once after validating the complete, independent working copy.
+pub struct Outcome { pub ok: bool, pub step: usize, pub reason: [u8; ..128] }
+const DONE: Outcome = Outcome { ok: true, step: 0, reason: [] }
+
+fn stopped(step: usize, reason: &[u8]) -> Outcome {
+    var out = Outcome { ok: false, step: step, reason: [] }
+    out.reason.extend(reason)
+    out
+}
+
+struct Selector {
+    id: Option<[u8; ..20]>, ref: Option<[u8; ..32]>, prefix: Option<[u8; ..16]>,
+    value: Option<[u8; ..192]>, footprint: Option<[u8; ..256]>, mpn: Option<[u8; ..96]>,
+    field: Option<[u8; ..64]>, equals: Option<[u8; ..256]>, dnp: Option<bool>,
+    kind: Option<[u8; ..12]>, unit: Option<u16>, all: Option<bool>,
+}
+
+fn read_selector(v: json.Value) -> Option<Selector> {
+    if !strict(v, "id ref prefix value footprint mpn field equals dnp kind unit all") { return None }
+    let sel = match json.decode<Selector>(v) { Ok(x) => x, Err(_) => return None }
+    if sel.field.is_some() != sel.equals.is_some() || (sel.id.is_some() && uid(json.get(v, "id")) == 0) { return None }
+    if let Some(all) = sel.all { if !all || json.len(v) != 1 { return None } }
+    if let Some(name) = sel.kind { if !one_of(&name, "part label note") { return None } }
+    if let Some(name) = sel.field { if !required(&name) { return None } }
+    Some(sel)
+}
+
+fn selected(sel: &Selector, p: &c.Part) -> bool {
+    if let Some(name) = sel.kind {
+        if str.eq(&name, "part") && !c.physical(p.kind) { return false }
+        if str.eq(&name, "label") && !c.named(p.kind) { return false }
+        if str.eq(&name, "note") && p.kind != c.NOTE { return false }
+    } else if !c.physical(p.kind) { return false }
+    if let Some(id) = sel.id { if str.parse_u64(&id).unwrap_or(0) != p.uid { return false } }
+    if let Some(ref) = sel.ref { if !c.physical(p.kind) || !str.eq(&ref, &ref_text(p)) { return false } }
+    if let Some(prefix) = sel.prefix { if !str.eq(&prefix, c.ref_prefix(p)) { return false } }
+    if let Some(unit) = sel.unit { if p.unit != unit { return false } }
+    if let Some(value) = sel.value { if !str.eq(&value, &p.value) { return false } }
+    if let Some(footprint) = sel.footprint { if !str.eq(&footprint, &p.footprint) { return false } }
+    if let Some(mpn) = sel.mpn { if !str.eq(&mpn, &p.mpn) { return false } }
+    if let Some(flag) = sel.dnp { if flag != p.dnp { return false } }
+    if let Some(key) = sel.field {
+        for f in &p.fields {
+            if str.eq_ignore_case(&f.name, &key) { return str.eq(&f.value, &sel.equals.unwrap()) }
+        }
+        return false
+    }
+    true
+}
+
+fn remove_field(p: &mut c.Part, key: &[u8]) -> bool {
+    for i in 0..p.fields.len() {
+        if str.eq_ignore_case(&p.fields[i].name, key) {
+            for j in i + 1..p.fields.len() { p.fields[j - 1] = p.fields[j] }
+            let _ = p.fields.pop()
+            return true
+        }
+    }
+    false
+}
+
+fn patch_fields(p: &mut c.Part, fields: json.Value) -> bool {
+    if !json.is_object(fields) || json.len(fields) == 0 || json.len(fields) > 256 { return false }
+    var seen: [[u8; ..64]; >..] = []
+    var it = json.iter(fields)
+    while let Some(v) = it.next() {
+        let key = match json.decode<[u8; ..64]>(json.key(v)) { Ok(k) => k, Err(_) => return false }
+        if !required(&key) || str.eq_ignore_case(&key, "ManagedID") || str.eq_ignore_case(&key, "ManagedRevision") { return false }
+        for name in &seen { if str.eq_ignore_case(&key, &name) { return false } }
+        seen.push(key)
+        if json.is_null(v) && !remove_field(p, &key) { return false }
+    }
+    // Remove old fields before appending replacements at the capacity limit.
+    var n: usize = 0
+    var items = json.iter(fields)
+    while let Some(value) = items.next() {
+        if !json.is_null(value) {
+            let text = match json.decode<[u8; ..256]>(value) { Ok(t) => t, Err(_) => return false }
+            if !set_field(p, &seen[n], &text) { return false }
+        }
+        n += 1
+    }
+    c.valid_fields(p)
+}
+
+struct Patch {
+    value: Option<[u8; ..192]>, number: Option<u32>,
+    mpn: Option<[u8; ..96]>, footprint: Option<[u8; ..256]>,
+    dnp: Option<bool>, exclude_bom: Option<bool>, exclude_board: Option<bool>,
+    unlink: Option<bool>,
+}
+
+fn patch(p: &mut c.Part, data: json.Value) -> bool {
+    if !strict(data, "value number mpn footprint dnp exclude_bom exclude_board fields unlink") { return false }
+    if !c.physical(p.kind) && (!json.has(data, "value") || json.len(data) != 1) { return false }
+    let change = match json.decode<Patch>(data) { Ok(x) => x, Err(_) => return false }
+    if let Some(unlink) = change.unlink {
+        if !unlink || !remove_field(p, "ManagedID") || !remove_field(p, "ManagedRevision") { return false }
+    }
+    let bound = field(p, "ManagedID").len() != 0 || field(p, "ManagedRevision").len() != 0
+    var maker: [u8; ..256] = []
+    if bound {
+        // A managed identity describes a specific set of buying metadata.
+        // Changes to it require an explicit unlink or a fresh assignment.
+        if change.value.is_some() || change.footprint.is_some() || change.mpn.is_some() { return false }
+        maker.extend(field(p, "Manufacturer"))
+    }
+    if let Some(n) = change.number {
+        if n == 0 || n > 999999 { return false }
+        p.number = n
+    }
+    if let Some(v) = change.value { p.value = v }
+    if let Some(v) = change.mpn { p.mpn = v }
+    if let Some(v) = change.footprint { p.footprint = v }
+    if let Some(b) = change.dnp { p.dnp = b }
+    if let Some(b) = change.exclude_bom { p.exclude_bom = b }
+    if let Some(b) = change.exclude_board { p.exclude_board = b }
+    if json.has(data, "fields") && !patch_fields(p, json.get(data, "fields")) { return false }
+    !bound || str.eq(&maker, field(p, "Manufacturer"))
+}
+
+fn move_symbol(s: &mut c.Sheet, i: usize, v: json.Value) -> bool {
+    if !strict(v, "dx_nm dy_nm turn mirror") || s.parts[i].locked { return false }
+    let dx = if json.has(v, "dx_nm") { json.as_i64(json.get(v, "dx_nm")).unwrap_or(c.LIMIT + 1) } else { 0 }
+    let dy = if json.has(v, "dy_nm") { json.as_i64(json.get(v, "dy_nm")).unwrap_or(c.LIMIT + 1) } else { 0 }
+    if !c.inside(c.nm(dx, dy)) { return false }
+    var p = s.parts[i]
+    p.at = c.nm(p.at.x + dx, p.at.y + dy)
+    if json.has(v, "turn") { p.turn = json.as_u8(json.get(v, "turn")).unwrap_or(255) }
+    if json.has(v, "mirror") {
+        p.mirror = match json.as_bool(json.get(v, "mirror")) { Some(b) => b, None => return false }
+    }
+    if p.turn > 3 || !c.move_part(s, i, p, false) { return false }
+    c.simplify(s)
+    true
+}
+
+fn assertion(s: &c.Sheet, db: &Catalog, v: json.Value) -> bool {
+    if json.eq(v, "approved") {
+        for i in 0..s.parts.len() {
+            let p = &s.parts[i]
+            if c.physical(p.kind) && !p.dnp && !p.exclude_bom && resolve(db, p).code != AVAILABLE { return false }
+        }
+        return true
+    }
+    if !json.eq(v, "erc") && !json.eq(v, "clean") { return false }
+    var graph = c.graph()
+    let report = c.analyze(&mut graph, s)
+    report.errors == 0 && (json.eq(v, "erc") || report.warnings == 0)
+}
+
+fn step(s: &mut c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
+    if !strict(v, "select expect set move assign assert") { return stopped(row, "Unknown, missing or duplicate operation") }
+    if json.has(v, "assert") {
+        if json.len(v) != 1 || !assertion(s, db, json.get(v, "assert")) { return stopped(row, "Assertion failed") }
+        return DONE
+    }
+    let sel = match read_selector(json.get(v, "select")) {
+        Some(x) => x, None => return stopped(row, "Invalid selector"),
+    }
+    let expect: usize = if json.has(v, "expect") { json.as_u32(json.get(v, "expect")).unwrap_or(4294967295) as usize } else { 1 }
+    let setting = json.has(v, "set")
+    let moving = json.has(v, "move")
+    let assigning = json.has(v, "assign")
+    if (setting && moving) || (assigning && (setting || moving)) || expect > c.PARTS {
+        return stopped(row, "Use a single operation and an integer match count")
+    }
+    var hits: [usize; >..] = []
+    var packages: [map.Slot<u64, bool>; >..] = []
+    var count: usize = 0
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !selected(&sel, p) { continue }
+        if moving || p.package == 0 {
+            hits.push(i)
+            count += 1
+        } else if map.insert(&mut packages, p.package, true).is_none() {
+            count += 1
+            if assigning { hits.push(i) }
+        }
+    }
+    if count != expect { return stopped(row, "Selection count differs from expect") }
+    if !assigning && !moving && !setting { return DONE }
+    if count == 0 { return stopped(row, "Cannot edit an empty selection") }
+    if moving {
+        if count != 1 || !move_symbol(s, hits[0], json.get(v, "move")) { return stopped(row, "Cannot move this selection") }
+    } else if assigning {
+        let assignment = json.get(v, "assign")
+        if !strict(assignment, "id revision") { return stopped(row, "Invalid component assignment") }
+        let id = match json.decode<[u8; ..64]>(json.get(assignment, "id")) { Ok(x) => x, Err(_) => return stopped(row, "Missing component ID") }
+        let rev = json.as_u32(json.get(assignment, "revision")).unwrap_or(0)
+        if rev == 0 { return stopped(row, "Pin an explicit positive catalog revision") }
+        for i in &hits {
+            if !assign_id(s, i, db, &id, rev) { return stopped(row, "Check approval, package, value and available fields") }
+        }
+    } else {
+        if !map.is_empty(&packages) {
+            for i in 0..s.parts.len() {
+                if map.get(&packages, s.parts[i].package).is_some() { hits.push(i) }
+            }
+        }
+        for i in &hits {
+            var changed = s.parts[i]
+            if changed.locked || !patch(&mut changed, json.get(v, "set")) {
+                return stopped(row, "Locked selection or invalid property edit")
+            }
+            s.parts[i] = changed
+        }
+    }
+    DONE
+}
+
+pub fn run(s: &mut c.Sheet, db: &Catalog, path: &[u8]) -> Outcome {
+    var d = document()
+    let root = match read_json(&mut d, path) { Some(v) => v, None => return stopped(0, "Cannot read script JSON") }
+    let steps = json.get(root, "steps")
+    if !strict(root, "version project steps") || json.as_u8(json.get(root, "version")).unwrap_or(0) != 1 ||
+        !json.is_array(steps) || json.len(steps) == 0 || json.len(steps) > 4096 {
+        return stopped(0, "Expected script version 1 and 1 to 4096 steps")
+    }
+    if json.has(root, "project") && uid(json.get(root, "project")) != s.project { return stopped(0, "Different project ID") }
+    var next = c.empty()
+    c.copy(&mut next, s)
+    var it = json.iter(steps)
+    var row: usize = 0
+    while let Some(v) = it.next() {
+        row += 1
+        let result = step(&mut next, db, v, row)
+        if !result.ok { return result }
+        if json.has(v, "move") || json.has(v, "set") {
+            if !c.valid(&next) { return stopped(row, "Invalid component or wire geometry") }
+            if !c.preserves_pins(s, &next) { return stopped(row, "Would change electrical connectivity") }
+        }
+    }
+    var ids: [usize; >..] = []
+    if !order_parts(&next, &mut ids) { return stopped(row, "Duplicate reference or inconsistent package") }
+    if !c.valid(&next) { return stopped(row, "Invalid resulting sheet") }
+    c.copy(s, &next)
+    DONE
+}
+
+pub fn apply(s: &mut c.Sheet, db: &Catalog, path: &[u8]) -> bool { run(s, db, path).ok }

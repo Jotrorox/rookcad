@@ -94,3 +94,48 @@ An explicitly listed alternative can appear if its current approved record
 is active, matches prefix, footprint and value, and can supply the line
 from remaining stock. Alternatives are independent suggestions and never
 change the design or total. Verify electrical equivalence before substitution.
+
+## Repeat a batch of edits
+
+```sh
+./rookcad --apply --demo examples/managed/assign.json assigned.rooksch priced.json
+./rookcad --source assigned.rooksch priced.json assembly.csv 100
+```
+
+A [script](../examples/managed/assign.json) contains `version` 1, an optional
+decimal project ID string and up to 4096 `steps`. Steps run in order against
+an independent copy. Any failed step cancels the whole script. The CLI
+creates a new sheet only after the final validation. Scripts contain data
+only, with no executable code, external commands or file access.
+
+Each step uses `select` with exact matches. Combine any of the following
+selectors to narrow the match.
+
+* `kind` defaults to `part`. Use `note` or `label` for text or named nets.
+* `id` is the permanent decimal object ID as a string. `ref` is the full
+  reference, for example `R1`. `prefix`, `unit`, `value`, `mpn`, `footprint`
+  and `dnp` match their corresponding properties.
+* `field` and `equals` together match a custom property. Only property
+  names ignore ASCII case.
+* Use `{"all":true}` alone to select every physical part.
+
+Set `expect` to the required number of matching packages (default 1).
+Omit the operation for a count assertion. Otherwise specify one operation.
+
+* `assign` requires a catalog, an `id` and an explicit current, approved
+  `revision`. The reference prefix must match. Existing nonempty values
+  and footprints must match. All units get the same assignment.
+* `set` accepts `value`, numeric `number`, `mpn`, `footprint`, `dnp`,
+  `exclude_bom`, `exclude_board` and `fields`. Use null to remove an existing
+  property inside `fields`. Write `"unlink":true` before changing a managed
+  value, footprint, MPN or manufacturer. It removes the managed ID and
+  revision. Notes and labels allow only a value edit.
+* `move` requires exactly one matching symbol unit. Set relative `dx_nm`
+  and `dy_nm` offsets, absolute quarter-turn `turn` (0–3) or `mirror`.
+  Wiring follows the symbol. Edits that change pin connectivity fail.
+
+An independent assertion step takes the form `{"assert":"clean"}`.
+Use `erc` for zero electrical errors, `clean` for zero warnings and errors,
+or `approved` to check all fitted BOM entries against the supplied catalog.
+Unknown keys, duplicate keys, invalid references, edits to locked parts and
+inconsistent packages fail the transaction.
