@@ -1,0 +1,146 @@
+use fmt.{Writer, add_str}
+use symbols as sy
+use circuit as c
+use drawing as dr
+use math.scalar64 as math
+
+fn art_point(p: &c.Part, q: c.Point) -> c.Point {
+    c.local_to_world(p,sy.Point { x:q.x, y:q.y })
+}
+
+fn art_rgb(w: &mut Writer, rgb: u32) {
+    emit(w, " (color {} {} {} 1)", rgb >> 16, (rgb >> 8) & 255, rgb & 255)
+}
+
+fn art_stroke(w: &mut Writer, style: &dr.Style) {
+    add_str(w, " (stroke (width ")
+    mm(w,style.width)
+    let line = match style.pattern {
+        dr.DASH => "dash", dr.DOT => "dot", dr.DASH_DOT => "dash_dot", _ => "default",
+    }
+    emit(w, ") (type {})", line)
+    art_rgb(w,style.color)
+    add_str(w, ")")
+}
+
+fn art_fill(w: &mut Writer, style: &dr.Style) {
+    if style.fill {
+        add_str(w, " (fill (type color)")
+        art_rgb(w,style.color)
+        add_str(w, ")")
+    } else { add_str(w, " (fill (type none))") }
+}
+
+// Keep a single native ID on the primary shape. A marker or bitmap may
+// require more polylines, allocated in a separate deterministic UUID lane.
+fn art_finish(w: &mut Writer, s: &c.Sheet, p: &c.Part, index: usize) {
+    if index == 0 { emit(w, " (uuid \"{}\")", &symbol_uuid(s.project,p)) }
+    else { identity(w,s.project ^ index as u64,p.uid,48) }
+    add_str(w, ")")
+}
+
+fn art_polyline(w: &mut Writer, s: &c.Sheet, p: &c.Part, index: usize, a:c.Point, b:c.Point, style:&dr.Style) {
+    add_str(w,"\n (polyline (pts (xy ")
+    xy(w,a)
+    add_str(w,") (xy ")
+    xy(w,b)
+    add_str(w,"))")
+    art_stroke(w,style)
+    art_fill(w,style)
+    art_finish(w,s,p,index)
+}
+
+fn art_text(w: &mut Writer, text: &[u8]) {
+    add_str(w,"\"")
+    var start: usize = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        if b != 34 && b != 92 && b != 10 { continue }
+        add_str(w,&text[start..i])
+        add_str(w,if b == 10 { "\\n" } else if b == 34 { "\\\"" } else { "\\\\" })
+        start = i + 1
+    }
+    add_str(w,&text[start..text.len()])
+    add_str(w,"\"")
+}
+
+fn art_caption(w: &mut Writer, s:&c.Sheet, p:&c.Part, v:&dr.Spec, end:c.Point) {
+    let box = v.kind == dr.BOX
+    let size = s.library.texts[c.entry(s,p).text].size
+    add_str(w,if box { "\n (text_box " } else { "\n (text " })
+    art_text(w,&v.text)
+    add_str(w," (exclude_from_sim no) (at ")
+    if box {
+        xy(w,c.nm(p.at.x.min(end.x),p.at.y.min(end.y)))
+        add_str(w,if p.turn % 2 == 0 { " 0) (size " } else { " 90) (size " })
+        mm(w,(p.at.x - end.x).abs())
+        add_str(w," ")
+        mm(w,(p.at.y - end.y).abs())
+        add_str(w,")")
+        art_stroke(w,&v.style)
+        art_fill(w,&v.style)
+    } else {
+        xy(w,p.at)
+        emit(w," {})", ((4 - p.turn) % 4) as u16 * 90)
+    }
+    add_str(w," (effects (font (size ")
+    mm(w,size)
+    add_str(w," ")
+    mm(w,size)
+    add_str(w,")")
+    art_rgb(w,v.style.color)
+    add_str(w,"))")
+    art_finish(w,s,p,0)
+}
+
+fn art_segments(w:&mut Writer,s:&c.Sheet,p:&c.Part,tail:usize) {
+    let e = c.entry(s,p)
+    var style = dr.DEFAULT
+    style.color = dr.color(s,p)
+    let start = if tail != 0 && e.strokes >= tail { e.strokes - tail } else { 0 }
+    for i in start..e.strokes {
+        let l = s.library.strokes[e.stroke + i]
+        style.width = l.width
+        let seq = i - start + if tail != 0 { 1 } else { 0 }
+        art_polyline(w,s,p,seq,c.local_to_world(p,l.a),c.local_to_world(p,l.b),&style)
+    }
+}
+
+fn drawing_object(w:&mut Writer,s:&c.Sheet,p:&c.Part) {
+    let v = match dr.read(s,p) {
+        Some(v) => v,
+        None => { art_segments(w,s,p,0)
+            return },
+    }
+    let end = art_point(p,v.delta)
+    if v.kind == dr.TEXT || v.kind == dr.BOX { art_caption(w,s,p,&v,end)
+        return }
+    if v.kind == dr.LINE || v.kind == dr.ARROW {
+        art_polyline(w,s,p,0,p.at,end,&v.style)
+        if v.kind == dr.ARROW { art_segments(w,s,p,2) }
+        return
+    }
+    if v.kind == dr.RECT {
+        add_str(w,"\n (rectangle (start ")
+        xy(w,p.at)
+        add_str(w,") (end ")
+        xy(w,end)
+    } else if v.kind == dr.ARC {
+        add_str(w,"\n (arc (start ")
+        xy(w,p.at)
+        add_str(w,") (mid ")
+        xy(w,art_point(p,v.mid))
+        add_str(w,") (end ")
+        xy(w,end)
+    } else if v.kind == dr.CIRCLE {
+        add_str(w,"\n (circle (center ")
+        xy(w,p.at)
+        add_str(w,") (radius ")
+        mm(w,math.hypot_f64(v.delta.x as f64,v.delta.y as f64).round() as i64)
+    } else { art_segments(w,s,p,0)
+        return }
+    add_str(w,")")
+    art_stroke(w,&v.style)
+    art_fill(w,&v.style)
+    art_finish(w,s,p,0)
+}
