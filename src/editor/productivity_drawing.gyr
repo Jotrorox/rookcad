@@ -5,24 +5,38 @@ use str.utf8
 
 // Match original lines even across a soft break. A long result shows the
 // matching word and nearby context, staying on UTF-8 scalar boundaries.
+fn drawing_match(text: &[u8], query: &[u8], exact: bool, sensitive: bool) -> Option<Cell> {
+    var lines = str.split(text, 10)
+    while let Some(row) = str.next(&mut lines) {
+        if let Some(pos) = find_text(row, query, exact, sensitive) {
+            let context = (CELL_LIMIT - query.len().min(CELL_LIMIT)) / 2
+            var start = pos - pos.min(context)
+            if start + CELL_LIMIT > row.len() { start = row.len() - row.len().min(CELL_LIMIT) }
+            while start < row.len() && (row[start] & 192) == 128 { start += 1 }
+            let n = utf8.valid_up_to(&row[start..(start + CELL_LIMIT).min(row.len())])
+            var out: Cell = []
+            out.extend(&row[start..start + n])
+            return Some(out)
+        }
+    }
+    None
+}
+
 fn drawing_line(s: &c.Sheet, p: &c.Part, query: &[u8], exact: bool, sensitive: bool) -> Option<Cell> {
     let (a, b) = match art.text_range(s, p) { Some(range) => range, None => return None }
     var out: Cell = []
-    if c.entry(s, p).fields > 0 {
-        let text = match art.stored_content(s, p) { Some(v) => v, None => return None }
-        var lines = str.split(&text, 10)
-        while let Some(row) = str.next(&mut lines) {
-            if let Some(pos) = find_text(row, query, exact, sensitive) {
-                let context = (CELL_LIMIT - query.len().min(CELL_LIMIT)) / 2
-                var start = pos - pos.min(context)
-                if start + CELL_LIMIT > row.len() { start = row.len() - row.len().min(CELL_LIMIT) }
-                while start < row.len() && (row[start] & 192) == 128 { start += 1 }
-                let n = utf8.valid_up_to(&row[start..(start + CELL_LIMIT).min(row.len())])
-                out.extend(&row[start..start + n])
-                return Some(out)
-            }
+    if art.table_part(p) {
+        var g = art.grid()
+        if !art.read_grid(&mut g, s, p) { return None }
+        for cell in &g.cells {
+            if cell.columns == 0 { continue }
+            if let Some(hit) = drawing_match(&cell.text, query, exact, sensitive) { return Some(hit) }
         }
         return None
+    }
+    if c.entry(s, p).fields > 0 {
+        let text = match art.stored_content(s, p) { Some(v) => v, None => return None }
+        return drawing_match(&text, query, exact, sensitive)
     }
     for i in a..b {
         let row = &s.library.texts[i].value
@@ -50,6 +64,17 @@ fn replaced_lines(text: &[u8], q: &[u8], sub: &[u8], exact: bool, sensitive: boo
 // A drawing edit appends a new library definition. This runs on the same
 // scratch sheet as long property changes so both commit atomically.
 fn replace_drawing(s: &mut c.Sheet, i: usize, q: &[u8], sub: &[u8], exact: bool, sensitive: bool) -> bool {
+    if art.table_part(&s.parts[i]) {
+        var g = art.grid()
+        if !art.read_grid(&mut g, s, &s.parts[i]) { return false }
+        for j in 0..g.cells.len() {
+            if g.cells[j].columns == 0 { continue }
+            g.cells[j].text = match replaced_lines(&g.cells[j].text, q, sub, exact, sensitive) {
+                Some(v) => v, None => return false,
+            }
+        }
+        return art.replace_grid(s, i, &g)
+    }
     var spec = match art.read(s, &s.parts[i]) { Some(v) => v, None => return false }
     let text = match replaced_lines(&spec.text, q, sub, exact, sensitive) { Some(v) => v, None => return false }
     if str.eq(&text, &spec.text) { return true }
