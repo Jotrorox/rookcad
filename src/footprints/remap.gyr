@@ -1,0 +1,151 @@
+use circuit as c
+use fmt
+use os.dir
+use os.file
+use os.sys
+use sexpr as sx
+use str
+
+pub type MappedName = [u8; ..128]
+
+fn name_char(b: u8) -> bool {
+    str.is_alnum(b) || b == b'_' || b == b'-' || b == b'.' || b == b'+'
+}
+
+pub fn valid_mapped_name(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 128 || name[0] == b'.' || name[name.len() - 1] == b'.' { return false }
+    for ch in name { if !name_char(ch) { return false } }
+    true
+}
+
+pub fn mapped_id(name: &[u8]) -> [u8; ..256] {
+    var id: [u8; ..256] = []
+    if valid_mapped_name(name) {
+        id.extend("RookCAD_Mapped:")
+        id.extend(name)
+    }
+    id
+}
+
+pub fn suggest_mapping_name(m: &Model) -> MappedName {
+    var base: MappedName = []
+    for i in 0..m.name.len().min(102) {
+        let ch = m.name[i]
+        base.push(if name_char(ch) && !(i == 0 && ch == b'.') { ch } else { b'_' }).unwrap()
+    }
+    base.extend("_mapped")
+    let folder = mapped_directory()
+    for i in 1..1001 {
+        var name = base
+        if i > 1 {
+            var b: [u8; 12] = undefined
+            let n = fmt.write(&mut b, "_{}", i).unwrap()
+            name.extend(&b[0..n])
+        }
+        let id = mapped_id(&name)
+        if !file.exists(&mapped_file(&folder, &id)) { return name }
+    }
+    base
+}
+
+fn replace_atom(out: &mut [u8; >..], cursor: &mut usize, bytes: &[u8], t: &sx.Tree, id: usize, value: &[u8]) -> bool {
+    if id == sx.NONE || sx.list(t, id) || value.len() == 0 { return false }
+    let (a, b) = sx.span(t, id)
+    if a < cursor || b <= a || b > bytes.len() || out.len() + (a - cursor) > FILE_LIMIT { return false }
+    out.extend(&bytes[cursor..a])
+    out.push(34)
+    for ch in value {
+        if ch < 32 || ch == 127 { return false }
+        if ch == 34 || ch == 92 { out.push(92) }
+        out.push(ch)
+    }
+    out.push(34)
+    cursor = b
+    out.len() <= FILE_LIMIT
+}
+
+// Replace only the component name, a matching default Value, and the
+// number of each electrical pad. Copy all intervening bytes literally,
+// including graphics, whitespace, comments, paste apertures and models.
+fn rewrite(out: &mut [u8; >..], a: &Mapping, m: &Model, s: &c.Sheet, r: &Roots, name: &[u8]) -> u8 {
+    if !valid_mapped_name(name) { return INVALID_NAME }
+    if a.links.len() == 0 || a.links.len() != contacts(m) || a.missing != 0 { return UNMAPPED }
+    if !m.loaded || m.fingerprint != a.fingerprint { return SOURCE_CHANGED }
+    var path: Path = []
+    let status = locate(&mut path, r, &a.source)
+    if status != OK { return status }
+    var bytes: [u8; >..] = []
+    var t = sx.tree()
+    let state = read_tree(&mut t, &mut bytes, &path)
+    if state != OK { return state }
+    if str.hash(&bytes) != a.fingerprint { return SOURCE_CHANGED }
+    if sx.child(&t, sx.ROOT, "net_tie_pad_groups") != sx.NONE { return UNSAFE_MAPPING }
+    var cursor: usize = 0
+    if !replace_atom(out, &mut cursor, &bytes, &t, sx.nth(&t, sx.ROOT, 1), name) { return INVALID_FILE }
+    var next = sx.nth(&t, sx.ROOT, 2)
+    var physical: usize = 0
+    while next != sx.NONE {
+        let key = sx.head(&t, next)
+        if str.eq(key, "pad") {
+            if physical >= m.pads.len() { return SOURCE_CHANGED }
+            if sx.child(&t, next, "net") != sx.NONE || sx.child(&t, next, "pinfunction") != sx.NONE ||
+                sx.child(&t, next, "pintype") != sx.NONE { return UNSAFE_MAPPING }
+            let p = &m.pads[physical]
+            if !str.eq(&p.number, sx.arg(&t, next, 1)) { return SOURCE_CHANGED }
+            if p.electrical {
+                let k = find(m, &p.number).unwrap_or(UNBOUND)
+                let row = mapped_pin(a, k)
+                if row == UNBOUND || mapped_pad(a, row) != k { return UNMAPPED }
+                let new_number = mapping_number(a, s, row)
+                if !str.eq(&p.number, new_number) &&
+                    !replace_atom(out, &mut cursor, &bytes, &t, sx.nth(&t, next, 1), new_number) { return INVALID_FILE }
+            }
+            physical += 1
+        } else if (str.eq(key, "property") || str.eq(key, "fp_text")) &&
+            str.eq_ignore_case(sx.arg(&t, next, 1), "Value") && str.eq(sx.arg(&t, next, 2), &m.name) {
+            if !replace_atom(out, &mut cursor, &bytes, &t, sx.nth(&t, next, 2), name) { return INVALID_FILE }
+        }
+        next = sx.next(&t, next)
+    }
+    if physical != m.pads.len() || out.len() + (bytes.len() - cursor) > FILE_LIMIT { return INVALID_FILE }
+    out.extend(&bytes[cursor..bytes.len()])
+    OK
+}
+
+fn write_mapping(path: &[u8], bytes: &[u8]) -> u8 {
+    var f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, file.MODE) {
+        Ok(f) => f,
+        Err(e) => return if e.code == sys.EEXIST { NAME_TAKEN } else { WRITE_FAILED },
+    }
+    let ok = file.write(&mut f, bytes).is_ok() && file.sync(&f).is_ok()
+    if file.close(f).is_err() || !ok {
+        let _ = file.remove(path)
+        return WRITE_FAILED
+    }
+    OK
+}
+
+// A successful edit creates a reusable library file. Undo in the editor
+// restores assignments only. A failed edit leaves all assignments alone.
+pub fn save_mapping(a: &Mapping, m: &Model, s: &mut c.Sheet, r: &Roots, ids: &[usize], name: &[u8]) -> Issue {
+    if ids.len() == 0 { return issue(c.NONE, NOT_ASSIGNABLE, "") }
+    var bytes: [u8; >..] = []
+    let result = rewrite(&mut bytes, a, m, s, r, name)
+    if result != OK { return issue(ids[0], result, "") }
+    var verify = model()
+    if !parse(&mut verify, &bytes) || !str.eq(&verify.name, name) ||
+        verify.pads.len() != m.pads.len() { return issue(ids[0], INVALID_FILE, "") }
+    let valid = review(&verify, s, ids)
+    if valid.code != OK { return valid }
+    let folder = mapped_directory()
+    let id = mapped_id(name)
+    let target = mapped_file(&folder, &id)
+    if target.len() == 0 || dir.create_all(&folder).is_err() { return issue(ids[0], WRITE_FAILED, "") }
+    var local = roots()
+    if !add_library(&mut local, &folder, "RookCAD_Mapped") { return issue(ids[0], WRITE_FAILED, "") }
+    let written = write_mapping(&target, &bytes)
+    if written != OK { return issue(ids[0], written, "") }
+    let applied = assign(s, &local, ids, &id)
+    if applied.code != OK { let _ = file.remove(&target) }
+    applied
+}

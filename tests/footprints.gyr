@@ -524,3 +524,68 @@ fn footprint_portable_handoff_and_missing_file_rollback() {
     env.unset("ROOKCAD_MAPPED_FOOTPRINT_DIR").unwrap()
     dir.remove_all(&root).unwrap()
 }
+
+fn fp_mapping_case(root: &mut [u8; >..]) -> fp.Roots {
+    let roots = fp_fixture(root)
+    let id = fp_child(root, "Lab.pretty/TerminalPair.kicad_mod")
+    let data = "(footprint \"TerminalPair\"\n# retain comment\n(property \"Value\" \"TerminalPair\") (descr \"(pad A2)\") (model \"Original.step\") (pad A2 thru_hole circle (at 0 0)(size 2 2)(drill 1)(layers *.Cu)) (pad A10 smd oval (at 4 0)(size 1 2)(layers F.Cu)) (pad A10 smd rect (at 6 0)(size 1 1)(layers F.Cu)) (pad A2 np_thru_hole circle (at 8 0)(size 1 1)(drill 1)(layers *.Cu)) (pad A2 smd rect (at 6 0)(size 1 1)(layers F.Paste)))"
+    file.write_all(&id, data).unwrap()
+    env.set("ROOKCAD_MAPPED_FOOTPRINT_DIR", &fp_child(root, "Saved.pretty")).unwrap()
+    roots
+}
+
+#[test]
+fn footprint_mapping_order_swaps_and_persistent_copy() {
+    var root: [u8; >..] = []
+    let roots = fp_mapping_case(&mut root)
+    var s = c.empty()
+    s.parts.push(c.part(c.JACK, 1, c.pt(0, 0)))
+    s.parts.push(c.part(c.JACK, 2, c.pt(10, 0)))
+    var m = fp.model()
+    let source = "Lab:TerminalPair"
+    assert(fp.load(&mut m, &roots, source) == fp.OK && fp.contacts(&m) == 2)
+    var a = fp.EMPTY_MAPPING
+    assert(fp.prepare_mapping(&mut a, &m, &s, &[0, 1], source).code == fp.OK)
+    assert(a.missing == 2 && a.links.len() == 2)
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0,1], "Test").code == fp.UNMAPPED)
+    assert(!file.is_dir(&fp_child(&root, "Saved.pretty")))
+    let x = fp.find(&m, "A2").unwrap()
+    let y = fp.find(&m, "A10").unwrap()
+    assert(a.order[0] as usize == x && a.order[1] as usize == y)
+    assert(fp.connect(&mut a, &m, &s, 0, x))
+    assert(fp.connect(&mut a, &m, &s, 1, y))
+    assert(fp.connect(&mut a, &m, &s, 0, y))
+    assert(fp.mapped_pin(&a, y) == 0 && fp.mapped_pad(&a, 1) == x)
+    fp.disconnect(&mut a, &m, &s, 0)
+    assert(a.missing == 1 && fp.mapped_pin(&a, y) == fp.UNBOUND)
+    fp.order_mapping(&mut a, &m, &s, false)
+    assert(fp.mapped_pad(&a, 0) == x && a.missing == 0)
+    fp.order_mapping(&mut a, &m, &s, true)
+    assert(fp.mapped_pad(&a, 0) == y && a.changed == 2)
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0,1], "../Escape").code == fp.INVALID_NAME)
+    s.parts[1].locked = true
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0,1], "Rewired").code == fp.LOCKED)
+    assert(!file.is_dir(&fp_child(&root, "Saved.pretty")))
+    s.parts[1].locked = false
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0,1], "Rewired").code == fp.OK)
+    let target = "RookCAD_Mapped:Rewired"
+    assert(str.eq(&s.parts[0].footprint, target) && str.eq(&s.parts[1].footprint, target))
+    let installed = fp.discover()
+    var copy = fp.model()
+    assert(fp.load(&mut copy, &installed, target) == fp.OK && str.eq(&copy.name, "Rewired"))
+    assert(copy.pads.len() == 5 && fp.contacts(&copy) == 2)
+    assert(str.eq(&copy.pads[0].number, "2") && str.eq(&copy.pads[1].number, "1") && str.eq(&copy.pads[2].number, "1"))
+    assert(str.eq(&copy.pads[3].number, "A2") && str.eq(&copy.pads[4].number, "A2"))
+    assert(str.eq(&copy.description, "(pad A2)") && str.eq(&copy.model_file, "Original.step"))
+    let output = fp_child(&root, "Saved.pretty/Rewired.kicad_mod")
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&output, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "# retain comment") && str.contains(&bytes, "(property \"Value\" \"Rewired\")"))
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0,1], "Rewired").code == fp.NAME_TAKEN)
+    assert(fp.load(&mut copy, &roots, source) == fp.OK && str.eq(&copy.pads[0].number, "A2"))
+    file.write_all(&fp_child(&root, "Lab.pretty/TerminalPair.kicad_mod"), "(footprint Changed)").unwrap()
+    assert(fp.save_mapping(&a, &m, &mut s, &roots, &[0,1], "Other").code == fp.SOURCE_CHANGED)
+    assert(!file.exists(&fp_child(&root, "Saved.pretty/Other.kicad_mod")))
+    env.unset("ROOKCAD_MAPPED_FOOTPRINT_DIR").unwrap()
+    dir.remove_all(&root).unwrap()
+}

@@ -1,0 +1,183 @@
+use circuit as c
+use collections.vec
+use str
+
+// A contact indexes a group of copper pads with one original number.
+// Duplex links keep hover and click lookup independent of package size.
+// A mapping only permutes intact groups. It cannot tie or split contacts.
+pub const MAP_MAX: usize = 4096
+pub const UNBOUND: usize = 65535
+const FREE: u16 = 65535
+pub struct Link { pub part: u32, pub pin: u16, pub pad: u16 }
+pub struct Mapping {
+    pub source: [u8; ..512], pub links: [Link; ..MAP_MAX],
+    pub order: [u16; ..MAP_MAX], back: [u16; ..MAP_MAX],
+    pub missing: usize, pub changed: usize, fingerprint: u64,
+}
+
+pub const EMPTY_MAPPING: Mapping = Mapping { source: [], links: [], order: [], back: [], missing: 0, changed: 0, fingerprint: 0 }
+
+fn pin_label(s: &c.Sheet, link: Link) -> &[u8] {
+    let i = link.part as usize
+    let j = link.pin as usize
+    if i >= s.parts.len() || j >= c.count(&s.parts[i]) { return "" }
+    c.terminal_number(s, &s.parts[i], j)
+}
+
+pub fn mapping_number(a: &Mapping, s: &c.Sheet, row: usize) -> &[u8] {
+    if row < a.links.len() { pin_label(s, a.links[row]) } else { "" }
+}
+
+pub fn mapped_pin(a: &Mapping, pad: usize) -> usize {
+    if pad < a.back.len() { a.back[pad] as usize } else { UNBOUND }
+}
+
+pub fn mapped_pad(a: &Mapping, row: usize) -> usize {
+    if row < a.links.len() { a.links[row].pad as usize } else { UNBOUND }
+}
+
+// A connector's labels usually include integer runs, for example A2 and
+// A10. Compare the runs without parsing an unbounded decimal into an int.
+// Leading zeroes remain significant in both display order and matching.
+fn number_less(x: &[u8], y: &[u8]) -> bool {
+    var i: usize = 0
+    while i < x.len() && i < y.len() {
+        if str.is_digit(x[i]) && str.is_digit(y[i]) {
+            var a = i
+            var b = i
+            while a < x.len() && str.is_digit(x[a]) { a += 1 }
+            while b < y.len() && str.is_digit(y[b]) { b += 1 }
+            if a != b { return a < b }
+            if !str.eq(&x[i..a], &y[i..b]) { return str.less(&x[i..a], &y[i..b]) }
+            i = a
+        } else {
+            if x[i] != y[i] { return x[i] < y[i] }
+            i += 1
+        }
+    }
+    x.len() < y.len()
+}
+
+fn tally(a: &mut Mapping, m: &Model, s: &c.Sheet) {
+    a.missing = 0
+    a.changed = 0
+    for link in &a.links {
+        if link.pad == FREE { a.missing += 1 }
+        else if !str.eq(pin_label(s, link), contact(m, link.pad as usize)) { a.changed += 1 }
+    }
+}
+
+pub fn reset_mapping(a: &mut Mapping, m: &Model, s: &c.Sheet) {
+    for k in 0..a.back.len() { a.back[k] = FREE }
+    for i in 0..a.links.len() {
+        a.links[i].pad = FREE
+        if let Some(k) = find(m, mapping_number(a, s, i)) {
+            if k < a.back.len() {
+                a.links[i].pad = k as u16
+                a.back[k] = i as u16
+            }
+        }
+    }
+    tally(a, m, s)
+}
+
+// Explicit order operations act on the two displayed number sequences.
+// They do not infer package orientation from the symbol's page rotation.
+pub fn order_mapping(a: &mut Mapping, m: &Model, s: &c.Sheet, reverse: bool) {
+    if a.order.len() != a.links.len() || a.back.len() != a.links.len() { return }
+    for i in 0..a.links.len() {
+        let k = a.order[if reverse { a.links.len() - 1 - i } else { i }]
+        a.links[i].pad = k
+        a.back[k as usize] = i as u16
+    }
+    tally(a, m, s)
+}
+
+// If both endpoints were assigned, exchange the connections. If the
+// chosen pin was free, the previous owner becomes visibly unassigned.
+pub fn connect(a: &mut Mapping, m: &Model, s: &c.Sheet, row: usize, pad: usize) -> bool {
+    if row >= a.links.len() || pad >= a.back.len() { return false }
+    let previous = a.links[row].pad
+    let other = a.back[pad]
+    if previous != FREE { a.back[previous as usize] = other }
+    if other != FREE { a.links[other as usize].pad = previous }
+    a.links[row].pad = pad as u16
+    a.back[pad] = row as u16
+    tally(a, m, s)
+    true
+}
+
+pub fn disconnect(a: &mut Mapping, m: &Model, s: &c.Sheet, row: usize) {
+    let pad = mapped_pad(a, row)
+    if pad >= a.back.len() { return }
+    a.links[row].pad = FREE
+    a.back[pad] = FREE
+    tally(a, m, s)
+}
+
+fn gather(a: &mut Mapping, m: &Model, s: &c.Sheet, ids: &[usize]) -> Issue {
+    if ids.len() == 0 { return issue(c.NONE, NOT_ASSIGNABLE, "") }
+    if !m.loaded { return issue(ids[0], INVALID_FILE, "") }
+    if contacts(m) == 0 { return issue(ids[0], MAP_SIZE, "") }
+    if contacts(m) > MAP_MAX { return issue(ids[0], MAP_LIMIT, "") }
+    var parts = Packages { first: [], next: [] }
+    group(&mut parts, s)
+    var done: [bool; >..] = []
+    for _i in 0..s.parts.len() { done.push(false) }
+    var pins: [Link; >..<] = []
+    for i in ids {
+        if i >= s.parts.len() || !on_board(&s.parts[i]) { return issue(i, NOT_ASSIGNABLE, "") }
+        if done[i] { continue }
+        pins.clear()
+        var j = i
+        loop {
+            let p = &s.parts[j]
+            if p.locked { return issue(j, LOCKED, "") }
+            if j >= c.PARTS || c.count(p) >= UNBOUND { return issue(j, MAP_LIMIT, "") }
+            for k in 0..c.count(p) {
+                let key = c.terminal_number(s, p, k)
+                if key.len() == 0 || key.len() > 64 { return issue(j, MISSING_PAD, key) }
+                pins.push(Link { part: j as u32, pin: k as u16, pad: FREE })
+            }
+            done[j] = true
+            j = parts.next[j]
+            if j == i { break }
+        }
+        vec.sort(&mut pins, fn(x: Link, y: Link) -> bool { number_less(pin_label(s, x), pin_label(s, y)) })
+        vec.dedup_by(&mut pins, fn(x: Link, y: Link) -> bool { str.eq(pin_label(s, x), pin_label(s, y)) })
+        if i == ids[0] {
+            if pins.len() != contacts(m) { return issue(i, MAP_SIZE, "") }
+            for pin in &pins { a.links.push(pin).unwrap() }
+        } else {
+            if pins.len() != a.links.len() { return issue(i, DIFFERENT_PINS, "") }
+            for k in 0..pins.len() {
+                if !str.eq(mapping_number(a, s, k), pin_label(s, pins[k])) { return issue(i, DIFFERENT_PINS, "") }
+            }
+        }
+    }
+    issue(ids[0], OK, "")
+}
+
+pub fn prepare_mapping(a: &mut Mapping, m: &Model, s: &c.Sheet, ids: &[usize], source: &[u8]) -> Issue {
+    a.links.clear()
+    a.order.clear()
+    a.back.clear()
+    a.source.clear()
+    a.changed = 0
+    a.missing = 0
+    if !valid_id(source) { return issue(c.NONE, INVALID_ID, "") }
+    let status = gather(a, m, s, ids)
+    if status.code != OK {
+        a.links.clear()
+        return status
+    }
+    a.source.extend(source)
+    a.fingerprint = m.fingerprint
+    for i in 0..a.links.len() {
+        a.back.push(FREE).unwrap()
+        a.order.push(i as u16).unwrap()
+    }
+    vec.sort(&mut a.order, fn(x: u16, y: u16) -> bool { number_less(contact(m, x as usize), contact(m, y as usize)) })
+    reset_mapping(a, m, s)
+    status
+}
