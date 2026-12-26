@@ -1,0 +1,140 @@
+use fmt
+use fmt.add_str
+use os.file
+use os.path as fs_path
+use os.sys
+use os.temp
+use str
+use storage
+use sexpr as sx
+
+// Keep the observed destination while a symbol is being edited. Never
+// follow a link when replacing a library or write over a stale disk copy.
+pub struct Destination {
+    pub exists: bool, pub writable: bool, mode: u32, stamp: file.Stamp,
+}
+
+pub const NEW_FILE: Destination = Destination {
+    exists: false, writable: true, mode: 0, stamp: file.Stamp { mtime: 0, size: 0 },
+}
+
+pub fn destination(location: &[u8]) -> Destination {
+    match file.lstat(location) {
+        Ok(v) => Destination { exists: true, writable: v.kind == file.Kind.File && !file.readonly(&v),
+            mode: v.mode, stamp: file.Stamp { size: v.size, mtime: v.mtime } },
+        Err(e) => Destination { writable: e.code == sys.ENOENT, ..NEW_FILE },
+    }
+}
+
+pub fn current(location: &[u8], expected: Destination) -> bool {
+    let v = destination(location)
+    expected.writable && v.writable && v.exists == expected.exists && v.mode == expected.mode &&
+        v.stamp.mtime == expected.stamp.mtime && v.stamp.size == expected.stamp.size
+}
+
+fn install(location: &[u8], bytes: &[u8], expected: Destination) -> bool {
+    var tmp: [u8; >..] = []
+    let dir = fs_path.dirname(location)
+    var f = match temp.create_file_in(if dir.len() == 0 { "." } else { dir }, ".rookcad-symbol-", &mut tmp) {
+        Ok(f) => f, Err(_) => return false,
+    }
+    let written = file.write(&mut f, bytes).is_ok() && (!expected.exists || file.chmod(&tmp, expected.mode & 0x1FF).is_ok()) &&
+        file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if written && closed && current(location, expected) && file.rename(&tmp, location).is_ok() { return true }
+    let _ = file.remove(&tmp)
+    false
+}
+
+fn generate(buf: &mut [u8], b: &Book, src: &Origin) -> usize {
+    var w = fmt.writer(buf)
+    var tail: usize = 0
+    if src.bytes.len() == 0 {
+        add_str(&mut w, "(kicad_symbol_lib (version 20251024) (generator \"rookcad\")\n  ")
+    } else if src.root == sx.NONE {
+        let (_, end) = sx.span(src.tree, sx.ROOT)
+        add_str(&mut w, &src.bytes[0..end - 1])
+        add_str(&mut w, "\n  ")
+        tail = end - 1
+    } else {
+        let (a, end) = sx.span(src.tree, src.root)
+        add_str(&mut w, &src.bytes[0..a])
+        tail = end
+    }
+    if !definition(&mut w, b, src) { return 0 }
+    if src.bytes.len() == 0 { add_str(&mut w, "\n)\n") } else { add_str(&mut w, &src.bytes[tail..src.bytes.len()]) }
+    fmt.written(&w)
+}
+
+// Re-read the exact bytes that will be installed. In particular this
+// prevents a missed shared body from silently duplicating or losing pins.
+fn verify(t: &mut sx.Tree, bytes: &[u8], b: &Book) -> bool {
+    if !sx.parse(t, bytes) { return false }
+    let id = find(t, sx.ROOT, &b.data.name)
+    if id == sx.NONE { return false }
+    var expected = empty()
+    var parsed = empty()
+    for h in &b.bodies {
+        if !unpack(&mut expected, b, h) || !parse_node(&mut parsed, t, sx.ROOT, id, h.unit, h.style) ||
+            !same_pins(&parsed, &expected) || !same_drawing(&parsed, &expected) ||
+            !str.eq(&parsed.prefix, &b.data.prefix) || !str.eq(&parsed.footprint, &b.data.footprint) ||
+            !str.eq(&parsed.description, &b.data.description) || !str.eq(&parsed.datasheet, &b.data.datasheet) ||
+            !str.eq(&parsed.keywords, &b.data.keywords) || !str.eq(&parsed.filters, &b.data.filters) ||
+            (b.data.value.len() != 0 && !str.eq(&parsed.value, &b.data.value)) || parsed.in_bom != b.data.in_bom ||
+            parsed.on_board != b.data.on_board || parsed.power != b.data.power || (parsed.power && parsed.global != b.data.global) ||
+            parsed.show_names != b.data.show_names || parsed.show_numbers != b.data.show_numbers { return false }
+        for f in &b.data.fields {
+            let val = match property_value(&parsed, &f.name) { Some(v) => v, None => return false }
+            if !str.eq(val, &f.value) { return false }
+        }
+    }
+    true
+}
+
+fn encoded(data: &mut [u8; >..], b: &Book, old: &[u8], replace: bool) -> bool {
+    if b.bodies.len() == 0 || data.len() != 0 { return false }
+    var t = sx.tree()
+    var symbol = sx.NONE
+    if old.len() != 0 {
+        if !sx.parse(&mut t, old) || !str.eq(sx.head(&t, sx.ROOT), "kicad_symbol_lib") { return false }
+        var k = sx.child(&t, sx.ROOT, "symbol")
+        while k != sx.NONE {
+            if str.eq(sx.head(&t, k), "symbol") && str.eq(sx.arg(&t, k, 1), &b.data.name) {
+                if !replace || symbol != sx.NONE { return false }
+                symbol = k
+            }
+            k = sx.next(&t, k)
+        }
+    }
+    let src = Origin { tree: &t, bytes: old, root: symbol }
+    var dry: [u8; 1] = undefined
+    let size = generate(&mut dry, b, &src)
+    if size == 0 || size > MAX_LIBRARY || !storage.grow(data, size) || generate(data, b, &src) != size { return false }
+    verify(&mut t, data, b)
+}
+
+pub fn write_checked(location: &[u8], b: &Book, replace: bool, expected: Destination) -> bool {
+    if !str.ends_with(location, ".kicad_sym") || !current(location, expected) { return false }
+    var old: [u8; >..] = []
+    var data: [u8; >..] = []
+    if expected.exists && !read_file(&mut old, location, expected.stamp) { return false }
+    encoded(&mut data, b, &old, replace) && install(location, &data, expected)
+}
+
+pub fn write_book(location: &[u8], b: &Book, replace: bool) -> bool {
+    write_checked(location, b, replace, destination(location))
+}
+
+pub fn write(location: &[u8], s: &Symbol, replace: bool) -> bool {
+    var b = book()
+    add_unit(&mut b, s) && write_book(location, &b, replace)
+}
+
+pub fn write_csv(location: &[u8], s: &Symbol, replace: bool) -> bool {
+    let expected = destination(location)
+    if !expected.writable || (!replace && expected.exists) || !str.ends_with(location, ".csv") { return false }
+    var bytes: [u8; >..] = []
+    var dry: [u8; 1] = undefined
+    let size = pin_csv(s, &mut dry)
+    size <= MAX_LIBRARY && storage.grow(&mut bytes, size) && pin_csv(s, &mut bytes) == size && install(location, &bytes, expected)
+}

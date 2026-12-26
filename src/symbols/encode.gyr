@@ -1,0 +1,219 @@
+use fmt
+use fmt.{Writer, add_str}
+use str
+use sexpr as sx
+
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+struct Origin { bytes: &[u8], tree: &sx.Tree, root: usize }
+
+fn original(w: &mut Writer, src: &Origin, k: usize) {
+    let (a, b) = sx.span(src.tree, k)
+    add_str(w, &src.bytes[a..b])
+}
+
+fn quoted(w: &mut Writer, text: &[u8]) {
+    add_str(w, "\"")
+    var start: usize = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c != 34 && c != 92 && c != 10 && c != 13 && c != 9 { continue }
+        add_str(w, &text[start..i])
+        add_str(w, match c { 34 => "\\\"", 92 => "\\\\", 10 => "\\n", 13 => "\\r", _ => "\\t" })
+        start = i + 1
+    }
+    add_str(w, &text[start..text.len()])
+    add_str(w, "\"")
+}
+
+// Replace only the named value. Keep the original effects, positioning,
+// UUID, user settings and extensions surrounding that atom.
+fn revised(w: &mut Writer, src: &Origin, k: usize, arg: usize, value: &[u8]) {
+    let node = sx.nth(src.tree, k, arg)
+    if str.eq(sx.text(src.tree, node), value) { original(w, src, k)
+        return }
+    let (a, b) = sx.span(src.tree, k)
+    let (left, right) = sx.span(src.tree, node)
+    if left < a || right > b { return }
+    add_str(w, &src.bytes[a..left])
+    quoted(w, value)
+    add_str(w, &src.bytes[right..b])
+}
+
+fn mm(w: &mut Writer, nm: i64) {
+    let v = nm.abs()
+    if nm < 0 { add_str(w, "-") }
+    fmt.add_i64(w, v / 1000000)
+    if v % 1000000 != 0 {
+        add_str(w, ".")
+        fmt.add_u32_fmt(w, (v % 1000000) as u32, 10, false, 6, true)
+    }
+}
+
+fn xy(w: &mut Writer, p: Point) {
+    mm(w, p.x)
+    add_str(w, " ")
+    mm(w, -p.y)
+}
+
+fn property_value(s: &Symbol, key: &[u8]) -> Option<&[u8]> {
+    if str.eq(key, "Reference") { return Some(&s.prefix) }
+    if str.eq(key, "Value") { return Some(&s.value) }
+    if str.eq(key, "Footprint") { return Some(&s.footprint) }
+    if str.eq(key, "Datasheet") { return Some(&s.datasheet) }
+    if str.eq(key, "Description") || str.eq(key, "ki_description") { return Some(&s.description) }
+    if str.eq(key, "ki_keywords") { return Some(&s.keywords) }
+    if str.eq(key, "ki_fp_filters") { return Some(&s.filters) }
+    for i in 0..s.fields.len() {
+        if str.eq(&s.fields[i].name, key) { return Some(&s.fields[i].value) }
+    }
+    None
+}
+
+fn new_property(w: &mut Writer, src: &Origin, key: &[u8], value: &[u8], y: i64, hide: bool) {
+    var k = sx.child(src.tree, src.root, "property")
+    while k != sx.NONE {
+        if str.eq(sx.head(src.tree, k), "property") && str.eq(sx.arg(src.tree, k, 1), key) { return }
+        k = sx.next(src.tree, k)
+    }
+    add_str(w, "\n    (property ")
+    quoted(w, key)
+    add_str(w, " ")
+    quoted(w, value)
+    add_str(w, " (at 0 ")
+    mm(w, y)
+    add_str(w, " 0)")
+    if hide { add_str(w, " (hide yes)") }
+    add_str(w, " (effects (font (size 1.27 1.27))))")
+}
+
+fn label_option(w: &mut Writer, src: &Origin, key: &[u8], show: bool) {
+    let k = sx.child(src.tree, src.root, key)
+    if k != sx.NONE && hidden(src.tree, k) != show {
+        add_str(w, "\n    ")
+        original(w, src, k)
+        return
+    }
+    if show && k == sx.NONE { return }
+    emit(w, "\n    ({}", key)
+    var child = sx.nth(src.tree, k, 1)
+    while child != sx.NONE {
+        if !str.eq(sx.head(src.tree, child), "hide") && !str.eq(sx.text(src.tree, child), "hide") {
+            add_str(w, " ")
+            original(w, src, child)
+        }
+        child = sx.next(src.tree, child)
+    }
+    if !show { add_str(w, " (hide yes)") }
+    add_str(w, ")")
+}
+
+fn yes(v: bool) -> &[u8] { if v { "yes" } else { "no" } }
+
+fn header(w: &mut Writer, src: &Origin, s: &Symbol, derived: bool) -> bool {
+    add_str(w, "(symbol ")
+    quoted(w, &s.name)
+    if derived {
+        add_str(w, "\n    ")
+        original(w, src, sx.child(src.tree, src.root, "extends"))
+    } else {
+        if s.power { emit(w, "\n    (power {})", if s.global { "global" } else { "local" }) }
+        label_option(w, src, "pin_numbers", s.show_numbers)
+        label_option(w, src, "pin_names", s.show_names)
+        emit(w, "\n    (in_bom {}) (on_board {})", yes(s.in_bom), yes(s.on_board))
+    }
+    var k = sx.nth(src.tree, src.root, 2)
+    while k != sx.NONE {
+        let key = sx.head(src.tree, k)
+        if str.eq(key, "property") {
+            let item = sx.nth(src.tree, k, 2)
+            if item == sx.NONE || sx.list(src.tree, item) { return false }
+            add_str(w, "\n    ")
+            if let Some(value) = property_value(s, sx.arg(src.tree, k, 1)) {
+                revised(w, src, k, 2, value)
+            } else { original(w, src, k) }
+        } else if !str.eq(key, "symbol") && !str.eq(key, "extends") && (derived ||
+            (!str.eq(key, "pin_names") && !str.eq(key, "pin_numbers") && !str.eq(key, "in_bom") &&
+            !str.eq(key, "on_board") && !str.eq(key, "power"))) {
+            add_str(w, "\n    ")
+            original(w, src, k)
+        }
+        k = sx.next(src.tree, k)
+    }
+    var top: i64 = 0
+    for l in &s.strokes { top = top.max(-l.a.y).max(-l.b.y) }
+    for p in &s.pins { top = top.max(-p.at.y) }
+    new_property(w, src, "Reference", &s.prefix, top + 4 * GRID, s.power)
+    new_property(w, src, "Value", &s.value, top + 2 * GRID, false)
+    new_property(w, src, "Footprint", &s.footprint, 0, true)
+    new_property(w, src, "Datasheet", &s.datasheet, 0, true)
+    new_property(w, src, "Description", &s.description, 0, true)
+    if s.keywords.len() != 0 { new_property(w, src, "ki_keywords", &s.keywords, 0, true) }
+    if s.filters.len() != 0 { new_property(w, src, "ki_fp_filters", &s.filters, 0, true) }
+    for prop in &s.fields { new_property(w, src, &prop.name, &prop.value, 0, true) }
+    true
+}
+
+fn write_line(w: &mut Writer, l: Stroke) {
+    add_str(w, "\n      (polyline (pts (xy ")
+    xy(w, l.a)
+    add_str(w, ") (xy ")
+    xy(w, l.b)
+    add_str(w, ")) (stroke (width ")
+    mm(w, l.width)
+    add_str(w, ") (type default)) (fill (type none)))")
+}
+
+fn write_label(w: &mut Writer, label: &Text) {
+    add_str(w, "\n      (text ")
+    quoted(w, &label.value)
+    add_str(w, " (at ")
+    xy(w, label.at)
+    emit(w, " {}) (effects (font (size ", label.angle as u32 * 10)
+    mm(w, label.size)
+    add_str(w, " ")
+    mm(w, label.size)
+    add_str(w, "))))")
+}
+
+fn pin_text(w: &mut Writer, src: &Origin, old: usize, key: &[u8], val: &[u8]) {
+    let node = sx.child(src.tree, old, key)
+    if node != sx.NONE && sx.nth(src.tree, node, 1) != sx.NONE {
+        add_str(w, " ")
+        revised(w, src, node, 1, val)
+    } else {
+        emit(w, " ({} ", key)
+        quoted(w, val)
+        add_str(w, " (effects (font (size 1.27 1.27))))")
+    }
+}
+
+fn write_pin(w: &mut Writer, src: &Origin, old: usize, s: &Symbol, index: usize) {
+    let p = &s.pins[index]
+    emit(w, "\n      (pin {} {} (at ", role_name(p.role), shape_name(p.shape))
+    xy(w, p.at)
+    emit(w, " {}) (length ", p.angle as u32)
+    mm(w, p.length)
+    add_str(w, ")")
+    if p.hidden { add_str(w, " (hide yes)") }
+    pin_text(w, src, old, "name", &p.name)
+    pin_text(w, src, old, "number", &p.number)
+    for a in &s.alternates {
+        if a.pin != index { continue }
+        add_str(w, " (alternate ")
+        quoted(w, &a.name)
+        emit(w, " {} {})", role_name(a.role), shape_name(a.shape))
+    }
+    var k = sx.nth(src.tree, old, 3)
+    while k != sx.NONE {
+        let key = sx.head(src.tree, k)
+        if !str.eq(key, "at") && !str.eq(key, "length") && !str.eq(key, "hide") && !str.eq(key, "name") &&
+            !str.eq(key, "number") && !str.eq(key, "alternate") && !str.eq(sx.text(src.tree, k), "hide") {
+            add_str(w, " ")
+            original(w, src, k)
+        }
+        k = sx.next(src.tree, k)
+    }
+    add_str(w, ")")
+}

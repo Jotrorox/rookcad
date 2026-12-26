@@ -261,3 +261,84 @@ fn symbol_index_worker_handles_forward_references_and_cancellation() {
     sy.stop_index(&mut worker)
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn symbol_writer_preserves_metadata_other_entries_and_untouched_units() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-writer-", &mut root).unwrap()
+    var file_name: [u8; >..] = []
+    path.join(&mut file_name, &root, "MyParts.kicad_sym")
+    let data = "number,name,unit,side,type,shape,hidden,alternate_of\n1,IN,1,L,input,clock,no,\n2,OUT,1,R,output,inverted,no,\n3,V+,2,T,power_in,line,no,\n4,GND,2,B,power_in,line,yes,\n,ADC,1,,bidirectional,line,,1\n"
+    var s = sy.empty()
+    var b = sy.book()
+    assert(sy.from_csv(&mut s, data, "Dual", "U", 1))
+    s.description.extend("Test Ω \"quotes\" \\ slash\nnext")
+    s.filters.extend("SOIC*")
+    s.keywords.extend("demo test")
+    s.datasheet.extend("https://example.org/stage")
+    s.footprint.extend("Package_SO:SOIC-8")
+    s.fields.push(sy.Property { name: "Manufacturer", value: "Sample Co" })
+    s.texts.push(sy.Text { value: "A", size: 1000000, at: sy.Point { x: 1, y: -3 }, angle: 90 })
+    assert(sy.add_unit(&mut b, &s))
+    assert(!sy.add_unit(&mut b, &s))
+    assert(!sy.write_book(&file_name, &b, false))
+    assert(!file.exists(&file_name))
+    assert(sy.from_csv(&mut s, data, "Dual", "U", 2))
+    assert(sy.add_unit(&mut b, &s))
+    assert(sy.write_book(&file_name, &b, false))
+    assert(!sy.write_book(&file_name, &b, false))
+    let state = sy.destination(&file_name)
+    assert(sy.from_csv(&mut s, "number,name\n1,REF", "Other", "R", 1))
+    assert(sy.write(&file_name, &s, false))
+    assert(!sy.write_checked(&file_name, &b, true, state))
+    assert(sy.load_file(&mut s, &file_name, "Dual", 1, 1))
+    assert(s.fields.len() == 1 && s.alternates.len() == 1 && s.texts[0].angle == 90 && s.texts[0].at.y == -3)
+    assert(str.eq(&s.description, "Test Ω \"quotes\" \\ slash\nnext") && str.eq(&s.fields[0].value, "Sample Co"))
+    s.pins[0].name = "Edited"
+    s.pins[1].at.x += 1
+    s.show_names = false
+    assert(sy.write(&file_name, &s, true))
+    assert(sy.load_file(&mut s, &file_name, "Dual", 2, 1))
+    assert(s.pins[1].hidden && !s.show_names && str.eq(&s.pins[1].name, "GND"))
+    assert(sy.load_file(&mut s, &file_name, "Other", 1, 1) && str.eq(&s.pins[0].name, "REF"))
+    assert(sy.load_file(&mut s, &file_name, "Dual", 1, 1) && str.eq(&s.pins[0].name, "Edited"))
+    s.pins[1].number = "1"
+    assert(!sy.write(&file_name, &s, true))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn symbol_writer_preserves_shared_native_art_unknown_fields_and_derived_values() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-native-art-", &mut root).unwrap()
+    var lib: [u8; >..] = []
+    path.join(&mut lib, &root, "Rich.kicad_sym")
+    let bytes = "(kicad_symbol_lib (version 20251024) (custom 43)\n(symbol \"Controller\" (property \"Reference\" \"U\" (at 4 5 0)) (future_metadata \"A\") (symbol \"Controller_0_1\" (circle (center 0 0) (radius 1.27) (fill (type background))) (future_art 555)) (symbol \"Controller_1_1\" (pin input line (at -5 0 0) (length 2.54) (name \"IN\" (effects (font (size 2 2)))) (number \"A1\") (extra_setting 42))) (symbol \"Controller_2_1\" (pin output line (at 5 0 180) (length 2.54) (number \"B8\"))))\n(symbol \"Other\" (extends \"Controller\") (property \"Value\" \"K42\"))\n)"
+    file.write_all(&lib, bytes).unwrap()
+    var s = sy.empty()
+    assert(sy.load_file(&mut s, &lib, "Controller", 1, 1))
+    s.pins[0].name = "Edited"
+    s.prefix = "IC"
+    let count = s.body_strokes
+    assert(sy.write(&lib, &s, true))
+    var edited: [u8; >..] = []
+    let _ = file.read_to(&lib, &mut edited).unwrap()
+    assert(str.contains(&edited, "(custom 43)") && str.contains(&edited, "(future_metadata \"A\")"))
+    assert(str.contains(&edited, "(future_art 555)") && str.contains(&edited, "(extra_setting 42)"))
+    assert(str.contains(&edited, "(property \"Reference\" \"IC\" (at 4 5 0))"))
+    assert(str.contains(&edited, "(name \"Edited\" (effects (font (size 2 2))))"))
+    assert(str.contains(&edited, "(circle (center 0 0) (radius 1.27) (fill (type background)))"))
+    assert(str.contains(&edited, "(symbol \"Other\" (extends \"Controller\") (property \"Value\" \"K42\"))"))
+    assert(sy.load_file(&mut s, &lib, "Other", 2, 1))
+    assert(s.body_strokes == count && str.eq(&s.pins[0].number, "B8") && str.eq(&s.prefix, "IC"))
+    s.value = "K99"
+    assert(sy.write(&lib, &s, true))
+    assert(sy.load_file(&mut s, &lib, "Other", 1, 1) && str.eq(&s.value, "K99"))
+    let before = sy.destination(&lib)
+    s.pins[0].at.x += 1
+    assert(!sy.write(&lib, &s, true) && sy.current(&lib, before))
+    file.write_all(&lib, "(not_a_library)").unwrap()
+    let broken = sy.destination(&lib)
+    assert(!sy.write(&lib, &s, true) && sy.current(&lib, broken))
+    dir.remove_all(&root).unwrap()
+}

@@ -1,0 +1,159 @@
+use str
+use str.utf8
+use collections.map
+
+// The library format assigns names and properties to the component. Each
+// (unit, style) has its own drawing, pins and alternate functions. Pack
+// those variable-length arrays into a single owner and record their spans.
+struct Body {
+    unit: u16, style: u16,
+    pin: usize, pins: usize, stroke: usize, strokes: usize,
+    text: usize, texts: usize, alt: usize, alts: usize,
+}
+
+pub struct Book { data: Symbol, bodies: [Body; >..] }
+pub fn book() -> Book { Book { data: empty(), bodies: [] } }
+
+fn string_ok(s: &[u8]) -> bool {
+    if !utf8.valid(s) { return false }
+    for ch in s { if ch < 32 && ch != 9 && ch != 10 && ch != 13 { return false } }
+    true
+}
+
+pub fn name_ok(name: &[u8]) -> bool {
+    if name.len() == 0 || !one_line(name) || str.trim(name).len() != name.len() { return false }
+    for ch in name {
+        if ch == b':' || ch == 47 || ch == 92 || ch == 34 { return false }
+    }
+    true
+}
+
+fn builtin(key: &[u8]) -> bool {
+    str.eq(key, "Reference") || str.eq(key, "Value") || str.eq(key, "Footprint") || str.eq(key, "Datasheet") ||
+        str.eq(key, "Description") || str.eq(key, "ki_description") || str.eq(key, "ki_keywords") || str.eq(key, "ki_fp_filters")
+}
+
+// Return the first blocking issue. Allowed pin stacks share anchors, never
+// physical pad numbers. Reject ambiguities before opening the destination.
+pub fn validate(s: &Symbol) -> &[u8] {
+    if !name_ok(&s.name) { return "Enter a symbol name without slashes, quotes or a library prefix" }
+    if !prefix_ok(&s.prefix) { return "Check the reference prefix" }
+    if s.unit == 0 || s.style == 0 || s.units < s.unit || s.styles < s.style { return "Invalid symbol unit or body style" }
+    if !one_line(&s.value) || !one_line(&s.footprint) || !string_ok(&s.datasheet) || !string_ok(&s.description) ||
+        !string_ok(&s.keywords) || !string_ok(&s.filters) { return "Check symbol properties for invalid characters" }
+    var keys: [map.Slot<&[u8], bool>; >..] = []
+    for i in 0..s.fields.len() {
+        let field = &s.fields[i]
+        if field.name.len() == 0 || !one_line(&field.name) || !string_ok(&field.value) || builtin(&field.name) ||
+            map.insert(&mut keys, &field.name, true).is_some() { return "Invalid or duplicate property" }
+    }
+    var pins: [map.Slot<&[u8], bool>; >..] = []
+    if s.pins.len() > 32768 { return "Too many pins in this unit" }
+    for i in 0..s.pins.len() {
+        let p = &s.pins[i]
+        if p.number.len() == 0 || !one_line(&p.number) || !one_line(&p.name) || p.number[0] == 91 {
+            return "Check for missing pin numbers or invalid pin text"
+        }
+        if map.insert(&mut pins, &p.number, true).is_some() { return "Duplicate pin number in this unit" }
+        if !in_range(p.at) || p.length < 0 || p.length > LIMIT || p.angle >= 360 || p.angle % 90 != 0 ||
+            p.role > UNCONNECTED || p.shape > NON_LOGIC { return "Invalid pin type, orientation or length" }
+    }
+    for a in &s.alternates {
+        if a.pin >= s.pins.len() || a.name.len() == 0 || !one_line(&a.name) || a.shape > NON_LOGIC || a.role > UNCONNECTED {
+            return "Invalid alternate pin function"
+        }
+    }
+    if s.body_strokes > s.strokes.len() { return "Invalid drawing boundary" }
+    for i in 0..s.body_strokes {
+        let l = s.strokes[i]
+        if !in_range(l.a) || !in_range(l.b) || l.width < 0 || l.width > LIMIT || (l.a.x == l.b.x && l.a.y == l.b.y) {
+            return "Invalid drawing segment"
+        }
+    }
+    for t in &s.texts {
+        if !string_ok(&t.value) || !in_range(t.at) || t.size <= 0 || t.size > LIMIT || t.angle >= 360 {
+            return "Invalid drawing text"
+        }
+    }
+    ""
+}
+
+fn location(b: &Book, unit: u16, style: u16) -> Option<Body> {
+    for h in &b.bodies { if h.unit == unit && h.style == style { return Some(h) } }
+    None
+}
+
+// Properties come from the first unit. The caller can supply units out
+// of order. An existing library may provide the untouched combinations.
+pub fn add_unit(b: &mut Book, s: &Symbol) -> bool {
+    if validate(s).len() != 0 || location(b, s.unit, s.style).is_some() || !b.bodies.try_reserve(1) { return false }
+    let h = Body { unit: s.unit, style: s.style, pin: b.data.pins.len(), pins: s.pins.len(),
+        stroke: b.data.strokes.len(), strokes: s.body_strokes, text: b.data.texts.len(), texts: s.texts.len(),
+        alt: b.data.alternates.len(), alts: s.alternates.len() }
+    if b.bodies.len() == 0 {
+        if !copy(&mut b.data, s) { return false }
+        while b.data.strokes.len() > s.body_strokes { let _ = b.data.strokes.pop() }
+    } else {
+        if !str.eq(&s.name, &b.data.name) || !str.eq(&s.prefix, &b.data.prefix) ||
+            !b.data.pins.try_reserve(h.pins) || !b.data.strokes.try_reserve(h.strokes) ||
+            !b.data.texts.try_reserve(h.texts) || !b.data.alternates.try_reserve(h.alts) { return false }
+        b.data.units = b.data.units.max(s.units)
+        b.data.styles = b.data.styles.max(s.styles)
+        for p in &s.pins { b.data.pins.push(p) }
+        for i in 0..h.strokes { b.data.strokes.push(s.strokes[i]) }
+        for t in &s.texts { b.data.texts.push(t) }
+        for a in &s.alternates { b.data.alternates.push(a) }
+    }
+    b.bodies.push(h)
+    true
+}
+
+fn unpack(dst: &mut Symbol, b: &Book, h: Body) -> bool {
+    dst.unit = h.unit
+    dst.style = h.style
+    dst.body_strokes = h.strokes
+    dst.pins.clear()
+    dst.strokes.clear()
+    dst.texts.clear()
+    dst.alternates.clear()
+    if !dst.pins.try_reserve(h.pins) || !dst.strokes.try_reserve(h.strokes) ||
+        !dst.texts.try_reserve(h.texts) || !dst.alternates.try_reserve(h.alts) { return false }
+    for i in h.pin..h.pin + h.pins { dst.pins.push(b.data.pins[i]) }
+    for i in h.stroke..h.stroke + h.strokes { dst.strokes.push(b.data.strokes[i]) }
+    for i in h.text..h.text + h.texts { dst.texts.push(b.data.texts[i]) }
+    for i in h.alt..h.alt + h.alts { dst.alternates.push(b.data.alternates[i]) }
+    true
+}
+
+fn same_point(a: Point, b: Point) -> bool { a.x == b.x && a.y == b.y }
+
+fn same_line(a: Stroke, b: Stroke) -> bool {
+    same_point(a.a, b.a) && same_point(a.b, b.b) && a.width == b.width
+}
+
+fn same_text(a: &Text, b: &Text) -> bool {
+    same_point(a.at, b.at) && a.angle == b.angle && a.size == b.size && str.eq(&a.value, &b.value)
+}
+
+fn same_pins(a: &Symbol, b: &Symbol) -> bool {
+    if a.pins.len() != b.pins.len() || a.alternates.len() != b.alternates.len() { return false }
+    for i in 0..a.pins.len() {
+        let p = &a.pins[i]
+        let q = &b.pins[i]
+        if !same_point(p.at, q.at) || p.angle != q.angle || p.length != q.length || p.hidden != q.hidden ||
+            p.role != q.role || p.shape != q.shape || !str.eq(&p.name, &q.name) || !str.eq(&p.number, &q.number) { return false }
+    }
+    for i in 0..a.alternates.len() {
+        let p = &a.alternates[i]
+        let q = &b.alternates[i]
+        if p.pin != q.pin || !str.eq(&p.name, &q.name) || p.role != q.role || p.shape != q.shape { return false }
+    }
+    true
+}
+
+fn same_drawing(a: &Symbol, b: &Symbol) -> bool {
+    if a.body_strokes != b.body_strokes || a.texts.len() != b.texts.len() { return false }
+    for i in 0..a.body_strokes { if !same_line(a.strokes[i], b.strokes[i]) { return false } }
+    for i in 0..a.texts.len() { if !same_text(&a.texts[i], &b.texts[i]) { return false } }
+    true
+}

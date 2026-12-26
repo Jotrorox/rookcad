@@ -1,0 +1,157 @@
+use fmt.{Writer, add_str}
+use str
+use sexpr as sx
+use collections.map
+
+// An imported circle, arc, filled polygon or Bézier path may account for
+// many preview segments. Retain the native primitive and all its styling
+// whenever those segments are still present in the edited drawing.
+struct Cursor { line: usize, text: usize }
+
+fn contains_art(s: &Symbol, shape: &Symbol, start: Cursor) -> Option<Cursor> {
+    var at = start
+    if shape.strokes.len() != 0 {
+        loop {
+            if at.line + shape.strokes.len() > s.body_strokes { return None }
+            var matches = true
+            for i in 0..shape.strokes.len() {
+                if !same_line(s.strokes[at.line + i], shape.strokes[i]) {
+                    matches = false
+                    break
+                }
+            }
+            if matches { break }
+            at.line += 1
+        }
+    }
+    if shape.texts.len() != 0 {
+        while at.text < s.texts.len() && !same_text(&s.texts[at.text], &shape.texts[0]) { at.text += 1 }
+        if at.text == s.texts.len() { return None }
+    }
+    Some(at)
+}
+
+fn flush_art(w: &mut Writer, s: &Symbol, cursor: &mut Cursor, stop: Cursor) {
+    for i in cursor.line..stop.line { write_line(w, s.strokes[i]) }
+    for i in cursor.text..stop.text { write_label(w, &s.texts[i]) }
+    cursor.line = stop.line
+    cursor.text = stop.text
+}
+
+fn member(t: &sx.Tree, id: usize, unit: u16, style: u16) -> bool {
+    if !str.eq(sx.head(t, id), "symbol") { return false }
+    let (u, a) = match body_id(sx.arg(t, id, 1)) { Some(v) => v, None => return false }
+    (u == 0 || u == unit) && (a == 0 || a == style)
+}
+
+fn body(w: &mut Writer, src: &Origin, name: &[u8], s: &Symbol, keep_pins: bool, keep_drawing: bool) -> bool {
+    emit(w, "\n    (symbol \"{}_{}_{}\"", name, s.unit as u32, s.style as u32)
+    var cursor = Cursor { line: 0, text: 0 }
+    var shape = empty()
+    var pins: [map.Slot<&[u8], usize>; >..] = []
+    var item = sx.child(src.tree, src.root, "symbol")
+    while item != sx.NONE {
+        if member(src.tree, item, s.unit, s.style) {
+            var k = sx.nth(src.tree, item, 2)
+            while k != sx.NONE {
+                var keep = true
+                if str.eq(sx.head(src.tree, k), "pin") {
+                    keep = keep_pins
+                    if !keep {
+                        let number = sx.arg(src.tree, sx.child(src.tree, k, "number"), 1)
+                        let _ = map.insert(&mut pins, number, k)
+                    }
+                } else if !keep_drawing && sx.list(src.tree, k) {
+                    shape.strokes.clear()
+                    shape.texts.clear()
+                    if !graphic(&mut shape, src.tree, k) { return false }
+                    if let Some(at) = contains_art(s, &shape, cursor) {
+                        flush_art(w, s, &mut cursor, at)
+                        cursor.line += shape.strokes.len()
+                        cursor.text += shape.texts.len()
+                    } else { keep = false }
+                }
+                if keep {
+                    add_str(w, "\n      ")
+                    original(w, src, k)
+                }
+                k = sx.next(src.tree, k)
+            }
+        }
+        item = sx.next(src.tree, item)
+    }
+    if !keep_drawing {
+        flush_art(w, s, &mut cursor, Cursor { line: s.body_strokes, text: s.texts.len() })
+    }
+    if !keep_pins {
+        for i in 0..s.pins.len() {
+            write_pin(w, src, map.get(&pins, &s.pins[i].number).unwrap_or(sx.NONE), s, i)
+        }
+    }
+    add_str(w, "\n    )")
+    true
+}
+
+fn existing_unit(dst: &mut Symbol, src: &Origin, u: u16, a: u16) -> bool {
+    parse_node(dst, src.tree, sx.ROOT, src.root, u, a)
+}
+
+// Preserve shared-unit and inherited definitions byte-for-byte on property
+// edits. A drawing change materializes shared items once per affected unit
+// so an edit to unit A cannot move the corresponding pins in unit B.
+fn definition(w: &mut Writer, b: &Book, src: &Origin) -> bool {
+    let derived = sx.child(src.tree, src.root, "extends") != sx.NONE
+    var prev = empty()
+    var next = empty()
+    var units: u16 = 0
+    var styles: u16 = 0
+    var changed = true
+    if src.root != sx.NONE {
+        if !existing_unit(&mut prev, src, 1, 1) { return false }
+        units = prev.units
+        styles = prev.styles
+        if derived && (prev.power != b.data.power || prev.global != b.data.global || prev.in_bom != b.data.in_bom ||
+            prev.on_board != b.data.on_board || prev.show_numbers != b.data.show_numbers || prev.show_names != b.data.show_names) {
+            return false
+        }
+        changed = b.data.units > units || b.data.styles > styles
+        for h in &b.bodies {
+            if changed { break }
+            if !unpack(&mut next, b, h) || !existing_unit(&mut prev, src, h.unit, h.style) { return false }
+            changed = !same_pins(&prev, &next) || !same_drawing(&prev, &next)
+        }
+    }
+    if (changed && derived) || !header(w, src, &b.data, derived) { return false }
+    if !changed {
+        var k = sx.child(src.tree, src.root, "symbol")
+        while k != sx.NONE {
+            if str.eq(sx.head(src.tree, k), "symbol") {
+                add_str(w, "\n    ")
+                original(w, src, k)
+            }
+            k = sx.next(src.tree, k)
+        }
+    } else {
+        let n = units.max(b.data.units) as usize
+        let m = styles.max(b.data.styles) as usize
+        if n * m > 4096 { return false }
+        for u in 1..n + 1 {
+            for a in 1..m + 1 {
+                let unit = u as u16
+                let style = a as u16
+                let present = unit <= units && style <= styles
+                if let Some(h) = location(b, unit, style) {
+                    if !unpack(&mut next, b, h) || (present && !existing_unit(&mut prev, src, unit, style)) { return false }
+                    if !body(w, src, &b.data.name, &next, present && same_pins(&prev, &next), present && same_drawing(&prev, &next)) { return false }
+                } else {
+                    if !present { return false }
+                    prev.unit = unit
+                    prev.style = style
+                    if !body(w, src, &b.data.name, &prev, true, true) { return false }
+                }
+            }
+        }
+    }
+    add_str(w, "\n  )")
+    true
+}
