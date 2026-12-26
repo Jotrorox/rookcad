@@ -1,0 +1,108 @@
+use circuit as c
+use math.scalar64 as math
+
+pub const NO: usize = 0xFFFFFFFF
+pub const EDGE: u8 = 0
+pub const FRONT: u8 = 1
+pub const BACK: u8 = 2
+pub const INNER: u8 = 3
+pub const SILK: u8 = 4
+pub const BODY: u8 = 5
+pub const AIR: u8 = 6
+
+// Preview coordinates are millimetres. Keep nanometre sheet coordinates
+// for selection, independent of presentation zoom and layer visibility.
+pub struct XY { pub x: f64, pub y: f64 }
+pub struct Bounds { pub x: f64, pub y: f64, pub u: f64, pub v: f64 }
+pub struct Line {
+    pub a: XY, pub b: XY, pub width: f64, pub kind: u8, pub net: usize,
+}
+pub struct Foot {
+    pub at: XY, pub bounds: Bounds, pub part: usize, pub schematic: c.Point,
+    pub reference: [u8; ..32], pub source: [u8; ..32], pub footprint: [u8; ..256],
+    pub uuid: [u8; ..36], pub back: bool, pub first: usize, pub end: usize,
+}
+pub struct Contact {
+    pub foot: usize, pub part: usize, pub schematic: c.Point, pub number: [u8; ..32],
+    pub net: usize, pub at: XY, pub width: f64, pub height: f64, pub angle: f64,
+    pub radius: f64, pub drill_x: f64, pub drill_y: f64,
+}
+pub type NetName = [u8; ..256]
+pub struct BoardMap {
+    pub parts: [Foot; >..<], pub pads: [Contact; >..<], pub lines: [Line; >..<],
+    pub names: [NetName; >..<], pub bounds: Bounds, pub edges: usize, pub partial: bool,
+}
+pub fn xy(x: f64, y: f64) -> XY { XY { x: x, y: y } }
+pub fn box_at(q: XY) -> Bounds { Bounds { x: q.x, y: q.y, u: q.x, v: q.y } }
+fn bounds() -> Bounds { Bounds { x: 1000000.0, y: 1000000.0, u: -1000000.0, v: -1000000.0 } }
+pub fn empty() -> BoardMap {
+    BoardMap { parts: [], pads: [], lines: [], names: [], bounds: bounds(), edges: 0, partial: false }
+}
+pub fn reset(v: &mut BoardMap) {
+    v.parts.clear()
+    v.pads.clear()
+    v.lines.clear()
+    v.names.clear()
+    v.bounds = bounds()
+    v.edges = 0
+    v.partial = false
+}
+pub fn include(b: &mut Bounds, p: XY, radius: f64) {
+    b.x = b.x.min(p.x - radius)
+    b.u = b.u.max(p.x + radius)
+    b.y = b.y.min(p.y - radius)
+    b.v = b.v.max(p.y + radius)
+}
+
+pub struct Window { pub left: f32, pub top: f32, pub zoom: f32 }
+
+pub fn fit(v: &BoardMap, part: usize, x: f32, y: f32, w: f32, h: f32) -> Window {
+    var box = v.bounds
+    if part < v.parts.len() { box = v.parts[part].bounds }
+    let zoom = ((w - 48.0) / (box.u - box.x).max(0.5) as f32).min((h - 48.0) / (box.v - box.y).max(0.5) as f32)
+    Window { left: x + (w - (box.x + box.u) as f32 * zoom) * 0.5,
+        top: y + (h - (box.y + box.v) as f32 * zoom) * 0.5, zoom: zoom }
+}
+pub fn screen(v: Window, p: XY) -> (f32, f32) {
+    (v.left + p.x as f32 * v.zoom, v.top + p.y as f32 * v.zoom)
+}
+
+// A small pick tolerance keeps sub-pixel pads reachable on a whole board.
+// If several overlap, prefer the nearest copper centre before the body.
+pub fn pick(m: &BoardMap, v: Window, x: f32, y: f32) -> (usize, usize) {
+    let q = xy(((x - v.left) / v.zoom) as f64, ((y - v.top) / v.zoom) as f64)
+    let reach = 4.0 / v.zoom as f64
+    var best: f64 = 100000000000000000000.0
+    var foot = NO
+    var pad = NO
+    for i in 0..m.pads.len() {
+        let a = &m.pads[i]
+        if a.foot == NO { continue }
+        let dx = q.x - a.at.x
+        let dy = q.y - a.at.y
+        let r = a.width.max(a.height) + reach
+        if dx.abs() > r || dy.abs() > r { continue }
+        let (sn, cs) = math.sincos_f64(a.angle)
+        let u = (dx * cs - dy * sn).abs() - a.width * 0.5
+        let t = (dy * cs + dx * sn).abs() - a.height * 0.5
+        let d = dx * dx + dy * dy
+        if u <= reach && t <= reach && d < best {
+            best = d
+            foot = a.foot
+            pad = i
+        }
+    }
+    if foot != NO { return (foot, pad) }
+    for i in 0..m.parts.len() {
+        let a = &m.parts[i]
+        let u = q.x - a.at.x
+        let t = q.y - a.at.y
+        let d = u * u + t * t
+        if q.x >= a.bounds.x - reach && q.x <= a.bounds.u + reach &&
+            q.y >= a.bounds.y - reach && q.y <= a.bounds.v + reach && d < best {
+            best = d
+            foot = i
+        }
+    }
+    (foot, NO)
+}

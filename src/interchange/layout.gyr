@@ -1,0 +1,220 @@
+use interchange.preview as pv
+use circuit as c
+use str
+use sexpr as sx
+use math.scalar64 as math
+use collections.map
+
+// The PCB view is a read-only projection of the parsed file. Routing,
+// drawings and actual pad locations stay in board coordinates. A click
+// maps back to one native part or pin via the same match used by the ECO.
+const TURN: f64 = 2.0 * math.PI_F64
+struct Frame { at: pv.XY, sn: f64, cs: f64 }
+fn frame(v: &Placement) -> Frame {
+    let (sn, cs) = math.sincos_f64(v.angle * math.PI_F64 / 180.0)
+    Frame { at: pv.xy(v.at.x as f64 / 1000000.0, v.at.y as f64 / 1000000.0), sn: sn, cs: cs }
+}
+fn preview_xy(t: &sx.Tree, node: usize, f: Frame) -> Option<pv.XY> {
+    let x = sx.number(t, node, 1).unwrap_or(1000000000.0)
+    let y = sx.number(t, node, 2).unwrap_or(1000000000.0)
+    if x.abs() > 50000.0 || y.abs() > 50000.0 { return None }
+    Some(pv.xy(f.at.x + x * f.cs + y * f.sn, f.at.y + y * f.cs - x * f.sn))
+}
+fn preview_line(m: &mut pv.BoardMap, a: pv.XY, b: pv.XY, kind: u8, width: f64, net: usize) {
+    if m.lines.len() >= 500000 || !m.lines.try_reserve(1) { m.partial = true
+        return }
+    m.lines.push(pv.Line { a: a, b: b, width: width, kind: kind, net: net })
+    if kind == pv.EDGE { m.edges += 1 }
+    pv.include(&mut m.bounds, a, 0.0)
+    pv.include(&mut m.bounds, b, 0.0)
+}
+fn preview_circle(m: &mut pv.BoardMap, centre: pv.XY, start: pv.XY, sweep: f64, kind: u8, width: f64, net: usize) {
+    let x = start.x - centre.x
+    let y = start.y - centre.y
+    let count = (sweep.abs() * 14.0).max(5.0).min(96.0) as usize
+    var prev = start
+    for i in 1..count + 1 {
+        let (sn, cs) = math.sincos_f64(sweep * i as f64 / count as f64)
+        let q = pv.xy(centre.x + cs * x - sn * y, centre.y + sn * x + cs * y)
+        preview_line(m, prev, q, kind, width, net)
+        prev = q
+    }
+}
+
+fn preview_arc(m: &mut pv.BoardMap, a: pv.XY, mid: pv.XY, b: pv.XY, kind: u8, width: f64, net: usize) {
+    let u = mid.x - a.x
+    let v = mid.y - a.y
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let det = 2.0 * (u * y - v * x)
+    if det.abs() < 0.0000000001 { preview_line(m, a, b, kind, width, net)
+        return }
+    let h = u * u + v * v
+    let r = x * x + y * y
+    let centre = pv.xy(a.x + (y * h - v * r) / det, a.y + (u * r - x * h) / det)
+    let origin = math.atan2_f64(a.y - centre.y, a.x - centre.x)
+    var sweep = math.atan2_f64(b.y - centre.y, b.x - centre.x) - origin
+    if sweep < 0.0 && det > 0.0 { sweep += TURN }
+    if sweep > 0.0 && det < 0.0 { sweep -= TURN }
+    preview_circle(m, centre, a, sweep, kind, width, net)
+}
+
+fn preview_shape(m: &mut pv.BoardMap, t: &sx.Tree, k: usize, f: Frame, net: usize) {
+    let tag = sx.head(t, k)
+    let copper = str.eq(tag, "segment") || str.eq(tag, "arc")
+    let layer = attribute(t, k, "layer")
+    var kind = pv.BODY
+    if copper {
+        kind = if str.eq(layer, "F.Cu") { pv.FRONT } else if str.eq(layer, "B.Cu") { pv.BACK } else { pv.INNER }
+    } else if str.eq(layer, "Edge.Cuts") { kind = pv.EDGE }
+    else if str.ends_with(layer, ".SilkS") { kind = pv.SILK }
+    else if !str.ends_with(layer, ".Fab") { return }
+    let stroke = sx.child(t, k, "stroke")
+    let field = sx.child(t, if stroke == sx.NONE { k } else { stroke }, "width")
+    let width = sx.number(t, field, 1).unwrap_or(0.1).max(0.005).min(30.0)
+    if str.ends_with(tag, "_poly") {
+        let list = sx.child(t, k, "pts")
+        var n = sx.first(t, list)
+        var a: Option<pv.XY> = None
+        var prev: Option<pv.XY> = None
+        while n != sx.NONE {
+            if str.eq(sx.head(t, n), "xy") {
+                if let Some(q) = preview_xy(t, n, f) {
+                    if let Some(p) = prev { preview_line(m, p, q, kind, width, net) } else { a = Some(q) }
+                    prev = Some(q)
+                }
+            }
+            n = sx.next(t, n)
+        }
+        if let Some(p) = prev { if let Some(q) = a { preview_line(m, p, q, kind, width, net) } }
+        return
+    }
+    let circle = str.ends_with(tag, "_circle")
+    let start = sx.child(t, k, if circle { "center" } else { "start" })
+    let a = match preview_xy(t, start, f) { Some(q) => q, None => return }
+    let b = match preview_xy(t, sx.child(t, k, "end"), f) { Some(q) => q, None => return }
+    if circle { preview_circle(m, a, b, TURN, kind, width, net) }
+    else if str.ends_with(tag, "_rect") {
+        let dx = (b.x - a.x) * f.cs - (b.y - a.y) * f.sn
+        let u = pv.xy(a.x + dx * f.cs, a.y - dx * f.sn)
+        let v = pv.xy(b.x - dx * f.cs, b.y + dx * f.sn)
+        preview_line(m, a, u, kind, width, net)
+        preview_line(m, u, b, kind, width, net)
+        preview_line(m, b, v, kind, width, net)
+        preview_line(m, v, a, kind, width, net)
+    } else if str.ends_with(tag, "arc") {
+        if let Some(mid) = preview_xy(t, sx.child(t, k, "mid"), f) { preview_arc(m, a, mid, b, kind, width, net) }
+        else { m.partial = true }
+    } else if str.eq(tag, "segment") || str.ends_with(tag, "_line") { preview_line(m, a, b, kind, width, net) }
+}
+
+fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Contact {
+    let at = sx.child(t, k, "at")
+    let size = sx.child(t, k, "size")
+    let drill = sx.child(t, k, "drill")
+    let oval = str.eq(sx.arg(t, drill, 1), "oval")
+    let hole = sx.number(t, drill, if oval { 2 } else { 1 }).unwrap_or(0.0).max(0.0).min(200.0)
+    let shape = sx.arg(t, k, 3)
+    let width = sx.number(t, size, 1).unwrap_or(1.0).max(0.01).min(500.0)
+    let height = sx.number(t, size, 2).unwrap_or(width).max(0.01).min(500.0)
+    let radius: f64 = if foot == pv.NO || str.eq(shape, "circle") || str.eq(shape, "oval") { 0.5 }
+        else { sx.number(t, sx.child(t, k, "roundrect_rratio"), 1).unwrap_or(0.0).max(0.0).min(0.5) }
+    let angle = sx.number(t, at, 3).unwrap_or(0.0) * math.PI_F64 / 180.0
+    pv.Contact { foot: foot, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
+        at: preview_xy(t, at, f).unwrap_or(f.at), width: width, height: height, angle: angle,
+        radius: radius * width.min(height), drill_x: hole,
+        drill_y: if oval { sx.number(t, drill, 3).unwrap_or(hole).max(0.0).min(200.0) } else { hole } }
+}
+
+fn map_art(m: &mut pv.BoardMap, b: &Board) {
+    let t = &b.src.tree
+    let ident = Frame { at: pv.xy(0.0, 0.0), sn: 0.0, cs: 1.0 }
+    var n = sx.first(t, sx.ROOT)
+    while n != sx.NONE {
+        if str.starts_with(sx.head(t, n), "gr_") { preview_shape(m, t, n, ident, 0) }
+        n = sx.next(t, n)
+    }
+    for link in &b.uses {
+        let k = link.owner
+        let tag = sx.head(t, k)
+        if str.eq(tag, "via") {
+            if m.pads.len() >= 500000 || !m.pads.try_reserve(1) { m.partial = true
+                continue }
+            let via = contact(t, k, ident, link.net, pv.NO)
+            pv.include(&mut m.bounds, via.at, via.width * 0.5)
+            m.pads.push(via)
+        } else if str.eq(tag, "segment") || str.eq(tag, "arc") { preview_shape(m, t, k, ident, link.net) }
+    }
+}
+
+fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
+    if !m.parts.try_reserve(b.placements.len()) || !m.names.try_reserve(b.nets.len()) { return false }
+    for i in 0..b.nets.len() {
+        let text = net_text(b, i)
+        if text.len() > 256 { return false }
+        var name: pv.NetName = []
+        name.extend(text)
+        m.names.push(name)
+    }
+    var pins: [map.Slot<PinKey, usize>; >..] = []
+    if p.creating {
+        for i in 0..p.pins.len() {
+            let pin = p.pins[i]
+            let lead = p.packages[pin.part].lead
+            let _ = map.insert(&mut pins, pin_key(lead, number_of(s, pin)), i)
+        }
+    }
+    map_art(m, b)
+    for i in 0..b.placements.len() {
+        let v = &b.placements[i]
+        let f = frame(v)
+        let owner = if p.creating { p.additions[i].part } else { p.owners[i] }
+        let part = if owner < s.parts.len() { owner } else { c.NONE }
+        var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: part, schematic: c.nm(0, 0),
+            reference: v.reference, source: v.reference, footprint: v.footprint, uuid: v.uuid, back: v.back,
+            first: m.pads.len(), end: m.pads.len() }
+        pv.include(&mut m.bounds, f.at, 0.6)
+        pv.include(&mut foot.bounds, f.at, 0.6)
+        if part < s.parts.len() {
+            foot.schematic = s.parts[part].at
+            foot.reference = ref_name(&s.parts[part])
+        }
+        var n = sx.first(&b.src.tree, v.node)
+        while n != sx.NONE {
+            if str.starts_with(sx.head(&b.src.tree, n), "fp_") { preview_shape(m, &b.src.tree, n, f, 0) }
+            n = sx.next(&b.src.tree, n)
+        }
+        for j in v.first..v.first + v.pads {
+            if m.pads.len() >= 500000 || !m.pads.try_reserve(1) { m.partial = true
+                break }
+            let pad = b.pads[j]
+            let num = pad_number(b, j)
+            var q = contact(&b.src.tree, pad.node, f, pad.net, i)
+            if num.len() <= 32 { q.number.extend(num) }
+            let pin = if p.creating { map.get(&pins, pin_key(part, num)).unwrap_or(sx.NONE) } else { p.pads[j] }
+            if pin != sx.NONE {
+                q.part = p.pins[pin].part
+                q.schematic = c.pin_at(s, &s.parts[q.part], p.pins[pin].number)
+            }
+            let radius = q.width.max(q.height) * 0.7
+            pv.include(&mut foot.bounds, q.at, radius)
+            pv.include(&mut m.bounds, q.at, radius)
+            foot.end += 1
+            m.pads.push(q)
+        }
+        m.parts.push(foot)
+    }
+    true
+}
+
+pub fn preview(m: &mut pv.BoardMap, p: &Plan, s: &c.Sheet) -> bool {
+    pv.reset(m)
+    if !p.ready || !c.valid(s) || signature(s) != p.signature { return false }
+    if p.creating {
+        var b = board()
+        var r = report()
+        if !prospective(&mut b, p, s, &mut r) { return false }
+        return board_map(m, &b, p, s)
+    }
+    board_map(m, &p.board, p, s)
+}
