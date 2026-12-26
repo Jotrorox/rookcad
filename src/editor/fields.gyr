@@ -10,6 +10,21 @@ use gfx.grapheme
 pub const FIELDS: u8 = 80
 pub const CUSTOM: u8 = 81
 pub const DELETE_FIELD: u8 = 89
+pub const PREV_FIELDS: u8 = 247
+pub const NEXT_FIELDS: u8 = 248
+pub const FIELD_LIMIT: usize = c.MAX_FIELD_NAME + 3 + c.MAX_FIELD_VALUE
+pub type FieldText = [u8; ..FIELD_LIMIT]
+
+pub fn field_pages(e: &Editor) -> usize {
+    if e.selected >= e.sheet.parts.len() { return 1 }
+    let n = c.field_count(&e.sheet, &e.sheet.parts[e.selected])
+    ((n + 1).min(c.MAX_FIELDS) + 7) / 8
+}
+
+pub fn field_offset(e: &Editor) -> usize {
+    if e.selected >= e.sheet.parts.len() || e.sheet.parts[e.selected].uid != e.fields_for { return 0 }
+    e.field_page.min(field_pages(e) - 1) * 8
+}
 
 pub fn custom(code: u8) -> bool { code >= CUSTOM && code < DELETE_FIELD }
 
@@ -17,19 +32,21 @@ pub fn editable(code: u8) -> bool {
     code == VALUE || (code >= REF && code <= MPN) || (code >= TABLE && code < MORE) || custom(code)
 }
 
-pub fn property(p: &Part, code: u8) -> [u8; ..256] {
-    var field: [u8; ..256] = []
+pub fn property(e: &Editor, code: u8) -> FieldText {
+    var field: FieldText = []
+    if e.selected >= e.sheet.parts.len() { return field }
+    let p = &e.sheet.parts[e.selected]
     var b: [u8; 96] = undefined
     if code == VALUE { field.extend(&p.value) } else if code == FOOTPRINT { field.extend(&p.footprint) } else if code == MPN { field.extend(&p.mpn) } else if code == REF {
         let n = fmt.write(&mut b, "{}{}", c.ref_prefix(p), p.number).unwrap()
         field.extend(&b[0..n])
     } else if custom(code) {
-        let i = (code - CUSTOM) as usize
-        if i < p.fields.len() {
-            let item = &p.fields[i]
-            field.extend(&item.name)
+        let i = field_offset(e) + (code - CUSTOM) as usize
+        if i < c.field_count(&e.sheet, p) {
+            let item = c.field_at(&e.sheet, p, i)
+            field.extend(item.name)
             field.extend(" = ")
-            field.extend(&item.value)
+            field.extend(item.value)
         }
     } else if code >= TABLE && code < MORE {
         let t = &p.table[(code - TABLE) as usize]
@@ -60,7 +77,7 @@ fn read_terminal(text: &[u8]) -> Option<Terminal> {
     None
 }
 
-fn apply_field(p: &mut Part, code: u8, text: &[u8]) -> bool {
+fn apply_field(s: &mut c.Sheet, p: &mut Part, offset: usize, code: u8, text: &[u8]) -> bool {
     if code == REF {
         let digits = if str.starts_with(text, c.ref_prefix(p)) { &text[c.ref_prefix(p).len()..text.len()] } else { text }
         let n = str.parse_u32(digits).unwrap_or(0)
@@ -71,6 +88,7 @@ fn apply_field(p: &mut Part, code: u8, text: &[u8]) -> bool {
         p.mpn.clear()
         p.mpn.extend(text)
     } else if code == FOOTPRINT {
+        if text.len() > 256 { return false }
         p.footprint.clear()
         p.footprint.extend(text)
     } else if code == VALUE {
@@ -81,13 +99,7 @@ fn apply_field(p: &mut Part, code: u8, text: &[u8]) -> bool {
         let sep = match str.find(text, b'=') { Some(k) => k, None => return false }
         let name = str.trim(&text[0..sep])
         let value = str.trim(&text[sep + 1..text.len()])
-        if name.len() > 24 || value.len() > 64 { return false }
-        var item = c.Field { name: [], value: [] }
-        item.name.extend(name)
-        item.value.extend(value)
-        let i = (code - CUSTOM) as usize
-        if i == p.fields.len() { p.fields.push(item).unwrap() } else { p.fields[i] = item }
-        return c.valid_fields(p)
+        return c.set_field_at(s, p, offset + (code - CUSTOM) as usize, name, value)
     } else {
         let i = (code - TABLE) as usize
         p.table[i] = match read_terminal(text) { Some(t) => t, None => return false }
@@ -133,22 +145,31 @@ fn field_action(e: &mut Editor, code: u8) -> bool {
     if code == FIELDS {
         if !c.physical(p.kind) { return true }
         e.fields_for = if e.fields_for == p.uid { 0 } else { p.uid }
+        e.field_page = 0
+    } else if code == PREV_FIELDS || code == NEXT_FIELDS {
+        let pages = field_pages(e)
+        e.field_page = (field_offset(e) / 8 + if code == PREV_FIELDS { pages - 1 } else { 1 }) % pages
+        return true
     } else if code >= DELETE_FIELD && code < DELETE_FIELD + 8 {
-        let i = (code - DELETE_FIELD) as usize
-        let n = p.fields.len()
-        if i >= n { return true }
-        let items = &mut e.sheet.parts[e.selected].fields
-        for j in i + 1..n { items[j - 1] = items[j] }
-        let _ = items.pop()
-        publish(e, Changes.Property(e.selected))
+        let i = field_offset(e) + (code - DELETE_FIELD) as usize
+        if i >= c.field_count(&e.sheet, p) { return true }
+        let item = c.field_at(&e.sheet, p, i)
+        if c.erase_field(&mut e.sheet, e.selected, item.name) {
+            e.field_page = field_offset(e) / 8
+            publish(e, Changes.Property(e.selected))
+        }
         return true
     } else if editable(code) {
         if code != VALUE && !c.physical(p.kind) { return true }
-        if custom(code) && (code - CUSTOM) as usize > p.fields.len() { return true }
+        if custom(code) {
+            if e.fields_for != p.uid { e.field_page = 0 }
+            let index = field_offset(e) + (code - CUSTOM) as usize
+            if index > c.field_count(&e.sheet, p) || index >= c.MAX_FIELDS { return true }
+        }
         if code >= TABLE && code < MORE && (code - TABLE) as usize >= p.table.len() { return true }
         e.fields_for = if custom(code) { p.uid } else { 0 }
         e.property = code
-        e.field = property(p, code)
+        e.field = property(e, code)
         e.caret = e.field.len()
         e.anchor = 0
         e.marked.clear()
@@ -173,12 +194,14 @@ fn commit_field(e: &mut Editor) -> bool {
     e.selecting_text = false
     e.marked.clear()
     var p = e.sheet.parts[e.selected]
-    let original = property(&p, e.property)
+    let original = property(e, e.property)
     if str.eq(&original, &e.field) { return true }
-    if !apply_field(&mut p, e.property, str.trim(&e.field)) {
-        note(e, if custom(e.property) { "Use a unique Name = Value (24 / 64 bytes)" } else if e.property >= TABLE { "Use 1 IN L input. Up to four pins per side." } else { "Invalid field or value too long" })
+    let offset = field_offset(e)
+    if !apply_field(&mut e.sheet, &mut p, offset, e.property, str.trim(&e.field)) {
+        note(e, if custom(e.property) { "Use a unique Name = Value (64 / 512 bytes)" } else if e.property >= TABLE { "Use 1 IN L input. Up to four pins per side." } else { "Invalid field or value too long" })
         return false
     }
+    if same_part(&p, &e.sheet.parts[e.selected]) { return true }
     if e.property >= TABLE && e.property < MORE { return update_pin_table(e, p) }
     e.sheet.parts[e.selected] = p
     publish(e, Changes.Property(e.selected))
@@ -220,7 +243,7 @@ pub fn type_text(e: &mut Editor, text: &[u8]) {
     splice(e, text)
 }
 
-struct FieldState { text: [u8; ..256], caret: usize, anchor: usize }
+struct FieldState { text: FieldText, caret: usize, anchor: usize }
 
 fn field_state(e: &Editor) -> FieldState {
     FieldState { text: e.field, caret: e.caret, anchor: e.anchor }
@@ -266,14 +289,14 @@ pub fn copy_text(e: &mut Editor, cut: bool) {
 fn splice(e: &mut Editor, text: &[u8]) {
     let (a, b) = field_range(e)
     if a == b && text.len() == 0 { return }
-    let limit: usize = if e.property == VALUE { 192 } else if e.property == FOOTPRINT { 256 } else { 96 }
+    let limit: usize = if custom(e.property) { FIELD_LIMIT } else if e.property == VALUE { 192 } else if e.property == FOOTPRINT { 256 } else { 96 }
     if a + text.len() + e.field.len() - b > limit {
         note(e, "Field too long")
         return
     }
     let state = field_state(e)
     e.field_history[e.field_step] = state
-    var out: [u8; ..256] = []
+    var out: FieldText = []
     out.extend(&e.field[0..a])
     out.extend(text)
     out.extend(&e.field[b..e.field.len()])
@@ -284,8 +307,8 @@ fn splice(e: &mut Editor, text: &[u8]) {
     remember_field(e)
 }
 
-// Keep Tab traversal inside the active inspector page. A new custom field
-// joins the traversal order only after its name and value are accepted.
+// Tab follows the actual property order across inspector pages. A new
+// field joins that order only after its name and value have been accepted.
 fn next_field(e: &mut Editor, reverse: bool) {
     if !commit_field(e) {
         e.edit = true
@@ -295,11 +318,15 @@ fn next_field(e: &mut Editor, reverse: bool) {
     if !c.physical(p.kind) { return }
     var order: [u8; ..12] = []
     if custom(e.property) {
-        for j in 0..(p.fields.len() + 1).min(8) { order.push(CUSTOM + j as u8).unwrap() }
-    } else {
-        order.extend(&[VALUE, REF, FOOTPRINT, MPN])
-        for j in 0..p.table.len() { order.push(TABLE + j as u8).unwrap() }
+        let count = (c.field_count(&e.sheet, p) + 1).min(c.MAX_FIELDS)
+        let at = field_offset(e) + (e.property - CUSTOM) as usize
+        let next = (at + if reverse { count - 1 } else { 1 }) % count
+        e.field_page = next / 8
+        let _ = field_action(e, CUSTOM + (next % 8) as u8)
+        return
     }
+    order.extend(&[VALUE, REF, FOOTPRINT, MPN])
+    for j in 0..p.table.len() { order.push(TABLE + j as u8).unwrap() }
     let n = order.len()
     for i in 0..n {
         if e.property == order[i] {
@@ -318,6 +345,14 @@ fn field_key(e: &mut Editor, k: Key, mods: win.Mods) {
     let (a, b) = field_range(e)
     match k {
         Key.Tab => next_field(e, mods.shift),
+        Key.PageUp | Key.PageDown => {
+            if custom(e.property) && field_pages(e) > 1 {
+                if !commit_field(e) { e.edit = true
+                    return }
+                let _ = field_action(e, if k == Key.PageUp { PREV_FIELDS } else { NEXT_FIELDS })
+                let _ = field_action(e, CUSTOM)
+            }
+        }
         Key.Return | Key.PadEnter => {
             if !commit_field(e) { e.edit = true }
         }

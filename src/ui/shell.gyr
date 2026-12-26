@@ -40,13 +40,20 @@ fn buttons(e: &Editor) -> Buttons {
         if c.physical(p.kind) {
             add(&mut b, ed.FIELDS, x + 96.0, TOP + 8.0, 62.0, 28.0)
             if e.fields_for == p.uid {
-                for i in 0..p.fields.len() {
+                let start = ed.field_offset(e)
+                let total = c.field_count(&e.sheet, p)
+                let shown = (total - start).min(8)
+                if ed.field_pages(e) > 1 {
+                    add(&mut b, ed.PREV_FIELDS, x + 128.0, TOP + 79.0, 29.0, 28.0)
+                    add(&mut b, ed.NEXT_FIELDS, x + 163.0, TOP + 79.0, 29.0, 28.0)
+                }
+                for i in 0..shown {
                     let y = TOP + 134.0 + i as f32 * 42.0
                     add(&mut b, ed.CUSTOM + i as u8, x, y, 158.0, 32.0)
                     add(&mut b, ed.DELETE_FIELD + i as u8, x + 164.0, y, 28.0, 32.0)
                 }
-                if p.fields.len() < 8 {
-                    add(&mut b, ed.CUSTOM + p.fields.len() as u8, x, TOP + 134.0 + p.fields.len() as f32 * 42.0, 192.0, 32.0)
+                if shown < 8 && total < c.MAX_FIELDS {
+                    add(&mut b, ed.CUSTOM + shown as u8, x, TOP + 134.0 + shown as f32 * 42.0, 192.0, 32.0)
                 }
                 return b
             }
@@ -130,6 +137,8 @@ fn tip(code: u8) -> &[u8] {
         ed.REMOVE => "Delete selection",
         ed.VALUE => "Change value",
         ed.FIELDS => "Switch between properties and custom fields",
+        ed.PREV_FIELDS => "Previous custom fields page",
+        ed.NEXT_FIELDS => "Next custom fields page",
         _ => if code <= c.IC { "Click to place a symbol" } else { "Edit properties" },
     }
 }
@@ -153,6 +162,9 @@ fn paint_button(d: &mut Draw, e: &Editor, b: Button) {
         text(d, b.x + 41.0, y + 5.0, 14.0, c.name(k), col)
         gfx.pop_clip(d.r)
         mono(d, b.x + b.w - 14.0 - space, y + 4.0, 11.5, &key, MUTED, false)
+    } else if k == ed.PREV_FIELDS || k == ed.NEXT_FIELDS {
+        rect(d, b.x, b.y, b.w, b.h, 5.0, if hot { HOVER } else { EDGE })
+        mono(d, b.x + 14.5, y + 5.0, 16.0, if k == ed.PREV_FIELDS { "‹" } else { "›" }, FG, true)
     } else if k == ed.FIELDS || (k >= ed.DELETE_FIELD && k < ed.DELETE_FIELD + 8) {
         let back = k == ed.FIELDS && e.fields_for == e.sheet.parts[e.selected].uid
         let label: &[u8] = if k != ed.FIELDS { "−" } else if back { "‹  Back" } else { "Fields" }
@@ -160,7 +172,7 @@ fn paint_button(d: &mut Draw, e: &Editor, b: Button) {
         let center = b.x + (b.w - run_width(d.face, 12.5 * d.scale, label) / d.scale) * 0.5
         text(d, center, y + 4.0, 12.5, label, if k == ed.FIELDS { FG } else { 0xFFABA0 })
     } else if ed.editable(k) {
-        if ed.custom(k) && (k - ed.CUSTOM) as usize == e.sheet.parts[e.selected].fields.len() && !(e.edit && e.property == k) {
+        if ed.custom(k) && ed.field_offset(e) + (k - ed.CUSTOM) as usize == c.field_count(&e.sheet, &e.sheet.parts[e.selected]) && !(e.edit && e.property == k) {
             rect(d, b.x, b.y, b.w, b.h, 5.0, if hot { HOVER } else { ACTIVE })
             text(d, b.x + 10.0, y + 4.0, 13.0, "+  Add field", MINT)
         } else { paint_field(d, e, b, false) }
@@ -230,10 +242,13 @@ fn inspector(d: &mut Draw, e: &Editor) {
         let n = fmt.write(&mut buf, "{}   {}{}", c.name(p.kind), c.ref_prefix(p), p.number).unwrap_or(0)
         text(d, x, TOP + 66.0, 16.0, &buf[0..n], FG)
         if c.physical(p.kind) && e.fields_for == p.uid {
-            text(d, x, TOP + 93.0, 13.0, "Custom fields", FG)
-            let count = fmt.write(&mut buf, "{} / 8", p.fields.len()).unwrap_or(0)
-            mono(d, x + 169.0, TOP + 93.0, 11.5, &buf[0..count], MUTED, true)
-            text(d, x, TOP + 114.0, 12.0, "Name = Value", MUTED)
+            let count = fmt.write(&mut buf, "Custom fields  {}", c.field_count(&e.sheet, &p)).unwrap_or(0)
+            text(d, x, TOP + 93.0, 13.0, &buf[0..count], FG)
+            let pages = ed.field_pages(e)
+            if pages > 1 {
+                let info = fmt.write(&mut buf, "Page {} of {}", ed.field_offset(e) / 8 + 1, pages).unwrap()
+                text(d, x, TOP + 114.0, 12.0, &buf[0..info], MUTED)
+            } else { text(d, x, TOP + 114.0, 12.0, "Name = Value", MUTED) }
             return
         }
         text(d, x, TOP + 96.0, 12.0, "Value", MUTED)
@@ -367,7 +382,7 @@ fn shell(d: &mut Draw, e: &Editor) {
     status(d, e, hot)
     if e.menu == 0 && !e.edit && e.selected < e.sheet.parts.len() {
         if ed.editable(hot) {
-            let val = ed.property(&e.sheet.parts[e.selected], hot)
+            let val = ed.property(e, hot)
             let w = run_width(d.mono, 12.0 * d.scale, &val) / d.scale + 24.0
             if w > (if ed.custom(hot) { 158.0 } else { 192.0 }) {
                 let x = e.w - w.min(e.w - 48.0) - 16.0

@@ -82,15 +82,34 @@ fn hash_bytes(hash: usize, bytes: &[u8]) -> usize {
     h
 }
 
-fn template_hash(p: &c.Part) -> usize {
+fn template_hash(s: &c.Sheet, p: &c.Part) -> usize {
     var h = hash_bytes(p.kind as usize, &p.value)
     h = hash_bytes(hash_bytes(h, &p.footprint), &p.mpn)
     for t in &p.table {
         h = hash_bytes(hash_bytes(h, &t.name), &t.number) *% 31 +% t.role as usize
         if t.right { h = h ^ 1 }
     }
-    for f in &p.fields { h = hash_bytes(hash_bytes(h, &f.name), &f.value) }
+    for i in 0..c.field_count(s, p) {
+        let f = c.field_at(s, p, i)
+        h = hash_bytes(hash_bytes(h, f.name), f.value)
+    }
     h
+}
+
+// Two equal templates may have been imported independently and therefore
+// refer to distinct immutable ranges. Compare their contents for the list.
+fn same_template(s: &c.Sheet, p: &c.Part, q: &c.Part) -> bool {
+    if p.field_extra != q.field_extra || p.fields.len() != q.fields.len() { return false }
+    var other = template(q)
+    if p.field_start != q.field_start {
+        other.field_start = p.field_start
+        for i in p.fields.len()..c.field_count(s, p) {
+            let a = c.field_at(s, p, i)
+            let b = c.field_at(s, q, i)
+            if !str.eq(a.name, b.name) || !str.eq(a.value, b.value) { return false }
+        }
+    }
+    same_part(p, &other)
 }
 
 // As with the spatial index there is one active sheet. Avoid a full scan
@@ -143,8 +162,8 @@ pub fn library_results(e: &Editor) -> &[usize] {
         if !matches(&p.value, q) && (p.symbol == 0 || !matches(&c.entry(s, p).meta.id, q)) { continue }
         let v = template(s.parts[i])
         if p.kind != c.LABEL && same_part(&v, &builtin(p.kind)) { continue }
-        var k = template_hash(p) & (buckets - 1)
-        while distinct[k] != c.NONE && !same_part(&v, &template(s.parts[distinct[k]])) {
+        var k = template_hash(s, p) & (buckets - 1)
+        while distinct[k] != c.NONE && !same_template(s, &v, &s.parts[distinct[k]]) {
             k = (k + 1) & (buckets - 1)
         }
         if distinct[k] != c.NONE { continue }
