@@ -1,0 +1,62 @@
+use circuit as c
+use str
+use sexpr as sx
+
+fn property_hidden(t: &sx.Tree, node: usize) -> bool {
+    if node == sx.NONE { return false }
+    let h = sx.child(t, node, "hide")
+    (h != sx.NONE && !str.eq(sx.arg(t, h, 1), "no")) || flag_node(t, node, "hide") != sx.NONE
+}
+
+fn read_anchor(t: &sx.Tree, object: usize, p: &c.Part, key: &[u8]) -> c.FieldAnchor {
+    let field = property(t, object, key)
+    if field == sx.NONE { return c.AUTO_ANCHOR }
+    var a = if let Some(q) = origin(t, sx.child(t, field, "at")) { c.position_field(p, q) } else { c.AUTO_ANCHOR }
+    a.hidden = property_hidden(t, field) || property_hidden(t, sx.child(t, field, "effects"))
+    a
+}
+
+fn reveal(edits: &mut Patches, t: &sx.Tree, node: usize) {
+    if node == sx.NONE { return }
+    let tag = sx.child(t, node, "hide")
+    if tag != sx.NONE { change(edits, t, tag, "") }
+    let flag = flag_node(t, node, "hide")
+    if flag != sx.NONE { change(edits, t, flag, "") }
+}
+
+fn patch_visibility(edits: &mut Patches, t: &sx.Tree, f: usize, hidden: bool) {
+    let effects = sx.child(t, f, "effects")
+    if !hidden {
+        reveal(edits, t, f)
+        reveal(edits, t, effects)
+    } else if effects == sx.NONE {
+        insert(edits, t, f, " (effects (font (size 1.27 1.27)) (hide yes))")
+    } else {
+        let hide = sx.child(t, effects, "hide")
+        if hide == sx.NONE { insert(edits, t, effects, " (hide yes)") } else { change(edits, t, hide, "(hide yes)") }
+    }
+}
+
+// Update only the location and visibility of the edited property. Existing
+// font sizes, angles, justification and vendor extensions stay in the source.
+fn patch_anchor(edits: &mut Patches, t: &sx.Tree, f: usize, s: &c.Sheet, a: &c.Part, b: &c.Part, key: &[u8]) -> bool {
+    if !c.physical(b.kind) { return false }
+    let reference = str.eq_ignore_case(key, "Reference")
+    if !reference && !str.eq_ignore_case(key, "Value") { return false }
+    let old = if reference { a.captions.reference } else { a.captions.value }
+    let now = if reference { b.captions.reference } else { b.captions.value }
+    if c.same_anchor(old, now) { return false }
+    if old.hidden != now.hidden { patch_visibility(edits, t, f, now.hidden) }
+    if old.fixed == now.fixed && c.same(old.offset, now.offset) { return false }
+    let (r, v) = c.caption_centers(s, b)
+    let q = if reference { r } else { v }
+    let at = sx.child(t, f, "at")
+    if at != sx.NONE { move_xy(edits, t, at, q) } else {
+        var pos: [u8; >..] = []
+        pos.extend(" (at ")
+        emit_xy(&mut pos, q)
+        pos.extend(" 0)")
+        insert(edits, t, f, &pos)
+    }
+    true
+}
