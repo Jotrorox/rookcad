@@ -1,0 +1,77 @@
+use circuit as c
+use project
+use os.temp
+use os.file
+use os.dir
+use fmt
+use str
+
+fn file_at(folder: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var path: [u8; ..2048] = []
+    path.extend(folder)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+#[test]
+fn native_custom_properties_round_trip_in_order_without_unreachable_data() {
+    var a = c.empty()
+    var b = c.empty()
+    assert(c.place(&mut a, c.make_part(2, c.RES, 1, c.pt(0, 0))))
+    assert(c.assign_field(&mut a, 0, "Property with a longer name", "obsolete revision"))
+    assert(c.assign_field(&mut a, 0, "Property with a longer name", "quoted \"µ\" \\ path"))
+    var value: [u8; ..512] = []
+    for _i in 0..256 { value.extend("µ") }
+    for i in 1..c.MAX_FIELDS {
+        let key = fmt.text(n = 64, "Data {}", i)
+        assert(c.assign_field(&mut a, 0, fmt.bytes(&key), &value))
+    }
+    var folder: [u8; >..] = []
+    temp.create_dir("rookcad-extended-", &mut folder).unwrap()
+    let path = file_at(&folder, "first.rooksch")
+    let next = file_at(&folder, "second.rooksch")
+    assert(project.write_new(&a, &path) && project.load(&mut b, &path))
+    assert(c.field_count(&b, &b.parts[0]) == c.MAX_FIELDS)
+    assert(str.eq(c.field_at(&b, &b.parts[0], 0).value, "quoted \"µ\" \\ path"))
+    let last = c.field_at(&b, &b.parts[0], 255)
+    assert(str.eq(last.name, "Data 255") && str.eq(last.value, &value))
+    assert(project.write_new(&b, &next))
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    let _ = file.read_to(&path, &mut before).unwrap()
+    let _ = file.read_to(&next, &mut after).unwrap()
+    assert(str.eq(&before, &after) && !str.contains(&before, "obsolete revision"))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn invalid_extended_property_lists_leave_the_loaded_sheet_untouched() {
+    var source = c.empty()
+    var dest = c.empty()
+    c.demo(&mut dest)
+    assert(c.place(&mut source, c.make_part(2, c.RES, 1, c.pt(0, 0))))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-fault-", &mut root).unwrap()
+    let path = file_at(&root, "empty.rooksch")
+    assert(project.write_new(&source, &path))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&path, &mut data).unwrap()
+    let key = "\"fields\":["
+    let offset = str.find_str(&data, key).unwrap() + key.len()
+    let bad: [&[u8]; 3] = [
+        "{\"name\":\"a\",\"value\":\"a\"},{\"name\":\"A\",\"value\":\"b\"}",
+        "{\"name\":\"a\",\"value\":\"line\\nbreak\"}",
+        "{\"name\":\"12345678901234567890123456789012345678901234567890123456789012345\",\"value\":\"x\"}",
+    ]
+    for row in bad {
+        var changed: [u8; >..] = []
+        changed.extend(&data[0..offset])
+        changed.extend(row)
+        changed.extend(&data[offset..data.len()])
+        file.write_atomic(&path, &changed).unwrap()
+        assert(!project.load(&mut dest, &path))
+        assert(dest.parts.len() == 9 && dest.project == 100)
+    }
+    dir.remove_all(&root).unwrap()
+}

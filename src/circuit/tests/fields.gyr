@@ -1,0 +1,128 @@
+use circuit as c
+use str
+use fmt
+use symbols as sy
+
+fn add_records(s: &mut c.Sheet, i: usize, n: usize) {
+    for j in 0..n {
+        let name = fmt.text(n = 64, "Property {}", j)
+        let value = fmt.text(n = 80, "field {} · abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ", j)
+        assert(c.assign_field(s, i, fmt.bytes(&name), fmt.bytes(&value)))
+    }
+}
+
+#[test]
+fn instance_fields_are_bounded_ordered_and_case_insensitive() {
+    var s = c.empty()
+    assert(c.place(&mut s, c.make_part(1, c.RES, 1, c.pt(0, 0))))
+    add_records(&mut s, 0, c.MAX_FIELDS - 1)
+    var name: [u8; >..] = []
+    var value: [u8; >..] = []
+    for _i in 0..64 { name.push(b'n') }
+    for _i in 0..256 { value.extend("µ") }
+    assert(c.assign_field(&mut s, 0, &name, &value) && c.valid(&s))
+    assert(c.field_count(&s, &s.parts[0]) == 256)
+    assert(str.eq(c.field_at(&s, &s.parts[0], 255).value, &value))
+    assert(c.field_index(&s, &s.parts[0], "pRoPeRtY 23") == 23)
+    assert(!c.assign_field(&mut s, 0, "One too many", "-"))
+    let before = s.parts[0]
+    let epoch = s.library.epoch
+    assert(c.assign_field(&mut s, 0, &name, &value) && s.library.epoch == epoch)
+    assert(c.assign_field(&mut s, 0, "PROPERTY 23", "new"))
+    assert(str.eq(c.field_at(&s, &s.parts[0], 23).name, "PROPERTY 23"))
+    assert(str.eq(c.find_field(&s, &s.parts[0], "property 23").unwrap(), "new"))
+    assert(!c.same_fields(&before, &s.parts[0]))
+    assert(!str.eq(c.field_at(&s, &before, 23).value, "new"))
+    assert(c.erase_field(&mut s, 0, "property 0"))
+    assert(c.field_index(&s, &s.parts[0], "property 23") == 22)
+    assert(str.eq(c.field_at(&s, &s.parts[0], 254).value, &value))
+    name.push(b'x')
+    value.push(b'x')
+    assert(!c.assign_field(&mut s, 0, &name, ""))
+    assert(!c.assign_field(&mut s, 0, "x", &value))
+    assert(!c.assign_field(&mut s, 0, "Reference", ""))
+    assert(!c.assign_field(&mut s, 0, "RookCAD_Library", ""))
+    assert(!c.assign_field(&mut s, 0, "a=b", ""))
+    assert(!c.assign_field(&mut s, 0, "new", "a\nb"))
+    assert(!c.erase_field(&mut s, 0, "absent"))
+    assert(c.assign_field(&mut s, 0, "new", "") && c.find_field(&s, &s.parts[0], "New").is_some())
+    assert(c.valid(&s))
+}
+
+#[test]
+fn field_edits_move_between_inline_and_shared_records_without_invalidating_history() {
+    var s = c.empty()
+    assert(c.place(&mut s, c.make_part(1, c.RES, 1, c.pt(0, 0))))
+    for i in 0..8 {
+        let name = fmt.text(n = 24, "item {}", i)
+        assert(c.assign_field(&mut s, 0, fmt.bytes(&name), "short"))
+    }
+    let initial = s.parts[0]
+    assert(initial.fields.len() == 8 && s.library.field_refs.len() == 0)
+    let key = "This long key moves all following properties to the arena"
+    var updated = initial
+    assert(!c.set_field_at(&mut s, &mut updated, 1, "item 4", "duplicate"))
+    assert(c.set_field_at(&mut s, &mut updated, 1, key, "long"))
+    assert(updated.fields.len() == 1 && updated.field_extra == 7)
+    assert(c.assign_field(&mut s, 0, "extra", "one unrelated allocation"))
+    let original = updated
+    let alias = c.field_at(&s, &original, 6)
+    assert(c.set_field(&mut s, &mut updated, "copy", alias.value))
+    assert(str.eq(c.field_at(&s, &updated, 8).value, "short"))
+    assert(c.set_field_at(&mut s, &mut updated, 1, "item 1", "short"))
+    assert(updated.fields.len() == 8 && updated.field_extra == 1)
+    assert(c.remove_field(&mut s, &mut updated, "copy"))
+    assert(c.same_fields(&updated, &initial) && updated.field_start == 0)
+    assert(str.eq(c.find_field(&s, &original, key).unwrap(), "long"))
+    assert(str.eq(c.field_at(&s, &s.parts[0], 8).value, "one unrelated allocation"))
+}
+
+#[test]
+fn property_views_survive_sheet_copy_part_copy_and_worker_pages() {
+    var a = c.empty()
+    var b = c.empty()
+    assert(c.place(&mut a, c.make_part(1, c.RES, 1, c.pt(0, 0))))
+    add_records(&mut a, 0, 200)
+    var full: [u8; ..512] = []
+    for _i in 0..512 { full.push(b'x').unwrap() }
+    for i in 0..70 {
+        let name = fmt.text(n = 32, "Property {}", i)
+        assert(c.assign_field(&mut a, 0, fmt.bytes(&name), &full))
+    }
+    assert(c.library_pages(&a.library) > 2)
+    for i in 0..c.library_pages(&a.library) { c.append_page(&mut b.library, &c.library_page(&a.library, i)) }
+    b.library.epoch = a.library.epoch
+    assert(c.place(&mut b, a.parts[0]))
+    assert(c.valid(&b) && str.eq(c.find_field(&b, &b.parts[0], "Property 69").unwrap(), &full))
+    var target = c.empty()
+    assert(c.place(&mut target, c.make_part(2, c.RES, 2, c.pt(0, 10))))
+    add_records(&mut target, 0, 32)
+    let copy = c.copy_part(&mut target, &a, &a.parts[0])
+    assert(c.place(&mut target, copy))
+    assert(c.valid(&target) && str.eq(c.find_field(&target, &target.parts[1], "Property 0").unwrap(), &full))
+    assert(c.assign_field(&mut a, 0, "Property 0", "changed"))
+    c.copy(&mut b, &a)
+    assert(c.valid(&b) && str.eq(c.find_field(&b, &b.parts[0], "Property 0").unwrap(), "changed"))
+    c.clear(&mut a)
+    assert(str.eq(c.find_field(&target, &target.parts[1], "Property 0").unwrap(), &full))
+}
+
+#[test]
+fn later_units_and_symbol_replacement_retain_extended_properties() {
+    var s = c.empty()
+    var sym = sy.empty()
+    sym.name.extend("Pair")
+    sym.prefix.extend("U")
+    sym.value.extend("Two units")
+    sym.units = 2
+    let a = c.new_instance(&mut s, &sym, "Local:Pair", 7, c.pt(1, 0)).unwrap()
+    assert(c.place(&mut s, a))
+    add_records(&mut s, 0, 24)
+    sym.unit = 2
+    let b = c.new_instance(&mut s, &sym, "Local:Pair", 8, c.pt(10, 0)).unwrap()
+    assert(c.same_fields(&s.parts[0], &b) && c.field_count(&s, &b) == 24)
+    assert(c.place(&mut s, b))
+    sym.description.extend("A new description")
+    assert(c.substitute(&mut s, 1, &sym, "Local:Pair"))
+    assert(c.same_fields(&s.parts[0], &s.parts[1]) && c.valid(&s))
+}
