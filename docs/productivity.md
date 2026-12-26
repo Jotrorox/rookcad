@@ -18,7 +18,7 @@ Open **Commands** with **Mod+K** and start typing an action name. Mod means Comm
 **Edit component properties table** (Mod+T) shows one row per physical package. All units of that package receive the same edit. **Selected only** includes packages with at least one selected unit. Filter packages by their text fields and click column headers to sort.
 
 1. Click a cell or use the arrow keys. Type to replace its contents, or press F2 to edit the current value. The editor below the grid shows the entire value. Escape discards an unfinished cell.
-2. Enter applies one cell. Tab applies it and moves across columns. **Fill column** or Mod+Enter writes that value to every row in the current filtered list. Clearing a named custom field removes it. To change the custom column, edit **Custom field name** above the grid.
+2. Enter applies one cell. Tab applies it and moves across columns. **Fill column** or Mod+Enter writes that value to every row in the current filtered list. Clearing a named custom field removes it. To change the custom column, edit **Custom field name** above the grid. The editor supports 256 fields per component, with names up to 64 bytes and values up to 512 bytes. Search and paste include all stored fields.
 3. Click the checkboxes to control DNP, exclusion from the bill of materials, or exclusion from the PCB. For pasted flags use `Yes`, `No`, `1`, `0`, `true` or `false`.
 4. Mod+C copies one cell. **Copy rows** or Mod+Shift+C copies the visible result set in display order, with tabs between columns and no header row. Paste a rectangular block with Mod+V starting in the selected cell. LF and CRLF rows are accepted. Clipboard matrices are limited to 8 MiB and cells must be single-line text.
 

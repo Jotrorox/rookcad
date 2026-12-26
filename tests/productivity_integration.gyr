@@ -1,3 +1,4 @@
+use project
 use fmt
 use symbols as sy
 use interchange as ix
@@ -173,4 +174,93 @@ fn electrical_review_filter_excludes_the_visible_warning_in_a_mixed_report() {
     assert(c.excluded(&e.sheet, &target))
     ed.undo(&mut e, false)
     assert(!ed.dirty(&e) && !c.excluded(&e.sheet, &target))
+}
+
+fn property_limits(e: &mut ed.Editor, key: &[u8], value: &[u8]) {
+    ed.resize(e, 900.0, 640.0, 1.0)
+    var fields: [c.CustomField; >..] = []
+    for i in 0..c.MAX_FIELDS - 1 {
+        let name = fmt.text(n = 24, "Field {}", i + 1)
+        var field = c.CustomField { name: [], value: [] }
+        field.name.extend(fmt.bytes(&name))
+        field.value.extend("Unchanged")
+        fields.push(field)
+    }
+    var field = c.CustomField { name: [], value: [] }
+    field.name.extend(key)
+    field.value.extend(value)
+    fields.push(field)
+    var p = c.part(c.RES, 1, c.pt(0, 0))
+    assert(c.load_fields(&mut e.sheet, &mut p, &fields))
+    assert(c.place(&mut e.sheet, p))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, c.pt(10, 0))))
+    ed.reset(e)
+}
+
+#[test]
+fn table_stages_full_length_fields_and_rolls_back_invalid_matrices() {
+    var e = ed.init()
+    let key: [u8; 64] = [b'K'; 64]
+    let value: [u8; 512] = [b'V'; 512]
+    property_limits(&mut e, &key, &value)
+    let ids: [usize; 2] = [0, 1]
+    let refs = e.sheet.library.field_refs.len()
+    let bytes = e.sheet.library.field_bytes.len()
+    assert(ed.paste_table(&mut e, &ids, 7, "Extra field", "a\nb", false).is_none())
+    assert(ed.paste_table(&mut e, &ids, 6, &key, "yes\tChanged\ninvalid\tOther", false).is_none())
+    assert(!ed.dirty(&e) && e.sheet.library.field_refs.len() == refs && e.sheet.library.field_bytes.len() == bytes)
+    assert(!e.sheet.parts[0].exclude_board && str.eq(c.find_field(&e.sheet, &e.sheet.parts[0], &key).unwrap(), &value))
+    ed.action(&mut e, ed.PART_TABLE)
+    ed.work_click_field(&mut e, 1)
+    ed.type_text(&mut e, &key)
+    ed.work_click_row(&mut e, 0, 7, false)
+    assert(str.eq(&e.work.panel.input[2], &value))
+    var matrix: [u8; >..] = []
+    assert(ed.copy_table_data(&e, &mut matrix) && str.contains(&matrix, &value))
+    let changed: [u8; 512] = [b'W'; 512]
+    assert(ed.paste_work(&mut e, &changed, true))
+    assert(e.current == 1 && ed.patch_size(&e) == 2)
+    assert(str.eq(c.find_field(&e.sheet, &e.sheet.parts[1], &key).unwrap(), &changed))
+    assert(c.field_count(&e.sheet, &e.sheet.parts[0]) == c.MAX_FIELDS)
+    assert(ed.paste_work(&mut e, "", true))
+    assert(c.field_count(&e.sheet, &e.sheet.parts[0]) == c.MAX_FIELDS - 1)
+    assert(c.field_count(&e.sheet, &e.sheet.parts[1]) == 0)
+    ed.undo(&mut e, false)
+    assert(str.eq(c.find_field(&e.sheet, &e.sheet.parts[0], &key).unwrap(), &changed))
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e) && str.eq(c.find_field(&e.sheet, &e.sheet.parts[0], &key).unwrap(), &value))
+}
+
+#[test]
+fn full_length_fields_are_searchable_replaceable_and_portable() {
+    var e = ed.init()
+    let key: [u8; 64] = [b'K'; 64]
+    let value: [u8; 512] = [b'V'; 512]
+    property_limits(&mut e, &key, &value)
+    ed.action(&mut e, ed.FIND_REPLACE)
+    ed.type_text(&mut e, &value)
+    assert(ed.rows(&e) == 1)
+    let hit = ed.work_row(&e, 0)
+    assert(hit.field == ed.TEXT_CUSTOM && ed.work_match(&e, hit).len() == 579)
+    ed.work_click_field(&mut e, 1)
+    let changed: [u8; 512] = [b'W'; 512]
+    ed.type_text(&mut e, &changed)
+    ed.work_button(&mut e, ed.WORK_ALL)
+    assert(e.current == 1 && ed.patch_size(&e) == 1 && ed.rows(&e) == 0)
+    assert(str.eq(c.field_at(&e.sheet, &e.sheet.parts[0], 255).value, &changed))
+    let epoch = e.sheet.library.epoch
+    assert(ed.replace_text(&mut e.sheet, ed.TEXT_CUSTOM, "W", "WW", false, false).is_none())
+    assert(e.sheet.library.epoch == epoch && str.eq(c.field_at(&e.sheet, &e.sheet.parts[0], 255).value, &changed))
+    ed.undo(&mut e, false)
+    assert(str.eq(c.field_at(&e.sheet, &e.sheet.parts[0], 255).value, &value))
+    e.selected = 0
+    assert(ed.store_selection(&mut e, ed.COPY))
+    var data: [u8; >..] = []
+    let n = project.clipboard_data(&e, &mut data).unwrap()
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    assert(project.read_clipboard(&mut e, &data[0..n]))
+    ed.action(&mut e, ed.PASTE_LOCAL)
+    assert(c.field_count(&e.sheet, &e.sheet.parts[0]) == 256)
+    assert(str.eq(c.find_field(&e.sheet, &e.sheet.parts[0], &key).unwrap(), &value))
 }

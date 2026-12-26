@@ -18,7 +18,7 @@ const EMPTY_ROW: WorkRow = WorkRow { id: c.NONE, field: 0, proposed: 0, pin: c.N
 
 // A spreadsheet row owns one package. All of its units share the edit,
 // including units hidden by the current filter or outside the marquee.
-pub fn table_text(p: &c.Part, column: u8, name: &[u8]) -> Cell {
+pub fn table_text(s: &c.Sheet, p: &c.Part, column: u8, name: &[u8]) -> Cell {
     var text: Cell = []
     match column {
         REF => return reference_text(p),
@@ -29,12 +29,7 @@ pub fn table_text(p: &c.Part, column: u8, name: &[u8]) -> Cell {
         TABLE_EXCLUDE => text.extend(if p.exclude_bom { "Yes" } else { "No" }),
         TABLE_NO_BOARD => text.extend(if p.exclude_board { "Yes" } else { "No" }),
         TABLE_FIELD => {
-            for item in &p.fields {
-                if str.eq_ignore_case(&item.name, name) {
-                    text.extend(&item.value)
-                    break
-                }
-            }
+            if let Some(value) = c.find_field(s, p, name) { text.extend(value) }
         }
         _ => {}
     }
@@ -48,31 +43,25 @@ fn table_flag(bytes: &[u8]) -> Option<bool> {
     None
 }
 
-fn set_named_field(p: &mut c.Part, name: &[u8], text: &[u8]) -> bool {
-    if name.len() == 0 || !printable_input(name) { return false }
-    var field = c.Field { name: [], value: [] }
-    if !set_cell(&mut field.name, name) || !set_cell(&mut field.value, text) { return false }
-    for i in 0..p.fields.len() {
-        if str.eq_ignore_case(&p.fields[i].name, name) {
-            if text.len() == 0 {
-                for j in i + 1..p.fields.len() { p.fields[j - 1] = p.fields[j] }
-                let _ = p.fields.pop()
-            } else { p.fields[i].value = field.value }
-            return true
-        }
-    }
-    if text.len() == 0 { return true }
-    p.fields.push(field).is_some() && c.valid_fields(p)
+fn set_named_field(s: &mut c.Sheet, p: &mut c.Part, name: &[u8], text: &[u8]) -> bool {
+    if !c.valid_field(name, text) || !printable_input(name) { return false }
+    let index = c.field_index(s, p, name)
+    if text.len() == 0 { return index == c.NONE || c.remove_field(s, p, name) }
+    if index == c.NONE { return c.set_field(s, p, name, text) }
+    // A case-insensitive lookup must not rename an existing field.
+    var key: [u8; ..c.MAX_FIELD_NAME] = []
+    key.extend(c.field_at(s, p, index).name)
+    c.set_field_at(s, p, index, &key, text)
 }
 
-fn set_table_value(p: &mut c.Part, column: u8, name: &[u8], text: &[u8]) -> bool {
+fn set_table_value(s: &mut c.Sheet, p: &mut c.Part, column: u8, name: &[u8], text: &[u8]) -> bool {
     if !printable_input(text) { return false }
     match column {
         REF => set_ref(p, str.trim(text)),
         VALUE => set_cell(&mut p.value, text),
         FOOTPRINT => set_cell(&mut p.footprint, text),
         MPN => set_cell(&mut p.mpn, text),
-        TABLE_FIELD => set_named_field(p, name, text),
+        TABLE_FIELD => set_named_field(s, p, name, text),
         TABLE_DNP | TABLE_EXCLUDE | TABLE_NO_BOARD => {
             let yes = match table_flag(text) { Some(y) => y, None => return false }
             if column == TABLE_DNP { p.dnp = yes }
@@ -84,12 +73,12 @@ fn set_table_value(p: &mut c.Part, column: u8, name: &[u8], text: &[u8]) -> bool
     }
 }
 
-fn table_line(p: &mut c.Part, start: usize, name: &[u8], line: &[u8]) -> bool {
+fn table_line(s: &mut c.Sheet, p: &mut c.Part, start: usize, name: &[u8], line: &[u8]) -> bool {
     var a: usize = 0
     var col = start
     for i in 0..line.len() + 1 {
         if i < line.len() && line[i] != b'\t' { continue }
-        if col >= TABLE_COLUMNS.len() || !set_table_value(p, TABLE_COLUMNS[col], name, &line[a..i]) { return false }
+        if col >= TABLE_COLUMNS.len() || !set_table_value(s, p, TABLE_COLUMNS[col], name, &line[a..i]) { return false }
         col += 1
         a = i + 1
     }
@@ -104,8 +93,16 @@ pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text:
     if ids.len() == 0 || col >= TABLE_COLUMNS.len() { return None }
     var lines: [LineRange; >..] = []
     var start: usize = 0
+    var column = col
+    var custom = TABLE_COLUMNS[col] == TABLE_FIELD
     for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] == b'\t' {
+            column += 1
+            if column >= TABLE_COLUMNS.len() { return None }
+            if TABLE_COLUMNS[column] == TABLE_FIELD { custom = true }
+        }
         if i < text.len() && text[i] != b'\n' { continue }
+        column = col
         if i == text.len() && i == start && i > 0 { break }
         let end = if i > start && text[i - 1] == b'\r' { i - 1 } else { i }
         if lines.len() == ids.len() || (fill && lines.len() != 0) { return None }
@@ -121,6 +118,8 @@ pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text:
 
     // Validate a single temporary part at a time. A fill of a short value
     // across a large sheet need not allocate a third copy of every symbol.
+    var stage = c.empty()
+    if custom { c.copy_library(&mut stage.library, &e.sheet.library) }
     var changed: [usize; >..] = []
     var numbers: [u32; >..] = []
     for i in 0..e.sheet.parts.len() {
@@ -129,13 +128,20 @@ pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text:
         let k = match map.find(&selected_rows, package_key(p)) { Some(k) => k, None => continue }
         let line = selected_rows[k].val
         var next = e.sheet.parts[i]
-        if !table_line(&mut next, col, name, &text[line.start..line.end]) { return None }
+        if !table_line(&mut stage, &mut next, col, name, &text[line.start..line.end]) { return None }
         if same_part(p, &next) { continue }
         if col == 0 { numbers[i] = next.number }
         changed.push(i)
+        if custom { stage.parts.push(next) }
     }
     if col == 0 && !valid_numbers(&e.sheet, &numbers) { return None }
-    if changed.len() > 0 {
+    if changed.len() > 0 && custom {
+        // Commit immutable property descriptors and their detached records
+        // together. No failed paste changes the sheet or its library.
+        c.copy_library(&mut e.sheet.library, &stage.library)
+        for i in 0..changed.len() { e.sheet.parts[changed[i]] = stage.parts[i] }
+        publish_records(e, &changed, &[])
+    } else if changed.len() > 0 {
         // The source may itself reference an instance field. Preserve it
         // before replaying the validated lines into the live records.
         var source: [u8; >..] = []
@@ -147,7 +153,7 @@ pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text:
             let k = map.find(&selected_rows, package_key(&e.sheet.parts[i])).unwrap()
             let line = selected_rows[k].val
             var next = e.sheet.parts[i]
-            assert(table_line(&mut next, col, &field, &source[line.start..line.end]))
+            assert(table_line(&mut stage, &mut next, col, &field, &source[line.start..line.end]))
             e.sheet.parts[i] = next
         }
         publish_records(e, &changed, &[])
