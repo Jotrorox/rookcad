@@ -49,7 +49,9 @@ pub fn graphic_focus(a:&mut Artwork, code:u8) {
     a.focus = 0
     a.field = graphic_value(a,code)
     a.caret = a.field.len()
-    a.selected = a.caret != 0
+    a.mark = 0
+    a.selecting = false
+    a.marked.clear()
     a.focus = code
     a.message.clear()
 }
@@ -63,6 +65,16 @@ pub fn graphic_tab(a:&mut Artwork, reverse:bool) {
         if graphic_field(a,i) { graphic_focus(a,i)
             return }
     }
+}
+
+pub fn graphic_all(a:&mut Artwork) {
+    a.mark = 0
+    a.caret = a.field.len()
+    a.selecting = false
+}
+
+pub fn graphic_range(a:&Artwork) -> (usize,usize) {
+    (a.mark.min(a.caret),a.mark.max(a.caret))
 }
 
 pub fn graphic_replace(a:&mut Artwork, bytes:&[u8], erase:bool, forward:bool) {
@@ -80,11 +92,9 @@ pub fn graphic_replace(a:&mut Artwork, bytes:&[u8], erase:bool, forward:bool) {
             return
         }
     }
-    var first = a.caret
-    var end = first
-    if a.selected { first = 0
-        end = a.field.len() }
-    else if erase {
+    var first = a.caret.min(a.mark)
+    var end = a.caret.max(a.mark)
+    if first == end && erase {
         if forward { end = grapheme.next(&a.field,first) } else { first = grapheme.prev(&a.field,end) }
     }
     if a.field.len() - (end - first) + data.len() > 2048 {
@@ -94,16 +104,36 @@ pub fn graphic_replace(a:&mut Artwork, bytes:&[u8], erase:bool, forward:bool) {
     var next: dr.Content = []
     next.extend(&a.field[0..first])
     next.extend(&data)
-    a.caret = next.len()
+    let caret = next.len()
     next.extend(&a.field[end..a.field.len()])
+    if a.focus == ART_TEXT {
+        var count: usize = 0
+        var rows: usize = 1
+        for b in &next {
+            if b == 10 { rows += 1
+                count = 0 }
+            else { count += 1 }
+            if rows > dr.MAX_LINES || count > 256 {
+                let _ = graphic_error(a,"Use up to 32 lines with 256 UTF-8 bytes per line.")
+                return
+            }
+        }
+    } else if next.len() > 64 {
+        let _ = graphic_error(a,"Use a short color or dimension.")
+        return
+    }
+    a.caret = caret
+    a.mark = caret
     a.field = next
-    a.selected = false
+    a.marked.clear()
+    a.selecting = false
     a.message.clear()
 }
 
 pub fn graphic_commit(a:&mut Artwork) -> bool {
     let code = a.focus
     if code == 0 { return true }
+    if a.marked.len() != 0 { return false }
     let bytes = str.trim(&a.field)
     let v = &mut a.item
     if code == ART_TEXT { v.text = a.field }
@@ -154,6 +184,8 @@ pub fn graphic_control(e:&mut Editor, code:u8, back:bool) {
     if code == ART_CANCEL {
         e.menu = 0
         e.art.focus = 0
+        e.art.selecting = false
+        e.art.marked.clear()
         e.art.message.clear()
         if let Some(spec) = e.art.resume {
             e.art.item = spec
@@ -167,7 +199,7 @@ pub fn graphic_control(e:&mut Editor, code:u8, back:bool) {
     if code == ART_APPLY { let _ = graphic_apply(e)
         return }
     let a = &mut e.art
-    if code == a.focus && code != 0 { a.selected = false
+    if code == a.focus && code != 0 { a.mark = a.caret
         return }
     if !graphic_commit(a) { return }
     if code >= GRAPHIC_LINE && code <= GRAPHIC_BITMAP { graphic_choose(a,code - GRAPHIC_LINE + 1) }

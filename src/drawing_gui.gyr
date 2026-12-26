@@ -73,6 +73,10 @@ fn drawing_key(e:&mut Editor,key:Key,ctrl:bool,shift:bool,repeat:bool) {
     let a = &mut e.art
     e.modifier = ctrl
     e.skip_text = ctrl
+    if a.marked.len() != 0 {
+        if key == Key.Escape { a.marked.clear() }
+        return
+    }
     let enter = key == Key.Return || key == Key.PadEnter
     if key == Key.Escape {
         if a.focus != 0 { a.focus = 0
@@ -96,11 +100,13 @@ fn drawing_key(e:&mut Editor,key:Key,ctrl:bool,shift:bool,repeat:bool) {
     if a.focus == 0 { return }
     if ctrl {
         match key {
-            Key.A => { a.selected = true }
+            Key.A => ed.graphic_all(a),
             Key.C | Key.X => {
-                win.clipboard_set(&a.field)
-                if key == Key.X { a.selected = true
-                    ed.graphic_replace(a,"",true,false) }
+                let (lo,hi) = ed.graphic_range(a)
+                if hi > lo {
+                    win.clipboard_set(&a.field[lo..hi])
+                    if key == Key.X { ed.graphic_replace(a,"",true,false) }
+                }
             }
             Key.V => {
                 var paste: [u8; 2049] = undefined
@@ -117,10 +123,13 @@ fn drawing_key(e:&mut Editor,key:Key,ctrl:bool,shift:bool,repeat:bool) {
             if key == Key.Home { a.caret = art_line_home(&a.field,a.caret) }
             else if key == Key.End { a.caret = art_line_end(&a.field,a.caret) }
             else if key == Key.Up || key == Key.Down { a.caret = art_move_line(&a.field,a.caret,key == Key.Up) }
-            else if a.selected { a.caret = if key == Key.Left { 0 } else { a.field.len() } }
+            else if !shift && a.mark != a.caret {
+                let (lo,hi) = ed.graphic_range(a)
+                a.caret = if key == Key.Left { lo } else { hi }
+            }
             else if key == Key.Left { a.caret = grapheme.prev(&a.field,a.caret) }
             else { a.caret = grapheme.next(&a.field,a.caret) }
-            a.selected = false
+            if !shift { a.mark = a.caret }
         }
         _ => {}
     }
@@ -129,18 +138,32 @@ fn drawing_key(e:&mut Editor,key:Key,ctrl:bool,shift:bool,repeat:bool) {
 fn drawing_event(e:&mut Editor,event:Event) -> bool {
     match event {
         Event.MouseMove { x,y } => { e.mx = x / e.scale
-            e.my = y / e.scale }
-        Event.MouseDown { button,x,y,mods,.. } => {
+            e.my = y / e.scale
+            if e.art.selecting { ui.drawing_select(e,1,true) } }
+        Event.MouseDown { button,x,y,mods,clicks } => {
             e.mx = x / e.scale
             e.my = y / e.scale
-            if button == Button.Left { drawing_press(e,ui.drawing_hit(e),mods.shift) }
+            if button == Button.Left {
+                let id = ui.drawing_hit(e)
+                if id != 0 && id == e.art.focus { ui.drawing_select(e,clicks,mods.shift) }
+                else { drawing_press(e,id,mods.shift) }
+            }
             if button == Button.Right { drawing_press(e,ed.ART_CANCEL,false) }
         }
-        Event.MouseUp { .. } | Event.Scroll { .. } | Event.Preedit { .. } => {}
+        Event.MouseUp { .. } => { e.art.selecting = false }
+        Event.Scroll { .. } => {}
+        Event.Preedit { text,cursor } => if e.art.focus != 0 {
+            e.art.marked = text
+            e.art.composition = cursor as usize
+        },
+        Event.Focus(false) => { e.art.marked.clear()
+            e.art.selecting = false
+            return false }
         Event.KeyDown { key,mods,repeat } => drawing_key(e,key,mods.ctrl || mods.cmd,mods.shift,repeat),
         Event.KeyUp { mods,.. } => { e.modifier = mods.ctrl || mods.cmd
             e.skip_text = false }
         Event.Text(data) => {
+            e.art.marked.clear()
             if !e.skip_text { ed.graphic_replace(&mut e.art,&data,false,false) }
             e.skip_text = false
         }
