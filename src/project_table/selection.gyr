@@ -1,0 +1,121 @@
+use encoding.csv
+use encoding.csv.write as csv_write
+use storage
+use str
+use str.utf8
+
+pub const CLIP_LIMIT: usize = 8 * 1024 * 1024
+pub const SET: u8 = 0
+pub const CLEAR: u8 = 1
+pub const DEFAULT: u8 = 2
+pub const REVERT: u8 = 3
+pub const FILL: u8 = 4
+
+// Bounds use the displayed order and are exclusive on the bottom and
+// right. Sorting or filtering is deferred until the edit completes.
+pub struct Range { pub top: usize, pub left: usize, pub bottom: usize, pub right: usize }
+
+pub fn rectangle(r: usize, col: usize, row: usize, c: usize) -> Range {
+    Range { top: r.min(row), left: col.min(c), bottom: r.max(row) + 1, right: col.max(c) + 1 }
+}
+
+fn inside(t: &Table, area: Range) -> bool {
+    area.top < area.bottom && area.left < area.right && area.bottom <= t.visible.len() &&
+        area.right <= t.columns.len() && (area.right - area.left) * (area.bottom - area.top) <= MAX_EDITS
+}
+
+fn fill(t: &mut Table, b: &mut Batch, row: usize, col: usize, first: usize) -> bool {
+    if row == first { return true }
+    let source = current(t, cell(t, first, col))
+    if source.kind == VARIES { return fail(t, "Cannot fill from mixed gate properties") }
+    if source.kind == ABSENT { return remove(t, b, row, col) }
+    put(t, b, row, col, bytes(t, source))
+}
+
+pub fn edit(t: &mut Table, area: Range, command: u8, value: &[u8]) -> bool {
+    if !inside(t, area) { return fail(t, "Select a range of up to one million visible cells") }
+    var b = batch()
+    for i in area.top..area.bottom {
+        let row = t.visible[i]
+        for col in area.left..area.right {
+            let ok = match command {
+                DEFAULT => use_source(t, &mut b, row, col),
+                REVERT => revert_cell(t, &mut b, row, col),
+                FILL => fill(t, &mut b, row, col, t.visible[area.top]),
+                SET => put(t, &mut b, row, col, value),
+                CLEAR => if col >= CUSTOM { remove(t, &mut b, row, col) } else { put(t, &mut b, row, col, if col >= DNP { "false" } else { "" }) },
+                _ => false,
+            }
+            if !ok { return false }
+        }
+    }
+    commit(t, &b)
+}
+
+fn write_range(t: &Table, area: Range, out: &mut [u8]) -> usize {
+    var w = csv.writer_with(out, 9, false)
+    for i in area.top..area.bottom {
+        let row = t.visible[i]
+        for col in area.left..area.right {
+            let id = cell(t, row, col)
+            // Copy resolved values, never a command to reset the target
+            // cell to a potentially different source.
+            let v = current(t, id)
+            if v.kind == VARIES { w.field("<keep>") } else if v.kind == ABSENT { w.field("") } else if col >= CUSTOM && v.length == 0 { w.field("<empty>") } else { safe(&mut w, bytes(t, v)) }
+        }
+        w.end_row()
+        if csv_write.written(&w) > CLIP_LIMIT { return 0 }
+    }
+    csv_write.written(&w)
+}
+
+pub fn copy(t: &mut Table, area: Range, out: &mut [u8; >..]) -> bool {
+    if !inside(t, area) { return fail(t, "Select a range of up to one million visible cells") }
+    var dry: [u8; 1] = undefined
+    let size = write_range(t, area, &mut dry)
+    if size == 0 || !storage.grow(out, size) || write_range(t, area, out) != size { return fail(t, "Copy exceeds 8 MiB") }
+    t.error.clear()
+    true
+}
+
+pub fn paste(t: &mut Table, area: Range, data: &[u8]) -> bool {
+    if !inside(t, area) || data.len() == 0 || data.len() > CLIP_LIMIT || !utf8.valid(data) {
+        return fail(t, "Select cells and paste UTF-8 data up to 8 MiB")
+    }
+    var reader = csv.reader_with(data, csv.TSV)
+    var lines: [csv.Record; >..] = []
+    var width: usize = 0
+    while true {
+        let line = match csv.next_record(&mut reader) {
+            Ok(Some(v)) => v, Ok(None) => break, Err(_) => return fail(t, "Malformed quoted field in clipboard"),
+        }
+        if width == 0 { width = csv.len(&line) }
+        if width != csv.len(&line) { return fail(t, "Paste a rectangular selection") }
+        if lines.len() >= t.visible.len() - area.top { return fail(t, "Paste would extend past the last visible row") }
+        lines.push(line)
+    }
+    let count = lines.len()
+    if count == 0 || width == 0 { return fail(t, "No cells on clipboard") }
+    let h = (area.bottom - area.top).max(count)
+    let w = (area.right - area.left).max(width)
+    if area.top + h > t.visible.len() || area.left + w > t.columns.len() || w * h > MAX_EDITS {
+        return fail(t, "Paste exceeds the table or edit limit")
+    }
+    if (area.bottom - area.top > 1 && count > 1 && area.bottom - area.top != count) ||
+        (area.right - area.left > 1 && width > 1 && area.right - area.left != width) {
+        return fail(t, "Paste a matching rectangle, a single row or one column")
+    }
+    var b = batch()
+    var buf: [u8; 513] = undefined
+    for i in 0..h {
+        var line = lines[i % count]
+        let row = t.visible[area.top + i]
+        for j in 0..w {
+            if j > 0 && width == 1 { csv.reset(&mut line) }
+            let item = csv.next_field(&mut line).unwrap()
+            let v = match csv.text(item, &mut buf) { Some(s) => s, None => return fail(t, "Clipboard value exceeds 512 bytes") }
+            if !decode_cell(t, &mut b, row, area.left + j, v) { return false }
+        }
+    }
+    commit(t, &b)
+}
