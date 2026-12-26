@@ -135,3 +135,53 @@ fn designer_multiunit_header_edits_and_style_batches() {
     var book = sy.book()
     assert(ed.design_book(&mut book, &d))
 }
+
+use os.temp
+use os.path
+use os.file
+use os.dir
+
+#[test]
+fn designer_save_reopen_restores_all_units_and_styles_without_stale_writes() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-design-roundtrip-", &mut root).unwrap()
+    var dest: [u8; >..] = []
+    path.join(&mut dest, &root, "LocalParts.kicad_sym")
+    var d = ed.designer()
+    assert(ed.design_csv(&mut d, "number,name,unit\n1,IN,1\n2,OUT,1\n3,OUT,2\n4,EN,2", "Dual", true))
+    assert(ed.design_expand(&mut d, true))
+    assert(ed.design_switch(&mut d, 2, 2))
+    ed.design_select(&mut d, ed.SD_PIN, 1, 1)
+    assert(edit_field(&mut d, ed.SD_LABEL, "Enable"))
+    assert(edit_field(&mut d, ed.SD_ADD_ALT, "Address"))
+    assert(ed.design_option(&mut d, ed.SD_ALT_ROLE, sy.INPUT))
+    assert(ed.design_option(&mut d, ed.SD_SHAPE, sy.INVERTED))
+    assert(edit_field(&mut d, ed.SD_ADD_FIELD, "Vendor = Example Devices"))
+    assert(ed.design_save(&mut d, &dest, false, sy.NEW_FILE))
+    assert(!ed.design_dirty(&d) && str.eq(&d.id, "LocalParts:Dual"))
+    ed.design_close(&mut d)
+    assert(ed.design_browse(&mut d, &dest) && ed.design_choose(&mut d))
+    assert(d.symbol.units == 2 && d.symbol.styles == 2)
+    assert(ed.design_switch(&mut d, 2, 1) && str.eq(&d.symbol.pins[1].name, "EN"))
+    assert(ed.design_switch(&mut d, 2, 2) && str.eq(&d.symbol.pins[1].name, "Enable"))
+    assert(d.symbol.alternates.len() == 1 && d.symbol.alternates[0].role == sy.INPUT)
+    assert(d.symbol.fields.len() == 1 && str.eq(&d.symbol.fields[0].value, "Example Devices"))
+    assert(ed.design_switch(&mut d, 1, 1))
+    ed.design_select(&mut d, ed.SD_PIN, 0, 0)
+    assert(edit_field(&mut d, ed.SD_LABEL, "Gate A"))
+    let expected = d.expected
+    assert(ed.design_save(&mut d, &dest, true, expected))
+    var cat = sy.catalog()
+    assert(sy.add_library(&mut cat, &dest, "Board") && sy.index_all(&mut cat))
+    assert(ed.design_catalog(&mut d, &cat, 0, 2, 2, "Board:Dual"))
+    assert(str.eq(&ed.design_id(&d), "Board:Dual") && d.symbol.pins[1].shape == sy.INVERTED)
+    assert(ed.design_switch(&mut d, 1, 2) && str.eq(&d.symbol.pins[0].name, "IN"))
+    assert(ed.design_switch(&mut d, 1, 1) && str.eq(&d.symbol.pins[0].name, "Gate A"))
+    assert(edit_field(&mut d, ed.SD_DESCRIPTION, "Changed"))
+    file.write_all(&dest, "(kicad_symbol_lib)").unwrap()
+    let last = d.expected
+    assert(!ed.design_save(&mut d, &dest, true, last) && ed.design_dirty(&d))
+    ed.design_close(&mut d)
+    assert(!ed.design_catalog(&mut d, &cat, 0, 1, 1, "Board:Dual"))
+    dir.remove_all(&root).unwrap()
+}

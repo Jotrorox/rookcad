@@ -55,11 +55,11 @@ fn adopt_design(d: &mut Designer, seed: &DesignSeed, id: &[u8], path: &[u8], sav
 pub fn design_id(d: &Designer) -> [u8; ..256] {
     var id: [u8; ..256] = []
     let name = &d.symbol.name
-    if d.path.len() != 0 {
+    if let Some((nick, _)) = str.split_once(&d.id, b':') {
+        if nick.len() + name.len() + 1 <= 256 { id.extend(nick) }
+    } else if d.path.len() != 0 {
         let nick = fs_path.stem(&d.path)
         if nick.len() + name.len() + 1 <= 256 && str.find(nick, b':').is_none() { id.extend(nick) }
-    } else if let Some((nick, _)) = str.split_once(&d.id, b':') {
-        if nick.len() + name.len() + 1 <= 256 { id.extend(nick) }
     }
     if id.len() == 0 { id.extend("Local") }
     id.push(58).unwrap()
@@ -91,6 +91,34 @@ pub fn design_open(d: &mut Designer, s: &sy.Symbol, id: &[u8], path: &[u8]) -> b
     adopt_design(d, &seed, id, path, true)
 }
 
+// Reuse the browser's immutable file ranges. Re-reading even the current
+// page verifies that a stale preview can never become a writable draft.
+pub fn design_catalog(d: &mut Designer, cat: &sy.Catalog, entry: usize, unit: u16, style: u16, id: &[u8]) -> bool {
+    if entry >= cat.entries.len() { return false }
+    let file = &cat.libraries[cat.entries[entry].library].path
+    let before = sy.destination(file)
+    var s = sy.empty()
+    var seed = design_seed()
+    if !sy.load_entry(&mut s, cat, entry, unit, style) || !seed_library(&mut seed, cat, entry, &s) ||
+        !adopt_design(d, &seed, id, file, true) { return false }
+    d.expected = before
+    true
+}
+
+pub fn design_save(d: &mut Designer, path: &[u8], replace: bool, expected: sy.Destination) -> bool {
+    if path.len() == 0 || path.len() > 4096 { return false }
+    var book = sy.book()
+    if !design_book(&mut book, d) || !sy.write_checked(path, &book, replace, expected) { return false }
+    if !str.eq(&d.path, path) { d.id.clear() }
+    d.path.clear()
+    d.path.extend(path)
+    d.original = d.symbol.name
+    d.expected = sy.destination(&d.path)
+    d.id = design_id(d)
+    design_saved(d)
+    true
+}
+
 pub fn design_browse(d: &mut Designer, path: &[u8]) -> bool {
     sy.clear(&mut d.source)
     if !str.ends_with(path, ".kicad_sym") || !sy.discover(&mut d.source, path) ||
@@ -118,11 +146,13 @@ pub fn design_choose(d: &mut Designer) -> bool {
     var page = sy.empty()
     var seed = design_seed()
     let file = d.source.libraries[d.source.entries[entry].library].path
+    let before = sy.destination(&file)
     if !sy.load_entry(&mut page, &d.source, entry, 1, 1) || !seed_library(&mut seed, &d.source, entry, &page) ||
         !adopt_design(d, &seed, "", &file, true) {
         design_note(d, "The library changed or this definition cannot be edited. Reopen the library.", true)
         return false
     }
+    d.expected = before
     d.id = design_id(d)
     sy.clear(&mut d.source)
     true
