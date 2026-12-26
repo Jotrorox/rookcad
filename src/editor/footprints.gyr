@@ -1,0 +1,343 @@
+use circuit as c
+use footprints as fp
+use str
+use win
+use win.Key
+
+pub const FP_BROWSE: u8 = 190
+pub const FP_CHECK: u8 = 191
+pub const FP_ROW: f32 = 44.0
+
+// Only identifiers stay cached. The selected file is read on demand and
+// assignment reopens it before changing the committed package records.
+pub struct Packages {
+    pub roots: fp.Roots, pub catalog: fp.Catalog, pub model: fp.Model, pub report: fp.Report,
+    pub issue: fp.Issue, pub query: [u8; ..256], pub filters: [u8; ..512],
+    pub filtered: bool, pub all: bool, pub marked: bool, pub complete: bool,
+    pub failures: usize, pub target: usize, pub selected: usize,
+    pub zoom: f32, pub dx: f32, pub dy: f32,
+    scanned: bool, repair: bool, previous: usize, first: usize,
+    session: u64, revision: u64,
+}
+
+fn packages() -> Packages {
+    Packages {
+        roots: fp.EMPTY_ROOTS, catalog: fp.catalog(), model: fp.model(), report: fp.report(),
+        issue: fp.Issue { id: c.NONE, code: fp.NOT_ASSIGNABLE, number: [] },
+        query: [], filters: [], filtered: false, all: false, marked: false, complete: false,
+        failures: 0, target: c.NONE, selected: 0, zoom: 1.0, dx: 0.0, dy: 0.0,
+        scanned: false, repair: false, previous: 0, first: 0, session: 0, revision: 0,
+    }
+}
+
+pub fn package_menu(code: u8) -> bool { code == FP_BROWSE || code == FP_CHECK }
+
+pub struct PackageFrame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub split: f32 }
+
+pub fn package_frame(e: &Editor) -> PackageFrame {
+    let w = (e.w - 56.0).max(680.0).min(1000.0)
+    let h = (e.h - 56.0).max(456.0).min(690.0)
+    let x = (e.w - w) * 0.5
+    PackageFrame { x: x, y: (e.h - h) * 0.5, w: w, h: h, split: x + w * 0.46 }
+}
+
+pub fn package_rows(e: &Editor) -> usize {
+    if e.menu == FP_CHECK { e.packages.report.issues.len() } else { fp.results(&e.packages.catalog) }
+}
+
+pub fn package_page(e: &Editor) -> usize { ((package_frame(e).h - 186.0) / FP_ROW) as usize }
+
+pub fn package_first(e: &Editor) -> usize {
+    let page = package_page(e)
+    let rows = package_rows(e)
+    let last = rows - rows.min(page)
+    let first = e.packages.first.min(last)
+    if e.row < first { e.row } else if e.row >= first + page { e.row + 1 - page } else { first }
+}
+
+pub fn package_valid(e: &Editor) -> bool {
+    e.packages.session == e.session && e.packages.revision == e.revision
+}
+
+pub fn package_id(e: &Editor) -> &[u8] {
+    if e.menu == FP_CHECK {
+        let i = e.packages.issue.id
+        if package_valid(e) && i < e.sheet.parts.len() { return &e.sheet.parts[i].footprint }
+        return ""
+    }
+    fp.choice(&e.packages.catalog, e.row)
+}
+
+fn package_targets(ids: &mut [usize; >..<], e: &Editor) {
+    for i in 0..e.sheet.parts.len() {
+        let p = &e.sheet.parts[i]
+        if selected(e, i) && c.physical(p.kind) && !p.exclude_board { ids.push(i) }
+    }
+}
+
+pub fn package_fit(e: &mut Editor) {
+    e.packages.zoom = 1.0
+    e.packages.dx = 0.0
+    e.packages.dy = 0.0
+}
+
+// Zoom about the cursor in the preview, or about the centre when invoked
+// from the keyboard. Positions are in logical window points.
+pub fn package_zoom(e: &mut Editor, factor: f32, x: f32, y: f32) {
+    let old = e.packages.zoom
+    let next = (old * factor).min(48.0)
+    if next <= 1.0 {
+        package_fit(e)
+        return
+    }
+    let ratio = next / old
+    e.packages.dx = x + (e.packages.dx - x) * ratio
+    e.packages.dy = y + (e.packages.dy - y) * ratio
+    e.packages.zoom = next
+}
+
+fn preview_package(e: &mut Editor) {
+    package_fit(e)
+    e.packages.model.loaded = false
+    e.packages.issue = fp.Issue { id: c.NONE, code: fp.MISSING_ID, number: [] }
+    if !package_valid(e) || e.row >= package_rows(e) { return }
+    if e.menu == FP_CHECK { e.packages.issue = e.packages.report.issues[e.row] }
+    var name: [u8; ..1024] = []
+    name.extend(package_id(e))
+    let state = fp.load(&mut e.packages.model, &e.packages.roots, &name)
+    if e.menu == FP_CHECK { return }
+    if state != fp.OK || name.len() > 256 {
+        e.packages.issue.code = if state != fp.OK { state } else { fp.INVALID_ID }
+        return
+    }
+    var ids: [usize; >..<] = []
+    package_targets(&mut ids, e)
+    e.packages.issue = fp.review(&e.packages.model, &e.sheet, &ids)
+}
+
+pub fn select_package(e: &mut Editor, row: usize) {
+    if row >= package_rows(e) || e.row == row { return }
+    e.row = row
+    e.packages.first = package_first(e)
+    preview_package(e)
+}
+
+fn search_packages(e: &mut Editor, current: bool) {
+    e.row = 0
+    e.packages.first = 0
+    if e.packages.filtered {
+        let _ = fp.search_filtered(&mut e.packages.catalog, &e.packages.query, &e.packages.filters)
+    } else {
+        let _ = fp.search(&mut e.packages.catalog, &e.packages.query)
+    }
+    let i = e.packages.target
+    if current && i < e.sheet.parts.len() && e.sheet.parts[i].footprint.len() != 0 {
+        for j in 0..package_rows(e) {
+            if str.eq(fp.choice(&e.packages.catalog, j), &e.sheet.parts[i].footprint) {
+                e.row = j
+                e.packages.first = j - j.min(package_page(e) / 2)
+                break
+            }
+        }
+    }
+    preview_package(e)
+}
+
+fn inspect_packages(e: &mut Editor, row: usize) {
+    let _ = fp.inspect(&mut e.packages.report, &e.sheet, &e.packages.roots, e.packages.all)
+    e.packages.failures = 0
+    for v in &e.packages.report.issues { if v.code != fp.OK { e.packages.failures += 1 } }
+    e.row = if package_rows(e) == 0 { 0 } else { row.min(package_rows(e) - 1) }
+    e.packages.first = package_first(e)
+    preview_package(e)
+}
+
+pub fn refresh_packages(e: &mut Editor) {
+    e.packages.roots = fp.discover()
+    e.packages.scanned = false
+    if e.menu == FP_CHECK {
+        inspect_packages(e, e.row)
+    } else {
+        e.packages.complete = fp.scan(&mut e.packages.catalog, &e.packages.roots)
+        e.packages.scanned = true
+        search_packages(e, true)
+    }
+}
+
+fn open_packages(e: &mut Editor, code: u8) {
+    if e.verifying { return }
+    finish_field(e)
+    cancel(e)
+    e.menu = code
+    e.row = 0
+    e.packages.session = e.session
+    e.packages.revision = e.revision
+    e.packages.first = 0
+    e.packages.marked = false
+    e.packages.repair = false
+    e.packages.target = c.NONE
+    e.packages.selected = 0
+    if code == FP_CHECK {
+        e.packages.all = false
+        if !fp.ready(&e.packages.roots) { e.packages.roots = fp.discover() }
+        inspect_packages(e, 0)
+        return
+    }
+    e.packages.query.clear()
+    e.packages.filters.clear()
+    var ids: [usize; >..<] = []
+    package_targets(&mut ids, e)
+    e.packages.selected = ids.len()
+    if ids.len() != 0 {
+        e.packages.target = ids[0]
+        let p = &e.sheet.parts[ids[0]]
+        if p.symbol != 0 && p.symbol as usize <= e.sheet.library.entries.len() {
+            e.packages.filters = c.entry(&e.sheet, p).meta.filters
+        }
+        let preferred = &p.footprint
+        e.packages.filtered = e.packages.filters.len() > 0 &&
+            (preferred.len() == 0 || fp.filter_matches(preferred, &e.packages.filters))
+    } else { e.packages.filtered = false }
+    if e.packages.scanned { search_packages(e, true) } else { refresh_packages(e) }
+}
+
+pub fn package_switch(e: &mut Editor) {
+    open_packages(e, if e.menu == FP_CHECK { FP_BROWSE } else { FP_CHECK })
+}
+
+pub fn package_filter(e: &mut Editor) {
+    if e.menu == FP_CHECK {
+        e.packages.all = !e.packages.all
+        inspect_packages(e, 0)
+    } else if e.packages.filters.len() != 0 {
+        e.packages.filtered = !e.packages.filtered
+        search_packages(e, true)
+    }
+}
+
+pub fn package_locate(e: &mut Editor) {
+    if !package_valid(e) || e.menu != FP_CHECK || e.row >= package_rows(e) { return }
+    let v = e.packages.issue
+    if v.id >= e.sheet.parts.len() { return }
+    cancel(e)
+    clear_group(e)
+    e.selected = v.id
+    let q = e.sheet.parts[v.id].at
+    focus(e, q)
+    e.highlight = Some(q)
+    note(e, fp.message(v.code))
+}
+
+pub fn package_primary(e: &mut Editor) {
+    if !package_valid(e) {
+        cancel(e)
+        note(e, "Sheet changed. Open the footprint browser again.")
+        return
+    }
+    if e.row >= package_rows(e) { return }
+    if e.menu == FP_CHECK {
+        let id = e.packages.issue.id
+        if id >= e.sheet.parts.len() { return }
+        let row = e.row
+        clear_group(e)
+        e.selected = id
+        open_packages(e, FP_BROWSE)
+        e.packages.previous = row
+        e.packages.repair = true
+        return
+    }
+    if e.packages.issue.code != fp.OK { return }
+    var ids: [usize; >..<] = []
+    package_targets(&mut ids, e)
+    let name = fp.choice(&e.packages.catalog, e.row)
+    e.packages.issue = fp.assign(&mut e.sheet, &e.packages.roots, &ids, name)
+    if e.packages.issue.code != fp.OK { return }
+    // Include sibling units that were updated outside of the selection.
+    ids.clear()
+    for i in 0..e.sheet.parts.len() {
+        if !str.eq(&e.sheet.parts[i].footprint, &e.base.parts[i].footprint) { ids.push(i) }
+    }
+    if ids.len() > 0 { publish_records(e, &ids, &[]) }
+    if e.packages.repair {
+        e.menu = FP_CHECK
+        e.packages.revision = e.revision
+        e.packages.repair = false
+        inspect_packages(e, e.packages.previous)
+    } else {
+        cancel(e)
+        note(e, if ids.len() > 0 { "Assigned footprint" } else { "Footprint is already assigned" })
+    }
+}
+
+fn package_text(e: &mut Editor, text: &[u8]) {
+    if e.menu != FP_BROWSE { return }
+    if e.packages.marked { e.packages.query.clear() }
+    e.packages.marked = false
+    if e.packages.query.len() + text.len() <= 256 {
+        e.packages.query.extend(text)
+        search_packages(e, false)
+    }
+}
+
+pub fn clear_package_query(e: &mut Editor) {
+    e.packages.query.clear()
+    e.packages.marked = false
+    search_packages(e, true)
+}
+
+fn package_move(e: &mut Editor, down: bool, count: usize) {
+    let n = package_rows(e)
+    if n == 0 { return }
+    select_package(e, if down { (e.row + count).min(n - 1) } else { e.row - e.row.min(count) })
+}
+
+fn scroll_packages(e: &mut Editor, down: bool) {
+    let f = package_frame(e)
+    let left = f.split + 16.0
+    let right = f.x + f.w - 16.0
+    let top = f.y + 105.0
+    let bottom = f.y + f.h - 154.0
+    if e.packages.model.loaded && e.mx >= left && e.mx < right && e.my >= top && e.my < bottom {
+        package_zoom(e, if down { 0.8 } else { 1.25 }, e.mx - (left + right) * 0.5, e.my - (top + bottom) * 0.5)
+    } else {
+        package_move(e, down, 1)
+    }
+}
+
+fn footprint_key(e: &mut Editor, k: Key, mods: win.Mods) {
+    let control = mods.cmd || mods.ctrl
+    match k {
+        Key.Escape => cancel(e),
+        Key.Tab => package_switch(e),
+        Key.Return | Key.PadEnter => package_primary(e),
+        Key.Home => select_package(e, 0),
+        Key.End => package_move(e, true, package_rows(e)),
+        Key.Up => package_move(e, false, 1),
+        Key.Down => package_move(e, true, 1),
+        Key.PageUp => package_move(e, false, package_page(e)),
+        Key.PageDown => package_move(e, true, package_page(e)),
+        Key.Backspace | Key.Delete => if e.menu == FP_BROWSE {
+            if e.packages.marked {
+                clear_package_query(e)
+            } else {
+                while let Some(ch) = e.packages.query.pop() { if ch & 0xC0 != 0x80 { break } }
+                search_packages(e, false)
+            }
+        },
+        Key.A => if control && e.menu == FP_BROWSE { e.packages.marked = true },
+        Key.C => if control {
+            if e.packages.marked { win.clipboard_set(&e.packages.query) } else { win.clipboard_set(package_id(e)) }
+        },
+        Key.V => if control && e.menu == FP_BROWSE {
+            var data: [u8; 1024] = undefined
+            let n = win.clipboard_get(&mut data)
+            type_text(e, str.trim(&data[0..n]))
+        },
+        Key.R => if control { refresh_packages(e) },
+        Key.F => if control { package_filter(e) },
+        Key.L => if e.menu == FP_CHECK { package_locate(e) },
+        Key.Equal => if control { package_zoom(e, 1.5, 0.0, 0.0) },
+        Key.Minus => if control { package_zoom(e, 0.666667, 0.0, 0.0) },
+        _ => {}
+    }
+}

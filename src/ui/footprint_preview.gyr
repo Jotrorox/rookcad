@@ -1,0 +1,190 @@
+use editor as ed
+use editor.Editor
+use footprints as fp
+use gfx
+use math.scalar as math
+use str
+
+const FP_PAPER: u32 = 0x121921
+const FP_COPPER: u32 = 0xEEB677
+const FP_BACK: u32 = 0x80AFED
+
+struct PadView { x: f32, y: f32, scale: f32, w: f32, h: f32, left: f32, top: f32 }
+fn pad_x(v: PadView, x: f64) -> f32 { v.x + x as f32 * v.scale }
+fn pad_y(v: PadView, y: f64) -> f32 { v.y + y as f32 * v.scale }
+
+fn pad_ink(layer: u8) -> u32 {
+    match layer {
+        fp.SILK => 0xE2E9F3,
+        fp.FAB => 0x899CB3,
+        fp.EDGE => MINT,
+        fp.COURTYARD => 0x577089,
+        fp.COPPER => FP_COPPER,
+        fp.BACK_COPPER => FP_BACK,
+        fp.PASTE => 0x657185,
+        _ => 0x788699,
+    }
+}
+
+fn pad_grid(d: &mut Draw, v: PadView) {
+    var step = v.scale
+    if step <= 0.0 { return }
+    while step < 20.0 { step *= 10.0 }
+    while step > 75.0 { step *= 0.5 }
+    let y0 = v.y + ((v.top - v.y) / step).ceil() * step
+    var x = v.x + ((v.left - v.x) / step).ceil() * step
+    while x <= v.left + v.w {
+        var y = y0
+        while y <= v.top + v.h {
+            rect(d, x - 0.8, y - 0.8, 1.6, 1.6, 0.8, 0x314155)
+            y += step
+        }
+        x += step
+    }
+    ln(d, v.x - 6.0, v.y, v.x + 6.0, v.y, 1.0, 0x60718A)
+    ln(d, v.x, v.y - 6.0, v.x, v.y + 6.0, 1.0, 0x60718A)
+}
+
+fn pad_lines(d: &mut Draw, m: &fp.Model, v: PadView) {
+    var i: usize = 0
+    while i < m.lines.len() {
+        let start = i
+        let first = m.lines[i]
+        let color = pad_ink(first.layer)
+        while i < m.lines.len() && m.lines[i].group == first.group { i += 1 }
+        if gfx.quads(d.r) + (i - start) + 4224 >= gfx.capacity(d.r) { return }
+        if first.fill {
+            // The native renderer accepts at most 64 polygon vertices. Keep
+            // the complete stroked outline even for more complex fills.
+            var points: [(f32, f32); ..64] = []
+            let n = (i - start).min(64)
+            for k in 0..n {
+                let p = m.lines[start + k * (i - start) / n]
+                points.push((pad_x(v, p.x) * d.scale, pad_y(v, p.y) * d.scale)).unwrap()
+            }
+            gfx.poly(d.r, &points, gfx.rgb(color))
+        }
+        for j in start..i {
+            let p = m.lines[j]
+            ln(d, pad_x(v, p.x), pad_y(v, p.y), pad_x(v, p.u), pad_y(v, p.v),
+                (p.width as f32 * v.scale).max(0.75), color)
+        }
+    }
+}
+
+fn pad_visible(v: PadView, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let r = (w + h) * 0.5
+    x + r >= v.left && x - r < v.left + v.w && y + r >= v.top && y - r < v.top + v.h
+}
+
+fn pad_at(e: &Editor, v: PadView) -> usize {
+    let m = &e.packages.model
+    if e.mx < v.left || e.mx >= v.left + v.w || e.my < v.top || e.my >= v.top + v.h { return m.pads.len() }
+    var hit = m.pads.len()
+    for i in 0..m.pads.len() {
+        let p = &m.pads[i]
+        let dx = e.mx - pad_x(v, p.x)
+        let dy = e.my - pad_y(v, p.y)
+        let (sn, cs) = math.sincos(-p.angle as f32 * math.DEG_TO_RAD)
+        let x = (dx * cs + dy * sn).abs() - p.width as f32 * 0.5 * v.scale
+        let y = (dy * cs - dx * sn).abs() - p.height as f32 * 0.5 * v.scale
+        let r = p.radius as f32 * v.scale
+        let u = (x + r).max(0.0)
+        let w = (y + r).max(0.0)
+        if x <= 0.0 && y <= 0.0 && u * u + w * w <= r * r {
+            if p.electrical { return i }
+            hit = i
+        }
+    }
+    hit
+}
+
+fn pad_shape(d: &mut Draw, v: PadView, p: &fp.Pad, hot: bool) {
+    let a = d.scale
+    let x = pad_x(v, p.x)
+    let y = pad_y(v, p.y)
+    let w = p.width as f32 * v.scale
+    let h = p.height as f32 * v.scale
+    if !pad_visible(v, x, y, w, h) { return }
+    let color = if hot { MINT } else if !p.electrical { 0x68768A } else if p.back { FP_BACK }
+        else if str.eq(&p.number, "1") { 0xFFCE8B } else { FP_COPPER }
+    let angle = -p.angle as f32 * math.DEG_TO_RAD
+    if p.shape == fp.TRAPEZOID {
+        var points: [(f32, f32); ..4] = []
+        let (sn, cs) = math.sincos(angle)
+        for q in fp.trapezoid(p) {
+            let u = (q.0 as f32 * cs - q.1 as f32 * sn) * v.scale
+            let t = (q.0 as f32 * sn + q.1 as f32 * cs) * v.scale
+            points.push(((x + u) * a, (y + t) * a)).unwrap()
+        }
+        gfx.poly(d.r, &points, gfx.rgb(color))
+    } else {
+        gfx.turned_rect(d.r, (x - w * 0.5) * a, (y - h * 0.5) * a, w * a, h * a,
+            p.radius as f32 * v.scale * a, x * a, y * a, angle, gfx.rgb(color))
+    }
+    if p.drill_x > 0.0 {
+        let dw = p.drill_x as f32 * v.scale
+        let dh = p.drill_y as f32 * v.scale
+        let left = x - p.offset_x as f32 * v.scale - dw * 0.5
+        let top = y - p.offset_y as f32 * v.scale - dh * 0.5
+        let inset = if p.kind == fp.NPTH { (dw.min(dh) * 0.04).min(2.0) } else { 0.0 }
+        gfx.turned_rect(d.r, (left + inset) * a, (top + inset) * a, (dw - inset * 2.0) * a, (dh - inset * 2.0) * a,
+            (dw.min(dh) * 0.5 - inset) * a, x * a, y * a, angle, gfx.rgb(FP_PAPER))
+    }
+}
+
+fn pad_number(d: &mut Draw, v: PadView, p: &fp.Pad) {
+    if !p.electrical { return }
+    let hole = p.drill_x > 0.0
+    let width = if hole { p.drill_x } else { p.width }
+    let height = if hole { p.drill_y } else { p.height }
+    let span = width.min(height) as f32 * v.scale
+    let size = (span * 0.67).min(span * 1.04 / p.number.len() as f32).min(16.0)
+    if size < 8.0 { return }
+    var x = pad_x(v, p.x)
+    var y = pad_y(v, p.y)
+    if hole {
+        let (sn, cs) = math.sincos(-p.angle as f32 * math.DEG_TO_RAD)
+        x -= (p.offset_x as f32 * cs - p.offset_y as f32 * sn) * v.scale
+        y -= (p.offset_x as f32 * sn + p.offset_y as f32 * cs) * v.scale
+    }
+    if pad_visible(v, x, y, span, span) {
+        mono(d, x, y + size * 0.33, size, &p.number, if hole { FG } else { FP_PAPER }, true)
+    }
+}
+
+fn footprint_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, h: f32) -> usize {
+    let m = &e.packages.model
+    rect(d, x, y, w, h, 7.0, FP_PAPER)
+    if !m.loaded {
+        let checks = e.menu == ed.FP_CHECK
+        let empty = ed.package_rows(e) == 0
+        let label: &[u8] = if empty && checks { "No issues to preview" } else if empty { "No footprint selected" } else { "Preview unavailable" }
+        text(d, x + 20.0, y + h * 0.5, 14.0, label, MUTED)
+        return m.pads.len()
+    }
+    let zoom = ((w - 42.0) / (m.right - m.left).max(0.01) as f32).min((h - 42.0) / (m.bottom - m.top).max(0.01) as f32) * e.packages.zoom
+    let v = PadView {
+        x: x + w * 0.5 + e.packages.dx - (m.left + m.right) as f32 * 0.5 * zoom,
+        y: y + h * 0.5 + e.packages.dy - (m.top + m.bottom) as f32 * 0.5 * zoom,
+        scale: zoom, w: w, h: h, left: x, top: y,
+    }
+    let hit = pad_at(e, v)
+    let a = d.scale
+    gfx.push_clip(d.r, x * a, y * a, w * a, h * a)
+    pad_grid(d, v)
+    pad_lines(d, m, v)
+    for pass in 0..2 {
+        for i in 0..m.pads.len() {
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { break }
+            let p = &m.pads[i]
+            if p.electrical == (pass == 1) { pad_shape(d, v, p, hit == i) }
+        }
+    }
+    for p in &m.pads {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { break }
+        pad_number(d, v, &p)
+    }
+    gfx.pop_clip(d.r)
+    hit
+}

@@ -1,0 +1,258 @@
+use circuit as c
+use editor as ed
+use editor.Editor
+use fmt
+use footprints as fp
+use gfx
+use str
+
+const PK_MODE: u8 = 1
+const PK_RELOAD: u8 = 2
+const PK_CLOSE: u8 = 3
+const PK_CLEAR: u8 = 4
+const PK_FILTER: u8 = 5
+const PK_LOCATE: u8 = 6
+const PK_PRIMARY: u8 = 7
+const PK_FIT: u8 = 8
+const PK_ZOOM_OUT: u8 = 9
+const PK_ZOOM_IN: u8 = 10
+
+fn package_buttons(e: &Editor) -> Buttons {
+    let f = ed.package_frame(e)
+    let right = f.x + f.w - 18.0
+    let bottom = f.y + f.h
+    let browse = e.menu == ed.FP_BROWSE
+    var b: Buttons = []
+    add(&mut b, PK_MODE, right - 262.0, f.y + 13.0, 142.0, 30.0)
+    add(&mut b, PK_RELOAD, right - 112.0, f.y + 13.0, 74.0, 30.0)
+    add(&mut b, PK_CLOSE, right - 30.0, f.y + 13.0, 30.0, 30.0)
+    if browse && e.packages.query.len() != 0 { add(&mut b, PK_CLEAR, f.split - 48.0, f.y + 67.0, 26.0, 26.0) }
+    if !browse || e.packages.filters.len() != 0 { add(&mut b, PK_FILTER, f.x + 18.0, bottom - 46.0, 138.0, 30.0) }
+    if !browse && ed.package_rows(e) > 0 { add(&mut b, PK_LOCATE, right - 236.0, bottom - 47.0, 88.0, 32.0) }
+    add(&mut b, PK_PRIMARY, right - 140.0, bottom - 47.0, 140.0, 32.0)
+    if e.packages.model.loaded {
+        add(&mut b, PK_ZOOM_OUT, right - 108.0, f.y + 67.0, 26.0, 26.0)
+        add(&mut b, PK_FIT, right - 78.0, f.y + 67.0, 48.0, 26.0)
+        add(&mut b, PK_ZOOM_IN, right - 26.0, f.y + 67.0, 26.0, 26.0)
+    }
+    b
+}
+
+fn package_click(e: &mut Editor) {
+    let f = ed.package_frame(e)
+    if e.mx < f.x || e.mx >= f.x + f.w || e.my < f.y || e.my >= f.y + f.h || !ed.package_valid(e) {
+        ed.cancel(e)
+        return
+    }
+    for b in package_buttons(e) {
+        if !contains(b, e) { continue }
+        match b.code {
+            PK_MODE => ed.package_switch(e),
+            PK_RELOAD => ed.refresh_packages(e),
+            PK_CLOSE => ed.cancel(e),
+            PK_CLEAR => ed.clear_package_query(e),
+            PK_FILTER => ed.package_filter(e),
+            PK_LOCATE => ed.package_locate(e),
+            PK_PRIMARY => ed.package_primary(e),
+            PK_FIT => ed.package_fit(e),
+            PK_ZOOM_OUT => ed.package_zoom(e, 0.666667, 0.0, 0.0),
+            PK_ZOOM_IN => ed.package_zoom(e, 1.5, 0.0, 0.0),
+            _ => {}
+        }
+        return
+    }
+    if e.mx >= f.split || e.mx < f.x + 8.0 { return }
+    e.packages.marked = false
+    let dy = e.my - f.y - 112.0
+    let span = ed.package_page(e) as f32 * ed.FP_ROW
+    if dy < 0.0 || dy >= span { return }
+    if e.mx >= f.split - 12.0 {
+        ed.select_package(e, (dy / span * ed.package_rows(e) as f32) as usize)
+    } else {
+        ed.select_package(e, ed.package_first(e) + (dy / ed.FP_ROW) as usize)
+    }
+}
+
+fn package_button(d: &mut Draw, e: &Editor, b: Button) {
+    let browse = e.menu == ed.FP_BROWSE
+    let primary = b.code == PK_PRIMARY
+    let disabled = primary && (ed.package_rows(e) == 0 || (browse && e.packages.issue.code != fp.OK))
+    let selected = b.code == PK_FILTER && if browse { e.packages.filtered } else { e.packages.all }
+    let hot = contains(b, e)
+    let label: &[u8] = match b.code {
+        PK_MODE => if browse { "Check assignments" } else { "Browse library" },
+        PK_RELOAD => "Rescan",
+        PK_CLOSE | PK_CLEAR => "×",
+        PK_FILTER => if browse {
+            if selected { "✓   Symbol filters" } else { "Use symbol filters" }
+        } else if selected { "Show issues only" } else { "Show all parts" },
+        PK_LOCATE => "Locate",
+        PK_PRIMARY => if browse { "Assign footprint" } else { "Choose footprint" },
+        PK_FIT => "Fit",
+        PK_ZOOM_OUT => "−",
+        PK_ZOOM_IN => "+",
+        _ => "",
+    }
+    let bg = if disabled { EDGE } else if primary { if hot { 0x7FEBC9 } else { MINT } }
+        else if hot { 0x3B4A5D } else if selected { ACTIVE } else { HOVER }
+    let ink = if disabled { MUTED } else if primary { FP_PAPER } else if selected { MINT } else { FG }
+    let size: f32 = if label.len() <= 2 { 17.0 } else { 12.5 }
+    rect(d, b.x, b.y, b.w, b.h, 6.0, bg)
+    let width = run_width(d.face, size * d.scale, label) / d.scale
+    text(d, b.x + (b.w - width) * 0.5, b.y + b.h * 0.5 + size * 0.34, size, label, ink)
+}
+
+fn package_text(d: &mut Draw, x: f32, y: f32, w: f32, size: f32, label: &[u8], ink: u32) {
+    if label.len() == 0 || w < 1.0 { return }
+    let a = d.scale
+    let clipped = run_width(d.face, size * a, label) > w * a
+    gfx.push_clip(d.r, x * a, (y - size * 1.05) * a, (w - if clipped { 15.0 } else { 0.0 }).max(0.0) * a, size * 1.45 * a)
+    text(d, x, y, size, label, ink)
+    gfx.pop_clip(d.r)
+    if clipped { text(d, x + w - 14.0, y, size, "…", ink) }
+}
+
+fn query_box(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32) {
+    let a = d.scale
+    rect(d, x, y, w, 36.0, 6.0, FP_PAPER)
+    gfx.border(d.r, x * a, y * a, w * a, 36.0 * a, 6.0 * a, 1.0 * a, gfx.rgb(0x548A80))
+    let query = &e.packages.query
+    let width = run_width(d.mono, 13.0 * a, query) / a
+    let start = x + 12.0 - (width - w + 54.0).max(0.0)
+    gfx.push_clip(d.r, (x + 8.0) * a, y * a, (w - 44.0) * a, 36.0 * a)
+    if query.len() == 0 {
+        text(d, x + 15.0, y + 23.0, 13.5, "Search by library or footprint name…", MUTED)
+    } else {
+        if e.packages.marked { rect(d, start, y + 7.0, width, 22.0, 3.0, 0x315A78) }
+        mono(d, start, y + 22.5, 13.0, query, FG, false)
+    }
+    if !e.packages.marked { rect(d, start + width, y + 10.0, 1.5, 16.0, 0.0, MINT) }
+    gfx.pop_clip(d.r)
+}
+
+fn package_row(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, row: usize) {
+    let hot = e.mx >= x && e.mx < x + w && e.my >= y && e.my < y + ed.FP_ROW
+    let active = row == e.row
+    if hot || active { rect(d, x, y, w, ed.FP_ROW - 2.0, 5.0, if active { ACTIVE } else { HOVER }) }
+    if active { rect(d, x, y + 7.0, 3.0, ed.FP_ROW - 16.0, 1.5, MINT) }
+    let ink = if active { MINT } else { FG }
+    if e.menu == ed.FP_CHECK {
+        let v = e.packages.report.issues[row]
+        if v.id >= e.sheet.parts.len() { return }
+        let p = &e.sheet.parts[v.id]
+        var b: [u8; 512] = undefined
+        let n = fmt.write(&mut b, "{}{}    {}", c.ref_prefix(p), p.number, &p.value).unwrap_or(0)
+        package_text(d, x + 12.0, y + 17.0, w - 24.0, 14.0, &b[0..n], ink)
+        let m = fmt.write(&mut b, "{} {}", fp.message(v.code), &v.number).unwrap_or(0)
+        package_text(d, x + 12.0, y + 34.0, w - 24.0, 12.0, &b[0..m], if v.code == fp.OK { MUTED } else { WARM })
+    } else {
+        let id = fp.choice(&e.packages.catalog, row)
+        let split = str.find(id, b':').unwrap_or(0)
+        let target = e.packages.target
+        let current = target < e.sheet.parts.len() && str.eq(&e.sheet.parts[target].footprint, id)
+        package_text(d, x + 12.0, y + 17.0, w - 24.0, 13.5, &id[split + 1..id.len()], ink)
+        package_text(d, x + 12.0, y + 34.0, w - if current { 95.0 } else { 24.0 }, 12.0, &id[0..split], MUTED)
+        if current { text(d, x + w - 64.0, y + 34.0, 11.5, "Current", MINT) }
+    }
+}
+
+fn package_list(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
+    let n = ed.package_rows(e)
+    let browse = e.menu == ed.FP_BROWSE
+    let x = f.x + 18.0
+    let w = f.split - x - 18.0
+    var b: [u8; 144] = undefined
+    if browse { query_box(d, e, x, f.y + 62.0, w) } else {
+        let m = fmt.write(&mut b, "{} issues    /    {} packages checked", e.packages.failures, e.packages.report.checked).unwrap_or(0)
+        package_text(d, x, f.y + 85.0, w, 14.0, &b[0..m], if e.packages.failures == 0 { MINT } else { WARM })
+    }
+    let start = ed.package_first(e).min(n)
+    let page = ed.package_page(e)
+    let y = f.y + 112.0
+    for row in start..(start + page).min(n) {
+        package_row(d, e, x - 6.0, y + (row - start) as f32 * ed.FP_ROW, w + 10.0, row)
+    }
+    if n > page {
+        let h = ed.FP_ROW * page as f32
+        let thumb = (page as f32 / n as f32 * h).max(22.0)
+        let pos = start as f32 / (n - page) as f32 * (h - thumb)
+        rect(d, f.split - 9.0, y, 4.0, h, 2.0, EDGE)
+        rect(d, f.split - 9.0, y + pos, 4.0, thumb, 2.0, 0x7488A1)
+    }
+    if n == 0 {
+        let label: &[u8] = if !browse {
+            if e.packages.report.checked == 0 { "No board components on this sheet" } else { "All assigned pin numbers match" }
+        } else if !fp.ready(&e.packages.roots) { "No footprint libraries found" }
+        else if e.packages.filtered { "No matches with the symbol filters" } else { "No matching footprints" }
+        package_text(d, x, y + 30.0, w, 14.0, label, FG)
+        if browse && !fp.ready(&e.packages.roots) { text(d, x, y + 57.0, 12.0, "Set ROOKCAD_FOOTPRINT_PATH and reopen.", WARM) }
+    }
+    let m = fmt.write(&mut b, "{} / {}", (e.row + 1).min(n), n).unwrap_or(0)
+    mono(d, f.split - 76.0, f.y + f.h - 27.0, 12.0, &b[0..m], MUTED, true)
+    if browse && e.packages.filters.len() == 0 {
+        text(d, x, f.y + f.h - 27.0, 12.5, if e.packages.complete { "↑ ↓   Select     Enter   Assign" } else { "Library scan incomplete" }, if e.packages.complete { MUTED } else { WARM })
+    }
+}
+
+fn package_details(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
+    let x = f.split + 16.0
+    let w = f.x + f.w - x - 16.0
+    let bottom = f.y + f.h
+    let id = ed.package_id(e)
+    let m = &e.packages.model
+    let split = str.find(id, b':').unwrap_or(0)
+    let name: &[u8] = if id.len() == 0 { "No footprint" } else if split == 0 { id } else { &id[split + 1..id.len()] }
+    package_text(d, x, f.y + 77.0, w - 122.0, 14.0, name, FG)
+    package_text(d, x, f.y + 94.0, w - 122.0, 11.5, &id[0..split], MUTED)
+    let hit = footprint_preview(d, e, x, f.y + 105.0, w, f.h - 259.0)
+    var b: [u8; 420] = undefined
+    if m.loaded {
+        let n = fmt.write(&mut b, "{} pads    {} contacts    {:.2} × {:.2} mm", m.pads.len(), fp.contacts(m), m.right - m.left, m.bottom - m.top).unwrap_or(0)
+        package_text(d, x, bottom - 132.0, w, 13.0, &b[0..n], FG)
+        if hit < m.pads.len() {
+            let p = &m.pads[hit]
+            let n2 = fmt.write(&mut b, "{} {}   {:.2} × {:.2} mm    at  {:.2}, {:.2}", if p.kind == fp.NPTH { "Hole" } else { "Pad" }, &p.number, p.width, p.height, p.x, p.y).unwrap_or(0)
+            package_text(d, x, bottom - 111.0, w, 12.0, &b[0..n2], MINT)
+        } else {
+            let label: &[u8] = if m.description.len() == 0 { "Scroll to zoom. Hover over a pad for dimensions." } else { &m.description }
+            package_text(d, x, bottom - 111.0, w, 12.0, label, MUTED)
+        }
+    }
+    if ed.package_rows(e) == 0 { return }
+    let issue = e.packages.issue
+    let k = issue.id
+    let n = if k < e.sheet.parts.len() {
+        let p = &e.sheet.parts[k]
+        fmt.write(&mut b, "{}{}    {} {}", c.ref_prefix(p), p.number, fp.message(issue.code), &issue.number).unwrap_or(0)
+    } else { fmt.write(&mut b, "{}", fp.message(issue.code)).unwrap_or(0) }
+    package_text(d, x, bottom - 81.0, w, 13.0, &b[0..n], if issue.code == fp.OK { MINT } else { WARM })
+}
+
+fn package_dialog(d: &mut Draw, e: &Editor) {
+    let f = ed.package_frame(e)
+    let a = d.scale
+    gfx.rect(d.r, 0.0, 0.0, e.w * a, e.h * a, gfx.rgba(0x080D14, 0.62))
+    rect(d, f.x - 1.0, f.y - 1.0, f.w + 2.0, f.h + 2.0, 12.0, 0x4B596C)
+    rect(d, f.x, f.y, f.w, f.h, 11.0, BAR)
+    if !ed.package_valid(e) {
+        text(d, f.x + 24.0, f.y + 42.0, 15.0, "The sheet changed. Reopen the footprint browser.", WARM)
+        return
+    }
+    let checks = e.menu == ed.FP_CHECK
+    let title: &[u8] = if checks { "Footprint checks" } else { "Footprint library" }
+    text(d, f.x + 18.0, f.y + 34.0, 18.0, title, FG)
+    if !checks && e.packages.target < e.sheet.parts.len() {
+        let p = &e.sheet.parts[e.packages.target]
+        var b: [u8; 384] = undefined
+        let n = if e.packages.selected == 1 { fmt.write(&mut b, "{}{}    {}", c.ref_prefix(p), p.number, &p.value).unwrap_or(0) }
+            else { fmt.write(&mut b, "{} selected symbols", e.packages.selected).unwrap_or(0) }
+        package_text(d, f.x + 187.0, f.y + 33.0, f.w - 480.0, 13.5, &b[0..n], MINT)
+    }
+    rect(d, f.x, f.y + 54.0, f.w, 1.0, 0.0, EDGE)
+    rect(d, f.split, f.y + 55.0, 1.0, f.h - 118.0, 0.0, EDGE)
+    rect(d, f.x, f.y + f.h - 63.0, f.w, 1.0, 0.0, EDGE)
+    package_list(d, e, f)
+    package_details(d, e, f)
+    if !checks { text(d, f.split + 16.0, f.y + f.h - 27.0, 12.0, "Scroll preview to zoom", MUTED) }
+    for b in package_buttons(e) { package_button(d, e, b) }
+}
