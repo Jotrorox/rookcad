@@ -10,12 +10,8 @@ pub fn reference(p: &c.Part) -> Name {
     name(&buf[0..n])
 }
 
-pub fn field(p: &c.Part, key: &[u8]) -> &[u8] {
-    for i in 0..p.fields.len() {
-        let f = &p.fields[i]
-        if str.eq_ignore_case(&f.name, key) { return str.trim(&f.value) }
-    }
-    ""
+pub fn field(s: &c.Sheet, p: &c.Part, key: &[u8]) -> &[u8] {
+    str.trim(c.find_field(s, p, key).unwrap_or(""))
 }
 
 fn option_text(cfg: json.Value, key: &[u8], fallback: &[u8]) -> Result<&[u8], Status> {
@@ -97,7 +93,7 @@ fn pin_mapping(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, cfg: json.V
             p.nodes.push(remap(p, n))
         }
     } else {
-        let chosen = option_text(cfg, "pins", field(part, "Spice.Pins"))?
+        let chosen = option_text(cfg, "pins", field(s, part, "Spice.Pins"))?
         let order: &[u8] = if chosen.len() == 0 && part.kind == c.LED { "2 1" } else { chosen }
         if order.len() == 0 {
             if part.units > 1 || part.package != 0 { return Err(explain(&id, "List package pins explicitly in Spice.Pins.")) }
@@ -117,8 +113,8 @@ fn pin_mapping(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, cfg: json.V
     Ok(())
 }
 
-pub fn default_device(part: &c.Part) -> &[u8] {
-    let custom = field(part, "Spice.Device")
+pub fn default_device(s: &c.Sheet, part: &c.Part) -> &[u8] {
+    let custom = field(s, part, "Spice.Device")
     if custom.len() != 0 { return custom }
     let id = c.ref_prefix(part)
     if id.len() == 1 && str.find("RCLVID", str.upper(id[0])).is_some() { return id }
@@ -158,7 +154,7 @@ fn add_part(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, setup: json.Va
     let enabled = json.get(cfg, "enabled")
     if json.exists(enabled) && !json.is_bool(enabled) { return Err(explain(&id, "Set enabled to true or false.")) }
     if !json.as_bool(enabled).unwrap_or(!part.dnp) { return Ok(()) }
-    let key = option_text(cfg, "device", default_device(part))?
+    let key = option_text(cfg, "device", default_device(s, part))?
     if str.eq_ignore_case(key, "skip") { return Ok(()) }
     if key.len() != 1 { return Err(explain(&id, "Assign Spice.Device or explicitly choose skip.")) }
     let kind = str.upper(key[0])
@@ -166,10 +162,10 @@ fn add_part(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, setup: json.Va
     pin_mapping(p, g, s, i, cfg)?
     let terminals = p.nodes.len() - first
     if !valid_count(kind, terminals) { return Err(explain(&id, "Check the SPICE device and number of mapped pins.")) }
-    let override = field(part, "Spice.Value")
+    let override = field(s, part, "Spice.Value")
     let value = option_text(cfg, "value", if override.len() != 0 { override } else { &part.value })?
     let offset = p.parameters.len()
-    let initial = option_text(cfg, "initial", field(part, "Spice.IC"))?
+    let initial = option_text(cfg, "initial", field(s, part, "Spice.IC"))?
     if initial.len() != 0 && kind != b'C' && kind != b'L' {
         return Err(explain(&id, "Initial conditions apply to capacitors and inductors."))
     }
@@ -189,7 +185,7 @@ fn add_part(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, setup: json.Va
             if !source_tokens(value, &mut p.parameters) { return Err(explain(&id, "Check the voltage or current source value.")) }
         }
         _ => {
-            let model = option_text(cfg, "model", field(part, "Spice.Model"))?
+            let model = option_text(cfg, "model", field(s, part, "Spice.Model"))?
             if !model_matches(setup, model, kind, terminals) { return Err(explain(&id, "Assign a compatible named SPICE model or subcircuit.")) }
             if kind == b'X' {
                 let index = sub_index(json.get(setup, "subcircuits"), model)
