@@ -142,11 +142,20 @@ fn reopen(result: &mut Imported, p: &h.Project, root: h.Path) -> bool {
     let ok = read_book(&mut verified, root, &mut actual, &mut queue, &mut files)
     discard(&files)
     if !ok { return fail(result, &verified.report.message) }
+    if result.metadata && !verified.metadata { return fail(result, "Could not verify the updated companion netlist") }
     verify_book(result, p, &actual)
 }
 
 fn finish_update(result: &mut Imported, p: &mut h.Project, root: h.Path, output: h.Path, book: &mut Written) -> bool {
-    if !settings_copy(result, &root, &output, book) || !reopen(result, p, output) { return false }
+    if !settings_copy(result, &root, &output, book) { return false }
+    if result.metadata {
+        // A pre-existing RookCAD companion holds targets that KiCad cannot
+        // express. Never copy a stale netlist after a value or wiring edit.
+        let snapshot = sibling(&output, ".net.json")
+        if !book.files.try_reserve(1) || !h.write_report(p, &snapshot) { return fail(result, "Cannot regenerate the companion netlist") }
+        book.files.push(snapshot)
+    }
+    if !reopen(result, p, output) { return false }
     if !h.current_project(p) { return fail(result, "Native project changed during update") }
     var modules = handoff.copies()
     for part in &p.components { if !part.exclude_board { handoff.reference(&mut modules, &part.footprint) } }
@@ -174,6 +183,7 @@ fn update_tree(result: &mut Imported, root: h.Path, p: &mut h.Project, book: &mu
     var queue: [Instance; >..] = []
     var imported = empty()
     if !read_book(&mut imported, root, &mut original, &mut queue, scratch) { return fail(result, &imported.report.message) }
+    result.metadata = imported.metadata
     var pages: [Page; >..] = []
     if !align_pages(result, &original, p, &mut pages, true) { return false }
     page_versions(p, &queue, &mut pages)
@@ -186,6 +196,7 @@ fn update_tree(result: &mut Imported, root: h.Path, p: &mut h.Project, book: &mu
 // the updated hierarchy using the same importer a later open would use.
 pub fn update(result: &mut Imported, edited: &[u8], source: &[u8], destination_dir: &[u8]) -> bool {
     result.manifest.clear()
+    result.metadata = false
     result.errors = 0
     result.warnings = 0
     result.files = 0

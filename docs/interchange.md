@@ -330,7 +330,11 @@ the board against these changes, use the edited native project for the ECO.
   It can update a project with existing electrical findings. Run
   `--project-check` before release. Read `update-report.json` when present.
 - The copy covers the schematics, original project settings and available
-  referenced local footprints. Board layout, unrelated files and external
+  referenced local footprints. When the original includes a matching
+  RookCAD companion netlist, the updater writes a new diagnostic snapshot
+  with the edited members and checks differential pair polarity, gap, skew,
+  impedance and length targets on reimport.
+  Board layout, unrelated files and external
   libraries remain with the source. Use a fresh project export for changed
   sheet structure, port definitions, bus groups, or library geometry.
   Use `--update-kicad` for a standalone sheet.

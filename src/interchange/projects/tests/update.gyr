@@ -203,3 +203,44 @@ fn nested_variants_keep_relative_directories_and_split_ancestors_only_when_neede
     assert(found)
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn companion_netlist_tracks_new_values_and_keeps_pair_polarity_skew_and_impedance() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-companion-", &mut root).unwrap()
+    let source = import_path(&root, "source")
+    let before = import_path(&source, "RookCAD.kicad_pro")
+    let target = import_path(&root, "target")
+    var original = h.empty()
+    assert(h.load(&mut original, "examples/controller/f405.rookpro"))
+    for i in 0..original.classes.len() {
+        if str.eq(&original.classes[i].name, "USB") {
+            original.classes[i].impedance_ohms = 90
+            original.classes[i].max_length_nm = 72000000
+        }
+    }
+    assert(h.schematic_copy(&mut original, &source))
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &before, &import_path(&root, "imported")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    assert(h.set_field(&mut p, 0, "R1", "Value", "2k21"))
+    let variant = import_path(&root, "variant.rookpro")
+    assert(h.write(&p, &variant))
+    update_source(&mut r, &variant, &before, &target)
+    assert(r.report.warnings == 0 && identical_files(&before, &import_path(&target, "RookCAD.kicad_pro")))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&import_path(&target, "RookCAD.net.json"), &mut bytes).unwrap()
+    assert(str.contains(&bytes, "2k21") && str.contains(&bytes, "project-check"))
+    var next = kp.empty()
+    assert(kp.convert(&mut next, &r.manifest, &import_path(&root, "again")))
+    var actual = h.empty()
+    assert(h.load(&mut actual, &next.manifest) && h.compile(&mut actual))
+    assert(actual.pairs.len() == 1 && actual.pairs[0].skew_nm == 500000 && actual.pairs[0].gap_nm == 160000)
+    let up = h.find_net(&actual, "USB_D+").unwrap()
+    let down = h.find_net(&actual, "USB_D-").unwrap()
+    assert(actual.nets[up].positive && !actual.nets[down].positive && actual.nets[up].pair == actual.nets[down].pair)
+    let rule = h.effective_class(&actual, up)
+    assert(rule.impedance_ohms == 90 && rule.max_length_nm == 72000000)
+    dir.remove_all(&root).unwrap()
+}
