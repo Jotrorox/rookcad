@@ -219,7 +219,8 @@ specific pin number. Type an author and a message. **Save comment**,
 Canceling the file dialog leaves the discussion unchanged. Use **Show
 target** to select a comment's anchor on the sheet. Up and Down move
 between threads. Left and Right step through the messages of a thread.
-**Copy message** includes the entire text when a preview is clipped.
+Use Page Up and Page Down to read long messages, or cycle through pages
+with the page counter. **Copy message** includes every page.
 
 Tab moves between text fields. Use Command or Control with A, C, X or V
 for whole-field selection, copy, cut and paste. Escape closes the panel

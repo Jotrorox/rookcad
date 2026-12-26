@@ -22,7 +22,8 @@ const INPUT: u8 = 10
 pub const MANAGE_REVISION: u8 = 15
 pub const MANAGE_TIER: u8 = 16
 const SCOPE: u8 = 17
-const ROW: u8 = 20
+pub const MANAGE_PAGE: u8 = 20
+const ROW: u8 = 24
 
 fn manage_x(e: &Editor) -> f32 { ((e.w - 824.0) * 0.5).round() }
 fn manage_y(e: &Editor) -> f32 { ((e.h - 528.0) * 0.5).round() }
@@ -54,6 +55,7 @@ fn manage_buttons(e: &Editor) -> Buttons {
             add(&mut b, MANAGE_JUMP, x + 700.0, y + 71.0, 104.0, 32.0)
             add(&mut b, MANAGE_PREV, x + 386.0, y + 238.0, 92.0, 32.0)
             add(&mut b, MANAGE_NEXT, x + 486.0, y + 238.0, 88.0, 32.0)
+            if message_pages(e) > 1 { add(&mut b, MANAGE_PAGE, x + 584.0, y + 238.0, 90.0, 32.0) }
             add(&mut b, MANAGE_COPY, x + 684.0, y + 238.0, 120.0, 32.0)
         }
         let closed = e.row > 0 && e.managed.review.topics[e.row - 1].resolved
@@ -92,7 +94,7 @@ pub fn managed_click(e: &mut Editor, clicks: u8) -> u8 {
             if clicks > 1 && review_mode(e) { return MANAGE_JUMP }
             return 0
         }
-        if b.code >= SCOPE {
+        if b.code >= SCOPE && b.code <= SCOPE + 2 {
             ed.managed_scope(e, b.code - SCOPE)
             e.note.clear()
             return 0
@@ -121,10 +123,16 @@ fn manage_button(d: &mut Draw, e: &Editor, b: Button) {
         project_input(d, b.x, b.y, b.w, value, hint, t.field == k, t.replace)
         return
     }
-    if b.code >= SCOPE {
+    if b.code >= SCOPE && b.code <= SCOPE + 2 {
         let k = b.code - SCOPE
         let label: &[u8] = if k == 0 { "All" } else if k == 1 { "Fits selection" } else { "Alternatives" }
         project_button(d, e, b.x, b.y, b.w, label, t.scope == k)
+        return
+    }
+    if b.code == MANAGE_PAGE {
+        var buf: [u8; 40] = undefined
+        let n = fmt.write(&mut buf, "{} / {}  →", t.page + 1, message_pages(e)).unwrap()
+        project_button(d, e, b.x, b.y, b.w, &buf[0..n], false)
         return
     }
     if b.code == MANAGE_TIER {
@@ -256,6 +264,49 @@ fn review_target(e: &Editor, id: usize, buf: &mut [u8]) -> usize {
     fmt.write(buf, "No target").unwrap()
 }
 
+// Cache layout from the same shaped text used for drawing. A page always
+// starts on a grapheme boundary, including pasted multilingual comments.
+struct MessageLayout {
+    text: [u8; ..2048], scale: f32, lines: [(usize, usize); ..2048],
+}
+static var conversation: MessageLayout = MessageLayout { text: [], scale: 0.0, lines: [] }
+
+fn wrap_message(d: &mut Draw, e: &Editor) {
+    if !review_mode(e) || e.row == 0 { return }
+    let data = &e.managed.review.events[e.managed.event].text
+    if d.scale == conversation.scale && str.eq(data, &conversation.text) { return }
+    conversation.scale = d.scale
+    conversation.text = e.managed.review.events[e.managed.event].text
+    conversation.lines.clear()
+    var i: usize = 0
+    while i < data.len() {
+        let start = i
+        var space = start
+        while i < data.len() && data[i] != 10 && data[i] != 13 {
+            let end = grapheme.next(data, i)
+            if i > start && run_width(d.face, (13.5 * d.scale).round(), &data[start..end]) > 409.0 * d.scale {
+                if space > start { i = space }
+                break
+            }
+            if data[i] == 32 || data[i] == 9 { space = end }
+            i = end
+        }
+        conversation.lines.push((start, i)).unwrap()
+        if i < data.len() && (data[i] == 10 || data[i] == 13) { i = grapheme.next(data, i) }
+    }
+}
+
+fn message_pages(e: &Editor) -> usize {
+    if !review_mode(e) || e.row == 0 || !str.eq(&e.managed.review.events[e.managed.event].text, &conversation.text) { return 1 }
+    (conversation.lines.len() + 3) / 4
+}
+
+pub fn managed_read(e: &mut Editor, forward: bool) {
+    let count = message_pages(e)
+    if count <= 1 { return }
+    e.managed.page = (e.managed.page + if forward { 1 } else { count - 1 }) % count
+}
+
 fn review_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     let t = &e.managed
     var buf: [u8; 512] = undefined
@@ -279,21 +330,11 @@ fn review_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     let k = fmt.write(&mut buf, "#{}    {}{}{}    ·    {}", e.row, &event.action, sep, &opening.pin, &event.author).unwrap()
     project_text(d, x, y + 120.0, 418.0, 13.0, &buf[0..k], BLUE)
     text(d, x, y + 140.0, 12.0, &event.at, MUTED)
-    let data = &event.text
-    var i: usize = 0
-    for line in 0..4 {
-        if i == data.len() { break }
-        let start = i
-        while i < data.len() {
-            if data[i] == 10 { break }
-            let end = grapheme.next(data, i)
-            if i > start && run_width(d.face, (13.5 * d.scale).round(), &data[start..end]) > 409.0 * d.scale { break }
-            i = end
-        }
-        project_text(d, x, y + 164.0 + 18.0 * line as f32, 416.0, 13.5, &data[start..i], FG)
-        if i < data.len() && data[i] == 10 { i += 1 }
+    let first = (t.page % message_pages(e).max(1)) * 4
+    for i in first..(first + 4).min(conversation.lines.len()) {
+        let (start, end) = conversation.lines[i]
+        project_text(d, x, y + 164.0 + 18.0 * (i - first) as f32, 416.0, 13.5, &event.text[start..end], FG)
     }
-    if i < data.len() { text(d, x + 198.0, y + 258.0, 12.0, "Truncated", WARM) }
 }
 
 fn managed_panel(d: &mut Draw, e: &Editor) {
@@ -306,6 +347,7 @@ fn managed_panel(d: &mut Draw, e: &Editor) {
     rect(d, x + 365.0, y + 58.0, 1.0, 421.0, 0.0, EDGE)
     rect(d, x, y + 479.0, 824.0, 1.0, 0.0, EDGE)
     text(d, x + 20.0, y + 35.0, 17.0, if review { "Design review" } else { "Component catalog" }, MINT)
+    wrap_message(d, e)
     let controls = manage_buttons(e)
     for b in &controls {
         if b.code >= ROW { manage_row(d, e, b) } else { manage_button(d, e, b) }
