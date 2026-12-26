@@ -1,3 +1,4 @@
+use fmt
 use symbols as sy
 use circuit as c
 use str
@@ -169,6 +170,30 @@ pub fn design_select(d: &mut Designer, kind: u8, first: usize, last: usize) {
     d.prompt.clear()
 }
 
+// Empty pad numbers are not legal in a circuit. Keep those drafts in
+// editor history with a reserved *invalid* stack token. It is decoded on
+// every extract, so a blank number is never silently assigned a pad.
+fn draft_key(lib: &mut c.Library, s: &sy.Symbol) -> u32 {
+    for pin in &s.pins {
+        if pin.number.len() != 0 { continue }
+        var copy = sy.empty()
+        if !sy.copy(&mut copy, s) { return 0 }
+        for i in 0..copy.pins.len() {
+            if copy.pins[i].number.len() == 0 { copy.pins[i].number = "[]" }
+        }
+        return c.intern(lib, &copy, "Symbol editor")
+    }
+    c.intern(lib, s, "Symbol editor")
+}
+
+fn draft_extract(s: &mut sy.Symbol, lib: &c.Library, key: u32) -> bool {
+    if !c.extract(s, lib, key) { return false }
+    for i in 0..s.pins.len() {
+        if str.eq(&s.pins[i].number, "[]") { s.pins[i].number.clear() }
+    }
+    true
+}
+
 fn design_page(d: &Designer, unit: u16, style: u16) -> u32 {
     var index = d.cursor
     while index != 0 {
@@ -183,7 +208,7 @@ fn design_page(d: &Designer, unit: u16, style: u16) -> u32 {
 // Every history key stores the drawing of one unit. Metadata always comes
 // from the last edit across the whole component, even after undo or a switch.
 fn design_restore(s: &mut sy.Symbol, d: &Designer, key: u32) -> bool {
-    if d.cursor == 0 || !c.extract(s, &d.history, key) { return false }
+    if d.cursor == 0 || !draft_extract(s, &d.history, key) { return false }
     let latest = d.changes[d.cursor - 1].key
     if key != latest {
         let header = &d.history.entries[latest as usize - 1]
@@ -231,7 +256,7 @@ pub fn design_undo(d: &mut Designer, redo: bool) {
         while d.cursor > d.initial && d.changes[d.cursor - 1].group == group { d.cursor -= 1 }
     }
     let key = d.changes[d.cursor - 1].key
-    let _ = c.extract(&mut d.symbol, &d.history, key)
+    let _ = draft_extract(&mut d.symbol, &d.history, key)
     design_select(d, 0, 0, 0)
     d.tool = SD_PICK
     d.start = None
@@ -246,18 +271,27 @@ fn design_fail(d: &mut Designer, msg: &[u8]) -> bool {
     let style = d.symbol.style
     if design_page(d, unit, style) != 0 { let _ = design_switch(d, unit, style) }
     else if d.cursor != 0 {
-        let _ = c.extract(&mut d.symbol, &d.history, d.changes[d.cursor - 1].key)
+        let _ = draft_extract(&mut d.symbol, &d.history, d.changes[d.cursor - 1].key)
         design_select(d, 0, 0, 0)
     }
     design_note(d, msg, true)
     false
 }
 
+fn design_problem(d: &Designer, page: &sy.Symbol) -> &[u8] {
+    let issue = sy.validate(page)
+    if issue.len() == 0 { return "" }
+    var prior = sy.empty()
+    let key = design_page(d, page.unit, page.style)
+    if draft_extract(&mut prior, &d.history, key) && sy.repairing(&prior, page) { return "" }
+    issue
+}
+
 fn design_publish(d: &mut Designer, pins: bool) -> bool {
-    let problem = sy.validate(&d.symbol)
+    let problem = design_problem(d, &d.symbol)
     if problem.len() != 0 { return design_fail(d, problem) }
     if pins && !sy.redraw_pins(&mut d.symbol) { return design_fail(d, "Invalid pin geometry") }
-    let key = c.intern(&mut d.history, &d.symbol, "Symbol editor")
+    let key = draft_key(&mut d.history, &d.symbol)
     if key == 0 || !d.changes.try_reserve(1) { return design_fail(d, "The edit exceeds the symbol size limit") }
     if d.cursor > 0 && key == d.changes[d.cursor - 1].key { return true }
     while d.changes.len() > d.cursor { let _ = d.changes.pop() }
@@ -266,6 +300,30 @@ fn design_publish(d: &mut Designer, pins: bool) -> bool {
     d.changes.push(DesignStep { key: key, group: d.cursor })
     d.prompt.clear()
     true
+}
+
+// On a failed save, identify any invalid or missing page, including a
+// legacy sibling unit that wasn't displayed when the user chose Save.
+pub fn design_save_issue(d: &Designer) -> [u8; ..192] {
+    var msg: [u8; ..192] = []
+    var page = sy.empty()
+    for u in 1..d.symbol.units as usize + 1 {
+        for a in 1..d.symbol.styles as usize + 1 {
+            let key = design_page(d, u as u16, a as u16)
+            if !draft_extract(&mut page, &d.history, key) {
+                msg.extend("Open the source library to load every unit and body style before saving a new symbol.")
+                return msg
+            }
+            let issue = sy.validate(&page)
+            if issue.len() == 0 { continue }
+            var buf: [u8; 192] = undefined
+            let n = fmt.write(&mut buf, "Unit {} · Body style {}   {}", u, a, issue).unwrap_or(0)
+            msg.extend(&buf[0..n])
+            return msg
+        }
+    }
+    msg.extend("Save failed. For inherited drawings, choose a new symbol name or a new library.")
+    msg
 }
 
 pub fn design_book(b: &mut sy.Book, d: &Designer) -> bool {
