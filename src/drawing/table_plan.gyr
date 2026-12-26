@@ -1,0 +1,156 @@
+use circuit as c
+use str
+use encoding.json
+use os.path
+
+const TABLE_KEYS: &[u8] = "kind at locked group csv cells widths heights outer header row_lines column_lines border dividers styles"
+const CELL_KEYS: &[u8] = "text columns rows size vertical fill_color align valign bold italic exclude_sim text_color face margins font_width thickness"
+const RANGE_KEYS: &[u8] = "range merge size vertical fill_color align valign bold italic exclude_sim text_color face margins font_width thickness"
+
+struct TablePlan {
+    csv: Option<[u8; ..2048]>, outer: Option<bool>, header: Option<bool>,
+    row_lines: Option<bool>, column_lines: Option<bool>,
+}
+struct PenPlan { width: Option<f64>, style: Option<[u8; ..16]>, color: Option<[u8; ..7]> }
+struct CellPlan { text: Option<Content>, columns: Option<usize>, rows: Option<usize> }
+struct RangePlan { range: [usize; 4], merge: Option<bool> }
+struct CellStyle { size: Option<f64>, vertical: Option<bool>, fill_color: Option<[u8; ..7]> }
+
+fn plan_measures(sizes: &mut Measures, v: json.Value) -> bool {
+    if !json.exists(v) { return true }
+    if !json.is_array(v) || json.len(v) != sizes.len() { return false }
+    var i: usize = 0
+    var items = json.iter(v)
+    while let Some(item) = json.next(&mut items) {
+        let n = match json.decode<f64>(item) { Ok(mm) => mm, Err(_) => return false }
+        sizes[i] = metric(n).unwrap_or(0)
+        i += 1
+    }
+    table_sum(sizes) > 0
+}
+
+fn plan_rgb(rgb: &[u8]) -> Option<u32> {
+    if rgb.len() != 7 || rgb[0] != 35 { return None }
+    str.parse_hex(&rgb[1..7])
+}
+
+fn plan_pen(pen: &mut Pen, value: json.Value) -> bool {
+    if !json.exists(value) { return true }
+    if !recognized(value, "color width style") { return false }
+    let item = match json.decode<PenPlan>(value) { Ok(o) => o, Err(_) => return false }
+    if let Some(rgb) = item.color { pen.color = plan_rgb(&rgb).unwrap_or(0xFFFFFFF) }
+    if let Some(mm) = item.width { pen.width = metric(mm).unwrap_or(-1) }
+    if let Some(mode) = item.style { pen.pattern = plan_pattern(&mode).unwrap_or(255) }
+    valid_pen(pen)
+}
+
+fn cell_style(cell: &mut Cell, options: &CellStyle, face: &Lettering) -> bool {
+    if let Some(n) = options.size { cell.size = metric(n).unwrap_or(-1) }
+    if let Some(rgb) = options.fill_color {
+        cell.fill = plan_rgb(&rgb)
+        if cell.fill.is_none() { return false }
+    }
+    if let Some(v) = options.vertical { cell.vertical = v }
+    apply_lettering(&mut cell.typeface, face)
+}
+
+// The input rectangle includes covered cells. Their original contents
+// are retained if the user later splits a span in the native editor.
+fn plan_cell(g: &mut Grid, i: usize, value: json.Value) -> bool {
+    if json.is_string(value) {
+        g.cells[i].text = match json.decode<Content>(value) { Ok(v) => v, Err(_) => return false }
+        return true
+    }
+    if !recognized(value, CELL_KEYS) { return false }
+    let item = match json.decode<CellPlan>(value) { Ok(v) => v, Err(_) => return false }
+    let style = match json.decode<CellStyle>(value) { Ok(v) => v, Err(_) => return false }
+    let face = match json.decode<Lettering>(value) { Ok(v) => v, Err(_) => return false }
+    if let Some(text) = item.text { g.cells[i].text = text }
+    if !cell_style(&mut g.cells[i], &style, &face) { return false }
+    let width = item.columns.unwrap_or(1)
+    let height = item.rows.unwrap_or(1)
+    if width == 1 && height == 1 { return true }
+    let n = g.format.widths.len()
+    if !dimensions_ok(width, height) || width > n - i % n || height > g.format.heights.len() - i / n { return false }
+    merge_cells(g, i, i + (height - 1) * n + width - 1)
+}
+
+fn plan_cells(g: &mut Grid, values: json.Value) -> bool {
+    if !json.is_array(values) || json.len(values) == 0 { return false }
+    let n = json.len(json.at(values, 0))
+    if !new_grid(g, n, json.len(values)) { return false }
+    var rows = json.iter(values)
+    var i: usize = 0
+    while let Some(row) = json.next(&mut rows) {
+        if !json.is_array(row) || json.len(row) != n { return false }
+        var cols = json.iter(row)
+        while let Some(v) = json.next(&mut cols) {
+            if !plan_cell(g, i, v) { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+fn plan_ranges(g: &mut Grid, values: json.Value) -> bool {
+    if !json.exists(values) { return true }
+    if !json.is_array(values) || json.len(values) > MAX_CELLS { return false }
+    let n = g.format.widths.len()
+    var items = json.iter(values)
+    var visits: usize = 0
+    while let Some(v) = json.next(&mut items) {
+        if !recognized(v, RANGE_KEYS) { return false }
+        let item = match json.decode<RangePlan>(v) { Ok(o) => o, Err(_) => return false }
+        let style = match json.decode<CellStyle>(v) { Ok(o) => o, Err(_) => return false }
+        let face = match json.decode<Lettering>(v) { Ok(o) => o, Err(_) => return false }
+        let r = item.range
+        if r[0] > r[2] || r[1] > r[3] || r[2] >= n || r[3] >= g.format.heights.len() { return false }
+        visits += (r[2] - r[0] + 1) * (r[3] - r[1] + 1)
+        if visits > MAX_CELLS * 64 { return false }
+        if item.merge.unwrap_or(false) && !merge_cells(g, r[1] * n + r[0], r[3] * n + r[2]) { return false }
+        for y in r[1]..r[3] + 1 {
+            for x in r[0]..r[2] + 1 {
+                if !cell_style(&mut g.cells[y * n + x], &style, &face) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn append_table(s: &mut c.Sheet, o: &Item, obj: json.Value, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
+    let at = match coordinate(o.at, c.nm(0, 0)) { Some(q) => q, None => return fail(issue, "Invalid table origin.") }
+    let t = match json.decode<TablePlan>(obj) { Ok(v) => v, Err(_) => return fail(issue, "Invalid table settings.") }
+    var g = grid()
+    let values = json.get(obj, "cells")
+    if t.csv.is_some() == json.exists(values) { return fail(issue, "Supply either a CSV file or a rectangular array of cells.") }
+    if let Some(name) = t.csv {
+        if name.len() == 0 || str.find(&name, 0).is_some() { return fail(issue, "Expected a CSV path.") }
+        var joined: [u8; >..] = []
+        path.join(&mut joined, dir, &name)
+        if !load_cells(&mut g, &joined) {
+            return fail(issue, "Cannot read table CSV. Check the path, UTF-8 encoding and dimensions.")
+        }
+    } else if !plan_cells(&mut g, values) {
+        return fail(issue, "Check table cells, formats and spans. Use a rectangle of up to 4096 cells, 256 per axis.")
+    }
+    g.format.outer = t.outer.unwrap_or(true)
+    g.format.header = t.header.unwrap_or(true)
+    g.format.rows = t.row_lines.unwrap_or(true)
+    g.format.columns = t.column_lines.unwrap_or(true)
+    if !plan_measures(&mut g.format.widths, json.get(obj, "widths")) ||
+        !plan_measures(&mut g.format.heights, json.get(obj, "heights")) {
+        return fail(issue, "Enter one positive width per column and one height per row in millimetres.")
+    }
+    if !plan_pen(&mut g.format.border, json.get(obj, "border")) ||
+        !plan_pen(&mut g.format.dividers, json.get(obj, "dividers")) {
+        return fail(issue, "Check table border and divider widths, colors and line styles.")
+    }
+    if !plan_ranges(&mut g, json.get(obj, "styles")) { return fail(issue, "Check table ranges and cell styles.") }
+    var p = match table(s, c.fresh(), at, &g) {
+        Some(part) => part, None => return fail(issue, "Check table size, margins, text and drawing limits."),
+    }
+    p.locked = o.locked.unwrap_or(false)
+    p.group = group
+    if !c.place(s, p) { return fail(issue, "The sheet has reached its geometry or object limit.") }
+    true
+}

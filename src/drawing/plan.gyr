@@ -15,10 +15,12 @@ struct Item {
     fill: Option<bool>, text: Option<Content>, size: Option<f64>, image: Option<[u8; ..2048]>,
     threshold: Option<u8>, invert: Option<bool>, locked: Option<bool>, group: Option<u32>,
     shape: Option<[u8; ..16]>, stem: Option<f64>, hidden: Option<bool>,
+    fill_color: Option<[u8; ..7]>, outline: Option<bool>,
+}
+struct Lettering {
     align: Option<[u8; ..8]>, valign: Option<[u8; ..8]>, bold: Option<bool>, italic: Option<bool>,
     exclude_sim: Option<bool>, text_color: Option<[u8; ..7]>, face: Option<[u8; ..128]>,
     margins: Option<[f64; 4]>, font_width: Option<f64>, thickness: Option<f64>,
-    fill_color: Option<[u8; ..7]>, outline: Option<bool>,
 }
 
 fn fail(issue: &mut Issue, msg: &[u8]) -> bool {
@@ -27,7 +29,9 @@ fn fail(issue: &mut Issue, msg: &[u8]) -> bool {
     false
 }
 
-fn recognized(v: json.Value) -> bool {
+const DRAWING_KEYS: &[u8] = "kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden align valign bold italic exclude_sim text_color face margins font_width thickness fill_color outline"
+
+fn recognized(v: json.Value, keys: &[u8]) -> bool {
     if !json.is_object(v) { return false }
     var seen: u64 = 0
     var props = json.iter(v)
@@ -35,7 +39,7 @@ fn recognized(v: json.Value) -> bool {
         let key = json.key(item)
         var bit: u64 = 1
         var found = false
-        var names = str.split("kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden align valign bold italic exclude_sim text_color face margins font_width thickness fill_color outline", 32)
+        var names = str.split(keys, 32)
         while let Some(name) = str.next(&mut names) {
             if json.eq(key, name) {
                 if seen & bit != 0 || json.is_null(item) { return false }
@@ -55,6 +59,13 @@ fn metric(value: f64) -> Option<i64> {
     if !(n.abs() <= c.LIMIT as f64) { None } else { Some(n as i64) }
 }
 
+fn plan_pattern(value: &[u8]) -> Option<u8> {
+    match value {
+        "solid" => Some(SOLID), "dashed" => Some(DASH), "dotted" => Some(DOT), "dash_dot" => Some(DASH_DOT),
+        _ => None,
+    }
+}
+
 fn alignment_key(value: &[u8], vertical: bool) -> u8 {
     for k in 0..3 {
         if str.eq(value, alignment(k as u8, vertical)) { return k as u8 }
@@ -62,13 +73,17 @@ fn alignment_key(value: &[u8], vertical: bool) -> u8 {
     255
 }
 
-fn plan_type(v: &mut Spec, o: &Item) -> bool {
+fn plan_type(v: &mut Spec, value: json.Value) -> bool {
+    let o = match json.decode<Lettering>(value) { Ok(item) => item, Err(_) => return false }
     if v.kind != BOX && (o.margins.is_some() || o.text_color.is_some()) { return false }
     if v.kind != TEXT && v.kind != BOX {
         return o.align.is_none() && o.valign.is_none() && o.bold.is_none() && o.italic.is_none() &&
             o.face.is_none() && o.thickness.is_none() && o.font_width.is_none() && o.exclude_sim.is_none()
     }
-    let f = &mut v.typeface
+    apply_lettering(&mut v.typeface, &o)
+}
+
+fn apply_lettering(f: &mut Typeface, o: &Lettering) -> bool {
     if let Some(key) = o.align { f.horizontal = alignment_key(&key, false) }
     if let Some(key) = o.valign { f.vertical = alignment_key(&key, true) }
     if let Some(name) = o.face { f.face = name }
@@ -84,9 +99,9 @@ fn plan_type(v: &mut Spec, o: &Item) -> bool {
         for j in 0..4 { insets[j] = metric(mm[j]).unwrap_or(-1) }
         f.margins = Some(insets)
     }
-    f.bold = o.bold.unwrap_or(false)
-    f.italic = o.italic.unwrap_or(false)
-    f.exclude_sim = o.exclude_sim.unwrap_or(false)
+    f.bold = o.bold.unwrap_or(f.bold)
+    f.italic = o.italic.unwrap_or(f.italic)
+    f.exclude_sim = o.exclude_sim.unwrap_or(f.exclude_sim)
     valid_type(f)
 }
 
@@ -109,7 +124,8 @@ fn plan_contour(s: &mut c.Sheet, v: &Spec, id: u64, at: c.Point, path_points: js
     make_contour(s, v.kind, v.style, id, &points)
 }
 
-fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
+fn append_item(s: &mut c.Sheet, o: &Item, value: json.Value, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
+    let vertices = json.get(value, "vertices")
     let kind = match &o.kind[0..o.kind.len()] {
         "line" => LINE, "arrow" => ARROW, "rectangle" => RECT, "circle" => CIRCLE,
         "arc" => ARC, "text" => TEXT, "text_box" => BOX, "bitmap" => BITMAP, "image" => IMAGE,
@@ -156,17 +172,13 @@ fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], grou
         v.mid = match coordinate(q, at) { Some(p) => p, None => return fail(issue, "Invalid arc point.") }
     }
     if let Some(t) = o.text { v.text = t }
-    if !plan_type(&mut v, o) { return fail(issue, "Check the text alignment, font, margins and text color for this kind.") }
+    if !plan_type(&mut v, value) { return fail(issue, "Check the text alignment, font, margins and text color for this kind.") }
     if let Some(ink) = o.color {
         if ink.len() != 7 || ink[0] != 35 { return fail(issue, "Expected a #RRGGBB color.") }
         v.style.color = str.parse_hex(&ink[1..7]).unwrap_or(0xFFFFFFF)
     }
     if let Some(mode) = o.style {
-        let label: &[u8] = &mode
-        v.style.pattern = match label {
-            "solid" => SOLID, "dashed" => DASH, "dotted" => DOT, "dash_dot" => DASH_DOT,
-            _ => return fail(issue, "Unknown pen style."),
-        }
+        v.style.pattern = match plan_pattern(&mode) { Some(p) => p, None => return fail(issue, "Unknown pen style.") }
     }
     if let Some(size) = o.size { v.style.size = metric(size).unwrap_or(-1) }
     v.style.fill = o.fill.unwrap_or(o.fill_color.is_some())
@@ -248,7 +260,9 @@ pub fn apply_plan(s: &mut c.Sheet, bytes: &[u8], dir: &[u8], issue: &mut Issue) 
     var it = json.iter(plan)
     while let Some(obj) = json.next(&mut it) {
         issue.index += 1
-        if !recognized(obj) { return fail(issue, "Unknown, repeated or null drawing property.") }
+        let chart = json.eq(json.get(obj, "kind"), "table")
+        let keys: &[u8] = if chart { TABLE_KEYS } else { DRAWING_KEYS }
+        if !recognized(obj, keys) { return fail(issue, "Unknown, repeated or null drawing property.") }
         let item = match json.decode<Item>(obj) {
             Ok(v) => v, Err(_) => return fail(issue, "Check required fields, text length and numeric values."),
         }
@@ -258,7 +272,9 @@ pub fn apply_plan(s: &mut c.Sheet, bytes: &[u8], dir: &[u8], issue: &mut Issue) 
             if let Some(id) = map.get(&groups, token) { group = id } else { group = c.fresh()
                 let _ = map.insert(&mut groups, token, group) }
         }
-        if !append_item(&mut staged, &item, json.get(obj, "vertices"), dir, group, issue) { return false }
+        if chart {
+            if !append_table(&mut staged, &item, obj, dir, group, issue) { return false }
+        } else if !append_item(&mut staged, &item, obj, dir, group, issue) { return false }
     }
     if !c.valid(&staged) { return fail(issue, "The resulting sheet is invalid.") }
     c.copy(s, &staged)
