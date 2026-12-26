@@ -35,7 +35,8 @@ fn insert_placement(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet, a: &
     let (_start, at) = sx.span(t, layer)
     replace(&mut changes, at, at, &id)
     link_symbol(&mut changes, t, sx.ROOT, h.board_prefix(&p.sources, a.part), &handoff.symbol_uuid(s.project, v))
-    set_flags(&mut changes, t, sx.ROOT, Some(v.dnp), Some(v.exclude_bom))
+    let mask = p.packages[a.part].area
+    set_flags(&mut changes, t, sx.ROOT, Some(v.dnp || (mask & c.AREA_DNP) != 0), Some(v.exclude_bom || (mask & c.AREA_BOM) != 0))
     place_component_classes(&mut changes, p, t, a.part)
     board_field(&mut changes, t, sx.ROOT, "Reference", &ref_name(v), false)
     board_field(&mut changes, t, sx.ROOT, "Value", &v.value, false)
@@ -128,7 +129,10 @@ fn verified_copy(b: &Board, p: &Plan, q: &Update, s: &c.Sheet) -> bool {
         if index >= b.placements.len() { return false }
         let v = &b.placements[index]
         let source = &s.parts[a.part]
-        if !verify_component_classes(p, b, index, a.part) { return false }
+        let mask = p.packages[a.part].area
+        if v.dnp != (source.dnp || (mask & c.AREA_DNP) != 0) ||
+            excluded(b, index) != (source.exclude_bom || (mask & c.AREA_BOM) != 0) ||
+            !verify_component_classes(p, b, index, a.part) { return false }
         if !right_path(attribute(&b.src.tree, v.node, "path"), h.board_prefix(&p.sources, a.part), &v.symbol) { return false }
         if !str.eq(&v.symbol, &handoff.symbol_uuid(s.project, source)) || !str.eq(&v.reference, &ref_name(source)) ||
             !str.eq(&v.footprint, &source.footprint) || !str.eq(&v.value, &source.value) || !c.same(v.at, a.at) { return false }
@@ -137,6 +141,8 @@ fn verified_copy(b: &Board, p: &Plan, q: &Update, s: &c.Sheet) -> bool {
     if index != b.placements.len() || b.pads.len() < p.board.pads.len() { return false }
     for change in &p.changes {
         if !change.selected || !change.forward { continue }
+        if change.kind == DNP && b.placements[change.target].dnp != str.eq(&change.schematic, "yes") { return false }
+        if change.kind == BOM && excluded(b, change.target) != str.eq(&change.schematic, "yes") { return false }
         if change.kind == COMPONENT_CLASS {
             let add = change.schematic.len() != 0
             let name = if add { &change.schematic } else { &change.board }

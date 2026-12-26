@@ -118,3 +118,46 @@ fn board_creation_uses_matching_metadata_for_kicad_and_native_sources_with_the_s
     assert(str.contains(&bytes[0..changed], "(property \"MPN\" \"\""))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn rule_area_board_changes_are_forward_only_and_recheck_mask_and_geometry() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-area-board-", &mut root).unwrap()
+    let sch = "examples/exchange/divider.kicad_sch"
+    let output = exchange_file(&root, "staged.kicad_pcb")
+    let next = exchange_file(&root, "updated.kicad_pcb")
+    let stale = exchange_file(&root, "stale.kicad_pcb")
+    let excluded = exchange_file(&root, "two.kicad_pcb")
+    var p = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, sch, &mut r))
+    let start = s.parts.len()
+    let center = s.parts[3].at
+    let at = c.nm(center.x - 2500000, center.y - 2500000)
+    var v = dr.rectangle_area(c.nm(5000000, 5000000))
+    let boundary = dr.make(&mut s, &v, 271, at).unwrap()
+    assert(c.place(&mut s, boundary))
+    assert(ix.create_plan(&mut p, &s, sch) && ix.forward(&p, &s, &output))
+    v.rules = c.AREA_DNP | c.AREA_BOM
+    assert(dr.replace(&mut s, start, &v))
+    assert(ix.compare(&mut p, &s, &output) && p.changes.len() == 2 && p.matched == 3)
+    for row in &p.changes {
+        assert((row.kind == ix.DNP || row.kind == ix.BOM) && row.forward && !row.back)
+        assert(str.eq(&row.reference, "R1") && str.eq(&row.schematic, "yes"))
+    }
+    s.parts[start].area_rules = c.AREA_BOM
+    assert(!ix.forward(&p, &s, &stale) && !file.exists(&stale))
+    s.parts[start].area_rules = v.rules
+    s.parts[start].turn = 2
+    assert(!ix.forward(&p, &s, &stale) && !file.exists(&stale))
+    s.parts[start].turn = 0
+    assert(ix.forward(&p, &s, &next))
+    assert(ix.compare(&mut p, &s, &next) && p.changes.len() == 0)
+    s.parts[start].area_rules = c.AREA_BOARD
+    assert(ix.create_plan(&mut p, &s, sch) && p.changes.len() == 2 && ix.forward(&p, &s, &excluded))
+    assert(ix.compare(&mut p, &s, &excluded) && p.matched == 2 && p.changes.len() == 0)
+    assert(ix.compare(&mut p, &s, &next) && p.matched == 2 && p.conflicts > 0)
+    assert(!s.parts[3].exclude_board && !s.parts[3].dnp && !s.parts[3].exclude_bom)
+    dir.remove_all(&root).unwrap()
+}

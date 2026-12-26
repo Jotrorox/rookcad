@@ -64,7 +64,7 @@ pub struct Probe {
 }
 
 struct Package {
-    lead: usize, next: usize, match_id: usize, missing: bool, locked: bool, compatible: bool,
+    lead: usize, next: usize, match_id: usize, missing: bool, locked: bool, compatible: bool, area: u8,
 }
 struct Pin { part: usize, number: usize, group: usize, pad: usize }
 struct Group {
@@ -121,7 +121,7 @@ fn flag(h: u64, v: bool) -> u64 { mix(h, if v { 1 } else { 0 }) }
 fn signature(s: &c.Sheet) -> u64 {
     var h = bytes(s.project, &s.kiid)
     var areas = false
-    for p in &s.parts { if dr.component_flag(p) { areas = true
+    for p in &s.parts { if dr.component_flag(p) || p.area_rules != 0 { areas = true
             break } }
     for i in 0..s.parts.len() {
         let v = &s.parts[i]
@@ -131,7 +131,7 @@ fn signature(s: &c.Sheet) -> u64 {
         h = bytes(bytes(h, &v.mpn), &ref_name(v))
         h = flag(flag(flag(flag(h, v.locked), v.dnp), v.exclude_board), v.exclude_bom)
         h = position(h, v.at)
-        if areas { h = class_signature(h, s, v) }
+        if areas { h = class_signature(mix(h, v.area_rules as u64), s, v) }
         if v.symbol != 0 {
             let m = &c.entry(s, v).meta
             h = bytes(bytes(bytes(h, &m.id), &m.description), &m.datasheet)
@@ -194,6 +194,8 @@ fn path_number(prefix: &[u8]) -> u64 {
 // A symbol UUID can appear in more than one channel of a shared sheet.
 // Match the full path first. A UUID alone is a fallback only if unique.
 fn match_packages(p: &mut Plan, s: &c.Sheet) -> bool {
+    var masks: [u8; >..] = []
+    c.area_effects(s, &mut masks)
     var packages: [map.Slot<u64, usize>; >..] = []
     var units: [map.Slot<UnitKey, bool>; >..] = []
     var refs: [map.Slot<[u8; 32], usize>; >..] = []
@@ -204,8 +206,9 @@ fn match_packages(p: &mut Plan, s: &c.Sheet) -> bool {
     }
     for i in 0..s.parts.len() {
         let v = &s.parts[i]
-        p.packages.push(Package { lead: i, next: c.NONE, match_id: sx.NONE, missing: false, locked: v.locked, compatible: true })
-        if !c.physical(v.kind) || v.exclude_board { continue }
+        let area = c.area_mask(&masks, i)
+        p.packages.push(Package { lead: i, next: c.NONE, match_id: sx.NONE, missing: false, locked: v.locked, compatible: true, area: area })
+        if !c.physical(v.kind) || v.exclude_board || (area & c.AREA_BOARD) != 0 { continue }
         let name = ref_name(v)
         let package = if v.package == 0 { v.uid } else { v.package }
         let first = map.get(&packages, package).unwrap_or(i)
