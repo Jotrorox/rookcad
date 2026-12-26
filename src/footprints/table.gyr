@@ -1,0 +1,68 @@
+use os.env
+use os.file
+use os.path
+use sexpr as sx
+use storage
+use str
+
+// A table is used only when explicitly configured. Expand KiCad directory
+// variables, never arbitrary environment strings or remote library URLs.
+fn expand_uri(out: &mut [u8; >..], parent: &[u8], uri: &[u8]) -> bool {
+    if uri.len() == 0 || uri.len() > 4096 || str.find(uri, 0).is_some() { return false }
+    if !str.starts_with(uri, "${") {
+        if str.find(uri, 58).is_some() && !path.is_abs(uri) { return false }
+        path.join(out, parent, uri)
+        return true
+    }
+    let end = str.find(uri, 125).unwrap_or(0)
+    if end <= 2 { return false }
+    let key = &uri[2..end]
+    if str.eq(key, "KIPRJMOD") {
+        if parent.len() == 0 { out.push(46) } else { out.extend(parent) }
+    } else {
+        if !str.eq(key, "KISYSMOD") && !str.eq(key, "KICAD10_FOOTPRINT_DIR") &&
+            !str.eq(key, "KICAD9_FOOTPRINT_DIR") && !str.eq(key, "KICAD8_FOOTPRINT_DIR") { return false }
+        var dir: [u8; 4097] = undefined
+        let n = env.get(key, &mut dir).unwrap_or(0)
+        if n >= dir.len() { return false }
+        if n > 0 { out.extend(&dir[0..n]) } else {
+            for i in 0..INSTALLATIONS {
+                if file.is_dir(installation(i)) {
+                    out.extend(installation(i))
+                    break
+                }
+            }
+            if out.len() == 0 { return false }
+        }
+    }
+    out.extend(&uri[end + 1..uri.len()])
+    true
+}
+
+pub fn add_table(r: &mut Roots, location: &[u8]) -> bool {
+    if location.len() == 0 || location.len() > 4096 || str.find(location, 0).is_some() { return false }
+    let info = match file.stat(location) { Ok(m) => m, Err(_) => return false }
+    if info.kind != file.Kind.File { return false }
+    let f = match file.open(location) { Ok(f) => f, Err(_) => return false }
+    let length = file.size(&f).unwrap_or(0)
+    var bytes: [u8; >..] = []
+    let ok = length > 0 && length <= 1024 * 1024 && storage.grow(&mut bytes, length as usize) &&
+        file.read_exact_at(&f, &mut bytes, 0).is_ok() && file.size(&f).unwrap_or(0) == length
+    if file.close(f).is_err() || !ok { return false }
+    var t = sx.tree()
+    if !sx.parse(&mut t, &bytes) || !str.eq(sx.head(&t, sx.ROOT), "fp_lib_table") { return false }
+    let parent = path.dirname(location)
+    var k = sx.child(&t, sx.ROOT, "lib")
+    var any = false
+    while k != sx.NONE {
+        if str.eq(sx.head(&t, k), "lib") && sx.child(&t, k, "disabled") == sx.NONE &&
+            str.eq_ignore_case(sx.arg(&t, sx.child(&t, k, "type"), 1), "KiCad") {
+            let alias = sx.arg(&t, sx.child(&t, k, "name"), 1)
+            let uri = sx.arg(&t, sx.child(&t, k, "uri"), 1)
+            var folder: [u8; >..] = []
+            if expand_uri(&mut folder, parent, uri) && add_library(r, &folder, alias) { any = true }
+        }
+        k = sx.next(&t, k)
+    }
+    any
+}
