@@ -222,10 +222,19 @@ A minimal setup is `{"version":1}`. All fields below are optional except
 For transient runs `MAX_STEP` defaults to `STEP`. AC needs an independent
 source with an AC amplitude. Source values accept a DC number or `DC 5`,
 then optional `AC 1` with an optional phase in degrees, then an optional
-time-domain waveform. Supported waveforms are `PULSE` with seven values,
-`SIN` with three to six, `EXP` with six, and `PWL` with increasing time
-and value pairs. A source may be attached to a component, as in the
-example, or added under `sources` in the setup.
+time-domain waveform. Attach a source to a component or add it under
+`sources` in the setup. Use numeric arguments in
+[ngspice source order](https://ngspice.sourceforge.io/docs/ngspice-46-manual.pdf#page=93).
+
+- `PULSE` takes seven values, `SIN` takes three to six, `EXP` takes six
+  and `PWL` takes time and value pairs with strictly increasing times.
+  The spelling `SINE` is accepted. A seventh sine argument must be zero.
+- `AM` and `SFFM` take five to eight values. Specify the frequencies in
+  the order used by your installed ngspice version.
+- Top-level sources support white noise with `TRNOISE(100m 500n)` and
+  uniform or Gaussian samples with `TRRANDOM(1 1u 0 1 0)` or
+  `TRRANDOM(2 1u 0 0.1 0)`. Random samples can change between runs.
+  Their time intervals count against the transient point limit.
 
 ```json
 {

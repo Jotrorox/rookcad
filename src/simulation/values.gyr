@@ -94,7 +94,12 @@ fn positive(s: &[u8]) -> Option<f64> {
     if v > 0.0 { Some(v) } else { None }
 }
 
-fn source_tokens(text: &[u8], out: &mut [u8; >..]) -> bool {
+// Noise and random sources have a time step of their own. Account for
+// these scheduled events in the same budget as the analysis step.
+struct SourceTime { step: f64, allow_random: bool }
+const SOURCE_TIME: SourceTime = SourceTime { step: 0.0, allow_random: true }
+
+fn source_tokens(text: &[u8], out: &mut [u8; >..], library: bool, timing: &mut SourceTime) -> bool {
     // All tokens are reconstructed. Never feed source text directly to
     // ngspice, including text from a component's own value field.
     if text.len() == 0 || text.len() > 2048 { return false }
@@ -118,44 +123,80 @@ fn source_tokens(text: &[u8], out: &mut [u8; >..]) -> bool {
     var dc = false
     var ac = false
     while let Some(k) = words.next() {
-        if !dc && !ac && (str.eq_ignore_case(k, "dc") || number(k).is_some()) {
+        if !dc && !ac && (str.eq_ignore_case(k, "dc") || amount(k, library).is_some()) {
             let item = if str.eq_ignore_case(k, "dc") { words.next().unwrap_or("") } else { k }
-            let n = match number(item) { Some(v) => v, None => return false }
+            let n = match amount(item, library) { Some(v) => v, None => return false }
             fmt.push(out, " DC {:e}", n)
             dc = true
         } else if !ac && str.eq_ignore_case(k, "ac") {
             ac = true
-            let n = match number(words.next().unwrap_or("")) { Some(v) => v, None => return false }
+            let n = match amount(words.next().unwrap_or(""), library) { Some(v) => v, None => return false }
             fmt.push(out, " AC {:e}", n)
             let rest = str.trim(words.rest())
             var ahead = str.fields(rest)
-            if let Some(degrees) = number(ahead.next().unwrap_or("")) {
+            if let Some(degrees) = amount(ahead.next().unwrap_or(""), library) {
                 let _ = words.next()
                 fmt.push(out, " {:e}", degrees)
             }
         } else {
             let pulse = str.eq_ignore_case(k, "pulse")
-            let sine = str.eq_ignore_case(k, "sin")
+            let sine = str.eq_ignore_case(k, "sin") || str.eq_ignore_case(k, "sine")
             let pwl = str.eq_ignore_case(k, "pwl")
             let exp = str.eq_ignore_case(k, "exp")
-            if !pulse && !sine && !pwl && !exp { return false }
+            let fm = str.eq_ignore_case(k, "sffm")
+            let am = str.eq_ignore_case(k, "am")
+            let noise = str.eq_ignore_case(k, "trnoise")
+            let random = str.eq_ignore_case(k, "trrandom")
+            if !pulse && !sine && !pwl && !exp && !am && !fm && !noise && !random { return false }
+            if (noise || random) && !timing.allow_random { return false }
             out.push(b' ')
-            str.push_upper(out, k)
+            if sine { out.extend("SIN") } else { str.push_upper(out, k) }
             out.push(b'(')
             var count: usize = 0
             var previous: f64 = -1.0
+            var values: [f64; 8] = [0.0; 8]
             while let Some(word) = words.next() {
-                let n = match number(word) { Some(v) => v, None => return false }
+                let n = match amount(word, library) { Some(v) => v, None => return false }
+                if !pwl {
+                    if count >= 8 { return false }
+                    values[count] = n
+                }
                 if pwl && count % 2 == 0 {
                     if n < 0.0 || n <= previous { return false }
                     previous = n
                 }
-                if !pwl && count >= 2 && !(sine && count == 5) && n < 0.0 { return false }
+                if (pulse || exp) && count >= 2 && n < 0.0 { return false }
+                if sine {
+                    if count >= 2 && count <= 4 && n < 0.0 { return false }
+                    // SINE has an optional cycle limit in other dialects.
+                    // Only zero is equivalent to an unbounded ngspice SIN.
+                    if count == 6 {
+                        if n != 0.0 || words.next().is_some() { return false }
+                        break
+                    }
+                }
                 if count > 0 { out.push(b' ') }
                 fmt.push(out, "{:e}", n)
                 count += 1
             }
             out.push(b')')
+            if am || fm {
+                if count < 5 || values[3] < 0.0 || values[4] <= 0.0 || values[5] < 0.0 { return false }
+                if fm && values[2] <= 0.0 { return false }
+                return true
+            }
+            if noise || random {
+                if values[1] <= 0.0 { return false }
+                if noise {
+                    // White noise only. Flicker and trap noise require
+                    // independent allocation and duration limits.
+                    if count < 2 || count > 7 || values[0] < 0.0 { return false }
+                    for j in 2..count { if values[j] != 0.0 { return false } }
+                } else if count != 5 || (values[0] != 1.0 && values[0] != 2.0) ||
+                    values[2] < 0.0 || values[3] < 0.0 { return false }
+                if timing.step == 0.0 || timing.step > values[1] { timing.step = values[1] }
+                return true
+            }
             return if pwl { count >= 4 && count % 2 == 0 } else if pulse { count == 7 } else if sine { count >= 3 && count <= 6 } else { count == 6 }
         }
     }
