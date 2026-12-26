@@ -9,13 +9,15 @@ use mem
 const PAGE_SIZE: usize = 48
 struct SymbolChange { index: usize, part: Part }
 struct SymbolPage { rows: [SymbolChange; ..PAGE_SIZE], abort: bool }
+struct DefinitionChange { data: LibraryPage, abort: bool }
 struct LineChange { index: usize, wire: Wire }
 struct OwnerChange { id: usize }
 struct Work {
+    pages: usize, epoch: u64,
     session: u64, revision: u64, project: u64, parts: usize, wires: usize,
     rows: usize, since: u32, reset: bool, proposed_wires: usize,
 }
-const STOP: Work = Work { session: 0, revision: 0, project: 0, parts: 0, wires: 0, rows: 0, since: 0, reset: true, proposed_wires: NONE }
+const STOP: Work = Work { pages: 0, epoch: 0, session: 0, revision: 0, project: 0, parts: 0, wires: 0, rows: 0, since: 0, reset: true, proposed_wires: NONE }
 struct Cancel { revision: u64 }
 struct Done { ready: bool, rejected: bool, generation: u32, mask: usize, full: bool, errors: usize, checked: usize, first: usize, count: usize }
 const CANCELED: Done = Done { ready: false, rejected: false, generation: 0, mask: 0, full: true, errors: 0, checked: 0, first: 0, count: 0 }
@@ -53,8 +55,15 @@ fn receive(s: &mut Sheet, job: Work) -> bool {
     while s.wires.len() < job.wires { s.wires.push(Wire { uid: 0, a: nm(0, 0), b: nm(0, 0) }) }
     for v in mem.values(&lines) { s.wires[v.index] = v.wire }
     let _ = mem.release(lines)
+    if job.pages > 0 || job.epoch == 0 { clear_library(&mut s.library) }
+    for _i in 0..job.pages {
+        let v = thread.qget<DefinitionChange>()
+        if v.abort { return false }
+        append_page(&mut s.library, &v.data)
+    }
+    s.library.epoch = job.epoch
     while s.parts.len() > job.parts { let _ = s.parts.pop() }
-    var n: usize = 0
+    var n = job.pages
     while n < job.rows {
         let page = thread.qget<SymbolPage>()
         if page.abort { return false }
@@ -178,7 +187,10 @@ fn accept(a: &mut Analysis, result: Done, current: bool) {
 
 fn supersede(a: &mut Analysis, block: bool) {
     if a.cancel_sent { return }
-    if a.sent < a.job.rows {
+    if a.sent < a.job.pages {
+        let stop = DefinitionChange { data: EMPTY_LIBRARY_PAGE, abort: true }
+        if block { thread.qput(stop) } else if !thread.qoffer(stop) { return }
+    } else if a.sent < a.job.rows {
         let abort = SymbolPage { rows: [], abort: true }
         if block { thread.qput(abort) } else if !thread.qoffer(abort) { return }
     } else { let _ = thread.qoffer(Cancel { revision: a.job.revision }) }
@@ -188,10 +200,17 @@ fn supersede(a: &mut Analysis, block: bool) {
 fn feed(a: &mut Analysis, s: &Sheet) {
     for _i in 0..16 {
         if a.sent == a.job.rows { break }
+        if a.sent < a.job.pages {
+            let v = DefinitionChange { data: library_page(&s.library, a.sent), abort: false }
+            if !thread.qoffer(v) { break }
+            a.sent += 1
+            continue
+        }
         var page = SymbolPage { rows: [], abort: false }
         let end = (a.sent + PAGE_SIZE).min(a.job.rows)
         for j in a.sent..end {
-            let i = if a.job.reset { j } else { a.rows[j] }
+            let slot = j - a.job.pages
+            let i = if a.job.reset { slot } else { a.rows[slot] }
             page.rows.push(SymbolChange { index: i, part: s.parts[i] }).unwrap()
         }
         if !thread.qoffer(page) { break }
@@ -217,6 +236,7 @@ fn dispatch(a: &mut Analysis, s: &Sheet, proposal: Option<&Sheet>, session: u64,
             }
         }
     }
+    let pages = if a.sent >= a.job.pages && a.job.epoch == s.library.epoch { 0 } else { library_pages(&s.library) }
     a.sent = 0
     a.cancel_sent = false
     a.busy = true
@@ -225,8 +245,8 @@ fn dispatch(a: &mut Analysis, s: &Sheet, proposal: Option<&Sheet>, session: u64,
         proposed_wires = after.wires.len()
         send_move(after, changes)
     }
-    a.job = Work { session: session, revision: revision, project: s.project, parts: s.parts.len(),
-        wires: s.wires.len(), rows: if reset { s.parts.len() } else { a.rows.len() },
+    a.job = Work { pages: pages, epoch: s.library.epoch, session: session, revision: revision, project: s.project, parts: s.parts.len(),
+        wires: s.wires.len(), rows: pages + if reset { s.parts.len() } else { a.rows.len() },
         since: if a.session == session { a.generation } else { 0 }, reset: reset, proposed_wires: proposed_wires }
     thread.qput(lines)
     thread.qput(a.job)

@@ -3,6 +3,7 @@ use circuit as c
 use editor as ed
 use editor.Editor
 use handoff
+use publish
 use mem
 use thread
 
@@ -13,27 +14,29 @@ const AUTOSAVE: u8 = 0
 const PAGE: usize = 64
 struct Row { index: usize, part: c.Part }
 struct Page { rows: [Row; ..PAGE] }
+struct DefinitionPage { data: c.LibraryPage }
 struct WirePatch { index: usize, wire: c.Wire }
 struct Job {
+    ticket: publish.Ticket, pages: usize, epoch: u64,
     kiid: [u8; ..36], kind: u8, path: [u8; ..2048], expected: DiskState,
     state: u64, session: u64, revision: u64, project: u64, grid: i64,
     parts: usize, wires: usize, rows: usize,
 }
-struct Reply { kiid: [u8; ..36], ok: bool, stamp: DiskState, parts: usize, project: u64, grid: i64 }
-const STOP: Job = Job { kiid: [], kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
-const FAILED: Reply = Reply { kiid: [], ok: false, stamp: MISSING, parts: 0, project: 0, grid: 0 }
+struct Reply { pages: usize, epoch: u64, kiid: [u8; ..36], ok: bool, stamp: DiskState, parts: usize, project: u64, grid: i64 }
+const STOP: Job = Job { pages: 0, epoch: 0, ticket: publish.DEFAULT_TICKET, kiid: [], kind: 0, path: [], expected: MISSING, state: 0, session: 0, revision: 0, project: 0, grid: 0, parts: 0, wires: 0, rows: 0 }
+const FAILED: Reply = Reply { pages: 0, epoch: 0, kiid: [], ok: false, stamp: MISSING, parts: 0, project: 0, grid: 0 }
 
 struct Files {
     worker: Option<thread.Thread>,
     job: Job, result: Reply,
     // These identify the exact image available for the next incremental save.
     session: u64, revision: u64, transferred: usize,
-    rows: [Row; >..<], sent: usize,
+    rows: [Row; >..<], sent: usize, page: usize,
     incoming: c.Sheet, received: bool,
 }
 fn files() -> Files {
     Files { worker: None, job: STOP, result: FAILED, session: 0, revision: 0, transferred: 0,
-        rows: [], sent: 0, incoming: c.empty(), received: false }
+        rows: [], sent: 0, page: 0, incoming: c.empty(), received: false }
 }
 
 // Count model records sent to the worker, independently of the size of the
@@ -56,7 +59,9 @@ fn read_job(sheet: &mut c.Sheet, path: &[u8]) {
     // Announce a successful open only after the mapping is queued. A poll
     // of a flat reply then guarantees that receiving the owner cannot wait.
     thread.qput(wires)
-    thread.qput(Reply { kiid: sheet.kiid, ok: true, stamp: before, parts: sheet.parts.len(), project: sheet.project, grid: sheet.grid })
+    let pages = c.library_pages(&sheet.library)
+    thread.qput(Reply { pages: pages, epoch: sheet.library.epoch, kiid: sheet.kiid, ok: true, stamp: before, parts: sheet.parts.len(), project: sheet.project, grid: sheet.grid })
+    for n in 0..pages { thread.qput(DefinitionPage { data: c.library_page(&sheet.library, n) }) }
     var page = Page { rows: [] }
     for i in 0..sheet.parts.len() {
         page.rows.push(Row { index: i, part: sheet.parts[i] }).unwrap()
@@ -81,6 +86,12 @@ fn receive_patch(s: &mut c.Sheet, job: &Job) {
     let lines = thread.qget<mem.Buffer<WirePatch>>()
     for item in mem.values(&lines) { s.wires[item.index] = item.wire }
     let _ = mem.release(lines)
+    if job.epoch == 0 || job.pages > 0 { c.clear_library(&mut s.library) }
+    for _i in 0..job.pages {
+        let page = thread.qget<DefinitionPage>()
+        c.append_page(&mut s.library, &page.data)
+    }
+    s.library.epoch = job.epoch
     var count: usize = 0
     while count < job.rows {
         let page = thread.qget<Page>()
@@ -89,7 +100,8 @@ fn receive_patch(s: &mut c.Sheet, job: &Job) {
     }
 }
 
-fn perform(s: &c.Sheet, kind: u8, path: &[u8], expected: DiskState) -> bool {
+fn perform(s: &c.Sheet, kind: u8, path: &[u8], expected: DiskState, ticket: &publish.Ticket) -> bool {
+    if kind >= ed.PRINT_PDF && kind <= ed.PRINT_PACKAGE { return perform_publish(s, path, kind, ticket) }
     match kind {
         ed.SAVE => write_if_current(s, path, expected),
         ed.KICAD | ed.CSV => handoff.export_file(s, path, kind == ed.CSV),
@@ -110,7 +122,7 @@ fn worker() {
             read_job(&mut sheet, &job.path)
         } else {
             receive_patch(&mut sheet, &job)
-            let ok = perform(&sheet, job.kind, &job.path, job.expected)
+            let ok = perform(&sheet, job.kind, &job.path, job.expected, &job.ticket)
             thread.qput(Reply { ok: ok, stamp: disk_state(&job.path), ..FAILED })
         }
     }
@@ -155,11 +167,13 @@ fn submit(r: &mut Recovery, e: &Editor, path: &[u8], kind: u8, expected: DiskSta
         if let Ok(t) = thread.spawn(worker) { f.worker = Some(t) } else { return false }
     }
     let s = ed.committed(e)
-    f.job = Job { kiid: s.kiid, kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
+    f.page = 0
+    f.job = Job { pages: 0, epoch: s.library.epoch, ticket: e.printing.ticket, kiid: s.kiid, kind: kind, path: [], expected: expected, state: ed.state(e), session: e.session,
         revision: e.revision, project: s.project, grid: s.grid, parts: s.parts.len(), wires: s.wires.len(), rows: 0 }
     f.job.path.extend(path)
     f.received = false
     if kind == ed.OPEN {
+        c.clear_library(&mut f.incoming.library)
         f.incoming.parts.clear()
         f.incoming.wires.clear()
         // A failed read can still replace the worker's old staging sheet.
@@ -170,6 +184,10 @@ fn submit(r: &mut Recovery, e: &Editor, path: &[u8], kind: u8, expected: DiskSta
         if !freeze(f, s, changes, &mut lines) {
             let _ = mem.release(lines)
             return false
+        }
+        if f.session == 0 || f.incoming.library.epoch != s.library.epoch {
+            c.copy_library(&mut f.incoming.library, &s.library)
+            f.job.pages = c.library_pages(&f.incoming.library)
         }
         f.job.rows = f.rows.len()
         thread.qput(lines)
@@ -186,6 +204,13 @@ fn submit(r: &mut Recovery, e: &Editor, path: &[u8], kind: u8, expected: DiskSta
 // pages through typed queues without ever waiting on the worker in a frame.
 fn transmit(f: &mut Files, blocking: bool) -> bool {
     var pages: usize = 0
+    while f.page < f.job.pages {
+        if !blocking && pages == 16 { return false }
+        let block = DefinitionPage { data: c.library_page(&f.incoming.library, f.page) }
+        if blocking { thread.qput(block) } else if !thread.qoffer(block) { return false }
+        f.page += 1
+        pages += 1
+    }
     while f.sent < f.rows.len() {
         if !blocking && pages == 16 { return false }
         var page = Page { rows: [] }
@@ -212,6 +237,15 @@ fn advance(f: &mut Files, blocking: bool) -> bool {
         let _ = mem.release(lines)
     }
     var pages: usize = 0
+    while f.page < f.result.pages {
+        if !blocking && pages == 16 { return false }
+        var packet: DefinitionPage = undefined
+        if blocking { packet = thread.qget<DefinitionPage>() } else if !thread.qpoll(&mut packet) { return false }
+        c.append_page(&mut f.incoming.library, &packet.data)
+        f.page += 1
+        pages += 1
+    }
+    f.incoming.library.epoch = f.result.epoch
     while f.incoming.parts.len() < f.result.parts {
         if !blocking && pages == 16 { return false }
         var page: Page = undefined
@@ -223,7 +257,7 @@ fn advance(f: &mut Files, blocking: bool) -> bool {
 }
 
 fn poll_delay(f: &Files) -> u64 {
-    if f.sent < f.rows.len() || f.received { 1000 } else { 16000 }
+    if f.page < f.job.pages || f.sent < f.rows.len() || f.received { 1000 } else { 16000 }
 }
 
 fn complete(r: &mut Recovery, e: &mut Editor) {
@@ -297,11 +331,11 @@ pub fn open_async(r: &mut Recovery, e: &mut Editor, path: &[u8]) {
 
 pub fn export_async(r: &mut Recovery, e: &mut Editor, path: &[u8], code: u8) {
     if path.len() == 0 || path.len() > 2048 || busy(r, e) { return }
-    if code != ed.CSV && code != ed.KICAD && code != ed.BUNDLE { return }
+    if code != ed.CSV && code != ed.KICAD && code != ed.BUNDLE && (code < ed.PRINT_PDF || code > ed.PRINT_PACKAGE) { return }
     if submit(r, e, path, code, MISSING) {
         ed.note(e, "Exporting…")
     } else {
-        let ok = perform(ed.committed(e), code, path, MISSING)
+        let ok = perform(ed.committed(e), code, path, MISSING, &e.printing.ticket)
         ed.note(e, if ok { "Export complete" } else { "Export failed. Check electrical errors and choose a new destination." })
     }
 }

@@ -3,6 +3,7 @@ use circuit as c
 use str
 use fmt
 use project
+use editor as ed
 use os.file
 use os.temp
 use os.dir
@@ -126,4 +127,55 @@ fn portable_library_retains_active_revisions_and_sparse_pin_overrides() {
     file.remove(&path).unwrap()
     file.remove(&next).unwrap()
     dir.remove(&root).unwrap()
+}
+
+#[test]
+fn shared_library_reaches_both_workers_and_survives_undo() {
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    var sym = sy.empty()
+    large_device(&mut sym)
+    let p = c.from_symbol(&mut e.sheet, &sym, "Local:Controller", 20, 1, c.pt(0, 0)).unwrap()
+    assert(c.place(&mut e.sheet, p))
+    ed.reset(&mut e)
+    var a = c.analysis()
+    assert(c.start_analysis(&mut a))
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 144)
+    assert(c.set_marked(&mut e.sheet, 0, 143, true))
+    ed.publish_records(&mut e, &[0], &[])
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 143)
+    ed.undo(&mut e, false)
+    assert(!c.terminal_marked(ed.committed(&e), &ed.committed(&e).parts[0], 143))
+    ed.undo(&mut e, true)
+    assert(c.terminal_marked(ed.committed(&e), &ed.committed(&e).parts[0], 143))
+
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-library-worker-", &mut root).unwrap()
+    let path = model_path(&root, "sheet.rooksch")
+    var r = project.recovery()
+    project.save_async(&mut r, &mut e, &path)
+    assert(r.writing)
+    assert(c.set_alternate(&mut e.sheet, 0, 142, 1))
+    ed.publish_records(&mut e, &[0], &[])
+    project.flush(&mut r, &mut e)
+    assert(ed.dirty(&e))
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e))
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 0)
+    project.open_async(&mut r, &mut e, &path)
+    assert(r.writing)
+    project.flush(&mut r, &mut e)
+    assert(e.sheet.library.entries.len() == 1 && e.sheet.parts.len() == 1)
+    assert(c.terminal_marked(&e.sheet, &e.sheet.parts[0], 143))
+    assert(str.eq(c.terminal_name(&e.sheet, &e.sheet.parts[0], 142), "GPIO143"))
+    while ed.poll_nets(&mut e, &mut a) {}
+    assert(c.report().warnings == 143)
+    c.stop_analysis(&mut a)
+    project.release(&mut r, None)
+    dir.remove_all(&root).unwrap()
 }
