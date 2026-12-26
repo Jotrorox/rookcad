@@ -1,0 +1,100 @@
+use circuit as c
+use editor as ed
+use editor.Editor
+use fmt
+use footprints as fp
+use gfx
+use str
+
+fn mapping_click(e: &mut Editor, f: ed.PackageFrame) -> bool {
+    if e.mx < f.split && e.my >= f.y + 62.0 && e.my < f.y + 98.0 {
+        ed.edit_mapping_name(e, true)
+        return true
+    }
+    ed.edit_mapping_name(e, false)
+    if e.mx < f.split { return false }
+    let v = pad_view(e, f.split + 16.0, f.y + 105.0, f.x + f.w - f.split - 32.0, f.h - 259.0)
+    let hit = pad_at(e, v)
+    let m = &e.packages.model
+    if hit < m.pads.len() && m.pads[hit].electrical {
+        let pad = fp.find(m, &m.pads[hit].number).unwrap_or(fp.UNBOUND)
+        ed.link_pad(e, pad)
+    }
+    true
+}
+
+fn mapping_label(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32) {
+    let a = d.scale
+    let edit = e.packages.mapper.editing
+    let name = &e.packages.mapper.name
+    let color = if !fp.valid_mapped_name(name) { WARM } else if edit { MINT } else { 0x4B596C }
+    rect(d, x, y, w, 36.0, 6.0, FP_PAPER)
+    gfx.border(d.r, x * a, y * a, w * a, 36.0 * a, 6.0 * a, a, gfx.rgb(color))
+    text(d, x + 12.0, y + 22.0, 12.0, "Copy name", MUTED)
+    let width = run_width(d.mono, 12.5 * a, name) / a
+    let start = x + 92.0 - (width - w + 110.0).max(0.0)
+    gfx.push_clip(d.r, (x + 87.0) * a, y * a, (w - 95.0) * a, 36.0 * a)
+    if edit && e.packages.marked { rect(d, start, y + 7.0, width, 22.0, 3.0, 0x315A78) }
+    mono(d, start, y + 22.0, 12.5, name, FG, false)
+    if edit && !e.packages.marked { rect(d, start + width, y + 10.0, 1.5, 16.0, 0.0, MINT) }
+    gfx.pop_clip(d.r)
+}
+
+fn mapping_row(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, row: usize, color: u32) {
+    let map = &e.packages.mapper.draft
+    let link = map.links[row]
+    let part = &e.sheet.parts[link.part as usize]
+    let pin = link.pin as usize
+    let label = c.terminal_name(&e.sheet, part, pin)
+    let name: &[u8] = if str.eq(label, "~") { "" } else { label }
+    let number = fp.mapping_number(map, &e.sheet, row)
+    var b: [u8; 256] = undefined
+    let n = fmt.write(&mut b, "Pin {}   {}", number, name).unwrap_or(0)
+    package_text(d, x + 12.0, y + 17.0, w * 0.58, 14.0, &b[0..n], color)
+    let role = c.role_name(c.terminal_role(&e.sheet, part, pin))
+    let l = fmt.write(&mut b, "{}{}    {}", c.ref_prefix(part), part.number, role).unwrap_or(0)
+    package_text(d, x + 12.0, y + 34.0, w * 0.58, 12.0, &b[0..l], MUTED)
+    let px = x + w * 0.65
+    if link.pad as usize == fp.UNBOUND {
+        text(d, px, y + 25.0, 13.0, "Unassigned", WARM)
+    } else {
+        let original = fp.contact(&e.packages.model, link.pad as usize)
+        let changed = !str.eq(original, number)
+        let count = fmt.write(&mut b, "←  Pad {}", original).unwrap_or(0)
+        package_text(d, px, y + 25.0, w * 0.35 - 8.0, 13.0, &b[0..count], if changed { BLUE } else { color })
+    }
+}
+
+fn mapping_details(d: &mut Draw, e: &Editor, x: f32, bottom: f32, w: f32, hit: usize) {
+    let map = &e.packages.mapper.draft
+    let m = &e.packages.model
+    let k = if hit < m.pads.len() && m.pads[hit].electrical {
+        fp.find(m, &m.pads[hit].number).unwrap_or(fp.UNBOUND)
+    } else { ed.mapping_cursor(e) }
+    let original = fp.contact(m, k)
+    let pin = fp.mapping_number(map, &e.sheet, e.row)
+    var b: [u8; 256] = undefined
+    let n = fmt.write(&mut b, "Source pad {}    →    Pin {}    ·    {} open    {} changed", original, pin, map.missing, map.changed).unwrap_or(0)
+    package_text(d, x, bottom - 132.0, w, 13.0, &b[0..n], if map.missing == 0 { MINT } else { WARM })
+    let owner = fp.mapped_pin(map, k)
+    if owner != fp.UNBOUND && owner != e.row {
+        let num = fp.mapping_number(map, &e.sheet, owner)
+        let n2 = if fp.mapped_pad(map, e.row) == fp.UNBOUND {
+            fmt.write(&mut b, "Linking this pad will disconnect pin {}.", num).unwrap_or(0)
+        } else {
+            fmt.write(&mut b, "Linking this pad will swap with pin {}.", num).unwrap_or(0)
+        }
+        package_text(d, x, bottom - 111.0, w, 12.0, &b[0..n2], BLUE)
+    } else {
+        package_text(d, x, bottom - 111.0, w, 12.0, "Choose a pin, then click a pad. Pad labels show original numbers.", MUTED)
+    }
+    if e.packages.mapper.error != fp.OK {
+        package_text(d, x, bottom - 81.0, w, 13.0, fp.message(e.packages.mapper.error), WARM)
+    } else if !fp.valid_mapped_name(&e.packages.mapper.name) {
+        package_text(d, x, bottom - 81.0, w, 13.0, fp.message(fp.INVALID_NAME), WARM)
+    } else {
+        let id = fp.mapped_id(&e.packages.mapper.name)
+        package_text(d, x, bottom - 81.0, w, 12.5, &id, FG)
+    }
+    text(d, ed.package_frame(e).x + 124.0, bottom - 27.0, 12.0, "← →   Pad    Space   Link", MUTED)
+}

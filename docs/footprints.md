@@ -32,6 +32,13 @@ package, then returns to the refreshed report after assignment. **Show all
 parts** includes valid assignments so you can also review or replace them.
 The report opens on all parts when every package passes.
 
+For a batch change, tick the boxes beside the components and choose
+**Choose for group**. For example, select two connectors to give them the
+same replacement footprint. **Select all** includes the entire filtered
+report, even rows below the fold. **Clear**, **Rescan**, and changing the
+report filter clear those checkboxes. Verify the selected count in the
+header before assigning.
+
 | Key | Action |
 | --- | --- |
 | Up / Down, Page Up / Page Down, Home / End | Move through results |
@@ -39,6 +46,9 @@ The report opens on all parts when every package passes.
 | Tab | Switch between the browser and the report |
 | Esc | Close |
 | L | Locate the selected report row |
+| Space | Tick or untick a report row |
+| Ctrl+A in the report | Select all listed packages or clear the current group |
+| Ctrl+M in the browser | Open the pad mapper |
 | Ctrl+P | Toggle exact pad matching |
 | Ctrl+F | Toggle the symbol filter or show all parts in the report |
 | Ctrl+R | Rescan |
@@ -48,18 +58,58 @@ The report opens on all parts when every package passes.
 
 On macOS, Command also works in place of Control.
 
+## Map pins to different pad numbers
+
+If a connector has pins `1` and `2` but the footprint uses `A2` and `A10`,
+make a renumbered copy. This also works for a reversed connector pinout.
+
+1. Select the components, open the browser and choose the source footprint.
+   Turn off **Match pads** if different numbers hide it. Click **Map pads…**.
+2. Select a symbol pin on the left and click its physical pad on the right.
+   The preview always displays the original pad numbers. Changing two
+   assigned endpoints swaps them. Linking a free pin to an occupied pad
+   leaves its old owner open. **Unlink** clears one connection.
+3. **Reset** links identical numbers. **By order** pairs the two lists in
+   natural order, so `A2` precedes `A10`. **Reverse** pairs pins in ascending
+   order with pads in descending order. These commands do not infer polarity
+   or orientation. Check the pin names and manufacturer drawing.
+4. Click **Copy name** to replace the suggested name. Use up to 128 ASCII
+   letters, digits or `_ + - .` characters, with no leading or trailing dot.
+   Resolve all open pins, then choose **Save copy + assign**. **Library**
+   discards the draft and returns to the previous search.
+
+Use Up and Down for pins, Left and Right for source pads, Space to link,
+Delete to unlink, Tab for the next open pin and Ctrl+R to reset. Press N
+to edit the copy name. Enter finishes name editing, then Enter saves.
+Esc leaves the name field or returns to the browser.
+
+The mapper requires equal counts of distinct pins and electrical contacts,
+up to 4,096. All selected packages must use the same set of pin numbers.
+Pads sharing a number move together. Holes, paste apertures, copper geometry,
+graphics and model references are preserved. A source change during editing,
+a net tie, board-specific pad connection data or a name conflict prevents
+saving. The original library file is never overwritten.
+
+RookCAD creates a new `RookCAD_Mapped:Name` footprint in
+`~/.rookcad/RookCAD_Mapped.pretty`. Set `ROOKCAD_MAPPED_FOOTPRINT_DIR` to
+choose a different output directory. Undo restores all previous assignments
+together and keeps the reusable library copy. The `--bundle` command
+includes the referenced copies and a project-local `fp-lib-table` for KiCad.
+External 3D models still need to be available at their referenced paths.
+
 ## Library search paths
 
 A footprint ID such as `Resistor_SMD:R_0805_2012Metric` resolves to
 `Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod`. The first matching file
 wins. RookCAD looks in the following locations in order.
 
-1. `ROOKCAD_FOOTPRINT_PATH`, a list of library roots, individual `.pretty`
+1. The mapped-copy directory above, under the nickname `RookCAD_Mapped`.
+2. `ROOKCAD_FOOTPRINT_PATH`, a list of library roots, individual `.pretty`
    folders or explicit `fp-lib-table` files. Separate entries with a colon on
    macOS and Linux, or a semicolon on Windows.
-2. `ROOKCAD_FOOTPRINT_DIR`, `KICAD10_FOOTPRINT_DIR`,
+3. `ROOKCAD_FOOTPRINT_DIR`, `KICAD10_FOOTPRINT_DIR`,
    `KICAD9_FOOTPRINT_DIR`, `KICAD8_FOOTPRINT_DIR` and `KISYSMOD`.
-3. Standard KiCad application locations on macOS, common Linux system,
+4. Standard KiCad application locations on macOS, common Linux system,
    Flatpak and Snap paths, and KiCad 10 under Windows Program Files.
 
 For a project-specific table and an extra library in a shell, run
@@ -111,8 +161,8 @@ A match establishes numbering only. Check polarity, package dimensions,
 pitch, manufacturer pin functions and the datasheet before layout. The
 2D preview approximates graphics and custom pads. It omits text, 3D models,
 zones and manufacturing-specific clearances. Use a PCB editor for fabrication
-review. RookCAD reads the local files and stores their IDs in the schematic.
-It leaves the library files unchanged.
+review. RookCAD stores footprint IDs in the schematic. Keep the corresponding
+libraries available to everyone editing the project.
 
 KiCad documents the [footprint file format](https://dev-docs.kicad.org/en/file-formats/sexpr-footprint/)
 and [pad and drawing syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/).

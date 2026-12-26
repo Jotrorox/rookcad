@@ -13,6 +13,7 @@ pub const FP_ROW: f32 = 44.0
 // Only identifiers stay cached. The selected file is read on demand and
 // assignment reopens it before changing the committed package records.
 pub struct Packages {
+    pub mapper: PackageMap, pub chosen: usize,
     pub roots: fp.Roots, pub catalog: fp.Catalog, pub model: fp.Model, pub report: fp.Report,
     pub issue: fp.Issue, pub query: [u8; ..256], pub filters: [u8; ..512],
     pub filter_problem: u8, last_draw: u64,
@@ -25,6 +26,7 @@ pub struct Packages {
 
 fn packages() -> Packages {
     Packages {
+        mapper: EMPTY_PACKAGE_MAP, chosen: 0,
         roots: fp.EMPTY_ROOTS, catalog: fp.catalog(), model: fp.model(), report: fp.report(),
         issue: fp.Issue { id: c.NONE, code: fp.NOT_ASSIGNABLE, number: [] },
         filter_problem: fp.OK, last_draw: 0,
@@ -34,7 +36,7 @@ fn packages() -> Packages {
     }
 }
 
-pub fn package_menu(code: u8) -> bool { code == FP_BROWSE || code == FP_CHECK }
+pub fn package_menu(code: u8) -> bool { code == FP_BROWSE || code == FP_CHECK || code == FP_MAP }
 
 pub struct PackageFrame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub split: f32 }
 
@@ -46,6 +48,7 @@ pub fn package_frame(e: &Editor) -> PackageFrame {
 }
 
 pub fn package_rows(e: &Editor) -> usize {
+    if e.menu == FP_MAP { return e.packages.mapper.draft.links.len() }
     if e.menu == FP_CHECK { e.packages.report.issues.len() } else { fp.results(&e.packages.catalog) }
 }
 
@@ -64,6 +67,7 @@ pub fn package_valid(e: &Editor) -> bool {
 }
 
 pub fn package_id(e: &Editor) -> &[u8] {
+    if e.menu == FP_MAP { return &e.packages.mapper.draft.source }
     if e.menu == FP_CHECK {
         let i = e.packages.issue.id
         if package_valid(e) && i < e.sheet.parts.len() { return &e.sheet.parts[i].footprint }
@@ -84,6 +88,13 @@ fn terminal_by_number(e: &Editor, id: usize, number: &[u8]) -> Option<(usize, us
 // including terminals that belong to a sibling schematic unit.
 pub fn package_terminal(e: &Editor, number: &[u8]) -> Option<(usize, usize)> {
     if !package_valid(e) || number.len() == 0 { return None }
+    if e.menu == FP_MAP {
+        let k = fp.find(&e.packages.model, number).unwrap_or(fp.UNBOUND)
+        let row = fp.mapped_pin(&e.packages.mapper.draft, k)
+        if row >= e.packages.mapper.draft.links.len() { return None }
+        let item = e.packages.mapper.draft.links[row]
+        return Some((item.part as usize, item.pin as usize))
+    }
     let id = if e.menu == FP_CHECK { e.packages.issue.id } else { e.packages.target }
     if id >= e.sheet.parts.len() { return None }
     if let Some(pin) = terminal_by_number(e, id, number) { return Some(pin) }
@@ -126,6 +137,7 @@ pub fn package_zoom(e: &mut Editor, factor: f32, x: f32, y: f32) {
 }
 
 fn preview_package(e: &mut Editor) {
+    e.packages.mapper.error = fp.OK
     package_fit(e)
     e.packages.model.loaded = false
     e.packages.issue = fp.Issue { id: c.NONE, code: fp.MISSING_ID, number: [] }
@@ -145,6 +157,10 @@ fn preview_package(e: &mut Editor) {
 }
 
 pub fn select_package(e: &mut Editor, row: usize) {
+    if e.menu == FP_MAP {
+        pick_mapping_pin(e, row)
+        return
+    }
     if row >= package_rows(e) || e.row == row { return }
     e.row = row
     e.packages.first = package_first(e)
@@ -176,6 +192,7 @@ fn search_packages(e: &mut Editor, current: bool) {
 }
 
 fn inspect_packages(e: &mut Editor, row: usize, show_passing: bool) {
+    clear_package_choices(e)
     let valid = fp.inspect(&mut e.packages.report, &e.sheet, &e.packages.roots, true)
     if valid && show_passing && e.packages.report.checked > 0 { e.packages.all = true }
     e.packages.failures = 0
@@ -202,6 +219,10 @@ pub fn refresh_packages(e: &mut Editor) {
 }
 
 fn open_packages(e: &mut Editor, code: u8) {
+    if code == FP_MAP {
+        begin_mapping(e)
+        return
+    }
     if e.blocked || e.verifying { return }
     finish_field(e)
     cancel(e)
@@ -214,6 +235,7 @@ fn open_packages(e: &mut Editor, code: u8) {
     e.packages.repair = false
     e.packages.target = c.NONE
     e.packages.selected = 0
+    e.packages.chosen = 0
     e.packages.filter_problem = fp.OK
     if fp.matching(&e.packages.catalog) { let _ = fp.match_selection(&mut e.packages.catalog, &e.sheet, &[]) }
     if code == FP_CHECK {
@@ -309,24 +331,38 @@ pub fn package_primary(e: &mut Editor) {
         let id = e.packages.issue.id
         if id >= e.sheet.parts.len() { return }
         let row = e.row
-        clear_group(e)
-        e.selected = id
+        if e.packages.chosen == 0 {
+            clear_group(e)
+            e.selected = id
+        }
         open_packages(e, FP_BROWSE)
         e.packages.previous = row
         e.packages.repair = true
         return
     }
-    if e.packages.issue.code != fp.OK { return }
+    let mapping = e.menu == FP_MAP
+    if !mapping && e.packages.issue.code != fp.OK { return }
     var ids: [usize; >..<] = []
     package_targets(&mut ids, e)
-    let name = fp.choice(&e.packages.catalog, e.row)
-    let result = fp.assign(&mut e.sheet, &e.packages.roots, &ids, name)
-    if result.code != fp.OK {
-        // A library may have changed since the user chose this candidate.
-        // Refresh the drawing as well as the reason assignment was refused.
-        preview_package(e)
-        e.packages.issue = result
-        return
+    if mapping {
+        let result = fp.save_mapping(&e.packages.mapper.draft, &e.packages.model, &mut e.sheet,
+            &e.packages.roots, &ids, &e.packages.mapper.name)
+        if result.code != fp.OK {
+            e.packages.mapper.error = result.code
+            return
+        }
+        e.packages.roots = fp.discover()
+        e.packages.scanned = false
+    } else {
+        let name = fp.choice(&e.packages.catalog, e.row)
+        let result = fp.assign(&mut e.sheet, &e.packages.roots, &ids, name)
+        if result.code != fp.OK {
+            // A library may have changed since the user chose this candidate.
+            // Refresh the drawing as well as the reason assignment was refused.
+            preview_package(e)
+            e.packages.issue = result
+            return
+        }
     }
     // Include sibling units that were updated outside of the selection.
     ids.clear()
@@ -341,11 +377,16 @@ pub fn package_primary(e: &mut Editor) {
         inspect_packages(e, e.packages.previous, false)
     } else {
         cancel(e)
-        note(e, if ids.len() > 0 { "Assigned footprint" } else { "Footprint is already assigned" })
+        note(e, if mapping { "Saved a new RookCAD_Mapped copy and assigned it" }
+            else if ids.len() > 0 { "Assigned footprint" } else { "Footprint is already assigned" })
     }
 }
 
 fn package_text(e: &mut Editor, text: &[u8]) {
+    if e.menu == FP_MAP {
+        mapping_text(e, text)
+        return
+    }
     if e.menu != FP_BROWSE { return }
     let keep = if e.packages.marked { 0 } else { e.packages.query.len() }
     if text.len() > 256 - keep { return }
@@ -381,6 +422,10 @@ fn scroll_packages(e: &mut Editor, down: bool) {
 }
 
 fn footprint_key(e: &mut Editor, k: Key, mods: win.Mods) {
+    if e.menu == FP_MAP {
+        mapping_key(e, k, mods)
+        return
+    }
     let control = mods.cmd || mods.ctrl
     match k {
         Key.Escape => cancel(e),
@@ -400,7 +445,11 @@ fn footprint_key(e: &mut Editor, k: Key, mods: win.Mods) {
                 search_packages(e, false)
             }
         },
-        Key.A => if control && e.menu == FP_BROWSE { e.packages.marked = true },
+        Key.Space => if e.menu == FP_CHECK { mark_package(e, e.row) },
+        Key.M => if control { begin_mapping(e) },
+        Key.A => if control {
+            if e.menu == FP_CHECK { mark_packages(e) } else { e.packages.marked = true }
+        },
         Key.C => if control {
             if e.packages.marked { win.clipboard_set(&e.packages.query) } else { win.clipboard_set(package_id(e)) }
         },

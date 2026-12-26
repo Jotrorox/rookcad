@@ -1,0 +1,205 @@
+use circuit as c
+use footprints as fp
+use str
+use win
+use win.Key
+
+pub const FP_MAP: u8 = 192
+pub struct PackageMap {
+    pub draft: fp.Mapping, pub name: fp.MappedName, pub editing: bool, pub error: u8,
+    pub cursor: usize, previous: usize, first: usize,
+}
+
+const EMPTY_PACKAGE_MAP: PackageMap = PackageMap { draft: fp.EMPTY_MAPPING, name: [], editing: false,
+    error: fp.OK, cursor: 0, previous: 0, first: 0 }
+
+// The check report has one row per package. Use the existing editor
+// selection so an assignment works the same from the report or canvas.
+fn clear_package_choices(e: &mut Editor) {
+    if e.packages.chosen == 0 { return }
+    clear_group(e)
+    e.selected = c.NONE
+    e.packages.chosen = 0
+}
+
+pub fn mark_package(e: &mut Editor, row: usize) {
+    if e.menu != FP_CHECK || !package_valid(e) || row >= package_rows(e) { return }
+    if e.packages.chosen == 0 {
+        clear_group(e)
+        e.selected = c.NONE
+    }
+    toggle(e, e.packages.report.issues[row].id)
+    e.packages.chosen = e.grouped
+    select_package(e, row)
+}
+
+pub fn mark_packages(e: &mut Editor) {
+    if e.menu != FP_CHECK || !package_valid(e) { return }
+    if e.packages.chosen > 0 {
+        clear_package_choices(e)
+        return
+    }
+    clear_group(e)
+    e.selected = c.NONE
+    for v in &e.packages.report.issues { include(e, v.id) }
+    e.packages.chosen = e.grouped
+}
+
+pub fn begin_mapping(e: &mut Editor) {
+    if e.menu != FP_BROWSE || !package_valid(e) || e.packages.selected == 0 || !e.packages.model.loaded { return }
+    var ids: [usize; >..<] = []
+    package_targets(&mut ids, e)
+    let source = fp.choice(&e.packages.catalog, e.row)
+    let v = fp.prepare_mapping(&mut e.packages.mapper.draft, &e.packages.model, &e.sheet, &ids, source)
+    e.packages.mapper.error = v.code
+    if v.code != fp.OK { return }
+    e.packages.mapper.name = fp.suggest_mapping_name(&e.packages.model)
+    e.packages.mapper.previous = e.row
+    e.packages.mapper.first = e.packages.first
+    e.packages.mapper.cursor = 0
+    e.packages.mapper.editing = false
+    e.packages.marked = false
+    e.menu = FP_MAP
+    e.row = 0
+    e.packages.first = 0
+    package_fit(e)
+    pick_mapping_pin(e, 0)
+    if fp.mapped_pad(&e.packages.mapper.draft, 0) != fp.UNBOUND { next_unbound(e) }
+}
+
+pub fn leave_mapping(e: &mut Editor) {
+    if e.menu != FP_MAP { return }
+    e.menu = FP_BROWSE
+    e.row = e.packages.mapper.previous
+    e.packages.first = e.packages.mapper.first
+    e.packages.marked = false
+    preview_package(e)
+}
+
+pub fn edit_mapping_name(e: &mut Editor, active: bool) {
+    e.packages.mapper.editing = active
+    e.packages.marked = active
+}
+
+fn mapping_text(e: &mut Editor, text: &[u8]) {
+    if !e.packages.mapper.editing { return }
+    let keep = if e.packages.marked { 0 } else { e.packages.mapper.name.len() }
+    if text.len() > 128 - keep { return }
+    if e.packages.marked { e.packages.mapper.name.clear() }
+    e.packages.marked = false
+    e.packages.mapper.name.extend(text)
+    e.packages.mapper.error = fp.OK
+}
+
+fn pick_mapping_pin(e: &mut Editor, row: usize) {
+    if row >= e.packages.mapper.draft.links.len() { return }
+    edit_mapping_name(e, false)
+    e.row = row
+    e.packages.first = package_first(e)
+    let a = &e.packages.mapper.draft
+    let current = fp.mapped_pad(a, row)
+    for k in 0..a.order.len() {
+        let pad = a.order[k] as usize
+        if pad == current || (current == fp.UNBOUND && fp.mapped_pin(a, pad) == fp.UNBOUND) {
+            e.packages.mapper.cursor = k
+            break
+        }
+    }
+}
+
+fn next_unbound(e: &mut Editor) {
+    if e.packages.mapper.draft.missing == 0 { return }
+    let n = package_rows(e)
+    for k in 1..n + 1 {
+        let next = (e.row + k) % n
+        if fp.mapped_pad(&e.packages.mapper.draft, next) == fp.UNBOUND {
+            pick_mapping_pin(e, next)
+            return
+        }
+    }
+}
+
+pub fn mapping_cursor(e: &Editor) -> usize {
+    let k = e.packages.mapper.cursor
+    if k < e.packages.mapper.draft.order.len() { e.packages.mapper.draft.order[k] as usize } else { fp.UNBOUND }
+}
+
+pub fn link_pad(e: &mut Editor, pad: usize) {
+    if e.menu != FP_MAP || !package_valid(e) { return }
+    if fp.connect(&mut e.packages.mapper.draft, &e.packages.model, &e.sheet, e.row, pad) {
+        e.packages.mapper.error = fp.OK
+        pick_mapping_pin(e, e.row)
+        next_unbound(e)
+    }
+}
+
+pub fn unlink_pad(e: &mut Editor) {
+    if e.menu != FP_MAP || !package_valid(e) { return }
+    fp.disconnect(&mut e.packages.mapper.draft, &e.packages.model, &e.sheet, e.row)
+    e.packages.mapper.error = fp.OK
+    pick_mapping_pin(e, e.row)
+}
+
+pub fn reset_pad_links(e: &mut Editor) {
+    if e.menu != FP_MAP || !package_valid(e) { return }
+    fp.reset_mapping(&mut e.packages.mapper.draft, &e.packages.model, &e.sheet)
+    e.packages.mapper.error = fp.OK
+    pick_mapping_pin(e, 0)
+    if fp.mapped_pad(&e.packages.mapper.draft, 0) != fp.UNBOUND { next_unbound(e) }
+}
+
+pub fn order_pad_links(e: &mut Editor, reverse: bool) {
+    if e.menu != FP_MAP || !package_valid(e) { return }
+    fp.order_mapping(&mut e.packages.mapper.draft, &e.packages.model, &e.sheet, reverse)
+    e.packages.mapper.error = fp.OK
+    pick_mapping_pin(e, e.row)
+}
+
+fn mapping_key(e: &mut Editor, k: Key, mods: win.Mods) {
+    let control = mods.cmd || mods.ctrl
+    if e.packages.mapper.editing {
+        match k {
+            Key.Return | Key.PadEnter | Key.Escape | Key.Tab => edit_mapping_name(e, false),
+            Key.A => if control { e.packages.marked = true },
+            Key.C => if control { win.clipboard_set(&e.packages.mapper.name) },
+            Key.V => if control {
+                var data: [u8; 1024] = undefined
+                let n = win.clipboard_get(&mut data)
+                type_text(e, str.trim(&data[0..n]))
+            },
+            Key.Backspace | Key.Delete => {
+                if e.packages.marked {
+                    e.packages.mapper.name.clear()
+                    e.packages.marked = false
+                } else {
+                    while let Some(ch) = e.packages.mapper.name.pop() { if ch & 0xC0 != 0x80 { break } }
+                }
+                e.packages.mapper.error = fp.OK
+            }
+            _ => {}
+        }
+        return
+    }
+    match k {
+        Key.Escape => leave_mapping(e),
+        Key.Return | Key.PadEnter => package_primary(e),
+        Key.Space => link_pad(e, mapping_cursor(e)),
+        Key.Backspace | Key.Delete => unlink_pad(e),
+        Key.Left | Key.Right => {
+            let n = e.packages.mapper.draft.order.len()
+            if n > 0 { e.packages.mapper.cursor = (e.packages.mapper.cursor + if k == Key.Right { 1 } else { n - 1 }) % n }
+        }
+        Key.Home => select_package(e, 0),
+        Key.End => package_move(e, true, package_rows(e)),
+        Key.Up => package_move(e, false, 1),
+        Key.Down => package_move(e, true, 1),
+        Key.PageUp => package_move(e, false, package_page(e)),
+        Key.PageDown => package_move(e, true, package_page(e)),
+        Key.Tab => if e.packages.mapper.draft.missing > 0 { next_unbound(e) } else { package_move(e, !mods.shift, 1) },
+        Key.N => edit_mapping_name(e, true),
+        Key.R => if control { reset_pad_links(e) },
+        Key.Equal => if control { package_zoom(e, 1.5, 0.0, 0.0) },
+        Key.Minus => if control { package_zoom(e, 0.666667, 0.0, 0.0) },
+        _ => {}
+    }
+}
