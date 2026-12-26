@@ -1,0 +1,166 @@
+use circuit as c
+use hierarchy as h
+use handoff
+use sexpr as sx
+use str
+use collections.map
+
+// The drawing belongs to one or more occurrences. Preserve all unrelated
+// instance entries, including those from projects sharing the same file.
+pub type PagePath = [u8; ..4864]
+pub struct PageReference {
+    pub uid: u64, pub occurrence: usize, pub reference: h.Reference, pub unit: u16, pub added: bool,
+}
+pub struct ChildFile { pub uuid: [u8; ..36], pub name: h.Path }
+pub struct PageUpdate {
+    pub project: h.Path, pub fingerprint: u64, pub root: bool,
+    pub paths: [PagePath; >..], pub references: [PageReference; >..], pub files: [ChildFile; >..],
+}
+pub fn page_update() -> PageUpdate {
+    PageUpdate { project: [], fingerprint: 0, root: false, paths: [], references: [], files: [] }
+}
+
+fn occurrence_bytes(data: &mut [u8; >..], page: &PageUpdate, item: &PageReference) {
+    data.extend(" (path ")
+    quote(data, &page.paths[item.occurrence])
+    data.extend(" (reference ")
+    quote(data, &item.reference)
+    data.extend(") (unit ")
+    str.push_i64(data, item.unit as i64)
+    data.extend("))")
+}
+
+fn change_occurrence(edits: &mut Patches, t: &sx.Tree, k: usize, page: &PageUpdate, item: &PageReference) {
+    let desired = &page.paths[item.occurrence]
+    let instances = sx.child(t, k, "instances")
+    var proj = sx.first(t, instances)
+    var target = sx.NONE
+    var found = false
+    while proj != sx.NONE {
+        if str.eq(sx.head(t, proj), "project") && str.eq(sx.arg(t, proj, 1), &page.project) { target = proj }
+        var entry = sx.child(t, proj, "path")
+        while entry != sx.NONE {
+            if str.eq(sx.head(t, entry), "path") {
+                let key = sx.arg(t, entry, 1)
+                if str.eq_ignore_case(key, desired) || (page.root && str.eq(key, "/")) {
+                    found = true
+                    set_string(edits, t, sx.nth(t, sx.child(t, entry, "reference"), 1), &item.reference)
+                }
+            }
+            entry = sx.next(t, entry)
+        }
+        proj = sx.next(t, proj)
+    }
+    if found { return }
+    // Older files can have only the cached reference. It is sufficient for
+    // an unshared page, but cannot distinguish a reused channel.
+    if page.paths.len() == 1 && str.eq(value(t, k, "Reference"), &item.reference) { return }
+    var data: [u8; >..] = []
+    if instances == sx.NONE { data.extend(" (instances") }
+    if target == sx.NONE {
+        data.extend(" (project ")
+        quote(&mut data, &page.project)
+    }
+    occurrence_bytes(&mut data, page, item)
+    if target == sx.NONE { data.push(41) }
+    if instances == sx.NONE { data.push(41) }
+    insert(edits, t, if target != sx.NONE { target } else if instances != sx.NONE { instances } else { k }, &data)
+}
+
+// Newly inserted symbols initially carry a generated standalone path.
+// Substitute the actual project and all its active paths in one span.
+fn page_annotations(edits: &mut Patches, t: &sx.Tree, s: &c.Sheet, page: &PageUpdate, r: &mut Report) -> bool {
+    var nodes: [map.Slot<u64, usize>; >..] = []
+    var item = sx.child(t, sx.ROOT, "symbol")
+    while item != sx.NONE {
+        if str.eq(sx.head(t, item), "symbol") { let _ = map.insert(&mut nodes, local_id(item_id(t, item)), item) }
+        item = sx.next(t, item)
+    }
+    var heads: [map.Slot<u64, usize>; >..] = []
+    var next: [usize; >..] = []
+    for i in 0..page.references.len() {
+        let v = &page.references[i]
+        if v.occurrence >= page.paths.len() || v.reference.len() == 0 { return fail(r, "Invalid instance annotation", "") }
+        next.push(map.insert(&mut heads, v.uid, i).unwrap_or(sx.NONE))
+    }
+    var applied: usize = 0
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        let first = map.get(&heads, part.uid).unwrap_or(sx.NONE)
+        if first == sx.NONE { continue }
+        let id = handoff.symbol_uuid(s.project, part)
+        let k = match map.get(&nodes, local_id(&id)) {
+            Some(k) => k, None => return fail(r, "Cannot find updated symbol for instance", &id),
+        }
+        let added = page.references[first].added
+        var data: [u8; >..] = []
+        if added {
+            data.extend("(instances (project ")
+            quote(&mut data, &page.project)
+        }
+        var j = first
+        while j != sx.NONE {
+            let v = &page.references[j]
+            if v.added != added || v.unit != part.unit { return fail(r, "Inconsistent unit in reused sheet", &v.reference) }
+            if added { occurrence_bytes(&mut data, page, v) } else { change_occurrence(edits, t, k, page, v) }
+            applied += 1
+            j = next[j]
+        }
+        if added {
+            data.extend("))")
+            change(edits, t, sx.child(t, k, "instances"), &data)
+        }
+    }
+    applied == page.references.len() || fail(r, "Unresolved instance annotation in project", "")
+}
+
+fn page_children(edits: &mut Patches, t: &sx.Tree, page: &PageUpdate, r: &mut Report) -> bool {
+    for v in &page.files {
+        let child = sheet_node(t, &v.uuid)
+        if child == sx.NONE { return fail(r, "Cannot match child sheet UUID", &v.uuid) }
+        var field = property(t, child, "Sheetfile")
+        if field == sx.NONE { field = property(t, child, "Sheet file") }
+        set_string(edits, t, sx.nth(t, field, 2), &v.name)
+    }
+    true
+}
+
+fn apply_page(edits: &mut Patches, d: &Document, out: &mut Document, r: &mut Report) -> bool {
+    (patch_bytes(edits, &d.data, &mut out.data) && sx.parse(&mut out.tree, &out.data)) ||
+        fail(r, "Cannot safely combine these sheet edits", "")
+}
+
+// 's' is a disposable copy of the resolved, edited instance. 'before' is
+// the freshly imported original with its generated sheet decorations.
+// Both are checked again against the actual source bytes before patching.
+pub fn update_page(s: &mut c.Sheet, before: &c.Sheet, page: &PageUpdate, aliases: &[h.Alias],
+    original: &[u8], output: &[u8], r: &mut Report) -> bool {
+    if !c.valid(s) || s.kiid.len() == 0 || page.paths.len() == 0 { return fail(r, "Expected an imported schematic page", "") }
+    var source = document()
+    if !read_doc(&mut source, original, "kicad_sch", r) { return false }
+    if page.fingerprint != bytes(1, &source.data) || !str.eq_ignore_case(&s.kiid, item_id(&source.tree, sx.ROOT)) {
+        return fail(r, "Source page changed or belongs to a different project", original)
+    }
+    var old = c.empty()
+    var info = structure()
+    for alias in aliases { info.bus_aliases.push(alias) }
+    let context = &page.paths[0][0..if page.root { 0 } else { page.paths[0].len() }]
+    if !parse_sheet(&mut old, &source.tree, &mut info, context, context, true, r) { return false }
+    var edits = patches()
+    edits.scoped = true
+    if !recover_blocks(&mut edits, &source.tree, &info, &mut old, before, s, r) ||
+        !page_children(&mut edits, &source.tree, page, r) ||
+        !revise(&mut edits, &source, &mut old, s, &info, r) { return false }
+    var out = document()
+    if !apply_page(&mut edits, &source, &mut out, r) { return false }
+    if page.references.len() == 0 {
+        if !verify_update(s, &out, &info, context, true, r) { return false }
+        return write_new(output, &out.data) || fail(r, "Cannot create updated sheet", output)
+    }
+    var refs = patches()
+    var checked = document()
+    if !page_annotations(&mut refs, &out.tree, s, page, r) ||
+        !apply_page(&mut refs, &out, &mut checked, r) ||
+        !verify_update(s, &checked, &info, context, true, r) { return false }
+    write_new(output, &checked.data) || fail(r, "Cannot create updated sheet", output)
+}

@@ -1,0 +1,140 @@
+use hierarchy as h
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+fn sheet_node(t: &sx.Tree, id: &[u8]) -> usize {
+    var k = sx.child(t, sx.ROOT, "sheet")
+    while k != sx.NONE {
+        if str.eq(sx.head(t, k), "sheet") && str.eq_ignore_case(item_id(t, k), id) { return k }
+        k = sx.next(t, k)
+    }
+    sx.NONE
+}
+
+fn translated_point(a: c.Point, delta: c.Point) -> c.Point {
+    c.nm(a.x + delta.x, a.y + delta.y)
+}
+
+fn shift_anchor(edits: &mut Patches, t: &sx.Tree, k: usize, delta: c.Point) -> bool {
+    let at = sx.child(t, k, "at")
+    if at == sx.NONE { return true }
+    let old = match origin(t, at) { Some(q) => q, None => return false }
+    let next = translated_point(old, delta)
+    if !c.inside(next) { return false }
+    move_xy(edits, t, at, next)
+    true
+}
+
+fn shift_sheet(edits: &mut Patches, t: &sx.Tree, info: &Structure, name: &[u8], delta: c.Point) -> bool {
+    for v in &info.children {
+        if !str.eq(&v.name, name) { continue }
+        let k = sheet_node(t, &v.uuid)
+        if k == sx.NONE || sx.child(t, k, "at") == sx.NONE || !shift_anchor(edits, t, k, delta) { return false }
+        var n = sx.first(t, k)
+        while n != sx.NONE {
+            let tag = sx.head(t, n)
+            if (str.eq(tag, "property") || str.eq(tag, "pin")) && !shift_anchor(edits, t, n, delta) { return false }
+            n = sx.next(t, n)
+        }
+        edits.sheet_moved = true
+        return true
+    }
+    false
+}
+
+struct Shift { group: u64, delta: c.Point }
+
+// Native decorations get fresh group and item IDs on every import. Match
+// their signed port lists and names first, then verify every group member
+// at its translated position. Typed KiCad labels retain their real UID.
+fn block_shifts(edits: &mut Patches, t: &sx.Tree, info: &Structure, before: &c.Sheet,
+    s: &c.Sheet, groups: &mut [map.Slot<u64, Shift>; >..], used: &mut [map.Slot<u64, bool>; >..]) -> bool {
+    var markers: [map.Slot<&[u8], usize>; >..] = []
+    var count: usize = 0
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if h.sheet_marker(v).is_none() { continue }
+        if v.group == 0 || map.insert(&mut markers, &v.value, i).is_some() { return false }
+        count += 1
+    }
+    for i in 0..before.parts.len() {
+        let a = &before.parts[i]
+        let (key, direct) = match h.sheet_marker(a) { Some(pair) => pair, None => continue }
+        let j = match map.get(&markers, &a.value) { Some(j) => j, None => return false }
+        let b = &s.parts[j]
+        let delta = c.nm(b.at.x - a.at.x, b.at.y - a.at.y)
+        if !c.same(a.at, b.at) && (!direct || !shift_sheet(edits, t, info, &key, delta)) { return false }
+        if a.group == 0 || map.insert(groups, a.group, Shift { group: b.group, delta: delta }).is_some() ||
+            map.insert(used, b.group, true).is_some() { return false }
+        count -= 1
+    }
+    count == 0
+}
+
+const RETAIN: u8 = 0
+const DECORATION: u8 = 1
+const CONTACT: u8 = 2
+
+fn block_rows(before: &c.Sheet, old: &mut c.Sheet, s: &c.Sheet, groups: &[map.Slot<u64, Shift>; >..],
+    used: &[map.Slot<u64, bool>; >..], rows: &mut [u8; >..]) -> bool {
+    var originals: [map.Slot<u64, usize>; >..] = []
+    for i in 0..old.parts.len() { let _ = map.insert(&mut originals, old.parts[i].uid, i) }
+    var heads: [map.Slot<(u64, c.Point), usize>; >..] = []
+    var next: [usize; >..] = []
+    var count: usize = 0
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        rows.push(RETAIN)
+        if v.group == 0 || !map.contains(used, v.group) { next.push(sx.NONE)
+            continue }
+        next.push(map.insert(&mut heads, (v.group, v.at), i).unwrap_or(sx.NONE))
+        count += 1
+    }
+    for i in 0..before.parts.len() {
+        var a = before.parts[i]
+        let shift = match map.get(groups, a.group) { Some(v) => v, None => continue }
+        a.at = translated_point(a.at, shift.delta)
+        let raw_id = map.get(&originals, a.uid).unwrap_or(sx.NONE)
+        var j = map.get(&heads, (shift.group, a.at)).unwrap_or(sx.NONE)
+        while j != sx.NONE {
+            let b = &s.parts[j]
+            if rows[j] == RETAIN && a.kind == b.kind && a.turn == b.turn && a.mirror == b.mirror &&
+                a.label_source == b.label_source && a.label_shape == b.label_shape &&
+                str.eq(&a.kiid, &b.kiid) && str.eq(&a.value, &b.value) && (raw_id == sx.NONE || b.uid == a.uid) &&
+                (a.kind != c.ART || same_art(before, s, &a, b)) { break }
+            j = next[j]
+        }
+        if j == sx.NONE { return false }
+        count -= 1
+        if raw_id == sx.NONE { rows[j] = DECORATION } else {
+            if old.parts[raw_id].group != 0 || !c.named(a.kind) { return false }
+            rows[j] = CONTACT
+            // A real label also moves in the source. A synthetic label lives
+            // inside (sheet (pin ...)) and was translated there already.
+            if a.label_source == c.SHEET_CONTACT { old.parts[raw_id].at = a.at }
+        }
+    }
+    count == 0
+}
+
+fn recover_blocks(edits: &mut Patches, t: &sx.Tree, info: &Structure, old: &mut c.Sheet, before: &c.Sheet,
+    s: &mut c.Sheet, r: &mut Report) -> bool {
+    var groups: [map.Slot<u64, Shift>; >..] = []
+    var used: [map.Slot<u64, bool>; >..] = []
+    var rows: [u8; >..] = []
+    if !block_shifts(edits, t, info, before, s, &mut groups, &mut used) ||
+        !block_rows(before, old, s, &groups, &used, &mut rows) {
+        return fail(r, "Changed sheet block or port layout. Export a fresh project.", "")
+    }
+    var n: usize = 0
+    for i in 0..rows.len() {
+        if rows[i] == DECORATION { continue }
+        if i != n { s.parts[n] = s.parts[i] }
+        if rows[i] == CONTACT { s.parts[n].group = 0 }
+        n += 1
+    }
+    while s.parts.len() > n { let _ = s.parts.pop() }
+    c.valid(s) || fail(r, "Invalid drawing after resolving sheet pins", "")
+}

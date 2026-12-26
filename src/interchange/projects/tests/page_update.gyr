@@ -1,0 +1,134 @@
+use hierarchy as h
+use circuit as c
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn identical_files(a: &[u8], b: &[u8]) -> bool {
+    var first: [u8; >..] = []
+    var second: [u8; >..] = []
+    file.read_to(a, &mut first).is_ok() && file.read_to(b, &mut second).is_ok() && str.eq(&first, &second)
+}
+
+fn move_left_block(s: &mut c.Sheet) {
+    var group: u64 = 0
+    var pin = c.nm(0, 0)
+    for v in &s.parts {
+        if v.label_source == c.SHEET_CONTACT && str.eq(&v.value, "SENSOR_A") {
+            group = v.group
+            pin = v.at
+        }
+    }
+    assert(group != 0)
+    for i in 0..s.parts.len() {
+        if s.parts[i].group == group { s.parts[i].at.x += 2 * c.GRID }
+    }
+    for i in 0..s.wires.len() {
+        let w = &mut s.wires[i]
+        if c.same(w.a, pin) { w.a.x += 2 * c.GRID }
+        if c.same(w.b, pin) { w.b.x += 2 * c.GRID }
+    }
+    assert(c.valid(s))
+}
+
+#[test]
+fn page_updates_translate_only_the_requested_sheet_and_reject_broken_groups() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-page-", &mut root).unwrap()
+    let source = "examples/exchange/channels/main.kicad_sch"
+    var before = c.empty()
+    var s = c.empty()
+    var r = kp.empty()
+    var p = h.empty()
+    assert(kp.convert(&mut r, source, &import_path(&root, "first")))
+    assert(h.load(&mut p, &r.manifest) && h.compile(&mut p) && h.checked_instance(&mut p, 0, &mut before))
+    assert(kp.convert(&mut r, source, &import_path(&root, "second")))
+    var edited = h.empty()
+    assert(h.load(&mut edited, &r.manifest) && h.compile(&mut edited) && h.checked_instance(&mut edited, 0, &mut s))
+    var page = ix.page_update()
+    page.project.extend("main")
+    page.root = true
+    var path: ix.PagePath = []
+    path.extend("/")
+    path.extend(&s.kiid)
+    page.paths.push(path)
+    var raw = c.empty()
+    var info = ix.structure()
+    var result = ix.report()
+    assert(ix.read_instance(&mut raw, source, &mut info, "", "", &mut result))
+    page.fingerprint = info.fingerprint
+    let same = import_path(&root, "same.kicad_sch")
+    let ok = ix.update_page(&mut s, &before, &page, &p.aliases, source, &same, &mut result)
+    if !ok { fmt.println("Update failed. {}", &result.message) }
+    assert(ok && identical_files(source, &same))
+    assert(h.checked_instance(&mut edited, 0, &mut s))
+    move_left_block(&mut s)
+    let moved = import_path(&root, "moved.kicad_sch")
+    let shifted = ix.update_page(&mut s, &before, &page, &p.aliases, source, &moved, &mut result)
+    if !shifted { fmt.println("Translation failed. {}", &result.message) }
+    assert(shifted)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&moved, &mut data).unwrap()
+    assert(str.contains(&data, "(sheet (at 91.44 40.64)") && str.contains(&data, "(sheet (at 88.9 86.36)"))
+    assert(str.contains(&data, "(at 91.44 39.37 0)") && str.contains(&data, "(at 91.44 62.23 0)"))
+    assert(str.contains(&data, "(at 91.44 50.8 180)") && str.contains(&data, "(xy 91.44 50.8)"))
+    assert(!str.contains(&data, "RookCAD:sheet:") && !str.contains(&data, "SheetPin_"))
+    assert(h.checked_instance(&mut edited, 0, &mut s))
+    for j in 0..s.parts.len() {
+        if h.sheet_marker(&s.parts[j]).is_some() { s.parts[j].at.x += c.GRID
+            break }
+    }
+    let bad = import_path(&root, "bad.kicad_sch")
+    assert(!ix.update_page(&mut s, &before, &page, &p.aliases, source, &bad, &mut result) && !file.exists(&bad))
+    assert(str.contains(&result.message, "sheet block"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn updating_one_channel_preserves_other_project_paths_and_cached_properties() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-path-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_sch")
+    let source = import_path(&root, "channel.kicad_sch")
+    swap_bus_text(&source, "(instances (project \"main\"", "(instances (project \"other\" (path \"/other\" (reference \"R77\") (unit 1))) (project \"main\"")
+    var r = kp.empty()
+    var p = h.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var s = c.empty()
+    assert(h.load(&mut p, &r.manifest) && h.compile(&mut p) && h.checked_instance(&mut p, 1, &mut s))
+    var page = ix.page_update()
+    page.project.extend("main")
+    for i in 1..3 {
+        var path: ix.PagePath = []
+        path.extend("/")
+        path.extend(&p.sheets[0].kiid)
+        path.extend("/")
+        path.extend(&p.sheets[i].kiid)
+        page.paths.push(path)
+    }
+    var raw = c.empty()
+    var info = ix.structure()
+    var result = ix.report()
+    assert(ix.read_instance(&mut raw, &source, &mut info, &page.paths[0], &page.paths[0], &mut result))
+    page.fingerprint = info.fingerprint
+    var replacement: h.Reference = []
+    replacement.extend("R305")
+    for v in &p.components {
+        if v.sheet == 2 { page.references.push(ix.PageReference { uid: v.uid, occurrence: 1, reference: replacement, unit: v.unit, added: false }) }
+    }
+    let output = import_path(&root, "edited.kicad_sch")
+    let ok = ix.update_page(&mut s, &raw, &page, &p.aliases, &source, &output, &mut result)
+    if !ok { fmt.println("Annotation failed. {}", &result.message) }
+    assert(ok && page.references.len() == 1)
+    swap_bus_text(&output, "(reference \"R305\")", "(reference \"R2\")")
+    assert(identical_files(&source, &output))
+    swap_bus_text(&source, "(reference \"R2\")", "(reference \"R18\")")
+    let stale = import_path(&root, "stale.kicad_sch")
+    assert(!ix.update_page(&mut s, &raw, &page, &p.aliases, &source, &stale, &mut result) && !file.exists(&stale))
+    dir.remove_all(&root).unwrap()
+}
