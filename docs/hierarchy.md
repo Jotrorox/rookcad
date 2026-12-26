@@ -158,6 +158,12 @@ wired contacts must keep their name, location and label scope. Disconnect
 any that need to move before applying the change. Undo restores the whole
 previous layout in one step.
 
+Imported KiCad sheet symbols can also be linked blocks. The importer keeps
+their original rectangle and pin anchors, including different sides and
+irregular spacing. Double-click to enter a child. These source layouts
+keep their existing geometry instead of taking the generated spacing from
+the placement form.
+
 ## Manifest example
 
 ```json

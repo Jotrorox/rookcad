@@ -1,0 +1,157 @@
+use circuit as c
+use drawing as dr
+use str
+use fmt
+use collections.map
+
+// The parent labels already carry the imported KiCad wiring. Decorations
+// preserve the original sheet rectangle and pin axes without creating
+// duplicate electrical endpoints or moving a wire to a new snap lattice.
+pub struct SheetAnchor { pub uid: u64, pub at: c.Point, pub angle: u16 }
+
+const BORDER_PIN: &[u8] = "RookCAD:terminal:"
+
+fn on_border(at: c.Point, size: c.Point, point: c.Point, angle: u16) -> bool {
+    if point.x < at.x || point.y < at.y || point.x > at.x + size.x || point.y > at.y + size.y { return false }
+    match angle {
+        0 => point.x == at.x + size.x, 90 => point.y == at.y,
+        180 => point.x == at.x, 270 => point.y == at.y + size.y,
+        _ => false,
+    }
+}
+
+fn graphic(s: &mut c.Sheet, group: u64, kind: u8, at: c.Point, delta: c.Point, text: &[u8],
+    tag: &[u8], turn: u8) -> bool {
+    var spec = dr.spec(kind)
+    spec.delta = delta
+    spec.style.color = if tag.len() != 0 { BOX_COLOR } else { PORT_COLOR }
+    spec.style.width = if kind == dr.RECT { 254000 } else { 190500 }
+    spec.style.size = if kind == dr.TEXT { 1270000 } else { 1397000 }
+    spec.text.extend(text)
+    var v = match dr.make(s, &spec, c.fresh(), at) { Some(v) => v, None => return false }
+    v.turn = turn
+    v.group = group
+    if !assign(&mut v.value, tag) || !s.parts.try_reserve(1) { return false }
+    s.parts.push(v)
+    true
+}
+
+fn imported_contact(s: &mut c.Sheet, group: u64, n: usize, item: &Contact, anchor: &SheetAnchor,
+    size: c.Point) -> bool {
+    let point = anchor.at
+    let turn: u8 = match anchor.angle { 0 => 2, 90 => 1, 180 => 0, _ => 3 }
+    let id = fmt.text(n = 64, "{}{}", BORDER_PIN, n)
+    if !graphic(s, group, dr.LINE, point, c.pt(1, 0), "", fmt.bytes(&id), turn) { return false }
+    let desc = fmt.text(n = 240, "{}  {}", direction_name(item.role), &item.pin)
+    let horizontal = turn % 2 == 0
+    let length = if horizontal { size.x } else { size.y }
+    let width = fmt.bytes(&desc).len() as i64 * 390000
+    let inset = (width + 2 * c.GRID).min(length / 2)
+    let q = match turn {
+        0 => c.nm(point.x + inset, point.y), 1 => c.nm(point.x, point.y + inset),
+        2 => c.nm(point.x - inset, point.y), _ => c.nm(point.x, point.y - inset),
+    }
+    graphic(s, group, dr.TEXT, q, c.nm(0, 0), fmt.bytes(&desc), "", if horizontal { 0 } else { 1 })
+}
+
+pub fn import_sheet_block(p: &Project, child: usize, s: &mut c.Sheet, at: c.Point, size: c.Point,
+    anchors: &[SheetAnchor]) -> bool {
+    if child >= p.sheets.len() || p.sheets[child].parent == NONE || !c.inside(at) || !c.inside(size) ||
+        size.x <= 0 || size.y <= 0 || !c.inside(translated(at, size)) ||
+        2 + 2 * anchors.len() > c.PARTS - s.parts.len() { return false }
+    let parent = p.sheets[child].parent
+    let id = &p.sheets[child].id
+    let offset = p.sheets[parent].id.len() + 1
+    var m = Marker { sheet: true, direct: true, key: [], signature: 0 }
+    if offset >= id.len() || !assign(&mut m.key, &id[offset..id.len()]) { return false }
+    var list: [Contact; >..<] = []
+    if !contacts(p, &m, parent, &mut list) || list.len() != anchors.len() { return false }
+    m.signature = member_stamp(&list)
+    let marker = match encode_marker(&m) { Some(tag) => tag, None => return false }
+    var lookup: [map.Slot<c.Point, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if v.group == 0 && c.named(v.kind) { let _ = map.insert(&mut lookup, v.at, i) }
+    }
+    var staged = c.empty()
+    c.copy(&mut staged, s)
+    let group = c.fresh()
+    if !graphic(&mut staged, group, dr.RECT, at, size, "", &marker, 0) { return false }
+    let title = c.nm(at.x + size.x / 2, at.y + (size.y / 5).min(2 * c.GRID))
+    if !graphic(&mut staged, group, dr.TEXT, title, c.nm(0, 0), &m.key, "", 0) { return false }
+    for i in 0..list.len() {
+        let anchor = &anchors[i]
+        if !on_border(at, size, anchor.at, anchor.angle) { return false }
+        let k = match map.get(&lookup, anchor.at) { Some(n) => n, None => return false }
+        let part = &mut staged.parts[k]
+        if part.group != 0 || (anchor.uid != 0 && part.uid != anchor.uid) || !str.eq(&part.value, &list[i].signal) {
+            return false
+        }
+        part.group = group
+        if !imported_contact(&mut staged, group, i, &list[i], anchor, size) { return false }
+    }
+    if !c.valid(&staged) { return false }
+    c.copy(s, &staged)
+    true
+}
+
+use symbols as sy
+
+// Imported sheet pins sit directly on the rectangle. Their original
+// attachment points and the order of the port declarations are independent
+// of the sorted object IDs used by native files.
+fn imported_geometry(s: &c.Sheet, marker: &c.Part, members: &[Contact], first: usize,
+    next: &[usize], arms: &mut [Arm; >..]) -> Option<c.Point> {
+    let v = match dr.read(s, marker) { Some(v) => v, None => return None }
+    if v.kind != dr.RECT || v.delta.x <= 0 || v.delta.y <= 0 { return None }
+    let end = c.local_to_world(marker, sy.Point { x: v.delta.x, y: v.delta.y })
+    let start = c.nm(marker.at.x.min(end.x), marker.at.y.min(end.y))
+    let size = c.nm((marker.at.x - end.x).abs(), (marker.at.y - end.y).abs())
+    var contacts: [map.Slot<c.Point, usize>; >..] = []
+    var pins: [usize; >..] = []
+    for _i in 0..members.len() { pins.push(NONE) }
+    var i = first
+    var count: usize = 0
+    while i != NONE {
+        let p = &s.parts[i]
+        if c.named(p.kind) {
+            if map.insert(&mut contacts, p.at, i).is_some() { return None }
+        } else if p.kind == c.ART && str.starts_with(&p.value, BORDER_PIN) {
+            let k = str.parse_u32(&p.value[BORDER_PIN.len()..p.value.len()]).unwrap_or(0xFFFFFFFF) as usize
+            if k >= pins.len() || pins[k] != NONE { return None }
+            pins[k] = i
+        }
+        count += 1
+        i = next[i]
+    }
+    if count != 2 + 3 * members.len() { return None }
+    for k in 0..members.len() {
+        let index = pins[k]
+        if index == NONE { return None }
+        let pin = &s.parts[index]
+        let label = match map.get(&contacts, pin.at) { Some(j) => j, None => return None }
+        let owner = &s.parts[label]
+        let outward = c.world(pin, -1, 0)
+        if !str.eq(&owner.value, &members[k].signal) || !on_border(start, size, pin.at, direction(pin.at, outward)) {
+            return None
+        }
+        arms.push(Arm { uid: owner.uid, name: owner.value, tap: pin.at, pin: pin.at, terminal: outward, direct: true })
+    }
+    Some(end)
+}
+
+fn recover_imported(s: &c.Sheet, marker: &c.Part, members: &[Contact], child: usize, first: usize,
+    next: &[usize], placed: &mut Placements) {
+    var arms: [Arm; >..] = []
+    let end = match imported_geometry(s, marker, members, first, next, &mut arms) {
+        Some(q) => q, None => return,
+    }
+    let offset = placed.arms.len()
+    for item in &arms {
+        placed.arms.push(item)
+        let _ = map.insert(&mut placed.angles, item.uid, direction(item.pin, item.terminal))
+    }
+    let _ = map.insert(&mut placed.children, child, placed.groups.len())
+    placed.groups.push(Placement { uid: marker.uid, group: marker.group, child: child,
+        a: marker.at, b: end, first: offset, end: placed.arms.len() })
+}
