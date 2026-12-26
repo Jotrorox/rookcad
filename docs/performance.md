@@ -1,6 +1,8 @@
 # RookCAD verification
 
-Measured on Apple M5, macOS arm64, 26 December 2026. All editor code,
+The timing tables below record the single-sheet baseline on Apple M5,
+macOS arm64, 26 December 2026. See the [build instructions](../README.md)
+for the current compiler and test commands. All editor code,
 shaders, tests and benchmark drivers are Gyr. The
 [specification](schematic-editor.md) sets a 120 Hz goal. Window presentation,
 offscreen completion and GPU execution are timed separately.

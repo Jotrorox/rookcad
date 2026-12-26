@@ -52,6 +52,13 @@ drawings that were never placed.
 | Undo or redo | Cmd+Z and Cmd+Shift+Z. Drawing edits have their own history. |
 | Finish an action | Enter commits a field. Tab and Shift+Tab move between fields. Escape cancels the current field, drag or drawing tool before clearing a selection. |
 
+On the **Symbol** tab, **Pin gap mm** sets the distance from the pin end to
+its name. Enter a positive distance in millimetres, `0` for names along the
+leads, or `Auto` for the default spacing. This setting applies to all units.
+The drawing renders KiCad overbars such as `~{RESET}`, subscripts such as
+`IO_{3}` and superscripts such as `A^{2}`. The names stay intact when
+edited or exported to a library.
+
 Click a pin in the table to inspect its number, name, electrical type,
 shape, visibility, angle, length and anchor. Double-click a number or name
 to edit it. Shift-click selects a consecutive range. Cmd+A selects every pin.

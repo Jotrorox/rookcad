@@ -1,31 +1,86 @@
 # RookCAD
 
-RookCAD is a single-sheet schematic editor written in [Gyr](https://github.com/Jotrorox/gyr).
-It checks electrical connections and exports a KiCad project with a bill of materials.
+RookCAD is a native schematic editor written in [Gyr](https://github.com/Jotrorox/gyr).
+It supports hierarchical designs, reusable sheets, electrical checks,
+symbol and footprint libraries, circuit simulation and manufacturing
+documents. It exchanges schematics and board changes with KiCad.
 
-## Run
+## Build and run
 
-The editor requires a GPU. To open the [3.3 V supply example](examples/supply.rooksch), run
+The native editor requires a GPU. The build below uses Git, Meson, Ninja,
+`patch` and a C compiler with 128-bit integer support, such as Clang on
+Apple silicon. Run these commands from a fresh RookCAD checkout.
 
 ```sh
-gyr run . -- examples/supply.rooksch
+mkdir -p .gyr
+git clone --no-checkout https://github.com/Jotrorox/gyr.git .gyr/source
+git -C .gyr/source checkout --detach 59a4183200ff467a8301a9cdcfb00ee93f738a36
+tools/build-gyr.sh .gyr/source
+.gyr/compiler/build/gyr build --locked --release -o rookcad
+./rookcad examples/controller/f405.rookpro
 ```
 
-Click **+** for a blank sheet. Press **A** to find a symbol, **W** to draw a
-wire, or **I** to see electrical checks. Open **Commands** to find other actions.
+The [build script](tools/build-gyr.sh) makes a local compiler under
+`.gyr/compiler`. The [patch](tools/gyr-desktop.patch) raises the analysis
+limits needed by this application. The original source tree stays unchanged.
+Keep the source directory in place because the compiler uses its libraries.
+For a compatible existing Gyr checkout, supply its path to the script and
+skip the clone and checkout steps.
 
-## Export to KiCad
+Press **Cmd+K** on macOS or **Ctrl+K** elsewhere to search commands.
+**A** opens the symbol sidebar, **W** starts a wire, **I** lists electrical
+checks and **Home** fits the sheet. Use **Project navigator** for sheets,
+nets, components and project checks.
 
-Choose **Export KiCad project** and enter a new directory name. To check
-and export the example without opening the editor, run
+## Try a design
+
+- The [3.3 V supply](examples/supply.rooksch) is a small single sheet.
+- The [filter project](examples/hierarchy/blocks.rookpro) has two instances
+  of one filter, different resistor values and a bus with four signals.
+- The [STM32F405 exercise](examples/controller/README.md) includes USB-C,
+  SWD, flash memory, a crystal, power and three assembly configurations.
+  It is an editor test fixture without hardware validation.
+
+The editor reads embedded symbols without a separate library installation.
+Install KiCad libraries for component browsing and PCB creation. Put
+`kicad-cli` on your search path for independent integration checks, and
+`ngspice` for simulation. Check footprints, pin assignments and electrical
+rules before layout. A generated PCB is an unrouted placement draft.
 
 ```sh
-gyr build --locked --release -o rookcad
 ./rookcad --check examples/supply.rooksch
-./rookcad --bundle examples/supply.rooksch supply
+./rookcad --project-check examples/hierarchy/blocks.rookpro
+./rookcad --project-bundle examples/hierarchy/blocks.rookpro filter-board
+./rookcad --release examples/controller/f405.rooksch controller-docs examples/controller/assembly.json
+./rookcad --help
 ```
 
-Open `supply/RookCAD.kicad_pro` in KiCad 10. Check the footprints and pin
-numbers before board layout. The parts list is in `supply/BOM.csv`.
+Choose new output names. Open `filter-board/RookCAD.kicad_pro` in KiCad 10.
+The release directory contains PDF and SVG drawings, a bill of materials,
+a pin list, a JSON netlist and a manifest.
 
-[Editor guide](docs/editor-guide.md) · [Editor specification](docs/schematic-editor.md) · [Performance tests](docs/performance.md) · [MIT license](LICENSE)
+## Guides
+
+| Workflow | Guide |
+| --- | --- |
+| Place, wire, annotate and edit fields | [Editor](docs/editor-guide.md) · [Bulk editing and shortcuts](docs/productivity.md) |
+| Define components and assign packages | [Symbol editor](docs/symbols.md) · [Footprint checks](docs/footprints.md) |
+| Organize and verify a circuit | [Projects, buses and constraints](docs/hierarchy.md) · [Electrical rules](docs/electrical-rules.md) |
+| Exchange design changes | [KiCad import, PCB comparisons and cross-probing](docs/interchange.md) |
+| Document and release a design | [Drawing tools](docs/drawing.md) · [Publishing and variants](docs/publishing.md) |
+| Analyze a circuit | [SPICE models, probes and waveforms](docs/simulation.md) |
+| Track parts and revisions | [Catalogs, supplier quotes, scripts and reviews](docs/managed.md) |
+
+## Verify the build
+
+```sh
+ROOKCAD_TEST_BIN="$PWD/rookcad" .gyr/compiler/build/gyr test --locked --until 180s
+./rookcad --gpu-test
+./rookcad --smoke
+```
+
+The GPU checks need a graphics session. See [performance tests](docs/performance.md)
+for larger sheets and timing runs. The [original specification](docs/schematic-editor.md)
+records the first release goals.
+
+[MIT license](LICENSE) · [Example symbol credits](examples/controller/README.md#library-attribution)

@@ -38,6 +38,21 @@ Use the alignment commands on two or more symbols and distribution on three or m
 
 Drag a wire segment to slide it perpendicular to its direction. Drag near a free end or a bend to reposition it. **Add wire jog** and **Add opposite wire jog** offset a section of a selected wire by two grid steps in either direction. Choose the middle segment and run **Remove wire jog** to restore a straight path. **Flip wire bend** switches an isolated elbow to the opposite corner. Pins and branches constrain which bends can move. Connected moves are checked against the original pin connectivity. Escape cancels an active drag or pending check. F4 repeats the most recent repeatable tool, arrangement or duplicate operation. This includes drawing lines, arrows, shapes, text and text boxes.
 
+## Placing component fields
+
+Drag a visible reference or value at a readable zoom. The initial grab point stays under the pointer. To place the centre precisely, select the component, click **Move** beside the field and click its destination. Escape cancels. **Hide** and **Show** affect the printed drawing and canvas while retaining the electrical and parts list data.
+
+Choose **Auto arrange component fields** to place both visible fields near their component while avoiding wires, symbols and surrounding text where possible. With no selection, it arranges the sheet. Locked components and hidden fields keep their positions. The operation replaces manual positions on the selected unlocked components. Use Undo to restore them or **Reset** for automatic positions and default visibility.
+
+For a new copy with arranged positions, use
+
+```sh
+./rookcad --arrange-fields examples/supply.rooksch arranged.rooksch
+./rookcad --capture "$PWD/pin.png" sheet examples/controller/f405.rooksch U1.44
+```
+
+The optional capture target is a component reference or a reference and pad number. Omitting it fits the sheet.
+
 ## Transferring a selection
 
 Mod+C copies the current selection to the system clipboard as a marked native sheet. Mod+V pastes a copied selection into the current sheet, including library definitions and pin overrides. The upper-left anchor moves to the cursor. Copies get fresh references, package IDs and group IDs. Mod+X verifies the complete clipboard write before removing the copied items.
@@ -48,7 +63,7 @@ The system clipboard accepts marked selections up to 32 MiB. Mod+Shift+V pastes 
 
 ## Preferences
 
-Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. The 148 available actions include symbol and footprint tools, drawing, project navigation, ERC review, simulation and publishing. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
+Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. The 157 available actions include symbol and footprint tools, drawing, project navigation, ERC review, simulation and publishing. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
 
 **Canvas theme and grid preferences** (F8) offers Dark, Blueprint, High contrast and Paper themes. Choose dots, lines, crosses or a hidden grid. The major grid cycles through 2, 5 and 10 steps. Stroke weight changes the display of symbols and wires. Drawing objects retain their own stroke colors and widths. The panel and inspector chrome keep their dark background.
 

@@ -2,6 +2,10 @@
 
 **Proposed first release · Native Gyr · Metal first, Vulkan from the same shaders**
 
+This document describes the original design goals. For the current feature
+set and file formats, see the [editor guide](editor-guide.md) and
+[workflow guides](../README.md#guides).
+
 Grab a connected part on a dense sheet, zoom under the pointer, drag it
 across the page and drop it. The pins and
 attached wires should follow every displayed frame. One undo should restore

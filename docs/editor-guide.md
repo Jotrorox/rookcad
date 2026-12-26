@@ -1,7 +1,7 @@
 # RookCAD editor guide
 
 See the [quick start](../README.md) to open the example sheet or build the editor.
-For large sheets, use `gyr build --locked --release -o rookcad` and launch
+Use a release build for large schematics. For high refresh rates, launch
 `./rookcad` on a display running at 120 Hz or faster. The editor keeps
 display sync enabled and sleeps between events when no work is pending.
 
@@ -15,7 +15,7 @@ display sync enabled and sleeps between events when no work is pending.
 | Place | Keys 1–8 pick parts directly. R rotates, X mirrors and P toggles repeated placement. Click to place. |
 | Select | V or Escape, then click. Shift-click toggles membership. Drag right to enclose or left to intersect. Tab cycles overlapping objects. Cmd/Ctrl + A selects all. |
 | Move | Drag a component or group, or use G and click to drop. M or Alt/Option-drag detaches. Red rings mark both sides of each broken physical contact. Escape cancels a pending move. |
-| Copy | Cmd/Ctrl + C and V copy and paste within RookCAD. Paste places at the pointer with fresh IDs and references. Equal label names join nets, including pasted ones. |
+| Copy | Cmd/Ctrl + C and V share a RookCAD selection through the system clipboard. Paste places at the pointer with fresh IDs and references. Equal label names join nets, including pasted ones. |
 | Properties | Select a part to edit reference, value, footprint and manufacturer part number. Double-click or E edits its value. Click or drag in the text to select. Tab and Shift + Tab commit and move between fields. Enter commits. Escape cancels. |
 | Custom fields | Select a physical component and choose **Fields**. Use **+ Add field** for a new property and **−** to remove one. Choose **Back** to return to the standard properties. |
 | Grid | Click **Grid** in the status bar or find **Change snap grid** to cycle spacing. Existing geometry stays in place. Undo restores the previous spacing. |
@@ -61,7 +61,23 @@ To edit a named field across several packages, open the
 [component table](productivity.md#editing-the-component-table) with
 Cmd/Ctrl + T. For catalog part assignments, see [managed components](managed.md).
 
+For multi-unit components, editing the reference, value, footprint or MPN
+updates the package. **DNP**, **No BOM** and **No PCB** control assembly,
+parts list and board inclusion independently. Use the same commands across
+a selection. Each command changes all units of each selected package in
+one undo step.
+
+At a readable zoom, drag a reference or value separately from its component.
+The inspector also has **Move** and **Hide** beside each field. **Reset**
+restores default positions and visibility. Use **Auto arrange component
+fields** on a selection or clear the selection to arrange the whole sheet.
+See [field placement](productivity.md#placing-component-fields).
+
 ### Custom ICs and power
+
+Use the [symbol editor](symbols.md) for arbitrary outlines, pin counts,
+alternate functions, units, styles and CSV pin tables. For a small two-sided
+part you can also use the built-in **Custom IC**.
 
 Place **Custom IC** and select it. Use **+** and **−** above its table to
 add or remove the last pin. Click a row and enter four space-separated
@@ -86,10 +102,11 @@ Open `RookCAD.kicad_pro` in KiCad 10. Keep the schematic, project library,
 schematic embeds the symbols. KiCad can warn about a missing RookCAD
 library when the project-local table is absent.
 
-Duplicate references or pin numbers, conflicting net names, connected
-no-connects, conflicting output drivers and missing footprint assignments
-block schematic export. Warnings cover dangling wires, open pins, undriven
-power inputs and empty component values. Native saves allow diagnostics.
+Use [electrical rules](electrical-rules.md) to review violations, change
+severity levels and exclude individual findings with a reason. Check driver
+conflicts, missing footprints and unconnected pins before handoff.
+Native saves allow diagnostics. Structural errors can still block export.
+For existing designs, see [KiCad import and board review](interchange.md).
 The CSV groups by value, footprint and MPN and sorts references naturally.
 Only physical parts are included.
 
@@ -106,11 +123,11 @@ status 0. Check or export failures exit with 1. Unreadable native input exits wi
 
 ## Persistence and limits
 
-- Version 2 JSON stores decimal string IDs, integer nanometre coordinates,
-  the sheet's snap spacing and a versioned definition for each symbol kind
-  in use. The loader accepts exact matches to known revisions. Custom IC pin
-  tables and field overrides stay on the instance. Versions 0 and 1 still
-  load. Version 0 leaves footprints unassigned for review.
+- Version 3 JSON stores decimal string IDs, integer nanometre coordinates,
+  the grid, electrical rules, embedded library symbols and instance overrides.
+  It also keeps KiCad identities and label positions. Versions 0 through 2
+  still load. Version 0 leaves footprints unassigned for review.
+  A [project manifest](hierarchy.md) links one or more sheet files.
 - The default grid is 1.27 mm. The other presets are 0.635, 0.3175, 0.254,
   0.1, 0.5 and 1 mm. The model accepts integer spacings from 1 nm to
   41,615,360,000 nm. Camera and zoom calculations use double precision.
@@ -133,13 +150,14 @@ status 0. Check or export failures exit with 1. Unreadable native input exits wi
   numbers 96 bytes. A physical component can store 256 custom fields with
   names up to 64 UTF-8 bytes and values up to 512 UTF-8 bytes. KiCad receives
   these as hidden properties.
-- History keeps up to 31 undo steps. It stores changed records and evicts
+- History keeps up to 255 undo steps. It stores changed records and evicts
   whole oldest steps when either record budget fills. A single-part drag
   previews the symbol and stretched leads until you drop it. The editor
   checks the connections before accepting the move.
 - Routing, geometry normalization and the initial snapshot copy still use
-  the input thread. Board layout, KiCad import, hierarchy and simulation
-  are outside this editor's scope.
+  the input thread. For circuit analysis, see [simulation](simulation.md).
+  The PCB workflow creates placement drafts and reviews changes. Complete
+  placement, routing and board verification in a PCB editor.
 
 ## Testing large sheets
 
