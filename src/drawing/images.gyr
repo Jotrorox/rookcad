@@ -210,3 +210,40 @@ pub fn replace_image(s: &mut c.Sheet, i: usize, v: &Spec, encoded: &[u8]) -> boo
     let next = match place_image(s, old.uid, old.at, v, encoded) { Some(p) => p, None => return false }
     use_definition(s, i, next.symbol)
 }
+
+// A valid PNG header alone is insufficient. Verify checksums, compressed
+// data and placement bounds once per definition while loading a staged
+// sheet, including system clipboard data. Keep decoding out of c.valid,
+// which is also called on the interactive editing path.
+fn valid_picture(s: &c.Sheet, p: &c.Part) -> bool {
+    let v = match read(s, p) { Some(v) => v, None => return false }
+    if v.kind != IMAGE { return false }
+    let entry = c.entry(s, p)
+    let a = &s.library.texts[entry.text]
+    let b = &s.library.texts[entry.text + 1]
+    if a.value.len() != 0 || b.value.len() != 0 || a.at.x != -(v.delta.x / 2) ||
+        a.at.y != -(v.delta.y / 2) || b.at.x != a.at.x + v.delta.x || b.at.y != a.at.y + v.delta.y { return false }
+    var rgba: [u8; >..] = []
+    image_pixels(s, p, &mut rgba).is_some()
+}
+
+pub fn valid_images(s: &c.Sheet) -> bool {
+    var checked: [bool; >..] = []
+    for p in &s.parts {
+        if p.kind != c.ART { continue }
+        if !c.valid_symbol(s, &p) { return false }
+        let photo = str.eq(&c.entry(s, &p).meta.id, "RookCAD:Drawing/Image")
+        if photo != embedded(&p) { return false }
+        if !photo { continue }
+        if checked.len() == 0 {
+            if !checked.try_reserve(s.library.entries.len()) { return false }
+            for _i in 0..s.library.entries.len() { checked.push(false) }
+        }
+        let index = p.symbol as usize - 1
+        if !checked[index] {
+            if !valid_picture(s, &p) { return false }
+            checked[index] = true
+        }
+    }
+    true
+}
