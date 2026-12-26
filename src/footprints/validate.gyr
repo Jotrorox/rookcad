@@ -21,7 +21,7 @@ fn on_board(p: &c.Part) -> bool { c.physical(p.kind) && !p.exclude_board }
 fn compare_unit(m: &Model, s: &c.Sheet, i: usize, seen: &mut [bool]) -> Issue {
     let p = &s.parts[i]
     for j in 0..c.count(p) {
-        let number = c.pin_number(p, j)
+        let number = c.terminal_number(s, p, j)
         if let Some(k) = find(m, number) {
             seen[k] = true
         } else {
@@ -102,6 +102,11 @@ fn compare_package(m: &Model, s: &c.Sheet, i: usize, parts: &Packages, assigning
 // A check opens each distinct assignment once. A later check reopens it,
 // so a changed or removed library cannot be masked by a stale cache.
 pub fn check(r: &mut Report, s: &c.Sheet, roots: &Roots) -> bool {
+    inspect(r, s, roots, false)
+}
+
+// Include valid assignments when using the report as a package list.
+pub fn inspect(r: &mut Report, s: &c.Sheet, roots: &Roots, include_valid: bool) -> bool {
     r.issues.clear()
     r.loaded = 0
     var parts = Packages { first: [], next: [] }
@@ -111,6 +116,7 @@ pub fn check(r: &mut Report, s: &c.Sheet, roots: &Roots) -> bool {
     var m = model()
     var state = OK
     var last = c.NONE
+    var valid = true
     for i in &parts.first {
         let id = &s.parts[i].footprint
         if last == c.NONE || !str.eq(id, &s.parts[last].footprint) {
@@ -119,10 +125,37 @@ pub fn check(r: &mut Report, s: &c.Sheet, roots: &Roots) -> bool {
             last = i
         }
         let v = if state != OK { issue(i, state, "") } else { compare_package(&m, s, i, &parts, false) }
-        if v.code != OK { r.issues.push(v) }
+        if v.code != OK { valid = false }
+        if v.code != OK || include_valid { r.issues.push(v) }
     }
     vec.sort(&mut r.issues, fn(a: Issue, b: Issue) -> bool { a.id < b.id })
-    r.issues.len() == 0
+    valid
+}
+
+fn proposal(m: &Model, s: &c.Sheet, ids: &[usize], update: &mut [bool; >..]) -> Issue {
+    if ids.len() == 0 { return issue(c.NONE, NOT_ASSIGNABLE, "") }
+    if !m.loaded { return issue(ids[0], INVALID_FILE, "") }
+    var parts = Packages { first: [], next: [] }
+    group(&mut parts, s)
+    for _i in 0..s.parts.len() { update.push(false) }
+    for i in ids {
+        if i >= s.parts.len() || !on_board(&s.parts[i]) { return issue(i, NOT_ASSIGNABLE, "") }
+        if update[i] { continue }
+        let v = compare_package(m, s, i, &parts, true)
+        if v.code != OK { return v }
+        var j = i
+        loop {
+            update[j] = true
+            j = parts.next[j]
+            if j == i { break }
+        }
+    }
+    issue(ids[0], OK, "")
+}
+
+pub fn review(m: &Model, s: &c.Sheet, ids: &[usize]) -> Issue {
+    var update: [bool; >..] = []
+    proposal(m, s, ids, &mut update)
 }
 
 // Validate every package and every lock before writing the first record.
@@ -135,24 +168,12 @@ pub fn assign(s: &mut c.Sheet, roots: &Roots, ids: &[usize], target: &[u8]) -> I
     var m = model()
     let code = load(&mut m, roots, &name)
     if code != OK { return issue(ids[0], code, "") }
-    var parts = Packages { first: [], next: [] }
-    group(&mut parts, s)
     var update: [bool; >..] = []
-    for _i in 0..s.parts.len() { update.push(false) }
-    for i in ids {
-        if i >= s.parts.len() || !on_board(&s.parts[i]) { return issue(i, NOT_ASSIGNABLE, "") }
-        if update[i] { continue }
-        let v = compare_package(&m, s, i, &parts, true)
-        if v.code != OK { return v }
-        var j = i
-        loop {
-            update[j] = true
-            j = parts.next[j]
-            if j == i { break }
+    let v = proposal(&m, s, ids, &mut update)
+    if v.code == OK {
+        for i in 0..s.parts.len() {
+            if update[i] { s.parts[i].footprint = name }
         }
     }
-    for i in 0..s.parts.len() {
-        if update[i] { s.parts[i].footprint = name }
-    }
-    issue(ids[0], OK, "")
+    v
 }
