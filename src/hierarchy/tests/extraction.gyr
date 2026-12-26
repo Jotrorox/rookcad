@@ -1,0 +1,200 @@
+use hierarchy as h
+use circuit as c
+use str
+use fmt
+use os.file
+use os.dir
+use os.temp
+use os.process
+use project
+
+fn extracted(p: &mut h.Project, folder: &[u8]) {
+    assert(h.load(p, &hierarch_location(folder, "Project.rookpro")))
+    let ok = h.compile(p)
+    if !ok { fmt.println("Load after extraction: {}", &p.error) }
+    if p.errors > 0 { for v in &p.issues { fmt.println("{}", &v.message) } }
+    assert(ok && p.errors == 0)
+}
+
+fn check_extracted_book(p: &mut h.Project, root: &[u8], partition: bool) {
+    let board = hierarch_location(root, "ki")
+    let ok = h.bundle(p, &board)
+    if !ok { fmt.println("Bundle failed. {}", &p.error) }
+    assert(ok)
+    var tool: [u8; >..] = []
+    if !process.find("kicad-cli", &mut tool) { return }
+    hierarch_kicad_cli(&board, true)
+    if !partition { return }
+    hierarch_kicad_cli(&board, false)
+    var xml: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(&board, "nets.xml"), &mut xml).unwrap()
+    hierarch_partition(p, &xml)
+}
+
+#[test]
+fn extract_one_repeated_channel_without_changing_its_siblings() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookchannel-", &mut root).unwrap()
+    let folder = hierarch_location(&root, "fork")
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    let ok = h.extract_references(&mut p, "headers/filter2", "Series", "R201", &folder)
+    if !ok { fmt.println("Split failed. {}", &p.error) }
+    assert(ok && p.sheets.len() == 3 && h.current_project(&p))
+    assert(str.eq(&p.sheets[1].file, &p.sheets[2].file))
+    var q = h.empty()
+    extracted(&mut q, &folder)
+    assert(q.sheets.len() == 4 && q.components.len() == 8 && q.nets.len() == 5)
+    let id = h.sheet_id(&q, "headers/filter2/Series").unwrap()
+    assert(q.sheets[id].parent == 2 && q.sheets[id].offset == 200)
+    assert(!str.eq(&q.sheets[1].file, &q.sheets[2].file))
+    let input = h.find_net(&q, "J2.1").unwrap()
+    let output = h.find_net(&q, "C201.1").unwrap()
+    assert(input == h.find_net(&q, "R201.1").unwrap() && input != h.find_net(&q, "R101.1").unwrap())
+    assert(output == h.find_net(&q, "R201.2").unwrap() && input != output)
+    assert(q.nets[input].class == 0 && q.nets[output].class == 0)
+    for v in &q.components {
+        if str.eq(&v.reference, "R201") { assert(v.sheet == id && str.eq(&v.value, "2k")) }
+        if str.eq(&v.reference, "R101") { assert(v.sheet == 1 && str.eq(&v.value, "1k")) }
+    }
+    check_extracted_book(&mut q, &root, true)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn extract_controller_spi_memory_preserves_pairs_fields_and_supplies() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookflash-", &mut root).unwrap()
+    let folder = hierarch_location(&root, "fork")
+    assert(h.load(&mut p, "examples/controller/f405.rookpro"))
+    let ok = h.extract_references(&mut p, "controller", "Flash", "U3,R11,R12", &folder)
+    if !ok { fmt.println("Split failed. {}", &p.error) }
+    assert(ok)
+    var q = h.empty()
+    extracted(&mut q, &folder)
+    assert(q.sheets.len() == 2 && q.components.len() == 35 && q.nets.len() == p.nets.len())
+    assert(q.nets[h.find_net(&q, "U3.8").unwrap()].global)
+    assert(q.nets[h.find_net(&q, "USB_D+").unwrap()].pair == 0)
+    assert(q.nets[h.find_net(&q, "U3.6").unwrap()].class == 2)
+    assert(h.find_net(&q, "U3.6").unwrap() == h.find_net(&q, "SPI_SCK").unwrap())
+    check_extracted_book(&mut q, &root, false)
+    dir.remove_all(&root).unwrap()
+}
+
+fn extraction_chain(s: &mut c.Sheet) {
+    let a = c.part(c.RES, 1, c.pt(0, 0))
+    let b = c.part(c.RES, 2, c.pt(0, 12))
+    let d = c.part(c.RES, 3, c.pt(0, 24))
+    assert(c.place(s, a) && c.place(s, b) && c.place(s, d))
+    assert(c.route(s, c.pin(&a, 1), c.pin(&b, 0), false))
+    assert(c.route(s, c.pin(&b, 1), c.pin(&d, 0), false))
+    hierarch_label(s, c.LABEL, c.pin(&a, 0), "LINK_1")
+    hierarch_label(s, c.LABEL, c.pin(&d, 1), "LINK_1")
+}
+
+#[test]
+fn extract_unnamed_cut_preserves_pin_and_wire_connections() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rooklink-", &mut root).unwrap()
+    let folder = hierarch_location(&root, "fork")
+    let sheet = hierarch_location(&root, "chain.rooksch")
+    var s = c.empty()
+    extraction_chain(&mut s)
+    assert(project.write(&s, &sheet) && h.add_sheet(&mut p, "root", &sheet, 0))
+    let selected = [s.parts[1].uid, s.wires[0].uid]
+    let ok = h.extract(&mut p, 0, "Stage", &selected, &folder)
+    if !ok { fmt.println("Split failed. {}", &p.error) }
+    assert(ok)
+    var q = h.empty()
+    extracted(&mut q, &folder)
+    assert(q.ports.len() == 2 && q.wires.len() == 2 && q.nets.len() == 3)
+    let n1 = h.find_net(&q, "R1.2").unwrap()
+    let n2 = h.find_net(&q, "R3.1").unwrap()
+    assert(n1 == h.find_net(&q, "R2.1").unwrap() && n2 == h.find_net(&q, "R2.2").unwrap() && n1 != n2)
+    assert(n1 != h.find_net(&q, "LINK_1").unwrap() && n2 != h.find_net(&q, "LINK_1").unwrap())
+    assert(h.find_net(&q, "LINK_2").is_some() && h.find_net(&q, "LINK_3").is_some())
+    assert(q.wires[0].sheet == 0 && q.wires[0].wire.uid == s.wires[1].uid)
+    assert(q.wires[1].sheet == 1 && q.wires[1].wire.uid == s.wires[0].uid)
+    check_extracted_book(&mut q, &root, true)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn extract_selection_rolls_back_invalid_moves_and_refuses_stale_sources() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rooklock-", &mut root).unwrap()
+    let folder = hierarch_location(&root, "fork")
+    let sheet = hierarch_location(&root, "chain.rooksch")
+    var s = c.empty()
+    extraction_chain(&mut s)
+    s.parts[2].locked = true
+    s.parts[1].group = s.parts[2].uid
+    s.parts[2].group = s.parts[2].uid
+    assert(project.write(&s, &sheet) && h.add_sheet(&mut p, "root", &sheet, 0))
+    assert(!h.extract_references(&mut p, "root", "Stage", "R2", &folder))
+    assert(str.contains(&p.error, "Unlock") && !file.exists(&folder))
+    assert(!h.extract_references(&mut p, "root", "Stage", "R1", &root))
+    assert(!h.extract_references(&mut p, "root", "Stage", "R8", &folder))
+    assert(!h.extract_references(&mut p, "root", "Stage", "R1,R1", &folder))
+    assert(!h.extract_references(&mut p, "root", "../bad", "R1", &folder))
+    assert(!h.extract(&mut p, 0, "Stage", &[0], &folder) && !file.exists(&folder))
+    s.parts[2].locked = false
+    assert(project.write(&s, &sheet))
+    assert(!h.extract_references(&mut p, "root", "Stage", "R2", &folder))
+    assert(str.contains(&p.error, "Reload") && !file.exists(&folder))
+    assert(h.compile(&mut p))
+    assert(h.extract_references(&mut p, "root", "Stage", "R2", &folder))
+    var q = h.empty()
+    extracted(&mut q, &folder)
+    assert(q.components.len() == 3 && q.components[0].sheet == 0 && q.components[1].sheet == 1 && q.components[2].sheet == 1)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn extract_controller_core_keeps_every_unconnected_pin_and_assignment() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookcore-", &mut root).unwrap()
+    let folder = hierarch_location(&root, "fork")
+    assert(h.load(&mut p, "examples/controller/f405.rookpro"))
+    let ok = h.extract_references(&mut p, "controller", "Core", "U1", &folder)
+    if !ok { fmt.println("Core extraction failed. {}", &p.error) }
+    assert(ok)
+    var q = h.empty()
+    extracted(&mut q, &folder)
+    assert(p.pins.len() == q.pins.len() && p.nets.len() == q.nets.len())
+    assert(q.nets[h.find_net(&q, "USB_D-").unwrap()].pair == 0)
+    assert(h.find_net(&q, "C1.1").unwrap() == h.find_net(&q, "U1.31").unwrap())
+    var nc: usize = 0
+    for v in &q.pins { if v.nc { nc += 1 } }
+    assert(nc == 37)
+    check_extracted_book(&mut q, &root, false)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn extract_retains_supply_scope_on_an_independent_local_label() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookrail-", &mut root).unwrap()
+    let folder = hierarch_location(&root, "fork")
+    let sheet = hierarch_location(&root, "rail.rooksch")
+    var s = c.empty()
+    hierarch_resistor(&mut s, 1, 0, "VCC", "RETURN")
+    hierarch_resistor(&mut s, 2, 20, "VCC", "RETURN")
+    s.parts[1].kind = c.GLOBAL_LABEL
+    assert(project.write(&s, &sheet) && h.add_sheet(&mut p, "root", &sheet, 0))
+    assert(h.set_ref(&mut p, 0, "R2", "R22"))
+    assert(h.extract_references(&mut p, "root", "Resistor", "R22", &folder))
+    var q = h.empty()
+    extracted(&mut q, &folder)
+    let supply = h.find_net(&q, "R1.1").unwrap()
+    assert(q.ports.len() == 1 && q.nets.len() == 2 && q.nets[supply].global)
+    assert(h.find_net(&q, "R22.1").unwrap() == supply)
+    assert(q.refs.len() == 1 && q.refs[0].sheet == 1)
+    check_extracted_book(&mut q, &root, true)
+    dir.remove_all(&root).unwrap()
+}

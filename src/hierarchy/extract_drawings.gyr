@@ -1,0 +1,190 @@
+use editor as ed
+use circuit as c
+use handoff
+use collections.map
+use str
+use fmt
+
+fn split_policy(s: &c.Sheet, a: &mut c.Sheet, b: &mut c.Sheet, cut: &Section) -> bool {
+    var parent: [c.Exclusion; >..] = []
+    var child: [c.Exclusion; >..] = []
+    for i in 0..s.policy.count as usize {
+        let v = c.exclusion(s, i)
+        let item = c.Exclusion { uid: v.uid, code: v.code, pin: v.pin, endpoint: v.endpoint, reason: v.reason }
+        if included(cut, v.uid) { child.push(item) } else { parent.push(item) }
+    }
+    c.load_policy(a, s.policy, &parent) && c.load_policy(b, s.policy, &child)
+}
+
+fn copy_element(out: &mut c.Sheet, source: &c.Sheet, item: &c.Part) -> bool {
+    if out.parts.len() >= c.PARTS || !out.parts.try_reserve(1) { return false }
+    let value = c.copy_part(out, source, item)
+    if value.symbol == 0 && item.symbol != 0 { return false }
+    out.parts.push(value)
+    true
+}
+
+fn separate_drawings(p: &Project, parent: usize, s: &c.Sheet, a: &mut c.Sheet, b: &mut c.Sheet, cut: &mut Section) -> bool {
+    a.project = s.project
+    a.kiid = s.kiid
+    a.grid = s.grid
+    b.project = c.fresh()
+    b.grid = s.grid
+    let inst = &p.sheets[parent]
+    let identity_key = project_identity(p)
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if !included(cut, v.uid) {
+            if !copy_element(a, s, v) { return false }
+            continue
+        }
+        let k = b.parts.len()
+        if !copy_element(b, s, v) { return false }
+        if c.physical(v.kind) {
+            // Moving a package only changes its sheet path on a linked PCB.
+            var former = s.parts[i]
+            former.uid = identity(inst, v.uid)
+            if inst.kiid.len() == 0 { former.kiid = [] }
+            b.parts[k].kiid = handoff.symbol_uuid(identity_key, &former)
+        } else if c.named(v.kind) {
+            let at = map.get(&cut.endpoints, v.at).unwrap()
+            let n = cut.sites[at].net
+            if v.kind == c.PORT { cut.signals[n].port = true }
+            if v.kind == c.LABEL && v.group == 0 && cut.signals[n].label == NONE { cut.signals[n].label = k }
+        }
+    }
+    for w in &s.wires {
+        if included(cut, w.uid) { b.wires.push(w) } else { a.wires.push(w) }
+    }
+    split_policy(s, a, b, cut)
+}
+
+fn cross_sheet(v: &CutNet) -> bool {
+    !v.global && (v.sides == BOTH || (v.sides == INSIDE && v.constrained))
+}
+
+fn name_ports(original: &Project, staged: &mut Project, cut: &mut Section, child: usize) -> bool {
+    var occupied: [map.Slot<&[u8], bool>; >..] = []
+    for i in 0..original.labels.len() { let _ = map.insert(&mut occupied, &original.labels[i].name, true) }
+    for i in 0..original.globals.len() { let _ = map.insert(&mut occupied, &original.globals[i], true) }
+    var number: usize = 0
+    var total: usize = 0
+    for i in 0..cut.signals.len() {
+        let v = &mut cut.signals[i]
+        if (v.sides == BOTH || cross_sheet(v)) && v.conflict {
+            return fail(staged, "Resolve conflicting names on the boundary before moving the selection")
+        }
+        if !cross_sheet(v) { continue }
+        total += 1
+        if total > MEMBERS { return fail(staged, "The selected circuit needs too many sheet pins") }
+        if v.name.len() == 0 {
+            var buf: [u8; 64] = undefined
+            loop {
+                number += 1
+                let n = fmt.write(&mut buf, "LINK_{}", number).unwrap()
+                if !map.contains(&occupied, &buf[0..n]) { v.name.extend(&buf[0..n])
+                    break }
+            }
+        }
+        var expression: Expression = []
+        if token(&v.name) && v.name[0] != 64 { expression.extend(&v.name) } else {
+            if str.find(&v.name, 96).is_some() { return problem(staged, "Cannot quote the interface name ", &v.name) }
+            expression.push(96).unwrap()
+            expression.extend(&v.name)
+            expression.push(96).unwrap()
+        }
+        if !append_port(staged, child, &expression, &expression, "passive") { return false }
+    }
+    true
+}
+
+fn cut_label(out: &mut c.Sheet, site: &Site, name: &[u8], kind: u8, turn: u8) -> bool {
+    if name.len() == 0 || out.parts.len() >= c.PARTS || !out.parts.try_reserve(1) { return false }
+    var v = c.part(kind, (out.parts.len() + 1) as u32, site.at)
+    if !assign(&mut v.value, name) { return false }
+    v.turn = turn
+    // Each cut is an existing graph vertex. The original source has
+    // already split wires at these points and insulated all crossings.
+    out.parts.push(v)
+    true
+}
+
+// A plain label can inherit global scope from a supply symbol on a
+// separate wire island. Keep that scope when the symbol stays behind.
+fn retain_global(out: &mut c.Sheet, cut: &Section) {
+    var present: [map.Slot<usize, bool>; >..] = []
+    for i in 0..out.parts.len() {
+        let v = &out.parts[i]
+        for k in 0..c.count(v) {
+            if v.kind != c.GLOBAL_LABEL && v.kind != c.GND && v.kind != c.POWER && !c.implicit_supply(out, v, k) { continue }
+            let point = map.get(&cut.endpoints, c.pin_at(out, v, k)).unwrap()
+            let _ = map.insert(&mut present, cut.sites[point].net, true)
+        }
+    }
+    for i in 0..out.parts.len() {
+        let v = &mut out.parts[i]
+        if v.kind != c.LABEL || v.locked || v.group != 0 { continue }
+        let point = map.get(&cut.endpoints, v.at).unwrap()
+        let n = cut.sites[point].net
+        if cut.signals[n].global && cut.signals[n].sides == BOTH &&
+            map.insert(&mut present, n, true).is_none() { v.kind = c.GLOBAL_LABEL }
+    }
+}
+
+fn expose_cuts(a: &mut c.Sheet, b: &mut c.Sheet, cut: &mut Section) -> bool {
+    for point in &cut.sites {
+        if point.sides != BOTH { continue }
+        let net = &mut cut.signals[point.net]
+        let label = if net.global { c.GLOBAL_LABEL } else { c.LABEL }
+        if point.anchors & OUTSIDE == 0 && !cut_label(a, &point, &net.name, label, (point.facing + 2) % 4) {
+            return false
+        }
+        if point.anchors & INSIDE == 0 {
+            let kind = if !net.global && !net.port { c.PORT } else { label }
+            if !cut_label(b, &point, &net.name, kind, point.facing) { return false }
+            if kind == c.PORT { net.port = true }
+        }
+    }
+    retain_global(a, cut)
+    retain_global(b, cut)
+    for v in &cut.signals {
+        if cross_sheet(&v) && !v.port && v.label != NONE { b.parts[v.label].kind = c.PORT }
+    }
+    true
+}
+
+fn block_origin(inst: &Instance, members: &[Contact], key: &[u8]) -> Option<c.Point> {
+    var left: i64 = 10
+    var right: i64 = (key.len() as i64 + 8).max(22)
+    for pin in members {
+        left = left.max(12 + pin.signal.len() as i64)
+        right = right.max(11 + pin.pin.len() as i64)
+    }
+    let height = (members.len() as i64 * 5 + 9).max(14)
+    let top = (inst.low.y / c.GRID - 2).max(-32766).min(32766 - height)
+    let x = inst.high.x / c.GRID + left + 10
+    if x + right < 32767 { return Some(c.nm(x * c.GRID, top * c.GRID)) }
+    let alt = inst.low.x / c.GRID - right - 10
+    if alt - left > -32767 { return Some(c.nm(alt * c.GRID, top * c.GRID)) }
+    let y = inst.high.y / c.GRID + 10
+    if y + height < 32767 { return Some(c.nm(0, y * c.GRID)) }
+    let bottom = inst.low.y / c.GRID - height - 10
+    if bottom > -32767 { return Some(c.nm(0, bottom * c.GRID)) }
+    None
+}
+
+fn draw_child(p: &Project, parent: usize, child: usize, key: &[u8], s: &mut c.Sheet) -> bool {
+    var marker = Marker { sheet: true, direct: false, key: [], signature: 0 }
+    var members: [Contact; >..<] = []
+    if !assign(&mut marker.key, key) || !contacts(p, &marker, parent, &mut members) ||
+        3 * members.len() + 3 + s.parts.len() > c.PARTS || p.sheets[child].parent != parent { return false }
+    marker.signature = member_stamp(&members)
+    let tag = match encode_marker(&marker) { Some(v) => v, None => return false }
+    let position = match block_origin(&p.sheets[parent], &members, key) { Some(q) => q, None => return false }
+    var plan = ed.hierarchy()
+    sheet_geometry(&mut plan, &marker, tag, &members, -1, 5)
+    var draft = c.empty()
+    if !build_group(&plan, position, &mut draft) { return false }
+    for i in 0..draft.parts.len() { if !copy_element(s, &draft, &draft.parts[i]) { return false } }
+    true
+}

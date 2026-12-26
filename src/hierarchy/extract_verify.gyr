@@ -1,0 +1,106 @@
+use circuit as c
+use collections.map
+use str
+
+// Compare by original sheet and immutable object IDs. Traversal order, net
+// numbers and the set of sheet-local labels all change during extraction.
+struct Equivalence {
+    parent: usize, child: usize,
+    forward: [map.Slot<usize, usize>; >..], reverse: [map.Slot<usize, usize>; >..],
+}
+
+fn destination_sheet(cut: &Section, parent: usize, child: usize, sheet: usize, uid: u64) -> usize {
+    if sheet == parent && included(cut, uid) { child } else { sheet }
+}
+
+fn corresponding(a: &Project, b: &Project, eq: &mut Equivalence, i: usize, j: usize) -> bool {
+    if let Some(known) = map.get(&eq.forward, i) { return known == j }
+    if map.contains(&eq.reverse, j) { return false }
+    let old = &a.nets[i]
+    let after = &b.nets[j]
+    if old.pins != after.pins || old.class != after.class || old.pair != after.pair ||
+        old.positive != after.positive || old.global != after.global || old.powered != after.powered {
+        return false
+    }
+    let _ = map.insert(&mut eq.forward, i, j)
+    let _ = map.insert(&mut eq.reverse, j, i)
+    true
+}
+
+fn no_new_errors(a: &Project, b: &Project, cut: &Section, parent: usize, child: usize) -> bool {
+    if b.errors == 0 { return true }
+    if b.errors > a.errors || b.errors > b.issues.len() { return false }
+    var prior: [map.Slot<(usize, u64, u64), usize>; >..] = []
+    for v in &a.issues {
+        if !v.error { continue }
+        let sheet = destination_sheet(cut, parent, child, v.sheet, v.uid)
+        let key = (sheet, v.uid, str.hash_seeded(&v.message, 1))
+        let count = map.get(&prior, key).unwrap_or(0)
+        let _ = map.insert(&mut prior, key, count + 1)
+    }
+    var found: usize = 0
+    for v in &b.issues {
+        if !v.error { continue }
+        let key = (v.sheet, v.uid, str.hash_seeded(&v.message, 1))
+        let count = map.get(&prior, key).unwrap_or(0)
+        if count == 0 { return false }
+        let _ = map.insert(&mut prior, key, count - 1)
+        found += 1
+    }
+    found == b.errors
+}
+
+fn same_parts(a: &Project, b: &Project, cut: &Section, eq: &mut Equivalence) -> bool {
+    if a.components.len() != b.components.len() || a.pins.len() != b.pins.len() { return false }
+    var lookup: [map.Slot<(usize, u64), usize>; >..] = []
+    for i in 0..b.components.len() {
+        let v = &b.components[i]
+        let _ = map.insert(&mut lookup, (v.sheet, v.uid), i)
+    }
+    for i in 0..a.components.len() {
+        let v = &a.components[i]
+        let sheet = destination_sheet(cut, eq.parent, eq.child, v.sheet, v.uid)
+        let k = match map.get(&lookup, (sheet, v.uid)) { Some(n) => n, None => return false }
+        let w = &b.components[k]
+        if v.unit != w.unit || !str.eq(&v.reference, &w.reference) || !str.eq(&v.value, &w.value) ||
+            !str.eq(&v.mpn, &w.mpn) || !str.eq(&v.footprint, &w.footprint) || v.dnp != w.dnp ||
+            v.exclude_board != w.exclude_board || v.exclude_bom != w.exclude_bom || v.field_count != w.field_count ||
+            v.end_pin - v.first_pin != w.end_pin - w.first_pin { return false }
+        for j in 0..v.end_pin - v.first_pin {
+            let from_pin = &a.pins[v.first_pin + j]
+            let to_pin = &b.pins[w.first_pin + j]
+            if !str.eq(&from_pin.number, &to_pin.number) || from_pin.role != to_pin.role ||
+                !c.same(from_pin.at, to_pin.at) || from_pin.nc != to_pin.nc ||
+                !corresponding(a, b, eq, from_pin.net, to_pin.net) { return false }
+        }
+    }
+    true
+}
+
+fn verify_extraction(a: &Project, b: &Project, cut: &Section, parent: usize, child: usize) -> bool {
+    if a.nets.len() != b.nets.len() || a.wires.len() != b.wires.len() || a.flags.len() != b.flags.len() { return false }
+    var eq = Equivalence { parent: parent, child: child, forward: [], reverse: [] }
+    if !same_parts(a, b, cut, &mut eq) { return false }
+    var locations: [map.Slot<(usize, u64), usize>; >..] = []
+    for v in &b.wires { let _ = map.insert(&mut locations, (v.sheet, v.wire.uid), v.net) }
+    for v in &b.flags { let _ = map.insert(&mut locations, (v.sheet, v.uid), v.net) }
+    for v in &b.labels { if !v.implicit { let _ = map.insert(&mut locations, (v.sheet, v.uid), v.net) } }
+    for v in &a.wires {
+        let sheet = destination_sheet(cut, parent, child, v.sheet, v.wire.uid)
+        let k = match map.get(&locations, (sheet, v.wire.uid)) { Some(n) => n, None => return false }
+        if !corresponding(a, b, &mut eq, v.net, k) { return false }
+    }
+    for v in &a.flags {
+        let sheet = destination_sheet(cut, parent, child, v.sheet, v.uid)
+        let k = match map.get(&locations, (sheet, v.uid)) { Some(n) => n, None => return false }
+        if !corresponding(a, b, &mut eq, v.net, k) { return false }
+    }
+    for v in &a.labels {
+        if v.implicit { continue }
+        let sheet = destination_sheet(cut, parent, child, v.sheet, v.uid)
+        let k = match map.get(&locations, (sheet, v.uid)) { Some(n) => n, None => return false }
+        if !corresponding(a, b, &mut eq, v.net, k) { return false }
+    }
+    for i in 0..a.nets.len() { if !map.contains(&eq.forward, i) { return false } }
+    true
+}

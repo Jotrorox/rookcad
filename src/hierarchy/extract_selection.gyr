@@ -1,0 +1,209 @@
+use circuit as c
+use collections.map
+use str
+
+const OUTSIDE: u8 = 1
+const INSIDE: u8 = 2
+const BOTH: u8 = 3
+
+// Keep wire islands and electrical nets separate. A local label can join
+// several disjoint islands. An unwired crossing must not join either one.
+struct Site {
+    at: c.Point, net: usize, root: usize, size: usize, owners: u8,
+    sides: u8, anchors: u8, terminal: bool, facing: u8,
+}
+struct CutNet {
+    name: Name, sides: u8, global: bool, constrained: bool,
+    label: usize, port: bool, conflict: bool,
+}
+type IdSet = [map.Slot<u64, bool>; >..]
+struct Section {
+    moved: IdSet, endpoints: [map.Slot<c.Point, usize>; >..],
+    sites: [Site; >..], signals: [CutNet; >..], keys: [map.Slot<u32, usize>; >..],
+}
+
+fn section() -> Section { Section { moved: [], endpoints: [], sites: [], signals: [], keys: [] } }
+
+fn included(cut: &Section, uid: u64) -> bool { map.get(&cut.moved, uid).unwrap_or(false) }
+
+fn island(cut: &mut Section, i: usize) -> usize {
+    var k = i
+    while k != cut.sites[k].root {
+        let next = cut.sites[k].root
+        cut.sites[k].root = cut.sites[next].root
+        k = next
+    }
+    k
+}
+
+fn join_island(cut: &mut Section, x: usize, y: usize) {
+    var a = island(cut, x)
+    var b = island(cut, y)
+    if a == b { return }
+    if cut.sites[a].size < cut.sites[b].size {
+        let old = a
+        a = b
+        b = old
+    }
+    let count = cut.sites[b].size
+    cut.sites[a].size += count
+    cut.sites[b].root = a
+}
+
+fn site(cut: &mut Section, g: &mut c.Graph, q: c.Point) -> usize {
+    if let Some(i) = map.get(&cut.endpoints, q) { return i }
+    let key = c.graph_net(g, q)
+    if key == 0 { return NONE }
+    let net = map.get(&cut.keys, key).unwrap_or(cut.signals.len())
+    if net == cut.signals.len() {
+        let _ = map.insert(&mut cut.keys, key, net)
+        cut.signals.push(CutNet { name: [], sides: 0, global: false, constrained: false,
+            label: NONE, port: false, conflict: false })
+    }
+    let next = cut.sites.len()
+    let _ = map.insert(&mut cut.endpoints, q, next)
+    cut.sites.push(Site { at: q, net: net, root: next, size: 1, owners: 0,
+        sides: 0, anchors: 0, terminal: false, facing: 0 })
+    next
+}
+
+// Groups and split packages can overlap. Traverse their membership links
+// once so selecting any gate also carries all units of its package.
+fn choose_members(p: &mut Project, cut: &mut Section, s: &c.Sheet, selection: &[u64]) -> bool {
+    var groups: [map.Slot<u64, usize>; >..] = []
+    var packages: [map.Slot<u64, usize>; >..] = []
+    var links: [(usize, usize); >..] = []
+    var pending: [usize; >..] = []
+    for uid in selection {
+        if map.insert(&mut cut.moved, uid, true).is_some() { return fail(p, "The same selection appears twice") }
+    }
+    var found: usize = 0
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        let group = if part.group == 0 { NONE } else { map.insert(&mut groups, part.group, i).unwrap_or(NONE) }
+        let package = if part.package == 0 { NONE } else { map.insert(&mut packages, part.package, i).unwrap_or(NONE) }
+        links.push((group, package))
+        if included(cut, part.uid) {
+            found += 1
+            pending.push(i)
+        }
+    }
+    for w in &s.wires { if included(cut, w.uid) { found += 1 } }
+    if found != selection.len() { return fail(p, "The drawing changed. Select the objects again.") }
+    var components: usize = 0
+    var i: usize = 0
+    var used_groups: IdSet = []
+    var used_packages: IdSet = []
+    while i < pending.len() {
+        let v = &s.parts[pending[i]]
+        if v.locked { return fail(p, "Unlock the selected objects before moving them to a sheet") }
+        if c.physical(v.kind) { components += 1 }
+        if let Some(marker) = decode_marker(v) {
+            if marker.sheet { return fail(p, "Move an existing sheet block using the branch actions") }
+        }
+        for kind in 0..2 {
+            var next = NONE
+            if kind == 0 && v.group != 0 && map.insert(&mut used_groups, v.group, true).is_none() {
+                next = map.get(&groups, v.group).unwrap_or(NONE)
+            } else if kind == 1 && v.package != 0 && map.insert(&mut used_packages, v.package, true).is_none() {
+                next = map.get(&packages, v.package).unwrap_or(NONE)
+            }
+            while next != NONE {
+                if map.insert(&mut cut.moved, s.parts[next].uid, true).is_none() { pending.push(next) }
+                let (group, package) = links[next]
+                next = if kind == 0 { group } else { package }
+            }
+        }
+        i += 1
+    }
+    components > 0 || fail(p, "Select a component or a connected group of components first")
+}
+
+fn contact_side(cut: &mut Section, q: c.Point, side: u8, anchor: bool) {
+    let i = map.get(&cut.endpoints, q).unwrap()
+    cut.sites[i].sides |= side
+    if anchor { cut.sites[i].anchors |= side }
+    let n = cut.sites[i].net
+    cut.signals[n].sides |= side
+}
+
+fn touches(cut: &mut Section, s: &c.Sheet, g: &mut c.Graph) -> bool {
+    for w in &s.wires {
+        let a = site(cut, g, w.a)
+        let b = site(cut, g, w.b)
+        if a == NONE || b == NONE || cut.sites[a].net != cut.sites[b].net { return false }
+        join_island(cut, a, b)
+    }
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        let moving = included(cut, v.uid)
+        let fixed = c.physical(v.kind) || v.locked || v.group != 0 || v.kind == c.PORT
+        for k in 0..c.count(v) {
+            let at = c.pin_at(s, v, k)
+            let n = site(cut, g, at)
+            if n == NONE { return false }
+            let owner = island(cut, n)
+            if moving { cut.sites[owner].owners |= INSIDE } else if fixed { cut.sites[owner].owners |= OUTSIDE }
+        }
+    }
+    true
+}
+
+fn assign_sides(cut: &mut Section, s: &c.Sheet) {
+    for w in &s.wires {
+        let i = map.get(&cut.endpoints, w.a).unwrap()
+        let k = island(cut, i)
+        if cut.sites[k].owners == INSIDE { let _ = map.insert(&mut cut.moved, w.uid, true) }
+        let side = if included(cut, w.uid) { INSIDE } else { OUTSIDE }
+        contact_side(cut, w.a, side, false)
+        contact_side(cut, w.b, side, false)
+    }
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if (c.named(v.kind) || v.kind == c.POWER_FLAG) && v.group == 0 && !v.locked && v.kind != c.PORT {
+            let point = map.get(&cut.endpoints, v.at).unwrap()
+            let k = island(cut, point)
+            if cut.sites[k].owners == INSIDE { let _ = map.insert(&mut cut.moved, v.uid, true) }
+        }
+        let side = if included(cut, v.uid) { INSIDE } else { OUTSIDE }
+        for k in 0..c.count(v) {
+            let at = c.pin_at(s, v, k)
+            contact_side(cut, at, side, c.named(v.kind) || c.implicit_supply(s, v, k))
+            if c.physical(v.kind) {
+                let point = map.get(&cut.endpoints, at).unwrap()
+                if side == INSIDE || !cut.sites[point].terminal {
+                    let dx = at.x - v.at.x
+                    let dy = at.y - v.at.y
+                    let turn: u8 = if dx.abs() >= dy.abs() { if dx > 0 { 1 } else { 3 } } else if dy > 0 { 2 } else { 0 }
+                    cut.sites[point].facing = if side == INSIDE { turn } else { (turn + 2) % 4 }
+                    cut.sites[point].terminal = true
+                }
+            }
+        }
+    }
+}
+
+fn section_nets(p: &mut Project, cut: &mut Section, active: usize, s: &c.Sheet, selection: &[u64]) -> bool {
+    if !choose_members(p, cut, s, selection) { return false }
+    var g = c.graph()
+    c.update_graph(&mut g, s)
+    if !touches(cut, s, &mut g) { return fail(p, "A connection has no unique electrical net") }
+    assign_sides(cut, s)
+    let page = &p.sheets[active]
+    var bound: [map.Slot<usize, bool>; >..] = []
+    for link in &p.links {
+        let _ = map.insert(&mut bound, link.local, true)
+        let _ = map.insert(&mut bound, link.parent, true)
+    }
+    for j in page.first_label..page.end_label {
+        let label = &p.labels[j]
+        let i = match map.get(&cut.endpoints, label.at) { Some(k) => k, None => return fail(p, "Label anchor is missing") }
+        let v = &mut cut.signals[cut.sites[i].net]
+        if v.name.len() != 0 && !str.eq(&v.name, &label.name) { v.conflict = true }
+        v.name = label.name
+        v.global = v.global || label.global
+        let net = &p.nets[label.net]
+        if net.class != NONE || net.pair != NONE || map.get(&bound, j).is_some() { v.constrained = true }
+    }
+    true
+}

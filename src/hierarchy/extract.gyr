@@ -1,0 +1,170 @@
+use circuit as c
+use collections.map
+use project
+use handoff
+use os.file
+use os.dir
+use str
+use fmt
+
+// The parent is forked even if other channels share its drawing. The
+// others continue to share a single, unchanged copy of their own source.
+fn record_copy(s: &c.Sheet, path: Path, made: &mut [Created; >..]) -> bool {
+    if !project.write_new(s, &path) { return false }
+    let stat = match file.stat(&path) { Ok(v) => v, Err(_) => return false }
+    made.push(Created { path: path, updated: stat.mtime, bytes: stat.size })
+    true
+}
+
+fn copy_other_sheets(p: &Project, staged: &mut Project, parent: usize, base: &[u8], made: &mut [Created; >..]) -> bool {
+    var seen: [map.Slot<&[u8], usize>; >..] = []
+    var src = c.empty()
+    for i in 0..p.sheets.len() {
+        if i == parent { continue }
+        let name = &p.sheets[i].file
+        if let Some(first) = map.get(&seen, name) {
+            staged.sheets[i].file = staged.sheets[first].file
+            continue
+        }
+        let _ = map.insert(&mut seen, name, i)
+        if !read_raw(staged, i, &mut src) { return false }
+        var tmp: [u8; 64] = undefined
+        let n = fmt.write(&mut tmp, "Sheet-{}.rooksch", i + 1).unwrap()
+        let destination = file_at(base, &tmp[0..n])
+        if !record_copy(&src, destination, made) { return problem(staged, "Cannot copy sheet ", &p.sheets[i].id) }
+        staged.sheets[i].file = destination
+    }
+    true
+}
+
+fn adjust_scope(p: &Project, staged: &mut Project, cut: &Section, parent: usize, child: usize) {
+    var names: [map.Slot<&[u8], bool>; >..] = []
+    for i in 0..p.components.len() {
+        let v = &p.components[i]
+        if v.sheet == parent && included(cut, v.uid) { let _ = map.insert(&mut names, &v.local, true) }
+    }
+    for i in 0..staged.refs.len() {
+        let v = &mut staged.refs[i]
+        if v.sheet == parent && map.contains(&names, &v.old) { v.sheet = child }
+    }
+    for i in 0..staged.overrides.len() {
+        let v = &mut staged.overrides[i]
+        if v.sheet == parent && map.contains(&names, &v.reference) { v.sheet = child }
+    }
+}
+
+fn prepare_child(p: &Project, staged: &mut Project, parent: usize, key: &[u8], base: &[u8], cut: &mut Section) -> bool {
+    let source = &p.sheets[parent]
+    var id = source.id
+    id.extend("/")
+    id.extend(key)
+    let child = staged.sheets.len()
+    if !insert_sheet(staged, &id, file_at(base, "Child.rooksch"), source.offset, source.channel) ||
+        !find_parent(staged, child) { return false }
+    staged.sheets[child].kiid = identifier(project_identity(p), identity(&staged.sheets[child], 0), 801)
+    if !check_sheet_ids(staged) { return false }
+    adjust_scope(p, staged, cut, parent, child)
+    name_ports(p, staged, cut, child)
+}
+
+fn publish_extraction(p: &mut Project, staged: &Project, base: &[u8]) -> bool {
+    var files = handoff.copies()
+    for i in 0..p.components.len() { handoff.reference(&mut files, &p.components[i].footprint) }
+    let manifest = if p.manifest.len() > 0 { &p.manifest } else { &p.sheets[0].file }
+    if !handoff.copy_local(&mut files, manifest, base) { return fail(p, "Could not include project footprints") }
+    if !current_project(p) || !current_project(staged) {
+        handoff.discard_copies(&files, base)
+        return fail(p, "A source changed during sheet extraction")
+    }
+    if !write(staged, &file_at(base, "Project.rookpro")) {
+        handoff.discard_copies(&files, base)
+        return fail(p, "Cannot create the new project manifest")
+    }
+    true
+}
+
+fn split_copy(p: &mut Project, parent: usize, key: &[u8], selection: &[u64], base: &[u8], made: &mut [Created; >..]) -> bool {
+    var staged = empty()
+    copy_manifest(&mut staged, p)
+    var src = c.empty()
+    if !read_raw(&mut staged, parent, &mut src) { return fail(p, &staged.error) }
+    var cut = section()
+    if !section_nets(p, &mut cut, parent, &src, selection) { return false }
+    var a = c.empty()
+    var b = c.empty()
+    if !separate_drawings(p, parent, &src, &mut a, &mut b, &mut cut) {
+        return fail(p, "Could not separate the selected components")
+    }
+    let child = staged.sheets.len()
+    if !prepare_child(p, &mut staged, parent, key, base, &mut cut) { return fail(p, &staged.error) }
+    if !expose_cuts(&mut a, &mut b, &mut cut) || !draw_child(&staged, parent, child, key, &mut a) {
+        return fail(p, "Cannot fit the new sheet block or boundary labels")
+    }
+    staged.sheets[parent].file = file_at(base, "Parent.rooksch")
+    if !record_copy(&a, staged.sheets[parent].file, made) || !record_copy(&b, staged.sheets[child].file, made) {
+        return fail(p, "Cannot write the parent and child drawings")
+    }
+    if !copy_other_sheets(p, &mut staged, parent, base, made) || !compile(&mut staged) { return fail(p, &staged.error) }
+    if !no_new_errors(p, &staged, &cut, parent, child) {
+        for issue in &staged.issues {
+            if issue.error { return problem(p, "Check the extracted project: ", &issue.message) }
+        }
+        return fail(p, "Extraction would introduce electrical errors")
+    }
+    if !verify_extraction(p, &staged, &cut, parent, child) {
+        return fail(p, "Moving these objects would change the circuit or its constraints")
+    }
+    publish_extraction(p, &staged, base)
+}
+
+fn ready_for_split(p: &mut Project) -> bool {
+    if p.overlay { return fail(p, "Save the active sheet before extracting a child") }
+    if !p.compiled && !compile(p) { return false }
+    if !current_project(p) { return fail(p, "Reload the project after changes on disk") }
+    p.error.clear()
+    true
+}
+
+// Read back and verify the split against the saved design. Publish its
+// manifest last. Never replace the open project or a pre-existing folder.
+pub fn extract(p: &mut Project, parent: usize, key: &[u8], selection: &[u64], folder: &[u8]) -> bool {
+    if !ready_for_split(p) { return false }
+    if parent >= p.sheets.len() || !valid_id(key) || key.len() > 150 || str.find(key, 47).is_some() ||
+        p.sheets[parent].id.len() + 1 + key.len() > 256 || child_id(p, parent, key).is_some() {
+        return fail(p, "Choose a new child name without a slash")
+    }
+    if selection.len() == 0 { return fail(p, "Select a component first") }
+    let base = match resolve("", folder) { Some(v) => v, None => return fail(p, "Invalid destination directory") }
+    if base.len() > 1980 || dir.create(&base).is_err() { return fail(p, "Choose a new writable directory") }
+    var made: [Created; >..] = []
+    if split_copy(p, parent, key, selection, &base, &mut made) { return true }
+    for item in &made { if current(&item.path, item.updated, item.bytes) { let _ = file.remove(&item.path) } }
+    let _ = dir.remove(&base)
+    false
+}
+
+pub fn extract_references(p: &mut Project, parent_id: &[u8], key: &[u8], references: &[u8], folder: &[u8]) -> bool {
+    if !ready_for_split(p) { return false }
+    let parent = match sheet_id(p, parent_id) { Some(i) => i, None => return problem(p, "Unknown sheet ", parent_id) }
+    var wanted: [map.Slot<&[u8], bool>; >..] = []
+    var chunks = str.split(references, 44)
+    while let Some(text) = chunks.next() {
+        let name = str.trim(text)
+        if name.len() == 0 || map.insert(&mut wanted, name, false).is_some() {
+            return fail(p, "Provide one or more distinct references separated by commas")
+        }
+    }
+    var selected: [u64; >..] = []
+    for i in 0..p.components.len() {
+        let v = &p.components[i]
+        if v.sheet == parent && map.contains(&wanted, &v.reference) {
+            selected.push(v.uid)
+            let _ = map.insert(&mut wanted, &v.reference, true)
+        }
+    }
+    var check = str.split(references, 44)
+    while let Some(text) = check.next() {
+        if !map.get(&wanted, str.trim(text)).unwrap_or(false) { return problem(p, "Reference missing on this sheet: ", text) }
+    }
+    extract(p, parent, key, &selected, folder)
+}
