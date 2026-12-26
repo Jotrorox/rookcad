@@ -1,0 +1,153 @@
+use img.png
+use img.bmp
+use img.jpeg
+use img.ops
+use os.file
+use storage
+use symbols as sy
+use circuit as c
+
+const MAX_BYTES: usize = 16 * 1024 * 1024
+pub const MAX_EDGE: usize = 160
+pub const PITCH: i64 = 254000
+
+fn dimensions(w: usize, h: usize) -> bool {
+    w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 8 * 1024 * 1024
+}
+
+fn space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+fn skip(data: &[u8], i: &mut usize) {
+    while i < data.len() {
+        if space(data[i]) { i += 1 }
+        else if data[i] == 35 {
+            while i < data.len() && data[i] != 10 && data[i] != 13 { i += 1 }
+        } else { return }
+    }
+}
+
+fn number(data: &[u8], i: &mut usize) -> usize {
+    skip(data,i)
+    let start = i
+    var value: usize = 0
+    while i < data.len() && data[i] >= 48 && data[i] <= 57 {
+        value = value * 10 + (data[i] - 48) as usize
+        if value > 65535 { return 65536 }
+        i += 1
+    }
+    if i == start || (i < data.len() && !space(data[i]) && data[i] != 35) { return 65536 }
+    value
+}
+
+// Portable pixmaps are intentionally small fixtures for generated logos.
+// Consume a single P6 separator, since the first pixel can itself be 0x20.
+fn ppm(data: &[u8], rgba: &mut [u8; >..]) -> Option<(usize, usize)> {
+    if !space(data[2]) { return None }
+    let raw = data[1] == 54
+    var i: usize = 2
+    let w = number(data,&mut i)
+    let h = number(data,&mut i)
+    let max = number(data,&mut i)
+    if !dimensions(w,h) || max == 0 || max > 255 || i >= data.len() || !space(data[i]) { return None }
+    if raw {
+        i += 1
+        if i < data.len() && data[i - 1] == 13 && data[i] == 10 && data.len() - i == w * h * 3 + 1 { i += 1 }
+        if data.len() - i != w * h * 3 { return None }
+    }
+    if !rgba.try_reserve(w * h * 4) { return None }
+    for _pixel in 0..w * h {
+        for _channel in 0..3 {
+            var n: usize = 0
+            if raw { n = data[i] as usize
+                i += 1 }
+            else { n = number(data,&mut i) }
+            if n > max { return None }
+            rgba.push(((n * 255 + max / 2) / max) as u8)
+        }
+        rgba.push(255)
+    }
+    if !raw { skip(data,&mut i) }
+    if i != data.len() { return None }
+    Some((w,h))
+}
+
+fn decode(data: &[u8], rgba: &mut [u8; >..]) -> Option<(usize,usize)> {
+    if data.len() < 3 || data.len() > MAX_BYTES { return None }
+    if data[0] == 80 && (data[1] == 51 || data[1] == 54) { return ppm(data,rgba) }
+    let is_png = png.sniff(data)
+    let is_bmp = bmp.sniff(data)
+    let info = if is_png { png.info(data) } else if is_bmp { bmp.info(data) } else { jpeg.info(data) }
+    let head = match info { Ok(v) => v, Err(_) => return None }
+    if !dimensions(head.width as usize, head.height as usize) { return None }
+    let img = if is_png { png.decode(data,rgba) } else if is_bmp { bmp.decode(data,rgba) } else { jpeg.decode(data,rgba) }
+    let actual = match img { Ok(v) => v, Err(_) => return None }
+    let w = actual.width as usize
+    let h = actual.height as usize
+    if !dimensions(w,h) || rgba.len() != 4 * h * w { return None }
+    if actual.orientation >= 2 && actual.orientation <= 8 {
+        ops.orient_rgba(actual.width,actual.height,rgba,actual.orientation)
+        if actual.orientation >= 5 { return Some((h,w)) }
+    }
+    Some((w,h))
+}
+
+// Compute alpha-weighted coverage before the threshold. Transparent
+// pixels contribute no ink, including in an inverted white-on-black mark.
+fn dark(rgba: &[u8], w: usize, a: usize, b: usize, x: usize, y: usize, threshold: u8, invert: bool) -> bool {
+    var total: u64 = 0
+    for j in b..y {
+        for i in a..x {
+            let at = 4 * (j * w + i)
+            let luminance = (54 * rgba[at] as u32 + 183 * rgba[at + 1] as u32 + 19 * rgba[at + 2] as u32 + 128) / 256
+            let ink = if invert { luminance } else { 255 - luminance }
+            total += (ink * rgba[at + 3] as u32) as u64
+        }
+    }
+    total > 255 * (255 - threshold as u64) * (x - a) as u64 * (y - b) as u64
+}
+
+// A contiguous horizontal run becomes a single round-ended line. Each
+// drawing fits into 160 by 160 pixels even if the source is much larger.
+pub fn bitmap(s: &mut c.Sheet, style: Style, uid: u64, at: c.Point, data: &[u8], threshold: u8, invert: bool) -> Option<c.Part> {
+    var rgba: [u8; >..] = []
+    let (w,h) = match decode(data,&mut rgba) { Some(v) => v, None => return None }
+    let scale = w.max(h).max(MAX_EDGE)
+    let nx = ((w * MAX_EDGE + scale / 2) / scale).max(1)
+    let ny = ((h * MAX_EDGE + scale / 2) / scale).max(1)
+    let pitch = if style.width == 0 { PITCH } else { style.width }
+    if pitch < 10000 || pitch > 2550000 { return None }
+    var v = spec(BITMAP)
+    v.delta = c.nm(nx as i64 * pitch, ny as i64 * pitch)
+    v.style = style
+    v.style.pattern = SOLID
+    v.style.fill = false
+    v.style.width = pitch
+    if !valid(&v) { return None }
+    var sym = sy.empty()
+    for j in 0..ny {
+        var start = nx
+        for i in 0..nx + 1 {
+            if i < nx && dark(&rgba,w,i * w / nx,j * h / ny,(i + 1) * w / nx,(j + 1) * h / ny,threshold,invert) {
+                if start == nx { start = i }
+            } else if start != nx {
+                let y = j as i64 * pitch + pitch / 2
+                let a = point(start as i64 * pitch + pitch / 2,y)
+                let b = point((i as i64 * pitch - pitch / 2).max(a.x + 1),y)
+                if !stroke(&mut sym,a,b,pitch) { return None }
+                start = nx
+            }
+        }
+    }
+    if sym.strokes.len() == 0 { return None }
+    instance(s,&mut sym,&v,uid,at)
+}
+
+pub fn import_bitmap(s:&mut c.Sheet, style:Style, uid:u64, at:c.Point, path:&[u8], threshold:u8, invert:bool) -> Option<c.Part> {
+    var data: [u8; >..] = []
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return None }
+    let n = file.size(&f).unwrap_or(0) as usize
+    let ok = n > 0 && n <= MAX_BYTES && storage.grow(&mut data,n) && file.read_exact_at(&f,&mut data,0).is_ok()
+    let _ = file.close(f)
+    if !ok { return None }
+    bitmap(s,style,uid,at,&data,threshold,invert)
+}
