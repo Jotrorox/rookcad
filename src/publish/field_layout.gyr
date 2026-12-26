@@ -1,0 +1,99 @@
+use circuit as c
+
+fn placed_caption(d: &mut Document, s: &c.Sheet, p: &c.Part, v: &c.FieldLayout, mask: u8) {
+    if v.anchor.hidden { return }
+    var text = c.display_text(s, p, v)
+    if text.len() == 0 { return }
+    let ref = v.slot == c.FIELD_REF
+    let dnp = ref && (p.dnp || (mask & c.AREA_DNP) != 0)
+    if dnp { text.extend("  DNP") }
+    let t = c.page_style(p, v.style)
+    let regular = c.same_field_style(&v.style, &c.DEFAULT_FIELD_STYLE)
+    let size: f64 = if regular && v.slot == c.FIELD_VALUE { 0.94 } else { c.units(t.height) }
+    let bold = t.bold || (regular && ref)
+    let scale = if t.width > 0 { t.width as f64 / t.height as f64 } else { 1.0 }
+    let w = measure(&text, size, bold) * scale
+    let q = c.display_position(s, p, v)
+    let (cx, cy) = c.display_midpoint(&t, c.units(q.x), c.units(q.y), w, size * 1.06)
+    let x = if t.rotated { cx + size * 0.27 } else { cx - w * 0.5 }
+    let y = if t.rotated { cy + w * 0.5 } else { cy + size * 0.27 }
+    let color = if dnp { OMIT } else { t.ink.unwrap_or(if ref { REF } else { INK }) }
+    let i = caption(d, x, y, size, color, bold, t.rotated, &text)
+    if i == END { return }
+    d.captions[i].width = w
+    d.captions[i].scale_x = scale
+    d.captions[i].italic = t.italic
+    if ref || v.slot >= c.FIELD_CUSTOM {
+        let uri = if ref { property(s, p, "Datasheet", mask) } else { c.field_at(s, p, v.slot - c.FIELD_CUSTOM).value }
+        if web_link(uri) {
+            let span = store(d, uri)
+            d.captions[i].uri = span
+        }
+    }
+}
+
+fn placed_captions(d: &mut Document, grid: &mut Coverage, s: &c.Sheet, p: &c.Part, mask: u8) {
+    let first = d.captions.len()
+    for slot in 0..c.FIELD_FOOTPRINT {
+        let item = c.field_layout(s, p, slot)
+        placed_caption(d, s, p, &item, mask)
+    }
+    for item in c.field_layouts(s, p) {
+        if item.slot >= c.FIELD_FOOTPRINT { placed_caption(d, s, p, &item, mask) }
+    }
+    block_text(grid, d, first)
+}
+
+fn reserve_display(grid: &mut Coverage, s: &c.Sheet, p: &c.Part, item: &c.FieldLayout) {
+    if item.anchor.hidden { return }
+    let b = c.display_bounds(s, p, item)
+    if c.same(b.low, b.high) { return }
+    let _ = penalty(grid, Bounds { left: c.units(b.low.x) - 0.12, right: c.units(b.high.x) + 0.12,
+        top: c.units(b.low.y), bottom: c.units(b.high.y) }, 10)
+}
+
+// Automatic placement only changes the reference and value. Treat extra
+// properties and fields marked "do not autoplace" as fixed obstacles.
+fn reserve_displays(grid: &mut Coverage, s: &c.Sheet, p: &c.Part, arranging: bool) {
+    for slot in 0..c.FIELD_FOOTPRINT {
+        let v = c.field_layout(s, p, slot)
+        if !arranging || v.style.manual { reserve_display(grid, s, p, &v) }
+    }
+    for v in c.field_layouts(s, p) {
+        if v.slot >= c.FIELD_FOOTPRINT { reserve_display(grid, s, p, &v) }
+    }
+}
+
+fn arrange_displays(grid: &mut Coverage, s: &c.Sheet, p: &c.Part, b: Bounds) -> c.Captions {
+    var fields = p.captions
+    var w: f64 = 0.0
+    var h: f64 = 0.0
+    var rows: [c.FieldLayout; ..2] = []
+    for slot in 0..c.FIELD_FOOTPRINT {
+        let item = c.field_layout(s, p, slot)
+        if item.anchor.hidden || item.style.manual || c.display_text(s, p, &item).len() == 0 { continue }
+        let box = c.display_bounds(s, p, &item)
+        w = w.max(c.units(box.high.x - box.low.x))
+        if rows.len() != 0 { h += 0.1 }
+        h += c.units(box.high.y - box.low.y)
+        rows.push(item).unwrap()
+    }
+    if rows.len() == 0 { return fields }
+    let above = p.kind == c.IC || p.kind == c.REG || b.right - b.left >= b.bottom - b.top
+    let (x, y) = position(grid, b, w, h, above)
+    var top = y
+    for v in &rows {
+        let box = c.display_bounds(s, p, &v)
+        let at = c.display_position(s, p, &v)
+        let dx = c.units(box.low.x - at.x) + c.units(box.high.x - box.low.x) * 0.5
+        let dy = c.units(box.low.y - at.y)
+        let q = c.nm(((x + w * 0.5 - dx) * c.GRID as f64).round() as i64, ((top - dy) * c.GRID as f64).round() as i64)
+        top += c.units(box.high.y - box.low.y) + 0.1
+        if !c.inside(q) { continue }
+        var item = v
+        item.anchor = c.position_field(p, q)
+        if item.slot == c.FIELD_REF { fields.reference = item.anchor } else { fields.value = item.anchor }
+        reserve_display(grid, s, p, &item)
+    }
+    fields
+}
