@@ -1,0 +1,87 @@
+use circuit as c
+use publish
+use str
+use fmt
+
+#[test]
+fn release_variants_are_strict_and_do_not_mutate_source() {
+    var s = c.empty()
+    var out = c.empty()
+    c.demo(&mut s)
+    var opt = publish.settings()
+    assert(publish.parse_settings(&mut opt, "{\"title\":\"Power\",\"paper\":\"Letter\",\"orientation\":\"portrait\",\"variants\":{\"Quiet\":{\"D1\":{\"dnp\":true},\"R1\":{\"value\":\"10k\",\"mpn\":\"Alt\",\"fields\":{\"Manufacturer\":\"ACME\"}}},\"Removed\":{\"R9\":{\"exclude_bom\":true}}}}"))
+    let (w,h) = publish.dimensions(&opt.page)
+    assert(w == 215.9 && h == 279.4)
+    assert(publish.variant_count(&opt) == 2 && publish.select_variant(&mut opt, "Quiet"))
+    assert(!publish.select_variant(&mut opt, "Invalid"))
+    assert(publish.effective_sheet(&mut out, &s, &opt))
+    assert(!s.parts[5].dnp && out.parts[5].dnp)
+    assert(str.eq(&out.parts[4].mpn, "Alt") && str.eq(&out.parts[4].value, "10k"))
+    assert(str.eq(&out.parts[4].fields[0].value, "ACME"))
+    assert(str.eq(&s.parts[4].value, "1k") && s.parts[4].fields.len() == 0)
+    assert(publish.select_variant(&mut opt, "Removed"))
+    assert(!publish.effective_sheet(&mut out, &s, &opt))
+    assert(out.parts[5].dnp)
+    assert(!publish.parse_settings(&mut opt, "{\"paper\":\"nonsense\"}"))
+    assert(!publish.parse_settings(&mut opt, "{\"title\":\"a\",\"title\":\"b\"}"))
+    assert(!publish.parse_settings(&mut opt, "{\"variants\":{\"x\":{\"R1\":{\"dnq\":true}}}}"))
+    assert(str.eq(publish.variant(&opt), "Removed"))
+    assert(publish.select_variant(&mut opt, "") && publish.effective_sheet(&mut out, &s, &opt))
+    assert(!out.parts[5].dnp)
+}
+
+#[test]
+fn parts_list_groups_by_requested_properties_and_separates_population() {
+    var s = c.empty()
+    let refs: [u32; 5] = [10, 2, 1, 4, 3]
+    for i in refs {
+        var p = c.part(c.RES, i, c.pt(i as i32 * 10, 0))
+        p.dnp = i == 3
+        p.exclude_bom = i == 4
+        p.mpn.extend("A,\"B\"")
+        let tol = if i == 10 { "1%" } else { "5%" }
+        var f = c.Field { name: "Tolerance", value: [] }
+        f.value.extend(tol)
+        p.fields.push(f).unwrap()
+        s.parts.push(p)
+    }
+    var buf: [u8; 2048] = undefined
+    var w = fmt.writer(&mut buf)
+    publish.bom(&mut w, &s)
+    let d = &buf[0..fmt.written(&w)]
+    assert(str.starts_with(d, "References,Quantity,Value,Footprint,MPN\r\n\"R1, R2, R10\",3,\"1k\""))
+    assert(str.contains(d, "\"A,\"\"B\"\"\"\r\n") && !str.contains(d, "R3") && !str.contains(d, "R4"))
+    var opt = publish.settings()
+    assert(publish.parse_settings(&mut opt, "{\"columns\":[\"References\",\"Quantity\",\"Tolerance\",\"Variant\"],\"group_by\":[\"Tolerance\"],\"include_dnp\":true,\"separator\":\";\",\"sort_by\":\"Tolerance\"}"))
+    var other = fmt.writer(&mut buf)
+    publish.table(&mut other, &s, &opt.page, "Lab")
+    let v = &buf[0..fmt.written(&other)]
+    assert(str.eq(v, "References;Quantity;Tolerance;Variant;DNP\r\n\"R10\";1;\"1%\";\"Lab\";\"no\"\r\n\"R1, R2\";2;\"5%\";\"Lab\";\"no\"\r\n\"R3\";1;\"5%\";\"Lab\";\"yes\"\r\n"))
+    assert(publish.parse_settings(&mut opt, "{\"columns\":[\"References\",\"Tolerance\"]}"))
+    var mixed = fmt.writer(&mut buf)
+    publish.table(&mut mixed, &s, &opt.page, "")
+    assert(str.contains(&buf[0..fmt.written(&mixed)], "(varies)"))
+}
+
+#[test]
+fn variant_updates_every_unit_of_a_package_once() {
+    var s = c.empty()
+    var out = c.empty()
+    for i in 1..4 {
+        var p = c.part(c.IC, 7, c.pt(i as i32 * 20, 0))
+        p.package = 88
+        p.unit = i as u16
+        p.units = 3
+        s.parts.push(p)
+    }
+    var opt = publish.settings()
+    assert(publish.parse_settings(&mut opt, "{\"variant\":\"Alt\",\"variants\":{\"Alt\":{\"U7\":{\"value\":\"AMP2\"}}}}"))
+    assert(publish.effective_sheet(&mut out, &s, &opt))
+    for p in &out.parts { assert(str.eq(&p.value, "AMP2")) }
+    var buf: [u8; 1024] = undefined
+    var w = fmt.writer(&mut buf)
+    publish.bom(&mut w, &out)
+    assert(str.contains(&buf[0..fmt.written(&w)], "\"U7\",1,\"AMP2\""))
+    s.parts[2].package = 0
+    assert(!publish.effective_sheet(&mut out, &s, &opt))
+}

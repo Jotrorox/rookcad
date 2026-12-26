@@ -1,0 +1,179 @@
+use circuit as c
+use circuit.{Sheet, Part}
+use collections.vec
+use fmt
+use fmt.{Writer, add_str}
+use str
+
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+fn escape_csv(w: &mut Writer, text: &[u8]) {
+    var start: usize = 0
+    for i in 0..text.len() {
+        if text[i] == 34 {
+            add_str(w, &text[start..i])
+            add_str(w, "\"\"")
+            start = i + 1
+        }
+    }
+    add_str(w, &text[start..text.len()])
+}
+
+fn csv(w: &mut Writer, text: &[u8]) {
+    add_str(w, "\"")
+    escape_csv(w, text)
+    add_str(w, "\"")
+}
+
+fn ref_before(a: &Part, b: &Part) -> bool {
+    match str.cmp(c.ref_prefix(a), c.ref_prefix(b)) {
+        str.Ordering.Less => true,
+        str.Ordering.Greater => false,
+        str.Ordering.Equal => if a.number != b.number { a.number < b.number } else { a.uid < b.uid },
+    }
+}
+
+fn custom_field(p: &Part, name: &[u8]) -> &[u8] {
+    for i in 0..p.fields.len() { if str.eq_ignore_case(&p.fields[i].name, name) { return &p.fields[i].value } }
+    ""
+}
+
+fn property(p: &Part, name: &[u8]) -> &[u8] {
+    if str.eq_ignore_case(name, "Value") { return &p.value }
+    if str.eq_ignore_case(name, "Footprint") { return &p.footprint }
+    if str.eq_ignore_case(name, "MPN") { return &p.mpn }
+    if str.eq_ignore_case(name, "DNP") { return if p.dnp { "yes" } else { "no" } }
+    if str.eq_ignore_case(name, "On board") { return if p.exclude_board { "no" } else { "yes" } }
+    custom_field(p, name)
+}
+
+// Include population state even when a custom grouping omits the DNP
+// column. A fitted part must never share a quantity with an unplaced one.
+fn key_hash(p: &Part, opt: &Page) -> usize {
+    var hash: usize = if p.dnp { 1 } else { 0 }
+    for key in &opt.group_by {
+        for b in property(p, &key) { hash = (hash ^ b as usize) *% 16777619 }
+        hash = (hash ^ 255) *% 16777619
+    }
+    hash
+}
+
+fn equivalent(a: &Part, b: &Part, opt: &Page) -> bool {
+    if a.dnp != b.dnp { return false }
+    for key in &opt.group_by {
+        if !str.eq(property(a, &key), property(b, &key)) { return false }
+    }
+    true
+}
+
+struct Row { first: usize, last: usize, count: usize }
+
+fn row_before(a: Row, b: Row, s: &Sheet, p: &Page) -> bool {
+    let x = &s.parts[a.first]
+    let y = &s.parts[b.first]
+    if str.eq_ignore_case(&p.sort_by, "Quantity") {
+        if a.count != b.count { return (a.count < b.count) != p.descending }
+    } else if !str.eq_ignore_case(&p.sort_by, "References") {
+        match str.cmp(property(x, &p.sort_by), property(y, &p.sort_by)) {
+            str.Ordering.Less => return !p.descending,
+            str.Ordering.Greater => return p.descending,
+            str.Ordering.Equal => {}
+        }
+    }
+    if p.descending && str.eq_ignore_case(&p.sort_by, "References") { return ref_before(y, x) }
+    ref_before(x, y)
+}
+
+fn header(w: &mut Writer, name: &[u8], sep: &[u8]) {
+    if str.contains(name, sep) || str.find(name, 34).is_some() { csv(w, name) } else { add_str(w, name) }
+}
+
+fn cell(w: &mut Writer, s: &Sheet, row: Row, next: &[usize], name: &[u8], build: &[u8]) {
+    if str.eq_ignore_case(name, "Quantity") {
+        emit(w, "{}", row.count)
+    } else if str.eq_ignore_case(name, "References") {
+        add_str(w, "\"")
+        var i = row.first
+        while i != c.NONE {
+            if i != row.first { add_str(w, ", ") }
+            escape_csv(w, &designator(&s.parts[i]))
+            i = next[i]
+        }
+        add_str(w, "\"")
+    } else if str.eq_ignore_case(name, "Variant") {
+        csv(w, build)
+    } else {
+        let v = property(&s.parts[row.first], name)
+        var i = next[row.first]
+        while i != c.NONE {
+            // A broad group can contain distinct supplier codes. Never
+            // promote a single member's code to an entire group by accident.
+            if !str.eq(v, property(&s.parts[i], name)) {
+                csv(w, "(varies)")
+                return
+            }
+            i = next[i]
+        }
+        csv(w, v)
+    }
+}
+
+// Input is an already resolved sheet. The default table also serves KiCad
+// bundle export, with the original five columns and CRLF line endings.
+pub fn bom(w: &mut Writer, s: &Sheet) { table(w, s, &DEFAULT, "") }
+
+pub fn table(w: &mut Writer, s: &Sheet, opt: &Page, build: &[u8]) {
+    var ids: [usize; >..] = []
+    var next: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        next.push(c.NONE)
+        let p = &s.parts[i]
+        if c.physical(p.kind) && !p.exclude_bom && (opt.include_dnp || !p.dnp) && c.first_unit(s, i) { ids.push(i) }
+    }
+    vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { ref_before(&s.parts[a], &s.parts[b]) })
+    var rows: [Row; >..] = []
+    var capacity: usize = 16
+    while capacity < ids.len() * 2 { capacity *= 2 }
+    var buckets: [usize; >..] = []
+    for _i in 0..capacity { buckets.push(c.NONE) }
+    for i in &ids {
+        if opt.group_by.len() == 0 {
+            rows.push(Row { first: i, last: i, count: 1 })
+            continue
+        }
+        let p = &s.parts[i]
+        var k = key_hash(p, opt) & (capacity - 1)
+        while buckets[k] != c.NONE && !equivalent(p, &s.parts[rows[buckets[k]].first], opt) { k = (k + 1) & (capacity - 1) }
+        if buckets[k] == c.NONE {
+            buckets[k] = rows.len()
+            rows.push(Row { first: i, last: i, count: 1 })
+        } else {
+            let row = &mut rows[buckets[k]]
+            next[row.last] = i
+            row.last = i
+            row.count += 1
+        }
+    }
+    vec.sort(&mut rows, fn(a: Row, b: Row) -> bool { row_before(a, b, s, opt) })
+    var extra = opt.include_dnp
+    for i in 0..opt.columns.len() {
+        let key = &opt.columns[i]
+        if i != 0 { add_str(w, &opt.separator) }
+        header(w, key, &opt.separator)
+        if str.eq_ignore_case(key, "DNP") { extra = false }
+    }
+    if extra { emit(w, "{}DNP", &opt.separator) }
+    add_str(w, "\r\n")
+    for row in &rows {
+        for i in 0..opt.columns.len() {
+            if i != 0 { add_str(w, &opt.separator) }
+            cell(w, s, row, &next, &opt.columns[i], build)
+        }
+        if extra {
+            add_str(w, &opt.separator)
+            cell(w, s, row, &next, "DNP", build)
+        }
+        add_str(w, "\r\n")
+    }
+}

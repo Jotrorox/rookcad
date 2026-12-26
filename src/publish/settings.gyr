@@ -1,0 +1,292 @@
+use circuit as c
+use collections.map
+use encoding.json
+use fmt
+use os.file
+use storage
+use str
+
+// A release recipe belongs to a build, so changing a population option never
+// changes the design or the data used by the editor's undo/redo history.
+pub type Key = [u8; ..64]
+pub type Columns = [Key; ..32]
+pub struct Page {
+    pub title: [u8; ..256], pub project: [u8; ..128],
+    pub company: [u8; ..128], pub author: [u8; ..128],
+    pub revision: Key, pub date: Key, pub page: u16, pub pages: u16,
+    pub paper: [u8; ..16], pub orientation: [u8; ..16],
+    pub frame: bool, pub monochrome: bool, pub pin_names: bool, pub pin_numbers: bool,
+    pub columns: Columns, pub group_by: Columns, pub sort_by: Key, pub descending: bool,
+    pub include_dnp: bool, pub separator: [u8; ..1],
+}
+const DEFAULT: Page = Page {
+    title: "Circuit schematic", project: [], company: [], author: [],
+    revision: [], date: [], page: 1, pages: 1, paper: "A4", orientation: "landscape",
+    frame: true, monochrome: false, pin_names: true, pin_numbers: true,
+    columns: ["References", "Quantity", "Value", "Footprint", "MPN"],
+    group_by: ["Value", "Footprint", "MPN"], sort_by: "References", descending: false,
+    include_dnp: false, separator: ",",
+}
+struct Binding { key: Key, text: [u8; ..256] }
+struct Variant { name: Key, start: usize, end: usize }
+struct Values {
+    value: Option<[u8; ..192]>, footprint: Option<[u8; ..256]>, mpn: Option<[u8; ..96]>,
+    dnp: Option<bool>, exclude_bom: Option<bool>,
+}
+struct Override { ref: Key, values: Values, start: usize, end: usize }
+pub struct Settings {
+    pub page: Page,
+    variables: [Binding; >..<], variants: [Variant; >..<],
+    changes: [Override; >..<], fields: [Binding; >..<], active: usize,
+}
+
+pub fn settings() -> Settings {
+    Settings { page: DEFAULT, variables: [], variants: [], changes: [], fields: [], active: 0 }
+}
+
+pub fn variant_count(opt: &Settings) -> usize { opt.variants.len() }
+pub fn variant_name(opt: &Settings, i: usize) -> &[u8] { &opt.variants[i].name }
+pub fn variant(opt: &Settings) -> &[u8] {
+    if opt.active == 0 { "" } else { variant_name(opt, opt.active - 1) }
+}
+pub fn select_variant(opt: &mut Settings, name: &[u8]) -> bool {
+    if name.len() == 0 {
+        opt.active = 0
+        return true
+    }
+    for i in 0..opt.variants.len() {
+        if str.eq(name, &opt.variants[i].name) {
+            opt.active = i + 1
+            return true
+        }
+    }
+    false
+}
+
+fn text_ok(s: &[u8]) -> bool {
+    for ch in s { if ch < 32 || ch == 127 { return false } }
+    true
+}
+
+fn key_ok(k: &[u8]) -> bool {
+    k.len() > 0 && text_ok(k) && str.trim(k).len() == k.len()
+}
+
+fn keys(v: json.Value, names: &[&[u8]]) -> bool {
+    if !json.is_object(v) { return false }
+    var seen: u64 = 0
+    var it = json.iter(v)
+    while let Some(item) = json.next(&mut it) {
+        var index: usize = 0
+        while index < names.len() && !json.eq(json.key(item), names[index]) { index += 1 }
+        if index == names.len() || seen & (1 << index) != 0 || json.is_null(item) { return false }
+        seen |= 1 << index
+    }
+    true
+}
+
+fn unique(columns: &Columns) -> bool {
+    for i in 0..columns.len() {
+        if !key_ok(&columns[i]) { return false }
+        for j in 0..i { if str.eq_ignore_case(&columns[i], &columns[j]) { return false } }
+    }
+    true
+}
+
+pub fn dimensions(p: &Page) -> (f64, f64) {
+    let (a, b): (f64, f64) = match &p.paper[0..p.paper.len()] {
+        "A0" => (1189.0, 841.0),
+        "A1" => (841.0, 594.0),
+        "A2" => (594.0, 420.0),
+        "A3" => (420.0, 297.0),
+        "A4" => (297.0, 210.0),
+        "A5" => (210.0, 148.0),
+        "Letter" => (279.4, 215.9),
+        "Legal" => (355.6, 215.9),
+        "Tabloid" => (431.8, 279.4),
+        _ => (0.0, 0.0),
+    }
+    if str.eq(&p.orientation, "portrait") { (b, a) } else { (a, b) }
+}
+
+fn valid_page(p: &Page) -> bool {
+    let (width, _) = dimensions(p)
+    if width == 0.0 || (!str.eq(&p.orientation, "portrait") && !str.eq(&p.orientation, "landscape")) ||
+        p.page == 0 || p.page > p.pages || p.separator.len() != 1 ||
+        !(p.separator[0] == 44 || p.separator[0] == 59 || p.separator[0] == 9) ||
+        !key_ok(&p.sort_by) || p.columns.len() == 0 || !unique(&p.columns) || !unique(&p.group_by) { return false }
+    for k in &p.group_by {
+        if str.eq_ignore_case(&k, "Quantity") || str.eq_ignore_case(&k, "References") { return false }
+    }
+    text_ok(&p.title) && text_ok(&p.project) && text_ok(&p.company) && text_ok(&p.author) &&
+        text_ok(&p.revision) && text_ok(&p.date)
+}
+
+fn bindings(out: &mut [Binding; >..<], obj: json.Value) -> bool {
+    if !json.exists(obj) { return true }
+    if !json.is_object(obj) || json.len(obj) > 256 { return false }
+    let start = out.len()
+    var it = json.iter(obj)
+    while let Some(item) = json.next(&mut it) {
+        let key = match json.decode<Key>(json.key(item)) { Ok(v) => v, Err(_) => return false }
+        let text = match json.decode<[u8; ..256]>(item) { Ok(v) => v, Err(_) => return false }
+        if !key_ok(&key) || !text_ok(&text) { return false }
+        for i in start..out.len() { if str.eq_ignore_case(&out[i].key, &key) { return false } }
+        if !out.try_reserve(1) { return false }
+        out.push(Binding { key: key, text: text })
+    }
+    true
+}
+
+fn overrides(opt: &mut Settings, variant: json.Value) -> bool {
+    if !json.is_object(variant) || json.len(variant) > c.PARTS { return false }
+    let name = match json.decode<Key>(json.key(variant)) { Ok(v) => v, Err(_) => return false }
+    if !key_ok(&name) { return false }
+    for v in &opt.variants { if str.eq(&v.name, &name) { return false } }
+    let start = opt.changes.len()
+    var items = json.iter(variant)
+    var seen: [map.Slot<&[u8], bool>; >..] = []
+    while let Some(item) = json.next(&mut items) {
+        let tag = match json.decode<Key>(json.key(item)) { Ok(v) => v, Err(_) => return false }
+        if !key_ok(&tag) || !keys(item, &["value", "footprint", "mpn", "dnp", "exclude_bom", "fields"]) ||
+            json.len(item) == 0 { return false }
+        let v = match json.decode<Values>(item) { Ok(v) => v, Err(_) => return false }
+        let offset = opt.fields.len()
+        if !bindings(&mut opt.fields, json.get(item, "fields")) || !opt.changes.try_reserve(1) { return false }
+        let i = opt.changes.len()
+        opt.changes.push(Override { ref: tag, values: v, start: offset, end: opt.fields.len() })
+        if map.insert(&mut seen, &opt.changes[i].ref[0..tag.len()], true).is_some() { return false }
+    }
+    if !opt.variants.try_reserve(1) { return false }
+    opt.variants.push(Variant { name: name, start: start, end: opt.changes.len() })
+    true
+}
+
+fn decode(opt: &mut Settings, obj: json.Value) -> bool {
+    if !keys(obj, &["title", "project", "company", "author", "revision", "date", "page", "pages", "paper",
+        "orientation", "frame", "monochrome", "pin_names", "pin_numbers", "columns", "group_by",
+        "sort_by", "descending", "include_dnp", "separator", "variables", "variants", "variant"]) { return false }
+    if json.update(obj, &mut opt.page).is_err() || !valid_page(&opt.page) { return false }
+    if !bindings(&mut opt.variables, json.get(obj, "variables")) { return false }
+    let variants = json.get(obj, "variants")
+    if json.exists(variants) {
+        if !json.is_object(variants) || json.len(variants) > 1024 { return false }
+        var it = json.iter(variants)
+        while let Some(v) = json.next(&mut it) { if !overrides(opt, v) { return false } }
+    }
+    if json.has(obj, "variant") {
+        let name = match json.decode<Key>(json.get(obj, "variant")) { Ok(v) => v, Err(_) => return false }
+        if !select_variant(opt, &name) { return false }
+    }
+    true
+}
+
+pub fn parse_settings(opt: &mut Settings, data: &[u8]) -> bool {
+    if data.len() == 0 || data.len() > 16 * 1024 * 1024 { return false }
+    var tape: [json.Node; >..] = []
+    let max = data.len() / 2 + 2
+    if !tape.try_reserve(max) { return false }
+    while tape.len() < max { tape.push(json.NODE) }
+    let obj = match json.parse(data, &mut tape) { Ok(v) => v, Err(_) => return false }
+    var next = settings()
+    if !decode(&mut next, obj) { return false }
+    // Reserve all destinations first. A failed parse keeps the active recipe.
+    if !opt.variables.try_reserve(next.variables.len()) || !opt.variants.try_reserve(next.variants.len()) ||
+        !opt.changes.try_reserve(next.changes.len()) || !opt.fields.try_reserve(next.fields.len()) { return false }
+    opt.page = next.page
+    opt.active = next.active
+    opt.variables.clear()
+    for value in &next.variables { opt.variables.push(value) }
+    opt.variants.clear()
+    for value in &next.variants { opt.variants.push(value) }
+    opt.changes.clear()
+    for value in &next.changes { opt.changes.push(value) }
+    opt.fields.clear()
+    for value in &next.fields { opt.fields.push(value) }
+    true
+}
+
+pub fn read_settings(opt: &mut Settings, path: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    let n = file.size(&f).unwrap_or(0)
+    let ok = n > 0 && n <= 16 * 1024 * 1024 && storage.grow(&mut data, n as usize) && file.read_exact_at(&f, &mut data, 0).is_ok()
+    let _ = file.close(f)
+    ok && parse_settings(opt, &data)
+}
+
+fn assign<n: usize>(dest: &mut [u8; ..n], text: &[u8]) -> bool {
+    if text.len() > n || !text_ok(text) { return false }
+    dest.clear()
+    dest.extend(text)
+    true
+}
+
+fn apply(p: &mut c.Part, change: &Override, fields: &[Binding]) -> bool {
+    let v = &change.values
+    if let Some(t) = v.value { if !assign(&mut p.value, &t) { return false } }
+    if let Some(t) = v.mpn { if !assign(&mut p.mpn, &t) { return false } }
+    if let Some(t) = v.footprint { if !assign(&mut p.footprint, &t) { return false } }
+    if let Some(t) = v.dnp { p.dnp = t }
+    if let Some(t) = v.exclude_bom { p.exclude_bom = t }
+    for i in change.start..change.end {
+        let f = &fields[i]
+        var item = c.Field { name: [], value: [] }
+        if !assign(&mut item.name, &f.key) || !assign(&mut item.value, &f.text) { return false }
+        var j: usize = 0
+        while j < p.fields.len() && !str.eq_ignore_case(&p.fields[j].name, &item.name) { j += 1 }
+        if j < p.fields.len() { p.fields[j] = item } else if p.fields.push(item).is_none() { return false }
+    }
+    c.valid_fields(p)
+}
+
+fn designator(p: &c.Part) -> Key {
+    var b: [u8; 64] = undefined
+    let n = fmt.write(&mut b, "{}{}", c.ref_prefix(p), p.number).unwrap()
+    var out: Key = []
+    out.extend(&b[0..n])
+    out
+}
+
+// Resolve designators against the current sheet, including every unit of a
+// package. Reject a stale override instead of silently buying the base part.
+pub fn effective_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings) -> bool {
+    if opt.active == 0 {
+        c.copy(out, s)
+        return true
+    }
+    let v = &opt.variants[opt.active - 1]
+    var changes: [map.Slot<&[u8], usize>; >..] = []
+    var hits: [usize; >..] = []
+    for i in v.start..v.end {
+        let r = &opt.changes[i].ref
+        let _ = map.insert(&mut changes, &r[0..r.len()], i)
+        hits.push(c.NONE)
+    }
+    var edits: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        var edit: usize = 0
+        if c.physical(p.kind) {
+            let ref = designator(p)
+            if let Some(j) = map.get(&changes, &ref[0..ref.len()]) {
+                let prior = hits[j - v.start]
+                if prior != c.NONE && !c.same_package(&s.parts[prior], p) { return false }
+                hits[j - v.start] = i
+                var check = s.parts[i]
+                if !apply(&mut check, &opt.changes[j], &opt.fields) { return false }
+                edit = j + 1
+            }
+        }
+        edits.push(edit)
+    }
+    for i in &hits { if i == c.NONE { return false } }
+    c.copy(out, s)
+    for i in 0..edits.len() {
+        if edits[i] == 0 { continue }
+        var p = out.parts[i]
+        if !apply(&mut p, &opt.changes[edits[i] - 1], &opt.fields) { return false }
+        out.parts[i] = p
+    }
+    true
+}
