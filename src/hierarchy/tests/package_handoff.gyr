@@ -103,3 +103,47 @@ fn split_packages_have_one_cache_definition_one_footprint_and_two_probe_paths() 
     assert(h.find_net(&p, "J7.2").unwrap() == h.find_net(&p, "R1.2").unwrap())
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn split_package_fields_and_reference_survive_bidirectional_board_changes() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-gate-eco-", &mut root).unwrap()
+    let source = hierarch_location(&root, "split.rookpro")
+    let revised = hierarch_location(&root, "revised.rookpro")
+    let restore = hierarch_location(&root, "restored.rookpro")
+    let board = hierarch_location(&root, "draft.kicad_pcb")
+    let patched = hierarch_location(&root, "updated.kicad_pcb")
+    var p = h.empty()
+    make_split_project(&mut p, &root, false)
+    assert(h.set_package_field(&mut p, 0, "J7", "Manufacturer", "Example"))
+    assert(h.set_package_field(&mut p, 1, "J22", "MPN", "Original"))
+    assert(h.write(&p, &source) && p.overrides.len() == 4)
+    var s = c.empty()
+    var plan = ix.plan()
+    var r = ix.report()
+    assert(ix.project_plan(&mut plan, &mut s, &source, "") && plan.changes.len() == 1)
+    assert(ix.forward_report(&plan, &s, &board, &mut r))
+    assert(!h.set_package_ref(&mut p, 0, "J7", "IC5"))
+    assert(h.set_package_ref(&mut p, 1, "J22", "J91") && p.refs.len() == 2)
+    assert(h.set_package_field(&mut p, 0, "J7", "DNP", "true"))
+    assert(h.set_package_field(&mut p, 1, "J22", "Value", "Revised"))
+    assert(h.set_package_field(&mut p, 1, "J22", "MPN", "New"))
+    assert(h.set_package_field(&mut p, 0, "J7", "Manufacturer", "Replacement"))
+    assert(h.compile(&mut p) && p.errors == 0 && p.components[1].package == 0)
+    for v in &p.components {
+        assert(v.dnp && v.number == 91 && str.eq(&v.value, "Revised") && str.eq(&v.mpn, "New"))
+    }
+    assert(h.write(&p, &revised))
+    assert(ix.project_plan(&mut plan, &mut s, &revised, &board))
+    assert(plan.conflicts == 0 && plan.changes.len() == 5)
+    for row in &plan.changes { assert(row.back && row.forward) }
+    assert(ix.forward_report(&plan, &s, &patched, &mut r))
+    assert(ix.back_project(&plan, &s, &restore, &mut r))
+    assert(ix.project_plan(&mut plan, &mut s, &restore, &board) && plan.changes.len() == 0)
+    assert(ix.project_plan(&mut plan, &mut s, &revised, &patched) && plan.changes.len() == 0)
+    assert(h.load(&mut p, &restore) && h.compile(&mut p) && p.errors == 0 && p.components[1].package == 0)
+    for v in &p.components {
+        assert(!v.dnp && v.number == 7 && str.eq(&v.value, "Two terminals") && str.eq(&v.mpn, "Original"))
+    }
+    dir.remove_all(&root).unwrap()
+}

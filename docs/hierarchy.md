@@ -292,7 +292,11 @@ The JSON netlist keeps the source page of each unit and identifies the
 first page of its package with `package_sheet`. KiCad handoff embeds the
 same complete symbol definition on every page that uses the package. The
 BOM and PCB use one physical part. Probing a pad returns to its unit on
-the correct drawing.
+the correct drawing. Changing a project reference or field through the
+navigator, `--project-ref` or `--project-field` updates every unit together,
+using each sheet’s original reference. PCB back-annotation applies to all
+units too. A custom property can be brought back from the board only
+when all units already share its original value.
 
 ## Rules and checks
 
