@@ -1,0 +1,345 @@
+use circuit as c
+use str
+use fmt
+use collections.intern
+use collections.map
+
+// The circuit worker owns its own graph and highlights. Project analysis
+// uses private graphs and a separate union-find over sheet-local nets.
+struct Vertex {
+    parent: usize, weight: usize, resolved: usize, sheet: usize, uid: u64,
+    power: bool, at: c.Point,
+}
+struct Network {
+    nodes: [Vertex; >..<], names: intern.Interner,
+    labels: [map.Slot<(usize, u32), usize>; >..],
+    globals: [map.Slot<u32, usize>; >..],
+    declared: [map.Slot<u32, bool>; >..],
+    refs: [map.Slot<u32, usize>; >..],
+    bound: [map.Slot<usize, bool>; >..],
+}
+fn network() -> Network {
+    Network { nodes: [], names: intern.new(), labels: [], globals: [], declared: [], refs: [], bound: [] }
+}
+
+fn root(g: &mut Network, n: usize) -> usize {
+    var i = n
+    while g.nodes[i].parent != i {
+        g.nodes[i].parent = g.nodes[g.nodes[i].parent].parent
+        i = g.nodes[i].parent
+    }
+    i
+}
+
+fn join(g: &mut Network, x: usize, y: usize) {
+    var a = root(g, x)
+    var b = root(g, y)
+    if a == b { return }
+    if g.nodes[a].weight < g.nodes[b].weight {
+        let t = a
+        a = b
+        b = t
+    }
+    g.nodes[a].weight += g.nodes[b].weight
+    g.nodes[a].power = g.nodes[a].power || g.nodes[b].power
+    g.nodes[b].parent = a
+}
+
+fn vertex(g: &mut Network, index: &mut [map.Slot<u32, usize>; >..], local: u32,
+    sheet: usize, uid: u64, at: c.Point) -> usize {
+    if local == 0 { return NONE }
+    if let Some(i) = map.get(index, local) { return i }
+    let i = g.nodes.len()
+    if i >= 2000000 || !g.nodes.try_reserve(1) { return NONE }
+    let _ = map.insert(index, local, i)
+    g.nodes.push(Vertex { parent: i, weight: 1, resolved: NONE, sheet: sheet, uid: uid, power: false, at: at })
+    i
+}
+
+fn note(p: &mut Project, sheet: usize, uid: u64, at: c.Point, error: bool, msg: &[u8], detail: &[u8]) {
+    if error { p.errors += 1 } else { p.warnings += 1 }
+    // A very large broken project still gets a complete count.
+    if p.issues.len() >= 100000 { return }
+    var item = Issue { sheet: sheet, uid: uid, at: at, error: error, message: [] }
+    for b in msg { if item.message.push(b).is_none() { break } }
+    for b in detail { if item.message.push(b).is_none() { break } }
+    p.issues.push(item)
+}
+
+fn extend_bounds(inst: &mut Instance, q: c.Point) {
+    inst.low.x = inst.low.x.min(q.x)
+    inst.low.y = inst.low.y.min(q.y)
+    inst.high.x = inst.high.x.max(q.x)
+    inst.high.y = inst.high.y.max(q.y)
+}
+
+fn label(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, node: usize) -> bool {
+    if !p.labels.try_reserve(1) { return false }
+    let id = match intern.try_intern(&mut g.names, &part.value) { Ok(k) => k, Err(_) => return false }
+    let i = p.labels.len()
+    let key = (sheet, id)
+    if !map.contains(&g.labels, key) { let _ = map.insert(&mut g.labels, key, i) }
+    let global = part.kind == c.GND || part.kind == c.POWER || part.kind == c.GLOBAL_LABEL ||
+        map.contains(&g.declared, id)
+    p.labels.push(Label { sheet: sheet, uid: part.uid, at: part.at, name: part.value, global: global,
+        port: part.kind == c.PORT, net: node })
+    if global {
+        if let Some(prior) = map.insert(&mut g.globals, id, i) {
+            if prior != NONE { join(g, node, p.labels[prior].net) }
+        }
+    }
+    true
+}
+
+fn component(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, local: Reference) -> bool {
+    if p.components.len() >= c.PARTS || !p.components.try_reserve(1) { return false }
+    let reference_name = reference(part)
+    let id = intern.intern(&mut g.names, &reference_name)
+    if let Some(other) = map.get(&g.refs, id) {
+        if other != sheet { note(p, sheet, part.uid, part.at, true, "Duplicate project reference ", &reference_name) }
+    } else { let _ = map.insert(&mut g.refs, id, sheet) }
+    var x = Component { sheet: sheet, uid: part.uid, at: part.at, local: local, reference: reference_name,
+        number: part.number, unit: part.unit, value: part.value, footprint: part.footprint, mpn: [],
+        first_pin: p.pins.len(), end_pin: p.pins.len() + c.count(part), dnp: part.dnp,
+        exclude_bom: part.exclude_bom, exclude_board: part.exclude_board }
+    if !assign(&mut x.mpn, &part.mpn) { return false }
+    p.components.push(x)
+    true
+}
+
+fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, local: &[Reference]) -> bool {
+    let inst = &mut p.sheets[sheet]
+    inst.first = p.components.len()
+    inst.first_label = p.labels.len()
+    inst.low = c.nm(c.LIMIT, c.LIMIT)
+    inst.high = c.nm(-c.LIMIT, -c.LIMIT)
+    var graph = c.graph()
+    let report = c.analyze(&mut graph, s)
+    for i in 0..report.errors + report.warnings {
+        let v = c.graph_issue(&graph, i)
+        // These rules must see the complete net after inter-sheet merges.
+        if v.code == c.UNPOWERED || v.code == c.DRIVERS { continue }
+        note(p, sheet, v.uid, v.at, i < report.errors, c.rule(v.code), "")
+    }
+    var index: [map.Slot<u32, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        extend_bounds(inst, part.at)
+        if c.named(part.kind) || part.kind == c.POWER_FLAG {
+            let node = vertex(g, &mut index, c.graph_net(&mut graph, part.at), sheet, part.uid, part.at)
+            if node == NONE { return false }
+            if part.kind == c.POWER_FLAG {
+                g.nodes[root(g, node)].power = true
+            } else if !label(p, g, sheet, part, node) { return false }
+            continue
+        }
+        if !c.physical(part.kind) { continue }
+        let owner = p.components.len()
+        if !component(p, g, sheet, part, local[i]) || !p.pins.try_reserve(c.count(part)) { return false }
+        for j in 0..c.count(part) {
+            let q = c.pin_at(s, part, j)
+            extend_bounds(inst, q)
+            let node = vertex(g, &mut index, c.graph_net(&mut graph, q), sheet, part.uid, q)
+            if node == NONE { return false }
+            var pin = Pin { component: owner, number: [], role: c.terminal_role(s, part, j),
+                at: q, nc: c.terminal_marked(s, part, j), net: node }
+            if !assign(&mut pin.number, c.terminal_number(s, part, j)) { return false }
+            p.pins.push(pin)
+        }
+    }
+    if !p.wires.try_reserve(s.wires.len()) { return false }
+    for w in &s.wires {
+        extend_bounds(inst, w.a)
+        extend_bounds(inst, w.b)
+        let node = vertex(g, &mut index, c.graph_net(&mut graph, w.a), sheet, w.uid, w.a)
+        if node == NONE { return false }
+        p.wires.push(WireNet { sheet: sheet, net: node, wire: w })
+    }
+    if inst.low.x > inst.high.x {
+        inst.low = c.nm(0, 0)
+        inst.high = c.nm(0, 0)
+    }
+    inst.end = p.components.len()
+    inst.end_label = p.labels.len()
+    true
+}
+
+fn label_number(g: &Network, sheet: usize, text: &[u8]) -> Option<usize> {
+    let id = match intern.lookup(&g.names, text) { Some(id) => id, None => return None }
+    map.get(&g.labels, (sheet, id))
+}
+
+fn connect_member(p: &mut Project, g: &mut Network, i: usize, local: &[u8], remote: &[u8]) -> bool {
+    let a = p.ports[i].sheet
+    let b = p.sheets[a].parent
+    let left = label_number(g, a, local)
+    let right = label_number(g, b, remote)
+    if left.is_none() { note(p, a, 0, c.nm(0, 0), true, "Missing child port label ", local) }
+    if right.is_none() { note(p, b, 0, c.nm(0, 0), true, "Missing parent label ", remote) }
+    if left.is_none() || right.is_none() { return true }
+    let k = left.unwrap()
+    let j = right.unwrap()
+    let v = &p.labels[k]
+    if map.insert(&mut g.bound, k, true).is_some() {
+        note(p, a, v.uid, v.at, true, "Port bound more than once ", local)
+        return true
+    }
+    if !p.links.try_reserve(1) { return fail(p, "Project has too many port bindings") }
+    p.links.push(Link { port: i, local: k, parent: j })
+    join(g, v.net, p.labels[j].net)
+    true
+}
+
+fn connect_ports(p: &mut Project, g: &mut Network) -> bool {
+    var left: [Name; >..<] = []
+    var right: [Name; >..<] = []
+    var total: usize = 0
+    for i in 0..p.ports.len() {
+        let t = &p.ports[i]
+        if !expand(p, &t.local, &mut left) || !expand(p, &t.parent, &mut right) {
+            note(p, t.sheet, 0, c.nm(0, 0), true, "Invalid port expression for ", &t.local)
+            continue
+        }
+        if left.len() != right.len() {
+            note(p, t.sheet, 0, c.nm(0, 0), true, "Port width mismatch for ", &t.local)
+            continue
+        }
+        total += left.len()
+        if total > 1000000 { return fail(p, "Project exceeds one million port bindings") }
+        for j in 0..left.len() {
+            if !connect_member(p, g, i, &left[j], &right[j]) { return false }
+        }
+    }
+    // A dedicated port on a child sheet represents an exported interface.
+    // Plain labels stay private unless the manifest binds them.
+    for l in &p.labels {
+        if !l.port || p.sheets[l.sheet].parent == NONE { continue }
+        let k = label_number(g, l.sheet, &l.name).unwrap()
+        if !map.contains(&g.bound, k) { note(p, l.sheet, l.uid, l.at, true, "Unbound hierarchical port ", &l.name) }
+    }
+    for name in &p.globals {
+        let key = intern.lookup(&g.names, &name).unwrap()
+        if map.get(&g.globals, key).unwrap() == NONE {
+            note(p, 0, 0, c.nm(0, 0), false, "Unused global net ", &name)
+        }
+    }
+    true
+}
+
+fn prefer(p: &Project, candidate: usize, prior: usize) -> bool {
+    if prior == NONE { return true }
+    let a = &p.labels[candidate]
+    let b = &p.labels[prior]
+    if a.global != b.global { return a.global }
+    let da = p.sheets[a.sheet].depth
+    let db = p.sheets[b.sheet].depth
+    if da != db { return da < db }
+    if a.sheet == b.sheet { return str.less(&a.name, &b.name) }
+    str.less(&p.sheets[a.sheet].id, &p.sheets[b.sheet].id)
+}
+
+fn canonical(p: &Project, i: usize) -> Qualified {
+    let net = &p.nets[i]
+    var name: Qualified = []
+    if net.label != NONE {
+        let l = &p.labels[net.label]
+        if !l.global {
+            name.extend(&p.sheets[l.sheet].id)
+            name.push(58).unwrap()
+        }
+        name.extend(&l.name)
+    } else {
+        // Anonymous net names remain deterministic for unchanged input.
+        var text: [u8; 128] = undefined
+        let n = if net.first_pin != NONE {
+            let pin = &p.pins[net.first_pin]
+            let x = &p.components[pin.component]
+            fmt.write(&mut text, "@{}.{}", &x.reference, &pin.number).unwrap_or(0)
+        } else { fmt.write(&mut text, "@wire{}", i + 1).unwrap() }
+        name.extend(&text[0..n])
+    }
+    name
+}
+
+fn compact(p: &mut Project, g: &mut Network) -> bool {
+    for i in 0..g.nodes.len() {
+        let k = root(g, i)
+        if g.nodes[k].resolved == NONE {
+            if !p.nets.try_reserve(1) { return fail(p, "Too many project nets") }
+            g.nodes[k].resolved = p.nets.len()
+            p.nets.push(Net { name: [], pins: 0, class: NONE, pair: NONE, label: NONE, first_pin: NONE,
+                global: false, powered: g.nodes[k].power })
+        }
+        g.nodes[i].resolved = g.nodes[k].resolved
+    }
+    // A global signal deep in a repeated branch can inadvertently tie two
+    // different nets on the top sheet. Report that short even if both
+    // branches only contain passive parts and their global names match.
+    var top: [map.Slot<(usize, usize), bool>; >..] = []
+    for node in &g.nodes {
+        if p.sheets[node.sheet].parent == NONE && map.insert(&mut top, (node.sheet, node.resolved), true).is_some() {
+            note(p, node.sheet, node.uid, node.at, true, "Hierarchy shorts distinct top-level nets in ", &p.sheets[node.sheet].id)
+        }
+    }
+    for i in 0..p.pins.len() {
+        let k = g.nodes[p.pins[i].net].resolved
+        p.pins[i].net = k
+        if p.nets[k].first_pin == NONE { p.nets[k].first_pin = i }
+        p.nets[k].pins += 1
+        if p.pins[i].role == c.SOURCE { p.nets[k].powered = true }
+    }
+    for i in 0..p.wires.len() { p.wires[i].net = g.nodes[p.wires[i].net].resolved }
+    for i in 0..p.labels.len() {
+        let v = &mut p.labels[i]
+        let k = g.nodes[v.net].resolved
+        v.net = k
+        let other = p.nets[k].label
+        if v.global && other != NONE && p.labels[other].global && !str.eq(&p.labels[other].name, &v.name) {
+            note(p, v.sheet, v.uid, v.at, true, "Port shorts different global nets at ", &v.name)
+        }
+        if prefer(p, i, other) { p.nets[k].label = i }
+        if v.global { p.nets[k].global = true }
+    }
+    for i in 0..p.nets.len() { p.nets[i].name = canonical(p, i) }
+    true
+}
+
+fn build(p: &mut Project, active: usize, overlay: Option<&c.Sheet>) -> bool {
+    invalidate(p)
+    if p.sheets.len() == 0 { return fail(p, "No project sheets") }
+    var g = network()
+    for name in &p.globals {
+        let key = intern.intern(&mut g.names, &name)
+        let _ = map.insert(&mut g.globals, key, NONE)
+        let _ = map.insert(&mut g.declared, key, true)
+    }
+    var s = c.empty()
+    var local: [Reference; >..<] = []
+    for i in 0..p.sheets.len() {
+        if active < p.sheets.len() && str.eq(&p.sheets[i].file, &p.sheets[active].file) {
+            if let Some(current_sheet) = overlay {
+                c.copy(&mut s, current_sheet)
+                p.overlay = true
+            } else { return fail(p, "Missing active sheet") }
+        } else if !read_raw(p, i, &mut s) { return false }
+        if !apply_instance(p, i, &mut s, &mut local) { return false }
+        if !collect_sheet(p, &mut g, i, &s, &local) { return problem(p, "Project capacity exceeded on ", &p.sheets[i].id) }
+    }
+    for i in 0..p.sheets.len() {
+        let inst = &p.sheets[i]
+        if active < p.sheets.len() && str.eq(&inst.file, &p.sheets[active].file) { continue }
+        if !current(&inst.file, inst.updated, inst.bytes) { return problem(p, "Sheet changed during project check ", &inst.id) }
+    }
+    if !connect_ports(p, &mut g) || !compact(p, &mut g) { return false }
+    validate_nets(p)
+    constraints(p, &g)
+    p.compiled = true
+    true
+}
+
+pub fn compile(p: &mut Project) -> bool { build(p, NONE, None) }
+
+pub fn compile_active(p: &mut Project, index: usize, s: &c.Sheet) -> bool {
+    if index >= p.sheets.len() || !c.valid(s) { return fail(p, "Invalid active project sheet") }
+    build(p, index, Some(s))
+}

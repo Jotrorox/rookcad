@@ -1,0 +1,158 @@
+use circuit as c
+use str
+use collections.map
+
+fn in_subtree(p: &Project, child: usize, sheet: usize) -> bool {
+    if child == sheet { return true }
+    let id = &p.sheets[child].id
+    let name = &p.sheets[sheet].id
+    name.len() > id.len() && name[id.len()] == 47 && str.starts_with(name, id)
+}
+
+struct Drive {
+    first: usize, driver: usize, wire: bool, input: bool, input_source: bool,
+}
+
+fn validate_nets(p: &mut Project) {
+    var drive: [Drive; >..] = []
+    var next: [usize; >..] = []
+    for _i in 0..p.nets.len() {
+        drive.push(Drive { first: NONE, driver: NONE, wire: false, input: false, input_source: false })
+    }
+    for w in &p.wires { drive[w.net].wire = true }
+    for i in 0..p.pins.len() {
+        let v = &p.pins[i]
+        let owner = &p.components[v.component]
+        let d = &mut drive[v.net]
+        let net = &p.nets[v.net]
+        next.push(d.first)
+        d.first = i
+        if v.nc { continue }
+        if v.role == c.SUPPLY && !net.powered && (d.wire || net.label != NONE || net.pins > 1) {
+            note(p, owner.sheet, owner.uid, v.at, false, "No power source for ", &net.name)
+        }
+        if v.role == c.INPUT { d.input = true }
+        if v.role != c.INPUT && v.role != c.SUPPLY { d.input_source = true }
+        if v.role == c.SOURCE || v.role == c.OUTPUT {
+            if d.driver != NONE {
+                let prior = &p.pins[d.driver]
+                let other = &p.components[prior.component]
+                if owner.sheet != other.sheet || !str.eq(&owner.reference, &other.reference) || !str.eq(&v.number, &prior.number) {
+                    note(p, owner.sheet, owner.uid, v.at, true, "Multiple output drivers on ", &net.name)
+                }
+            } else { d.driver = i }
+        }
+    }
+    for i in 0..drive.len() {
+        let d = &drive[i]
+        let net = &p.nets[i]
+        if d.input && !d.input_source && (net.pins > 1 || net.label != NONE || d.wire) {
+            let pin = &p.pins[d.first]
+            let owner = &p.components[pin.component]
+            note(p, owner.sheet, owner.uid, pin.at, false, "No signal driver on ", &net.name)
+        }
+    }
+    for link in &p.links {
+        let a = &p.labels[link.local]
+        let port = &p.ports[link.port]
+        let net = &p.nets[a.net]
+        let d = &drive[a.net]
+        if net.pins == 0 {
+            note(p, a.sheet, a.uid, a.at, false, "No physical pins on port ", &a.name)
+            continue
+        }
+        if port.direction == INOUT || port.direction == PASSIVE { continue }
+        // Look through grandchildren. A passive termination can be a valid
+        // signal source and is not by itself a reason to reject the design.
+        var k = d.first
+        var found = false
+        while k != NONE {
+            let pin = &p.pins[k]
+            let child = in_subtree(p, a.sheet, p.components[pin.component].sheet)
+            if child == (port.direction == OUT) && !pin.nc && pin.role != c.INPUT && pin.role != c.SUPPLY {
+                found = true
+                break
+            }
+            k = next[k]
+        }
+        if !found && !net.powered {
+            note(p, a.sheet, a.uid, a.at, false,
+                if port.direction == IN { "Input port has no external source " } else { "Output port has no internal source " },
+                &a.name)
+        }
+    }
+}
+
+// Build the selector index once. A repeated local name has no implicit
+// winner. The project author must identify the intended instance.
+fn unique(index: &mut [map.Slot<&[u8], usize>; >..], name: &[u8], net: usize) {
+    if let Some(i) = map.get(index, name) {
+        if i != net { let _ = map.insert(index, name, NONE) }
+    } else { let _ = map.insert(index, name, net) }
+}
+
+fn selector(p: &Project, name: &[u8], index: &[map.Slot<&[u8], usize>; >..], named: &Network) -> usize {
+    if let Some(pos) = str.find(name, 58) {
+        if let Some(s) = sheet_id(p, &name[0..pos]) {
+            if let Some(l) = label_number(named, s, &name[pos + 1..name.len()]) { return p.labels[l].net }
+        }
+    }
+    map.get(index, name).unwrap_or(NONE)
+}
+
+fn class_net(p: &mut Project, class: usize, selector_text: &[u8], index: &[map.Slot<&[u8], usize>; >..], g: &Network) {
+    let n = selector(p, selector_text, index, g)
+    if n == NONE {
+        note(p, 0, 0, c.nm(0, 0), true, "Missing or ambiguous class member ", selector_text)
+    } else if p.nets[n].class != NONE && p.nets[n].class != class {
+        note(p, 0, 0, c.nm(0, 0), true, "Conflicting classes on ", selector_text)
+    } else { p.nets[n].class = class }
+}
+
+fn constraints(p: &mut Project, g: &Network) {
+    if p.classes.len() == 0 && p.pairs.len() == 0 { return }
+    var index: [map.Slot<&[u8], usize>; >..] = []
+    for i in 0..p.labels.len() { unique(&mut index, &p.labels[i].name, p.labels[i].net) }
+    var members: [Name; >..<] = []
+    for a in &p.assignments {
+        let text = &a.signal
+        let single = selector(p, text, &index, g)
+        if single != NONE {
+            class_net(p, a.class, text, &index, g)
+            continue
+        }
+        let start = if let Some(n) = str.find(text, 58) { n + 1 } else { 0 }
+        if !expand(p, &text[start..text.len()], &mut members) {
+            note(p, 0, 0, c.nm(0, 0), true, "Invalid class expression ", text)
+            continue
+        }
+        for member in &members {
+            var name: Qualified = []
+            if start + member.len() > 512 {
+                note(p, 0, 0, c.nm(0, 0), true, "Class expression too long ", text)
+                break
+            }
+            name.extend(&text[0..start])
+            name.extend(&member)
+            class_net(p, a.class, &name, &index, g)
+        }
+    }
+    for i in 0..p.pairs.len() {
+        let pair = &p.pairs[i]
+        let a = selector(p, &pair.positive, &index, g)
+        let b = selector(p, &pair.negative, &index, g)
+        if a == NONE || b == NONE {
+            note(p, 0, 0, c.nm(0, 0), true, "Missing or ambiguous member of differential pair ", &pair.name)
+        } else if a == b {
+            note(p, 0, 0, c.nm(0, 0), true, "Shorted differential pair ", &pair.name)
+        } else if p.nets[a].pair != NONE || p.nets[b].pair != NONE {
+            note(p, 0, 0, c.nm(0, 0), true, "Net assigned to multiple differential pairs in ", &pair.name)
+        } else {
+            p.nets[a].pair = i
+            p.nets[b].pair = i
+            if p.nets[a].class != p.nets[b].class {
+                note(p, 0, 0, c.nm(0, 0), false, "Different net classes in differential pair ", &pair.name)
+            }
+        }
+    }
+}

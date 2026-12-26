@@ -155,3 +155,194 @@ fn hierarchy_channel_parameters_copy_without_mutating_sources() {
     assert(project.load(&mut s, &name) && s.parts[4].number == 1)
     dir.remove_all(&root).unwrap()
 }
+
+fn label(s: &mut c.Sheet, kind: u8, at: c.Point, name: &[u8]) {
+    var part = c.next_part(s, kind, at)
+    part.value.clear()
+    part.value.extend(name)
+    assert(c.place(s, part))
+}
+
+fn resistor(s: &mut c.Sheet, number: u32, x: i32, a: &[u8], b: &[u8]) {
+    let v = c.part(c.RES, number, c.pt(x, 0))
+    assert(c.place(s, v))
+    label(s, c.LABEL, c.pin(&v, 0), a)
+    label(s, c.LABEL, c.pin(&v, 1), b)
+}
+
+fn channels(root: &[u8], p: &mut h.Project) {
+    var sheet = c.empty()
+    let main = location(root, "main.rooksch")
+    let channel = location(root, "channel.rooksch")
+    let manifest = location(root, "channels.rookpro")
+    resistor(&mut sheet, 1, 0, "DATA1", "DATA2")
+    resistor(&mut sheet, 2, 10, "GND", "ENABLE")
+    assert(project.write(&sheet, &main))
+    c.clear(&mut sheet)
+    resistor(&mut sheet, 1, 0, "INPUT", "SENSE")
+    resistor(&mut sheet, 2, 10, "SENSE", "GND")
+    resistor(&mut sheet, 3, 20, "EN", "SENSE")
+    assert(project.write(&sheet, &channel))
+    let source: &[u8] = "{\"version\":1,\"sheets\":[{\"id\":\"main\",\"file\":\"main.rooksch\"},{\"id\":\"main/ch\",\"file\":\"channel.rooksch\",\"repeat\":2,\"offset\":100,\"ports\":[{\"local\":\"@BUS\",\"parent\":\"{DATA${i} ENABLE}\",\"direction\":\"in\"}],\"overrides\":[{\"reference\":\"R1\",\"field\":\"Value\",\"value\":\"${i}00\"}]}],\"globals\":[\"GND\"],\"aliases\":[{\"name\":\"BUS\",\"members\":\"{INPUT EN}\"}],\"classes\":[{\"name\":\"Signal\",\"nets\":[\"main:DATA[1..2]\"],\"width_nm\":250000}],\"pairs\":[{\"name\":\"DATA\",\"positive\":\"main:DATA1\",\"negative\":\"main:DATA2\",\"gap_nm\":180000}]}"
+    file.write_all(&manifest, source).unwrap()
+    assert(h.load(p, &manifest))
+}
+
+#[test]
+fn hierarchy_nets_ports_and_probe() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rooknet-", &mut root).unwrap()
+    channels(&root, &mut p)
+    assert(h.compile(&mut p))
+    assert(p.errors == 0 && p.warnings == 0 && p.compiled)
+    assert(p.components.len() == 8 && p.pins.len() == 16 && p.nets.len() == 6)
+    assert(p.links.len() == 4 && p.sheets.len() == 3)
+    let a = h.find_net(&p, "main:DATA1").unwrap()
+    let b = h.find_net(&p, "main:DATA2").unwrap()
+    assert(a != b && p.nets[a].class == 0 && p.nets[b].class == 0)
+    assert(p.nets[a].pair == 0 && p.nets[b].pair == 0 && p.nets[a].pins == 2)
+    assert(h.find_net(&p, "R101.1").unwrap() == a && h.find_net(&p, "R201.1").unwrap() == b)
+    assert(h.find_net(&p, "main/ch2:R1.1").unwrap() == b)
+    assert(h.find_net(&p, "main/ch1:INPUT").unwrap() == a)
+    assert(h.find_net(&p, "SENSE").is_none())
+    assert(h.find_net(&p, "main/ch1:SENSE").unwrap() != h.find_net(&p, "main/ch2:SENSE").unwrap())
+    assert(p.nets[h.find_net(&p, "GND").unwrap()].pins == 3)
+    assert(p.nets[h.find_net(&p, "ENABLE").unwrap()].pins == 3)
+    var targets: [h.Target; >..<] = []
+    assert(h.probe(&p, "main/ch2:INPUT", &mut targets))
+    assert(targets.len() == 4 && targets[0].sheet == 0 && targets[1].sheet == 2)
+    assert(h.net_at(&p, targets[0].sheet, targets[0].at).unwrap() == b)
+    assert(h.probe(&p, "R102", &mut targets) && targets.len() == 1 && targets[0].sheet == 1)
+    assert(!h.probe(&p, "INPUT", &mut targets))
+    assert(h.compile(&mut p) && p.nets.len() == 6 && p.errors == 0)
+    assert(h.set_ref(&mut p, 2, "R2", "R102") && !p.compiled)
+    assert(h.compile(&mut p) && p.errors > 0 && str.contains(&p.issues[0].message, "Duplicate project reference"))
+    dir.remove_all(&root).unwrap()
+}
+
+fn chip(s: &mut c.Sheet, number: u32, kind: u8, name: &[u8], role: u8) {
+    var v = c.part(c.IC, number, c.pt(0, 0))
+    v.nc = 254
+    v.table[0].role = role
+    assert(c.place(s, v))
+    label(s, kind, c.pin(&v, 0), name)
+}
+
+fn mentions(p: &h.Project, msg: &[u8]) -> bool {
+    for v in &p.issues { if str.contains(&v.message, msg) { return true } }
+    false
+}
+
+#[test]
+fn hierarchy_erc_complete_net_and_unsaved_overlay() {
+    var p = h.empty()
+    var s = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookerc-", &mut root).unwrap()
+    let main = location(&root, "root.rooksch")
+    let power = location(&root, "power.rooksch")
+    chip(&mut s, 1, c.LABEL, "+3V3", c.SOURCE)
+    assert(project.write(&s, &main))
+    assert(h.add_sheet(&mut p, "root", &main, 0))
+    c.clear(&mut s)
+    chip(&mut s, 2, c.PORT, "VIN", c.SUPPLY)
+    assert(project.write(&s, &power))
+    assert(h.add_sheet(&mut p, "root/power", &power, 0))
+    assert(h.compile(&mut p) && mentions(&p, "Unbound hierarchical port") && mentions(&p, "No power source"))
+    assert(h.connect(&mut p, 1, "VIN", "+3V3", "in"))
+    let _ = c.check(&s)
+    let epoch = c.epoch()
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0)
+    assert(c.epoch() == epoch)
+    s.parts[0].table[0].role = c.OUTPUT
+    assert(h.compile_active(&mut p, 1, &s))
+    assert(p.errors == 1 && mentions(&p, "Multiple output drivers"))
+    assert(h.compile(&mut p) && p.errors == 0)
+    assert(h.connect(&mut p, 1, "VIN", "+3V3", "in"))
+    assert(h.compile(&mut p) && mentions(&p, "bound more than once"))
+    assert(h.connect(&mut p, 1, "A[1..3]", "DATA[3..1]", "passive"))
+    assert(h.compile(&mut p) && mentions(&p, "Missing child port label") && mentions(&p, "Missing parent label"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_global_label_scope_is_order_independent() {
+    var p = h.empty()
+    var s = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookscope-", &mut root).unwrap()
+    let a = location(&root, "private.rooksch")
+    let b = location(&root, "global.rooksch")
+    chip(&mut s, 1, c.GLOBAL_LABEL, "BUSY", c.OUTPUT)
+    assert(project.write(&s, &b))
+    c.clear(&mut s)
+    chip(&mut s, 1, c.LABEL, "BUSY", c.OUTPUT)
+    assert(project.write(&s, &a))
+    for k in 0..2 {
+        h.clear(&mut p)
+        assert(h.add_sheet(&mut p, "A", if k == 0 { &b } else { &a }, 0))
+        assert(h.add_sheet(&mut p, "B", if k == 0 { &a } else { &b }, 10))
+        // The fourteen intentionally isolated pins remain separate nets.
+        assert(h.compile(&mut p) && p.errors == 0 && p.nets.len() == 16)
+        assert(h.find_net(&p, "A:BUSY").unwrap() != h.find_net(&p, "B:BUSY").unwrap())
+        assert(h.add_global(&mut p, "BUSY"))
+        assert(h.compile(&mut p) && p.errors == 1 && p.nets.len() == 15)
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_detects_invalid_ports_aliases_and_pairs() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookconstraints-", &mut root).unwrap()
+    channels(&root, &mut p)
+    p.ports[0].parent = [68]
+    assert(h.compile(&mut p) && mentions(&p, "width mismatch"))
+    assert(h.load(&mut p, &location(&root, "channels.rookpro")))
+    p.pairs[0].positive = p.pairs[0].negative
+    p.assignments[0].signal = [83,69,78,83,69]
+    assert(h.compile(&mut p) && mentions(&p, "Shorted differential pair") && mentions(&p, "ambiguous class member"))
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[1].file))
+    for i in 0..s.parts.len() {
+        if c.named(s.parts[i].kind) && str.eq(&s.parts[i].value, "INPUT") { s.parts[i].value = [b'F',b'O',b'O'] }
+    }
+    assert(h.compile_active(&mut p, 1, &s))
+    var missing: usize = 0
+    for v in &p.issues { if str.contains(&v.message, "Missing child port label INPUT") { missing += 1 } }
+    assert(missing == 2)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_wire_probe_insulated_crossing() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcross-", &mut root).unwrap()
+    var p = h.empty()
+    var s = c.empty()
+    let name = location(&root, "cross.rooksch")
+    assert(c.append(&mut s, c.pt(-10, 0), c.pt(10, 0)))
+    assert(c.append(&mut s, c.pt(0, -10), c.pt(0, 10)))
+    assert(project.write(&s, &name))
+    assert(h.add_sheet(&mut p, "root", &name, 0))
+    assert(h.compile(&mut p) && p.nets.len() == 2)
+    assert(h.net_at(&p, 0, c.pt(0, 0)).is_none())
+    assert(h.net_at(&p, 0, c.pt(-5, 0)).unwrap() != h.net_at(&p, 0, c.pt(0, 5)).unwrap())
+    assert(c.toggle_junction(&mut s, c.pt(0, 0)))
+    assert(h.compile_active(&mut p, 0, &s) && p.nets.len() == 1)
+    assert(h.net_at(&p, 0, c.pt(0, 0)).is_some())
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_repeated_global_does_not_silently_bridge_parent_nets() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookbridge-", &mut root).unwrap()
+    channels(&root, &mut p)
+    assert(h.add_global(&mut p, "INPUT"))
+    assert(h.compile(&mut p) && p.errors > 0 && mentions(&p, "shorts distinct top-level nets") && mentions(&p, "Shorted differential pair"))
+    dir.remove_all(&root).unwrap()
+}

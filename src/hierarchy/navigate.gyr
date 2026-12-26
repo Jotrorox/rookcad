@@ -1,0 +1,101 @@
+use str
+use circuit as c
+
+fn merge_match(found: &mut usize, candidate: usize) -> bool {
+    if found != NONE && found != candidate { return false }
+    found = candidate
+    true
+}
+
+pub fn net_at(p: &Project, sheet: usize, at: c.Point) -> Option<usize> {
+    if !p.compiled || sheet >= p.sheets.len() { return None }
+    let instance = &p.sheets[sheet]
+    var found = NONE
+    for i in instance.first..instance.end {
+        let v = &p.components[i]
+        for j in v.first_pin..v.end_pin {
+            let pin = &p.pins[j]
+            if c.same(pin.at, at) && !merge_match(&mut found, pin.net) { return None }
+        }
+    }
+    for j in instance.first_label..instance.end_label {
+        let label = &p.labels[j]
+        if c.same(label.at, at) && !merge_match(&mut found, label.net) { return None }
+    }
+    for w in &p.wires {
+        if w.sheet == sheet && c.on(w.wire, at) && !merge_match(&mut found, w.net) { return None }
+    }
+    if found == NONE { None } else { Some(found) }
+}
+
+// A selector can name a whole-project reference or use a scoped drawing
+// reference, e.g. R101.2 or main/left:R1.2. Names are case-sensitive.
+fn scope(p: &Project, query: &[u8]) -> (usize, usize) {
+    if let Some(pos) = str.find(query, 58) {
+        if let Some(i) = sheet_id(p, &query[0..pos]) { return (i, pos + 1) }
+    }
+    (NONE, 0)
+}
+
+fn ref_match(component: &Component, sheet: usize, name: &[u8]) -> bool {
+    if sheet == NONE { return str.eq(&component.reference, name) }
+    sheet == component.sheet && str.eq(&component.local, name)
+}
+
+pub fn find_net(p: &Project, query: &[u8]) -> Option<usize> {
+    if !p.compiled || query.len() == 0 { return None }
+    let (sheet, start) = scope(p, query)
+    let name = &query[start..query.len()]
+    var found = NONE
+    for label in &p.labels {
+        if sheet != NONE && label.sheet != sheet { continue }
+        if str.eq(name, &label.name) && !merge_match(&mut found, label.net) { return None }
+    }
+    if found != NONE { return Some(found) }
+    for i in 0..p.nets.len() {
+        if str.eq(&p.nets[i].name, query) && !merge_match(&mut found, i) { return None }
+    }
+    if found != NONE { return Some(found) }
+    if let Some(pos) = str.find(name, 46) {
+        for v in &p.components {
+            if !ref_match(&v, sheet, &name[0..pos]) { continue }
+            for j in v.first_pin..v.end_pin {
+                let pin = &p.pins[j]
+                if str.eq(&pin.number, &name[pos + 1..name.len()]) && !merge_match(&mut found, pin.net) { return None }
+            }
+        }
+    }
+    if found == NONE { None } else { Some(found) }
+}
+
+pub fn targets(p: &Project, net: usize, out: &mut [Target; >..<]) -> bool {
+    out.clear()
+    if !p.compiled || net >= p.nets.len() { return false }
+    for pin in &p.pins {
+        if pin.net != net { continue }
+        let v = &p.components[pin.component]
+        out.push(Target { sheet: v.sheet, uid: v.uid, at: pin.at })
+    }
+    for label in &p.labels {
+        if label.net == net { out.push(Target { sheet: label.sheet, uid: label.uid, at: label.at }) }
+    }
+    if out.len() == 0 {
+        for v in &p.wires {
+            if v.net == net { out.push(Target { sheet: v.sheet, uid: v.wire.uid, at: v.wire.a }) }
+        }
+    }
+    out.len() > 0
+}
+
+pub fn probe(p: &Project, query: &[u8], out: &mut [Target; >..<]) -> bool {
+    out.clear()
+    if !p.compiled { return false }
+    if let Some(net) = find_net(p, query) { return targets(p, net, out) }
+    let (sheet, start) = scope(p, query)
+    for v in &p.components {
+        if ref_match(&v, sheet, &query[start..query.len()]) {
+            out.push(Target { sheet: v.sheet, uid: v.uid, at: v.at })
+        }
+    }
+    out.len() > 0
+}
