@@ -1,0 +1,75 @@
+use circuit as c
+use symbols as sy
+use collections.map
+
+// The schematic stores immutable component definitions. The same layout is
+// convenient for draft history, but keeping every large pin table forever
+// would retain all undone branches and a copy of every keystroke-sized edit.
+// Measure retained storage conservatively, in bytes, including entry headers.
+const HISTORY_CHUNK: usize = 32 * 1024 * 1024
+
+fn history_weight(entries: usize, pins: usize, lines: usize, labels: usize, alts: usize, fields: usize) -> usize {
+    entries * 4608 + pins * 224 + lines * 40 + labels * 304 + alts * 160 + fields * 608
+}
+
+fn history_size(a: &c.Library) -> usize {
+    history_weight(a.entries.len(), a.pins.len(), a.strokes.len(), a.texts.len(), a.alternates.len(), a.fields.len())
+}
+
+fn history_budget(d: &mut Designer) {
+    d.next_bytes = history_size(&d.history) + HISTORY_CHUNK
+    d.next_count = d.history.entries.len().max(d.changes.len()) + 256
+}
+
+fn history_page(d: &Designer, i: usize) -> u32 {
+    let v = &d.history.entries[d.changes[i].key as usize - 1].meta
+    v.unit as u32 * 65536 + v.style as u32
+}
+
+// Collapse a prefix to one snapshot per unit and style. Keep the order of
+// the last changes so the final snapshot contains all shared properties.
+// The boundary is always between complete actions, even when adding a
+// new style created a page for every unit in the package.
+fn history_compact(d: &mut Designer) {
+    if d.cursor < d.next_count && d.history.entries.len() < d.next_count && history_size(&d.history) < d.next_bytes { return }
+    var cut = d.cursor
+    var actions: usize = 0
+    var size: usize = 0
+    while cut > d.initial && actions < 128 && size < HISTORY_CHUNK / 2 {
+        let group = d.changes[cut - 1].group
+        while cut > d.initial && d.changes[cut - 1].group == group {
+            cut -= 1
+            let e = &d.history.entries[d.changes[cut].key as usize - 1]
+            size += history_weight(1, e.pins, e.strokes, e.texts, e.alts, e.fields)
+        }
+        actions += 1
+    }
+    var last: [map.Slot<u32, usize>; >..] = []
+    for i in 0..cut { let _ = map.insert(&mut last, history_page(d, i), i) }
+
+    var page = sy.empty()
+    var next = c.library()
+    var changes: [DesignStep; >..] = []
+    if !changes.try_reserve(d.cursor) { return }
+    var floor: usize = 0
+    var group: usize = 0
+    for i in 0..d.cursor {
+        if i < cut {
+            if map.get(&last, history_page(d, i)).unwrap() != i { continue }
+            floor += 1
+        } else if i == cut || d.changes[i - 1].group != d.changes[i].group {
+            group = changes.len() + 1
+        }
+        if !draft_extract(&mut page, &d.history, d.changes[i].key) { return }
+        let key = draft_key(&mut next, &page)
+        if key == 0 { return }
+        changes.push(DesignStep { key: key, group: group })
+    }
+    c.copy_library(&mut d.history, &next)
+    d.changes.clear()
+    for v in &changes { d.changes.push(v) }
+    d.initial = floor
+    d.cursor = d.changes.len()
+    d.saved = if d.saved < cut { 0 } else { floor + (d.saved - cut) }
+    history_budget(d)
+}
