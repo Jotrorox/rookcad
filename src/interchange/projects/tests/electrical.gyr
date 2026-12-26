@@ -1,0 +1,119 @@
+use hierarchy as h
+use circuit as c
+use project
+use handoff
+use interchange.projects as kp
+use encoding.json
+use storage.documents
+use os.file
+use os.dir
+use os.temp
+
+fn test_erc_source(name: &[u8], damaged: bool) {
+    var bytes: [u8; 4096] = undefined
+    var w = json.writer(&mut bytes)
+    w.begin_object().key("erc").begin_object().key("rule_severities").begin_object()
+    w.key("multiple_net_names").str("ignore").key("no_connect_connected").str("warning")
+    w.key("pin_not_connected").str("error").key("pin_not_driven").str("warning")
+    w.key("power_pin_not_driven").str("error").key("unconnected_wire_endpoint").str("ignore")
+    if damaged { w.key("missing_unit").str("silent").key("pin_to_pin").str("ignore") }
+    w.end().key("erc_exclusions").begin_array()
+    if damaged { w.str("unresolved") }
+    w.end().key("pin_map").begin_array()
+    for i in 0..c.ROLES {
+        w.begin_array()
+        for j in 0..c.ROLES {
+            let a = i.min(j)
+            let b = i.max(j)
+            var level: u64 = 0
+            if (a == 0 && b == 7) || (a == 5 && b == 9) { level = 1 }
+            if (a == 1 && b == 8) || (a == 3 && b == 10) || b == 11 { level = 2 }
+            if damaged && i == 11 && j == 10 { level = 0 }
+            w.uint(level)
+        }
+        w.end()
+    }
+    w.end().end().end()
+    let n = w.finish().unwrap()
+    file.write_all(name, &bytes[0..n]).unwrap()
+}
+
+fn verify_erc_project(p: &mut h.Project, path: &[u8]) {
+    assert(h.load(p, path) && h.compile(p) && p.errors == 0)
+    var s = c.empty()
+    for page in &p.sheets {
+        assert(project.load(&mut s, &page.file))
+        assert(c.severity(&s.policy, c.SHORT) == c.IGNORE && c.severity(&s.policy, c.NC_USED) == c.WARNING)
+        assert(c.severity(&s.policy, c.OPEN_PIN) == c.ERROR && c.severity(&s.policy, c.UNPOWERED) == c.ERROR)
+        assert(c.severity(&s.policy, c.DANGLING) == c.IGNORE && s.policy.count == 0)
+        assert(c.pair_level(&s.policy, c.SUPPLY, c.INPUT) == c.WARNING)
+        assert(c.pair_level(&s.policy, c.FREE, c.OPEN_COLLECTOR) == c.WARNING)
+        assert(c.pair_level(&s.policy, c.OUTPUT, c.SOURCE) == c.ERROR)
+        assert(c.pair_level(&s.policy, c.OPEN_EMITTER, c.TRI_STATE) == c.ERROR)
+        assert(c.pair_level(&s.policy, c.OUTPUT, c.OUTPUT) == c.IGNORE)
+        assert(c.pair_level(&s.policy, c.UNCONNECTED, c.OUTPUT) == c.ERROR)
+        for level in s.policy.pairs { assert(level != c.INHERIT) }
+    }
+}
+
+#[test]
+fn kicad_electrical_rules_and_pin_matrix_reach_all_instances_and_round_trip() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-erc-", &mut root).unwrap()
+    local_channels(&root)
+    let source = import_path(&root, "main.kicad_pro")
+    test_erc_source(&source, false)
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "first")) && result.report.warnings == 0)
+    var p = h.empty()
+    verify_erc_project(&mut p, &result.manifest)
+    let bundle = import_path(&root, "export")
+    assert(h.bundle(&mut p, &bundle))
+    let out = import_path(&bundle, "RookCAD.kicad_pro")
+    assert(kp.convert(&mut result, &out, &import_path(&root, "second")) && result.report.warnings == 0)
+    verify_erc_project(&mut p, &result.manifest)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn asymmetric_kicad_matrix_never_partially_disables_checks() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-invalid-erc-", &mut root).unwrap()
+    local_channels(&root)
+    let source = import_path(&root, "main.kicad_pro")
+    test_erc_source(&source, true)
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "first")) && result.report.warnings == 3)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p) && p.errors == 0)
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file) && s.policy.count == 0)
+    for level in s.policy.pairs { assert(level == c.INHERIT) }
+    assert(c.severity(&s.policy, c.SHORT) == c.IGNORE)
+    assert(c.severity(&s.policy, c.MISSING_UNIT) == c.default_level(c.MISSING_UNIT))
+    assert(c.pair_level(&s.policy, c.SOURCE, c.OUTPUT) == c.IGNORE)
+    assert(c.configure(&mut s.policy, c.PAIR_LIMIT, c.INHERIT))
+    assert(c.pair_level(&s.policy, c.SOURCE, c.OUTPUT) == c.ERROR)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn standalone_bundle_exports_the_active_rule_and_pair_overrides() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-single-erc-", &mut root).unwrap()
+    var s = c.empty()
+    assert(project.load(&mut s, "examples/supply.rooksch"))
+    assert(c.configure(&mut s.policy, c.DANGLING, c.ERROR))
+    assert(c.configure_pair(&mut s.policy, c.INPUT, c.OPEN_EMITTER, c.WARNING))
+    let dest = import_path(&root, "saved")
+    assert(handoff.bundle(&s, &dest))
+    var d = documents.document()
+    let settings = documents.read_json(&mut d, &import_path(&dest, "RookCAD.kicad_pro"), 16384, 4096).unwrap()
+    let erc = json.get(settings, "erc")
+    assert(json.eq(json.get(json.get(erc, "rule_severities"), "unconnected_wire_endpoint"), "error"))
+    let grid = json.get(erc, "pin_map")
+    assert(json.as_u8(json.at(json.at(grid, 0), 10)).unwrap() == 1)
+    assert(json.as_u8(json.at(json.at(grid, 10), 0)).unwrap() == 1)
+    assert(json.as_u8(json.at(json.at(grid, 0), 11)).unwrap() == 2)
+    dir.remove_all(&root).unwrap()
+}

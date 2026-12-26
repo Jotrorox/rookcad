@@ -15,7 +15,10 @@ the full panel. You can also search **Commands** for *electrical rules*,
 3. On **Pin types**, choose the intersection of two electrical roles. Changing
    a cell changes both halves of the matrix. The two selected roles and the
    effective result appear below the grid. A pair override takes precedence
-   over the general multiple-driver or pin-conflict setting.
+   over the general multiple-driver or pin-conflict setting. The **Pin
+   conflict severity limit** caps all matrix results. Set it to **Warning**
+   to demote errors, or **Ignore** to turn off pair checks while preserving
+   the matrix. **Default** and **Error** remove the cap.
 4. To record a specific exception, select an issue, choose **Exclude…**,
    and enter a reason. **Exclusions** shows the component or wire ID,
    the pad number or wire end, the rule and the reason. Choose **Restore
@@ -111,3 +114,25 @@ Use `--check` as the pass/fail command in a build. It also checks assigned
 `--erc-report` succeeds when it can produce a report, even if the report
 contains errors. Rule settings and exclusions affect RookCAD's checks.
 KiCad runs its own checks on exported files.
+
+## KiCad project rules
+
+A project import reads the sibling `.kicad_pro` once. All sheet instances
+start with the same imported electrical policy. RookCAD maps the settings
+for duplicate references, conflicting net names, open pins, dangling
+wire ends, undriven input and supply pins, missing units, connected
+no-connect flags and detached no-connect flags. Other KiCad checks, such
+as library synchronization, have separate semantics. Foreign exclusions
+trigger an import warning and must be reviewed before waiving issues.
+
+KiCad's symmetric 12 by 12 pin map is translated by electrical role. Invalid
+tables produce a warning and leave the default matrix intact. The KiCad
+`pin_to_pin` setting of `ignore` disables the matrix while retaining all
+of its entries.
+
+Standalone and project bundles write the corresponding explicit settings
+to `RookCAD.kicad_pro`. Changing a matrix entry or a pair rule exports
+the effective pin matrix. Unmodified designs leave KiCad defaults in place.
+When multiple native sheets have different policies the top sheet determines
+the exported project policy. Native object exclusions stay in the original
+sheets. Use the independent ERC report from each editor before release.

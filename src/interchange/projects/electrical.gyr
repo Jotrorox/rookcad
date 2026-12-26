@@ -1,0 +1,64 @@
+use circuit as c
+use handoff
+use encoding.json
+
+// Read the complete table into scratch storage. Never apply half of a
+// malformed or asymmetric map, especially an isolated "ignore" entry.
+fn pin_settings(policy: &mut c.Policy, matrix: json.Value) -> bool {
+    if !json.is_array(matrix) || json.len(matrix) != c.ROLES { return false }
+    var tmp = c.DEFAULT_POLICY
+    for i in 0..c.ROLES {
+        let row = json.at(matrix, i)
+        if !json.is_array(row) || json.len(row) != c.ROLES { return false }
+        let a = handoff.KICAD_ROLES[i]
+        for j in 0..c.ROLES {
+            let value = json.as_u8(json.at(row, j)).unwrap_or(255)
+            if value > 2 { return false }
+            let b = handoff.KICAD_ROLES[j]
+            let level = value + c.IGNORE
+            if j < i && tmp.pairs[c.pair_index(a, b)] != level { return false }
+            if !c.configure_pair(&mut tmp, a, b, level) { return false }
+        }
+    }
+    policy.pairs = tmp.pairs
+    true
+}
+
+fn erc_settings(result: &mut Imported, project: Option<json.Value>) -> c.Policy {
+    var policy = c.DEFAULT_POLICY
+    let doc = match project { Some(v) => v, None => return policy }
+    if !json.has(doc, "erc") { return policy }
+    let rules = json.get(doc, "erc")
+    if !json.is_object(rules) {
+        omitted(result, "Invalid KiCad electrical rules")
+        return policy
+    }
+    if json.has(rules, "pin_map") && !pin_settings(&mut policy, json.get(rules, "pin_map")) {
+        omitted(result, "Invalid KiCad pin conflict matrix. Using the default matrix")
+    }
+    if json.has(rules, "rule_severities") {
+        let levels = json.get(rules, "rule_severities")
+        if !json.is_object(levels) { omitted(result, "Invalid KiCad electrical rule severities") }
+        // KiCad uses "ignore" as the global switch. Enabled checks use
+        // their individual matrix levels (including error pairs even if
+        // the general setting reads "warning").
+        if json.eq(json.get(levels, "pin_to_pin"), "ignore") {
+            let _ = c.configure(&mut policy, c.PAIR_LIMIT, c.IGNORE)
+        }
+        for i in 0..c.RULES {
+            let key = handoff.kicad_erc_key(i as u8 + 1)
+            if key.len() == 0 || !json.has(levels, key) { continue }
+            let value = c.parse_level(json.as_str(json.get(levels, key)).unwrap_or(""))
+            if value == c.INHERIT || !c.configure(&mut policy, i as u8 + 1, value) {
+                omitted(result, "Unknown KiCad electrical rule severity")
+            }
+        }
+    }
+    if json.has(rules, "erc_exclusions") {
+        let waivers = json.get(rules, "erc_exclusions")
+        if !json.is_array(waivers) || json.len(waivers) > 0 {
+            omitted(result, "KiCad electrical exclusions need manual review. No checks were waived")
+        }
+    }
+    policy
+}

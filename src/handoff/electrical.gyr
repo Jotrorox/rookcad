@@ -1,0 +1,87 @@
+use encoding.json
+use encoding.json.write.Writer
+use circuit as c
+
+// The KiCad pin map is a square matrix in electrical pin type order.
+// Native policies store a triangular table in RookCAD role order.
+pub const KICAD_ROLES: [u8; c.ROLES] = [
+    c.INPUT, c.OUTPUT, c.BIDIR, c.TRI_STATE, c.PASSIVE, c.FREE, c.UNSPECIFIED,
+    c.SUPPLY, c.SOURCE, c.OPEN_COLLECTOR, c.OPEN_EMITTER, c.UNCONNECTED,
+]
+
+pub fn kicad_erc_key(code: u8) -> &[u8] {
+    match code {
+        c.DUP_REF => "duplicate_reference",
+        c.SHORT => "multiple_net_names",
+        c.NC_USED => "no_connect_connected",
+        c.DANGLING => "unconnected_wire_endpoint",
+        c.OPEN_PIN => "pin_not_connected",
+        c.UNPOWERED => "power_pin_not_driven",
+        c.INPUT_FLOATING => "pin_not_driven",
+        c.MISSING_UNIT => "missing_unit",
+        c.DETACHED_NC => "no_connect_dangling",
+        _ => "",
+    }
+}
+
+fn kicad_level(level: u8) -> &[u8] {
+    match level { c.IGNORE => "ignore", c.WARNING => "warning", _ => "error" }
+}
+
+fn write_pin_map(w: &mut Writer, policy: &c.Policy) {
+    w.key("pin_map").begin_array()
+    for a in KICAD_ROLES {
+        w.begin_array()
+        for b in KICAD_ROLES {
+            var level = c.pair_level(policy, a, b)
+            // The native checker also tests pins declared no-connect
+            // independently. Preserve that protection in the matrix.
+            if (a == c.UNCONNECTED || b == c.UNCONNECTED) &&
+                policy.pairs[c.pair_index(a, b)] == c.INHERIT { level = c.ERROR }
+            w.uint((level - c.IGNORE) as u64)
+        }
+        w.end()
+    }
+    w.end()
+}
+
+// Avoid overwriting KiCad defaults in a project with no overrides.
+// Do not turn native object IDs into KiCad exclusions.
+pub fn write_erc_settings(w: &mut Writer, policy: &c.Policy) {
+    var pairs = policy.levels[c.DRIVERS as usize - 1] != c.INHERIT ||
+        policy.levels[c.PIN_CONFLICT as usize - 1] != c.INHERIT
+    for v in policy.pairs { if v != c.INHERIT { pairs = true } }
+    let limit = policy.levels[c.PAIR_LIMIT as usize - 1]
+    if limit == c.WARNING { pairs = true }
+    var rules = limit != c.INHERIT
+    for i in 0..c.RULES {
+        if policy.levels[i] != c.INHERIT && kicad_erc_key(i as u8 + 1).len() > 0 { rules = true }
+    }
+    if !rules && !pairs { return }
+    w.key("erc").begin_object().key("meta").begin_object().key("version").uint(0).end()
+    if pairs {
+        var grid = c.Policy { levels: policy.levels, pairs: policy.pairs, start: 0, count: 0 }
+        if limit == c.IGNORE { let _ = c.configure(&mut grid, c.PAIR_LIMIT, c.INHERIT) }
+        write_pin_map(w, &grid)
+    }
+    if rules {
+        w.key("rule_severities").begin_object()
+        if limit != c.INHERIT { w.key("pin_to_pin").str(kicad_level(limit)) }
+        for i in 0..c.RULES {
+            let key = kicad_erc_key(i as u8 + 1)
+            if policy.levels[i] != c.INHERIT && key.len() > 0 {
+                w.key(key).str(kicad_level(policy.levels[i]))
+            }
+        }
+        w.end()
+    }
+    w.end()
+}
+
+fn project_settings(data: &mut [u8], policy: &c.Policy) -> usize {
+    var w = json.pretty(data, 2)
+    w.begin_object()
+    write_erc_settings(&mut w, policy)
+    w.end()
+    w.written()
+}
