@@ -1,0 +1,78 @@
+use hierarchy as h
+use circuit as c
+use drawing as dr
+use project
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+
+fn bus_diagnostic(p: &h.Project, text: &[u8]) -> bool {
+    for v in &p.issues { if str.contains(&v.message, text) { return true } }
+    false
+}
+
+fn bare_pin(root: &[u8], p: &mut h.Project, s: &mut c.Sheet) {
+    bus_book(root, false)
+    var result = kp.empty()
+    let main = import_path(root, "main.kicad_sch")
+    assert(kp.convert(&mut result, &main, &import_path(root, "native")))
+    assert(h.load(p, &result.manifest) && h.compile(p))
+    assert(p.ports[0].bus_group != 0 && p.ports[0].bus_group == p.ports[1].bus_group)
+    assert(p.errors == 0 && p.links.len() == 2 && project.load(s, &p.sheets[0].file))
+}
+
+#[test]
+fn moving_a_sheet_off_its_bus_breaks_all_scalar_links_and_restoring_the_position_repairs_them() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-detached-bus-", &mut root).unwrap()
+    var p = h.empty()
+    var s = c.empty()
+    bare_pin(&root, &mut p, &mut s)
+    var block: u64 = 0
+    for v in &s.parts {
+        if str.eq(&v.kiid, &p.ports[0].kiid) { block = v.group }
+    }
+    assert(block != 0)
+    for i in 0..s.parts.len() {
+        if s.parts[i].group == block { s.parts[i].at.y += c.GRID }
+    }
+    assert(h.compile_active(&mut p, 0, &s))
+    assert(p.errors == 1 && p.links.len() == 0 && bus_diagnostic(&p, "Sheet pin detached from bus A[1..0]"))
+    assert(h.find_net(&p, "root:ADDR0").unwrap() != h.find_net(&p, "root/Logic:A0").unwrap())
+    assert(project.write(&s, &p.sheets[0].file))
+    assert(h.compile(&mut p) && p.errors == 1 && p.links.len() == 0)
+    assert(!h.bundle(&mut p, &import_path(&root, "board")))
+    let review = import_path(&root, "review")
+    assert(h.schematic_copy(&mut p, &review))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&import_path(&review, "RookCAD.kicad_sch"), &mut bytes).unwrap()
+    assert(!str.contains(&bytes, "(pin \"A[1..0]\""))
+    for i in 0..s.parts.len() {
+        if s.parts[i].group == block { s.parts[i].at.y -= c.GRID }
+    }
+    assert(h.compile_active(&mut p, 0, &s) && p.errors == 0 && p.links.len() == 2)
+    assert(h.find_net(&p, "root:ADDR0").unwrap() == h.find_net(&p, "root/Logic:A0").unwrap())
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn a_local_bus_name_cannot_substitute_for_a_removed_hierarchical_declaration() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-bus-scope-", &mut root).unwrap()
+    var p = h.empty()
+    var s = c.empty()
+    bare_pin(&root, &mut p, &mut s)
+    assert(project.load(&mut s, &p.sheets[1].file))
+    for i in 0..s.parts.len() {
+        if s.parts[i].label_source == c.BUS_PORT {
+            s.parts[i].label_source = 0
+            s.parts[i].label_shape = c.TAG_BOTH
+        }
+    }
+    assert(h.compile_active(&mut p, 1, &s))
+    assert(p.errors > 0 && p.links.len() == 0 && bus_diagnostic(&p, "Missing or changed hierarchical bus label A[1..0]"))
+    assert(h.compile(&mut p) && p.errors == 0 && p.links.len() == 2)
+    dir.remove_all(&root).unwrap()
+}

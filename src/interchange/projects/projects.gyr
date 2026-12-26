@@ -69,7 +69,7 @@ fn destination(folder: &[u8], index: usize) -> h.Path {
 // UUID per level. Keep path metadata per instance, geometry per source file.
 struct Instance {
     source: h.Path, drawing: usize, parent: usize,
-    context: [u8; ..4864], fingerprint: u64,
+    context: [u8; ..4864], fingerprint: u64, first_binding: usize,
 }
 
 fn enqueue(result: &mut Imported, p: &mut h.Project, queue: &mut [Instance; >..], folder: &[u8],
@@ -115,8 +115,9 @@ fn enqueue(result: &mut Imported, p: &mut h.Project, queue: &mut [Instance; >..]
         port.allow_unused = v.bundled
         port.kiid = v.kiid
         port.bus_pin = v.bus_pin
+        port.bus_group = v.bus_group
     }
-    queue.push(Instance { source: name, drawing: drawing, parent: parent, context: context, fingerprint: 0 })
+    queue.push(Instance { source: name, drawing: drawing, parent: parent, context: context, fingerprint: 0, first_binding: 0 })
     true
 }
 
@@ -133,6 +134,8 @@ fn place_block(s: &mut c.Sheet, p: &mut h.Project, child: usize, info: &ix.Struc
         anchors.push(h.SheetAnchor { at: x.at, uid: x.uid, angle: x.angle })
     }
     if h.import_sheet_block(p, child, s, item.at, item.size, &anchors) { return true }
+    // Expanded, individually wired labels have no shared bus contact.
+    for i in p.ports.len() - item.count..p.ports.len() { p.ports[i].bus_group = 0 }
     buses && h.import_bus_sheet(p, child, s)
 }
 
@@ -146,7 +149,7 @@ fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Pa
     var queue: [Instance; >..] = []
     let first = destination(folder, 1)
     if !h.add_sheet(&mut p, "root", &first, 0) { return fail(result, &p.error) }
-    queue.push(Instance { source: root, drawing: 0, parent: h.NONE, context: [], fingerprint: 0 })
+    queue.push(Instance { source: root, drawing: 0, parent: h.NONE, context: [], fingerprint: 0, first_binding: 0 })
     var s = c.empty()
     var info = ix.structure()
     for alias in &p.aliases { info.bus_aliases.push(alias) }
@@ -170,10 +173,18 @@ fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Pa
         for v in &info.refs {
             if !h.set_ref(&mut p, i, &v.old, &v.new_ref) { return fail(result, &p.error) }
         }
+        queue[i].first_binding = p.ports.len()
         for child in &info.children {
             let index = queue.len()
             if !enqueue(result, &mut p, &mut queue, folder, i, &info, &child) { return false }
-            if item.drawing == i && !place_block(&mut s, &mut p, index, &info, &child) {
+            if item.drawing != i {
+                // All instances use the original drawing. Its block may
+                // have been expanded to separately wired scalar contacts.
+                let start = queue[item.drawing].first_binding + child.first
+                let base = p.ports.len() - child.count
+                if start + child.count > base { return fail(result, "Reused sheet contact mismatch") }
+                for k in 0..child.count { p.ports[base + k].bus_group = p.ports[start + k].bus_group }
+            } else if !place_block(&mut s, &mut p, index, &info, &child) {
                 if result.report.warnings == 0 { result.report.message.extend("Sheet outline simplified to port labels") }
                 result.report.warnings += 1
                 result.report.simplified += 1

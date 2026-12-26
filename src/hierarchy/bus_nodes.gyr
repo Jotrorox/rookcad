@@ -2,6 +2,7 @@ use drawing as dr
 use circuit as c
 use str
 use collections.map
+use collections.intern
 
 fn nonphysical(item: &Label) -> bool { item.implicit || item.virtual }
 
@@ -40,14 +41,29 @@ fn bus_node(p: &mut Project, g: &mut Network, sheet: usize, marker: &c.Part, kin
     true
 }
 
+fn first_bus_pin(p: &Project, i: usize) -> bool {
+    i == 0 || p.ports[i - 1].sheet != p.ports[i].sheet || !str.eq(&p.ports[i - 1].kiid, &p.ports[i].kiid)
+}
+
+fn declares_port(g: &Network, port: &Port, members: &[Name]) -> bool {
+    let name = match intern.lookup(&g.names, &port.bus_pin) { Some(v) => v, None => return false }
+    for member in members {
+        let signal = match intern.lookup(&g.names, &member) { Some(v) => v, None => return false }
+        if !map.contains(&g.bus_ports, (port.sheet, name, signal)) { return false }
+    }
+    true
+}
+
 fn collect_bus_nodes(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet) -> bool {
     var pins: [map.Slot<&[u8], usize>; >..] = []
+    var probes: [Spot; >..] = []
     var members: [Name; >..<] = []
     var body: AliasBody = []
     for i in 0..s.parts.len() {
         let part = &s.parts[i]
         if bus_pin_marker(part) {
-            let _ = map.insert(&mut pins, &part.kiid, i)
+            let _ = map.insert(&mut pins, &part.kiid, probes.len())
+            probes.push(Spot { at: part.at, index: i, node: NONE, bus: 0, conflict: false, area: false, applied: false })
             continue
         }
         if dr.bus_item(part) != dr.BUS_NAME { continue }
@@ -57,15 +73,34 @@ fn collect_bus_nodes(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet
             note(p, sheet, part.uid, part.at, true, "Invalid bus label ", &text.text)
             continue
         }
+        let key = intern.intern(&mut g.names, &text.text)
         for item in &members {
+            if kind == c.PORT {
+                let signal = intern.intern(&mut g.names, &item)
+                let _ = map.insert(&mut g.bus_ports, (sheet, key, signal), true)
+            }
             if !bus_node(p, g, sheet, part, kind, item) { return false }
         }
     }
-    if pins.len() > 0 {
+    if pins.len() > 0 || p.sheets[sheet].has_bus_pins {
+        if probes.len() > 0 { probe_sheet(p, p.wires.len(), s, &mut probes) }
         for i in 0..p.ports.len() {
             let port = &p.ports[i]
             if port.bus_pin.len() == 0 || p.sheets[port.sheet].parent != sheet { continue }
-            let k = match map.get(&pins, &port.kiid) { Some(k) => k, None => continue }
+            let found = map.get(&pins, &port.kiid).unwrap_or(NONE)
+            if found == NONE {
+                if port.bus_group != 0 {
+                    if first_bus_pin(p, i) { note(p, sheet, 0, c.nm(0, 0), true, "Missing sheet bus pin ", &port.bus_pin) }
+                    p.ports[i].intact = false
+                }
+                continue
+            }
+            let probe = &probes[found]
+            let k = probe.index
+            if port.bus_group != 0 && (probe.conflict || probe.bus != port.bus_group) {
+                if first_bus_pin(p, i) { note(p, sheet, s.parts[k].uid, probe.at, true, "Sheet pin detached from bus ", &port.bus_pin) }
+                p.ports[i].intact = false
+            }
             if !expand(p, &port.parent, &mut members) { continue }
             for item in &members {
                 if !bus_node(p, g, sheet, &s.parts[k], c.LABEL, item) { return false }
