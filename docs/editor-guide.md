@@ -86,8 +86,9 @@ To edit a named field across several packages, open the
 Cmd/Ctrl + T. For catalog part assignments, see [managed components](managed.md).
 
 For multi-unit components, editing the reference, value, footprint or MPN
-updates the package. **DNP**, **No BOM** and **No PCB** control assembly,
-parts list and board inclusion independently. Use the same commands across
+updates the package. **DNP**, **No BOM**, **No PCB** and **No sim** control
+population, parts list, board and simulation inclusion. **No sim** leaves
+assembly and purchasing data unchanged. Use the same commands across
 a selection. Each command changes all units of each selected package in
 one undo step.
 

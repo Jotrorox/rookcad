@@ -88,8 +88,12 @@ changed on disk, reopen it first.
 
 The panel retains a setup for the current document. Save it before changing
 documents or quitting. Editing a simulation setup leaves schematic history
-and part values unchanged. A component marked DNP is omitted unless a
-setup explicitly includes it. Check probes after changing population.
+and part values unchanged. A component marked **DNP** or **No sim** is
+omitted unless a setup explicitly enables it. To keep a mounting hole,
+connector or test point in the BOM and on the PCB, select **No sim** in the
+inspector or the component table. The choice applies to every gate in the
+package. It round-trips through KiCad's `exclude_from_sim` attribute.
+Check probes after changing population.
 A probe referring to a removed device reports an error.
 
 ## Probe and measure
@@ -195,7 +199,7 @@ A minimal setup is `{"version":1}`. All fields below are optional except
 - A setup field on a part takes precedence over that part's schematic
   `Spice.Device`, `Spice.Pins`, `Spice.Value`, `Spice.Model` or `Spice.IC`
   field. A passive or source with no simulation value uses its displayed
-  value. Set `enabled` to `true` or `false` to override DNP. Set `device`
+  value. Set `enabled` to `true` or `false` to override DNP or No sim. Set `device`
   to `skip` to omit a component.
 - Source names begin with a letter and may contain letters, numbers and
   underscores, up to 48 characters. Match setup `parts` keys to the

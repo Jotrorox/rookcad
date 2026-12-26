@@ -128,7 +128,7 @@ Omit the operation for a count assertion. Otherwise specify one operation.
   `revision`. The reference prefix must match. Existing nonempty values
   and footprints must match. All units get the same assignment.
 * `set` accepts `value`, numeric `number`, `mpn`, `footprint`, `dnp`,
-  `exclude_bom`, `exclude_board` and `fields`. Use null to remove an existing
+  `exclude_bom`, `exclude_board`, `exclude_sim` and `fields`. Use null to remove an existing
   property inside `fields`. Each instance can hold up to 256 named fields.
   A name can use 64 UTF-8 bytes and a value can use 512 UTF-8 bytes. See
   [component properties](editor-guide.md#component-properties) for reserved

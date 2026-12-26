@@ -279,10 +279,15 @@ unique project references. For example, `[{"from":"R1","to":"R220"}]`
 takes precedence over the offset. A mapping must retain the reference
 prefix. Multi-unit packages get one reference and their fields are updated
 together. `overrides` supports `Value`, `Footprint`, `MPN`, `DNP`,
-`ExcludeBOM`, `ExcludeBoard` and custom field names. Boolean values use
+`ExcludeBOM`, `ExcludeBoard`, `ExcludeSim` and custom field names. Boolean values use
 strings such as `"true"` or `"false"`. Each part can carry up to 256 custom
 fields with names up to 64 bytes and values up to 512 bytes. The JSON
 netlist records the resolved properties for each instance.
+
+For a simulation exclusion in a hand-written manifest, use
+`{"reference":"R1","field":"ExcludeSim","custom":false,"value":"true"}`.
+Earlier projects could use `ExcludeSim` as a custom property. Omitting
+`custom` on this key preserves that meaning.
 
 Use `"remove":true` with `"value":""` to omit a custom field from an
 instance. Without `remove`, the empty value leaves the field present.
@@ -331,7 +336,7 @@ values until you explicitly set or remove that property on the package.
    sort. Double-click a sheet name or press Mod+Enter to jump to the first
    placed unit of a saved package.
 2. Select a cell and type, double-click or press F2. Enter stages a change.
-   Escape abandons the current input. Click the DNP, Skip BOM or Skip PCB
+   Escape abandons the current input. Click the DNP, Skip BOM, Skip PCB or Skip sim
    checkbox to toggle it. Type a custom field name and press **Add field**
    to jump to that column or prepare a new one. The field is written only
    on packages where you give it a value.
