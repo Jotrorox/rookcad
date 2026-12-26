@@ -1,0 +1,65 @@
+use circuit as c
+use project
+use os.temp
+use os.dir
+use str
+
+fn marker_reports(g: &c.Graph, r: c.Report, code: u8) -> bool {
+    for i in 0..r.errors + r.warnings {
+        if c.graph_issue(g, i).code == code { return true }
+    }
+    false
+}
+
+#[test]
+fn no_connect_stubs_validate_the_whole_net_and_incremental_edits() {
+    var s = c.empty()
+    let a = c.part(c.RES, 1, c.pt(0, 0))
+    let start = c.pin(&a, 0)
+    let end = c.pt(5, -3)
+    assert(c.place(&mut s, a))
+    assert(!c.toggle_end(&mut s, end))
+    assert(c.route(&mut s, start, end, false))
+    assert(!c.toggle_end(&mut s, start))
+    var g = c.graph()
+    var r = c.analyze(&mut g, &s)
+    assert(marker_reports(&g, r, c.DANGLING))
+    assert(c.toggle_end(&mut s, end))
+    r = c.analyze(&mut g, &s)
+    assert(r.errors == 0 && !marker_reports(&g, r, c.DANGLING) && !marker_reports(&g, r, c.DETACHED_NC))
+    assert(c.valid(&s) && s.parts.len() == 2 && !c.physical(s.parts[1].kind))
+    let b = c.part(c.RES, 2, c.pt(0, -6))
+    assert(c.place(&mut s, b))
+    r = c.analyze(&mut g, &s)
+    assert(marker_reports(&g, r, c.NC_USED))
+    c.erase(&mut s, 2)
+    r = c.analyze(&mut g, &s)
+    assert(r.errors == 0 && !marker_reports(&g, r, c.NC_USED))
+    s.wires.clear()
+    r = c.analyze(&mut g, &s)
+    assert(marker_reports(&g, r, c.DETACHED_NC))
+    assert(c.configure(&mut s.policy, c.DETACHED_NC, c.ERROR))
+    assert(c.analyze(&mut g, &s).errors == 1)
+    assert(c.toggle_end(&mut s, end) && s.parts.len() == 1)
+}
+
+#[test]
+fn label_marker_and_policy_persist_without_becoming_a_physical_part() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-open-end-", &mut root).unwrap()
+    var file: [u8; ..2048] = []
+    file.extend(&root)
+    file.extend("/open.rooksch")
+    var s = c.empty()
+    let at = c.pt(4, 5)
+    assert(c.place(&mut s, c.part(c.PORT, 1, at)))
+    assert(c.configure(&mut s.policy, c.DETACHED_NC, c.ERROR))
+    assert(c.toggle_end(&mut s, at))
+    assert(c.valid(&s) && c.check(&s).errors == 0 && c.report().warnings == 0)
+    let uid = s.parts[1].uid
+    assert(project.write(&s, &file) && project.load(&mut s, &file))
+    assert(s.parts.len() == 2 && s.parts[1].uid == uid && s.parts[1].kind == c.OPEN_END)
+    assert(c.severity(&s.policy, c.DETACHED_NC) == c.ERROR && c.shape(&s.parts[1]).len() == 2)
+    assert(str.eq(c.rule_key(c.DETACHED_NC), "detached_no_connect"))
+    dir.remove_all(&root).unwrap()
+}
