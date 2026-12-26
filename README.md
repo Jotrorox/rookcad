@@ -31,6 +31,11 @@ Keep the source directory in place because the compiler uses its libraries.
 For a compatible existing Gyr checkout, supply its path to the script and
 skip the clone and checkout steps.
 
+On Apple silicon, run `tools/build-app.sh` after building the compiler to
+create `build/RookCAD.app` and `build/RookCAD.zip`. The app is ad-hoc
+signed for local use on macOS 14 or later. Launch it with
+`open build/RookCAD.app`.
+
 Press **Cmd+K** on macOS or **Ctrl+K** elsewhere to search commands.
 **A** opens the symbol sidebar, **W** starts a wire and **Shift+Space**
 switches between 90°, 45° and free-angle wiring. **I** lists electrical
