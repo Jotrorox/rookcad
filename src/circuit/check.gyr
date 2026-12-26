@@ -12,6 +12,10 @@ pub const DANGLING: u8 = 8
 pub const OPEN_PIN: u8 = 9
 pub const UNPOWERED: u8 = 10
 pub const NO_VALUE: u8 = 11
+pub const UNIT_CONFLICT: u8 = 12
+pub const MISSING_UNIT: u8 = 13
+pub const INPUT_FLOATING: u8 = 14
+pub const PIN_CONFLICT: u8 = 15
 
 pub fn rule(k: u8) -> &[u8] {
     match k {
@@ -25,6 +29,10 @@ pub fn rule(k: u8) -> &[u8] {
         DANGLING => "Dangling wire",
         OPEN_PIN => "Open pin",
         UNPOWERED => "No power source",
+        UNIT_CONFLICT => "Inconsistent package units",
+        MISSING_UNIT => "Missing symbol unit",
+        INPUT_FLOATING => "Undriven input",
+        PIN_CONFLICT => "Incompatible pin types",
         _ => "Missing value",
     }
 }
@@ -36,21 +44,22 @@ pub struct Report { pub errors: usize, pub warnings: usize }
 // array. Changing the pin count of U1 must not invalidate every later IC.
 struct PinCheck {
     slot: usize, net: usize, role: u8, nc: bool,
-    used: bool, driver: bool, warning: u8,
+    used: bool, driver: bool, warning: u8, duplicate: bool,
 }
 
 struct PartCheck {
     kind: u8, definition: u16, number: u32, nc: u8,
     exclude_board: bool, refbase: [u8; ..16],
     table: [Terminal; ..8], value: [u8; ..192], footprint: [u8; ..256],
-    pins: [PinCheck; ..8], reference: u64,
-    unknown: bool, shorted: bool, missing: bool, duplicate: bool, repeated: u8, empty: bool,
+    start: usize, len: usize, reference: u64, symbol: u32, package: u64,
+    unit: u16, units: u16, inconsistent: bool, incomplete: bool,
+    unknown: bool, shorted: bool, missing: bool, duplicate: bool, empty: bool,
 }
 
 const NEW_PART: PartCheck = PartCheck {
     exclude_board: false, refbase: [], kind: 0, definition: 0, number: 0, nc: 0, table: [], value: [], footprint: [],
-    pins: [], reference: 0, unknown: true, shorted: false, missing: false,
-    duplicate: false, repeated: 0, empty: false,
+    start: 0, len: 0, reference: 0, symbol: 0, unit: 1, units: 1, package: 0, inconsistent: false, incomplete: false, unknown: true, shorted: false, missing: false,
+    duplicate: false, empty: false,
 }
 
 // Endpoints are keyed by graph slot. A swap removal may move another wire to
@@ -58,20 +67,20 @@ const NEW_PART: PartCheck = PartCheck {
 struct AnchorCheck {
     degree: u32, net: u32, open: bool,
     // These fields are meaningful at roots only.
-    pass: u32, seen: bool, driven: bool, powered: bool,
+    pass: u32, seen: bool, driven: bool, powered: bool, supporting: bool,
 }
 const NEW_ANCHOR: AnchorCheck = AnchorCheck {
-    degree: 0, net: 0, open: false, pass: 0, seen: false, driven: false, powered: false,
+    degree: 0, net: 0, open: false, pass: 0, seen: false, driven: false, powered: false, supporting: false,
 }
 
 struct Checks {
     issues: [Issue; >..<], count: usize, failures: usize, checked: usize, checked_parts: usize,
-    parts: [PartCheck; >..<], anchors: [AnchorCheck; >..<],
+    pins: [PinCheck; >..<], parts: [PartCheck; >..<], anchors: [AnchorCheck; >..<],
     pass: u32, project: u64, generation: u32,
 }
 
 fn checks() -> Checks {
-    Checks { issues: [], count: 0, failures: 0, checked: 0, checked_parts: 0, parts: [], anchors: [], pass: 0, project: 0, generation: 0 }
+    Checks { issues: [], count: 0, failures: 0, checked: 0, checked_parts: 0, pins: [], parts: [], anchors: [], pass: 0, project: 0, generation: 0 }
 }
 
 pub fn checked_nets(g: &Graph) -> usize { g.erc.checked }
@@ -90,6 +99,7 @@ fn touch(c: &mut Checks, r: usize) {
     n.seen = false
     n.driven = false
     n.powered = false
+    n.supporting = false
 }
 
 fn affected(c: &mut Checks, r: usize) -> bool {
@@ -121,7 +131,8 @@ fn changed_anchors(g: &mut Graph) {
 }
 
 fn fields_changed(v: &PartCheck, p: &Part) -> bool {
-    if v.kind != p.kind || v.definition != p.definition || v.number != p.number ||
+    if v.kind != p.kind || v.definition != p.definition || v.symbol != p.symbol || v.package != p.package ||
+        v.unit != p.unit || v.units != p.units || v.number != p.number ||
         v.exclude_board != p.exclude_board || !str.eq(&v.refbase, &p.refbase) || v.nc != p.nc || v.table.len() != p.table.len() ||
         !str.eq(&v.value, &p.value) || !str.eq(&v.footprint, &p.footprint) { return true }
     for j in 0..p.table.len() {
@@ -133,6 +144,13 @@ fn fields_changed(v: &PartCheck, p: &Part) -> bool {
 }
 
 fn check_fields(v: &mut PartCheck, p: &Part) {
+    v.symbol = p.symbol
+    v.package = p.package
+    v.unit = p.unit
+    v.units = p.units
+    v.duplicate = false
+    v.incomplete = false
+    v.inconsistent = false
     v.kind = p.kind
     v.definition = p.definition
     v.number = p.number
@@ -150,27 +168,95 @@ fn check_fields(v: &mut PartCheck, p: &Part) {
     let sep = str.find(&p.footprint, b':').unwrap_or(0)
     v.missing = !p.exclude_board && (sep == 0 || sep + 1 >= p.footprint.len())
     v.empty = str.trim(&p.value).len() == 0
-    v.repeated = 0
-    for j in 0..count(p) {
-        for l in 0..j {
-            if str.eq(pin_number(p, l), pin_number(p, j)) {
-                v.repeated |= 1 << j
-                break
+}
+
+// Pin numbers are strings, including for BGA balls and stacked contacts.
+// Only genuinely coincident contacts may repeat an imported pad number.
+fn repeated_pins(c: &mut Checks, s: &Sheet, p: &Part, start: usize) {
+    let n = count(p)
+    var table: [usize; >..] = []
+    let mask = bucket_mask(n)
+    if n > 8 { for _k in 0..mask + 1 { table.push(NONE) } }
+    for j in 0..n {
+        c.pins[start + j].duplicate = false
+        let key = terminal_number(s, p, j)
+        var prior = NONE
+        if n > 8 {
+            var h: usize = 0
+            for b in key { h = (h *% 31 +% b as usize) & mask }
+            while table[h] != NONE && !str.eq(key, terminal_number(s, p, table[h])) { h = (h + 1) & mask }
+            prior = table[h]
+            if prior == NONE { table[h] = j }
+        } else {
+            for k in 0..j {
+                if str.eq(key, terminal_number(s, p, k)) {
+                    prior = k
+                    break
+                }
             }
+        }
+        if prior != NONE && (p.symbol == 0 || !same(pin_at(s, p, prior), pin_at(s, p, j))) { c.pins[start + j].duplicate = true }
+    }
+}
+
+struct PackageInfo { first: usize, count: usize }
+
+fn check_references(c: &mut Checks, s: &Sheet) {
+    var owners: [map.Slot<u64, usize>; >..] = []
+    var packages: [map.Slot<u64, PackageInfo>; >..] = []
+    var units: [map.Slot<u64, bool>; >..] = []
+    for i in 0..s.parts.len() {
+        let v = &mut c.parts[i]
+        let p = &s.parts[i]
+        if !physical(p.kind) || v.unknown { continue }
+        v.duplicate = false
+        v.inconsistent = false
+        v.incomplete = false
+        var key = v.reference
+        loop {
+            if let Some(k) = map.find(&owners, key) {
+                let other = &s.parts[owners[k].val]
+                if other.number != p.number || !str.eq(ref_prefix(other), ref_prefix(p)) {
+                    key +%= 1
+                    continue
+                }
+                v.duplicate = !same_package(p, other)
+            } else { let _ = map.insert(&mut owners, key, i) }
+            break
+        }
+        if p.package == 0 {
+            v.incomplete = p.units > 1
+            continue
+        }
+        var first = i
+        if let Some(k) = map.find(&packages, p.package) {
+            first = packages[k].val.first
+            let a = &s.parts[first]
+            v.inconsistent = a.number != p.number || a.units != p.units || !str.eq(ref_prefix(a), ref_prefix(p)) ||
+                !str.eq(&a.value, &p.value) || !str.eq(&a.footprint, &p.footprint) || !str.eq(&a.mpn, &p.mpn) ||
+                a.dnp != p.dnp || a.exclude_bom != p.exclude_bom || a.exclude_board != p.exclude_board
+        } else {
+            let _ = map.insert(&mut packages, p.package, PackageInfo { first: i, count: 0 })
+        }
+        let unit = (first as u64 << 16) | p.unit as u64
+        if map.find(&units, unit).is_some() { v.duplicate = true } else {
+            let _ = map.insert(&mut units, unit, true)
+            let slot = map.find(&packages, p.package).unwrap()
+            packages[slot].val.count += 1
+            c.parts[first].incomplete = packages[slot].val.count < s.parts[first].units as usize
         }
     }
 }
 
-// Discover membership changes even when no physical edge changed (label
-// rename, source type, NC toggle). Only changed reference groups need
-// duplicate checks. The first valid instance in sheet order owns the name.
+// Pin checks live in a flat arena. Resizing one IC invalidates only its
+// range. A later full pass compacts the storage after heavy library edits.
 fn changed_parts(g: &mut Graph, s: &Sheet) {
-    var refs: [map.Slot<u64, bool>; >..] = []
     let c = &mut g.erc
+    var update_refs = false
     while c.parts.len() > s.parts.len() {
         let old = c.parts.pop().unwrap()
-        for x in &old.pins { touch(c, x.net) }
-        if old.reference != 0 { let _ = map.insert(&mut refs, old.reference, false) }
+        for j in 0..old.len { touch(c, c.pins[old.start + j].net) }
+        if old.reference != 0 { update_refs = true }
     }
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
@@ -178,45 +264,42 @@ fn changed_parts(g: &mut Graph, s: &Sheet) {
         if fresh { c.parts.push(NEW_PART) }
         let v = &mut c.parts[i]
         var changed = false
-        if fresh || fields_changed(v, p) {
-            let previous = v.reference
+        let check = fresh || fields_changed(v, p)
+        if check {
             let unknown = v.unknown
-            changed = v.kind != p.kind || (named(p.kind) && !str.eq(&v.value, &p.value))
+            changed = v.kind != p.kind || v.symbol != p.symbol || (named(p.kind) && !str.eq(&v.value, &p.value))
+            if v.reference != 0 || physical(p.kind) { update_refs = true }
             check_fields(v, p)
             c.checked_parts += 1
             if unknown != v.unknown { changed = true }
-            if previous != v.reference {
-                if previous != 0 { let _ = map.insert(&mut refs, previous, false) }
-                if v.reference != 0 { let _ = map.insert(&mut refs, v.reference, false) }
-            }
         }
         let n = count(p)
-        while c.parts[i].pins.len() > n { touch(c, c.parts[i].pins.pop().unwrap().net) }
-        let current = &mut c.parts[i].pins
+        let resize = v.len != n
+        if resize {
+            for j in 0..v.len { touch(c, c.pins[v.start + j].net) }
+            v.start = c.pins.len()
+            v.len = n
+        }
+        let start = v.start
         for j in 0..n {
             let k = g.pin_slots[g.pin_start[i] + j]
             let r = c.anchors[k].net as usize
-            let t = role(p, j)
-            let nc = marked(p, j)
-            if j < current.len() {
-                let x = current[j]
+            let t = terminal_role(s, p, j)
+            let nc = terminal_marked(s, p, j) || t == UNCONNECTED
+            var duplicate = false
+            if !resize {
+                let x = c.pins[start + j]
                 if !changed && x.slot == k && x.net == r && x.role == t && x.nc == nc { continue }
                 touch(c, x.net)
+                duplicate = x.duplicate
             }
             touch(c, r)
-            let x = PinCheck { slot: k, net: r, role: t, nc: nc, used: false, driver: false, warning: 0 }
-            if j == current.len() { current.push(x).unwrap() } else { current[j] = x }
+            let x = PinCheck { slot: k, net: r, role: t, nc: nc, used: false, driver: false, warning: 0, duplicate: duplicate }
+            if resize { c.pins.push(x) } else { c.pins[start + j] = x }
         }
+        if (check || resize) && physical(p.kind) && (p.kind == IC || p.symbol != 0) { repeated_pins(c, s, p, start) }
     }
-    if !map.is_empty(&refs) {
-        for i in 0..c.parts.len() {
-            let v = &mut c.parts[i]
-            if let Some(k) = map.find(&refs, v.reference) {
-                v.duplicate = refs[k].val
-                refs[k].val = true
-            }
-        }
-    }
+    if update_refs { check_references(c, s) }
 }
 
 fn add_issue(g: &mut Graph, s: &Sheet, code: u8, id: usize, at: Point, j: usize) {
@@ -247,7 +330,7 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
             continue
         }
         if named(p.kind) {
-            let r = v.pins[0].net
+            let r = c.pins[v.start].net
             if affected(c, r) {
                 let label = g.table[r].label
                 v.shorted = label >= s.parts.len() || !str.eq(&p.value, &s.parts[label].value)
@@ -256,15 +339,16 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
             continue
         }
         if p.kind == POWER_FLAG {
-            let r = v.pins[0].net
+            let r = c.pins[v.start].net
             if affected(c, r) { c.anchors[r].powered = true }
             continue
         }
         if !physical(p.kind) { continue }
         if v.missing { add_issue(g, s, MISSING, i, p.at, NONE) }
         if v.duplicate { add_issue(g, s, DUP_REF, i, p.at, NONE) }
-        for j in 0..v.pins.len() {
-            let x = &mut v.pins[j]
+        if v.inconsistent { add_issue(g, s, UNIT_CONFLICT, i, p.at, NONE) }
+        for j in 0..v.len {
+            let x = &mut c.pins[v.start + j]
             if affected(c, x.net) {
                 x.used = x.nc && c.anchors[x.slot].degree != 1
                 let n = &mut c.anchors[x.net]
@@ -272,10 +356,11 @@ fn collect_errors(g: &mut Graph, s: &Sheet) {
                 x.driver = drives && n.driven
                 if drives { n.driven = true }
                 if x.role == SOURCE { n.powered = true }
+                if x.role != INPUT && x.role != SUPPLY && x.role != UNCONNECTED && x.role != FREE { n.supporting = true }
             }
-            if v.repeated & (1 << j) != 0 { add_issue(g, s, DUP_PIN, i, pin(p, j), j) }
-            if x.used { add_issue(g, s, NC_USED, i, pin(p, j), j) }
-            if x.driver { add_issue(g, s, DRIVERS, i, pin(p, j), j) }
+            if x.duplicate { add_issue(g, s, DUP_PIN, i, pin_at(s, p, j), j) }
+            if x.used { add_issue(g, s, NC_USED, i, pin_at(s, p, j), j) }
+            if x.driver { add_issue(g, s, DRIVERS, i, pin_at(s, p, j), j) }
         }
     }
     c.failures = c.count
@@ -288,13 +373,14 @@ fn collect_warnings(g: &mut Graph, s: &Sheet) {
         let v = &mut c.parts[i]
         if v.unknown || !physical(p.kind) { continue }
         if v.empty { add_issue(g, s, NO_VALUE, i, p.at, NONE) }
-        for j in 0..v.pins.len() {
-            let x = &mut v.pins[j]
-            if x.nc { continue }
+        if v.incomplete { add_issue(g, s, MISSING_UNIT, i, p.at, NONE) }
+        for j in 0..v.len {
+            let x = &mut c.pins[v.start + j]
+            if x.nc || x.role == FREE { continue }
             if c.anchors[x.net].pass == c.pass {
-                x.warning = if c.anchors[x.slot].degree == 1 { OPEN_PIN } else if x.role == SUPPLY && !c.anchors[x.net].powered { UNPOWERED } else { 0 }
+                x.warning = if c.anchors[x.slot].degree == 1 { OPEN_PIN } else if x.role == SUPPLY && !c.anchors[x.net].powered { UNPOWERED } else if x.role == INPUT && !c.anchors[x.net].supporting { INPUT_FLOATING } else { 0 }
             }
-            if x.warning != 0 { add_issue(g, s, x.warning, i, pin(p, j), j) }
+            if x.warning != 0 { add_issue(g, s, x.warning, i, pin_at(s, p, j), j) }
         }
     }
     for i in 0..s.wires.len() {
@@ -315,10 +401,11 @@ fn run_checks(g: &mut Graph, s: &Sheet, full: bool) -> Report {
     c.checked = 0
     c.checked_parts = 0
     c.count = 0
-    if full || c.project != s.project || c.pass == 0 {
+    if full || c.project != s.project || c.pass == 0 || c.pins.len() > 2 * g.pins_now.len() + 1024 {
         c.issues.clear()
         c.pass = 1
         c.project = s.project
+        c.pins.clear()
         c.parts.clear()
         c.anchors.clear()
     }

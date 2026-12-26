@@ -1,0 +1,81 @@
+use symbols as sy
+use circuit as c
+use str
+use fmt
+
+fn large_device(sym: &mut sy.Symbol) {
+    sym.name.extend("Digital controller")
+    sym.value.extend("Rook 144")
+    sym.prefix.extend("U")
+    sym.footprint.extend("Package_QFP:LQFP-144_20x20mm_P0.5mm")
+    for i in 0..144 {
+        let q = c.pt((i / 36) as i32 * 4 - 6, i as i32 % 36 - 18)
+        var t = sy.Pin { at: sy.Point { x: q.x, y: q.y }, number: [], name: [], length: c.GRID, angle: 0,
+            role: sy.PASSIVE, shape: 0, hidden: false }
+        var buf: [u8; 20] = undefined
+        let n = fmt.write(&mut buf, "{}", i + 1).unwrap()
+        t.number.extend(&buf[0..n])
+        t.name.extend("GPIO")
+        t.name.extend(&buf[0..n])
+        sym.pins.push(t)
+    }
+    var a = sy.Alternate { pin: 142, name: [], role: sy.INPUT, shape: 0 }
+    a.name.extend("SPI1_MISO")
+    sym.alternates.push(a)
+    assert(sy.redraw_pins(sym))
+}
+
+#[test]
+fn shared_symbol_geometry_and_independent_overrides() {
+    var sym = sy.empty()
+    large_device(&mut sym)
+    var s = c.empty()
+    let a = c.from_symbol(&mut s, &sym, "Local:Controller", 20, 1, c.pt(0, 0)).unwrap()
+    var b = c.from_symbol(&mut s, &sym, "Local:Controller", 21, 2, c.pt(100, 100)).unwrap()
+    assert(s.library.entries.len() == 1 && s.library.pins.len() == 144)
+    b.mirror = true
+    b.turn = 1
+    s.parts.push(a)
+    s.parts.push(b)
+    assert(c.count(&a) == 144 && c.same(c.pin_at(&s, &a, 143), c.pt(6, 17)))
+    assert(c.same(c.pin_at(&s, &b, 143), c.pt(83, 94)))
+    assert(str.eq(c.terminal_number(&s, &a, 142), "143"))
+    assert(c.set_marked(&mut s, 0, 143, true))
+    assert(c.set_marked(&mut s, 0, 3, true))
+    assert(c.set_alternate(&mut s, 0, 142, 1))
+    assert(!c.set_alternate(&mut s, 0, 141, 1))
+    assert(str.eq(c.terminal_name(&s, &s.parts[0], 142), "SPI1_MISO"))
+    assert(c.terminal_role(&s, &s.parts[0], 142) == c.INPUT)
+    assert(c.set_marked(&mut s, 0, 3, false))
+    assert(!c.terminal_marked(&s, &s.parts[0], 3) && c.terminal_marked(&s, &s.parts[0], 143))
+    assert(!c.terminal_marked(&s, &s.parts[1], 143))
+    var copy = c.empty()
+    let v = c.copy_part(&mut copy, &s, &s.parts[0])
+    assert(c.valid_symbol(&copy, &v) && c.terminal_marked(&copy, &v, 143))
+    var strokes: [c.Segment; >..<] = []
+    c.draw_shape(&copy, &v, &mut strokes)
+    assert(strokes.len() == 144)
+}
+
+#[test]
+fn high_pin_count_routes_and_checks_every_terminal() {
+    var sym = sy.empty()
+    large_device(&mut sym)
+    var s = c.empty()
+    let a = c.from_symbol(&mut s, &sym, "Local:Controller", 20, 1, c.pt(0, 0)).unwrap()
+    assert(c.place(&mut s, a))
+    assert(c.valid(&s))
+    var g = c.graph()
+    assert(c.recheck(&mut g, &s).warnings == 144)
+    let q = c.pin_at(&s, &a, 143)
+    assert(c.set_marked(&mut s, 0, 143, true))
+    assert(c.recheck(&mut g, &s).warnings == 143 && c.checked_nets(&g) == 1)
+    assert(c.route(&mut s, q, c.pt(12, 17), false))
+    assert(c.recheck(&mut g, &s).errors == 1 && c.graph_issue(&g, 0).pin_index == 143)
+    assert(c.set_marked(&mut s, 0, 143, false))
+    var moved = s.parts[0]
+    moved.at.x += c.GRID
+    assert(c.move_part(&mut s, 0, moved, false) && c.valid(&s))
+    assert(c.recheck(&mut g, &s).errors == 0)
+    assert(c.graph_net(&mut g, c.pt(7, 17)) == c.graph_net(&mut g, c.pt(12, 17)))
+}

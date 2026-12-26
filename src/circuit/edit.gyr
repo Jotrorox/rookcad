@@ -58,7 +58,7 @@ fn leg(s: &mut Sheet, a: Point, b: Point) -> bool {
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
         for j in 0..count(p) {
-            let q = pin(p, j)
+            let q = pin_at(s, p, j)
             if !interior(line, q) { continue }
             let t = coordinate(q, v)
             if !vec.try_push(&mut cuts, Cut { at: t, end: t }) { return false }
@@ -82,14 +82,14 @@ pub fn route(s: &mut Sheet, a: Point, b: Point, vertical: bool) -> bool {
 
 pub fn attach(s: &mut Sheet, p: &Part) -> bool {
     for j in 0..count(p) {
-        let at = pin(p, j)
+        let at = pin_at(s, p, j)
         if !inside(at) || !split(s, at, false) { return false }
     }
     true
 }
 
 pub fn place(s: &mut Sheet, p: Part) -> bool {
-    if !inside(p.at) || s.parts.len() >= PARTS || !s.parts.try_reserve(1) || !attach(s, &p) { return false }
+    if !valid_symbol(s, &p) || !inside(p.at) || s.parts.len() >= PARTS || !s.parts.try_reserve(1) || !attach(s, &p) { return false }
     s.parts.push(p)
     true
 }
@@ -103,23 +103,25 @@ pub fn move_part(s: &mut Sheet, id: usize, p: Part, detach: bool) -> bool {
         s.parts[id] = p
         return attach(s, &p)
     }
-    var leads: [Wire; ..16] = []
-    var vertical: [bool; ..16] = []
-    var anchors: [u32; 8] = [0; 8]
+    if count(&p) != count(&old) || !valid_symbol(s, &p) { return false }
+    var leads: [Wire; >..] = []
+    var vertical: [bool; >..] = []
+    var anchors: [u32; >..] = []
+    for _i in 0..count(&p) { anchors.push(0) }
     for j in 0..count(&p) {
-        let q = pin(&old, j)
+        let q = pin_at(s, &old, j)
         for w in &s.wires {
             if same(w.a, q) || same(w.b, q) { anchors[j] += 1 }
         }
         for i in 0..s.parts.len() {
             if i == id { continue }
             for k in 0..count(&s.parts[i]) {
-                if same(pin(&s.parts[i], k), q) { anchors[j] += 2 }
+                if same(pin_at(s, &s.parts[i], k), q) { anchors[j] += 2 }
             }
         }
-        if anchors[j] >= 2 && !same(q, pin(&p, j)) {
-            leads.push(Wire { uid: 0, a: q, b: pin(&p, j) }).unwrap()
-            vertical.push(false).unwrap()
+        if anchors[j] >= 2 && !same(q, pin_at(s, &p, j)) {
+            leads.push(Wire { uid: 0, a: q, b: pin_at(s, &p, j) })
+            vertical.push(false)
         }
     }
     var i = s.wires.len()
@@ -130,16 +132,16 @@ pub fn move_part(s: &mut Sheet, id: usize, p: Part, detach: bool) -> bool {
         var b = w.b
         for j in 0..count(&p) {
             if anchors[j] != 1 { continue }
-            let q = pin(&old, j)
-            if same(w.a, q) { a = pin(&p, j) }
-            if same(w.b, q) { b = pin(&p, j) }
+            let q = pin_at(s, &old, j)
+            if same(w.a, q) { a = pin_at(s, &p, j) }
+            if same(w.b, q) { b = pin_at(s, &p, j) }
         }
         if same(a, w.a) && same(b, w.b) { continue }
         erase(s, PARTS + i)
         if same(a, b) { continue }
         let from_a = same(a, w.a)
-        leads.push(if from_a { Wire { uid: w.uid, a: a, b: b } } else { Wire { uid: w.uid, a: b, b: a } }).unwrap()
-        vertical.push((w.a.x == w.b.x) == (p.turn == old.turn)).unwrap()
+        leads.push(if from_a { Wire { uid: w.uid, a: a, b: b } } else { Wire { uid: w.uid, a: b, b: a } })
+        vertical.push((w.a.x == w.b.x) == (p.turn == old.turn))
     }
     s.parts[id] = p
     if !attach(s, &p) { return false }
@@ -184,7 +186,7 @@ pub fn valid_prefix(text: &[u8]) -> bool {
 
 pub fn valid(s: &Sheet) -> bool {
     if !valid_kiid(&s.kiid) || s.version != VERSION || !valid_grid(s.grid) || s.project == 0 { return false }
-    if s.parts.len() > PARTS || s.wires.len() > WIRES { return false }
+    if s.parts.len() > PARTS || s.wires.len() > WIRES || total_pins(s) > TOTAL_PINS { return false }
     let id_mask = bucket_mask(s.parts.len() + s.wires.len())
     var ids: [u64; >..] = []
     if !ids.try_reserve(id_mask + 1) { return false }
@@ -201,7 +203,7 @@ pub fn valid(s: &Sheet) -> bool {
     }
     for i in 0..s.parts.len() {
         let p = s.parts[i]
-        if !known_definition(&p) || !valid_fields(&p) || p.number == 0 || p.number > 999999 ||
+        if !valid_symbol(s, &p) || !known_definition(&p) || !valid_fields(&p) || p.number == 0 || p.number > 999999 ||
             p.turn > 3 || !inside(p.at) || p.uid == 0 || !valid_table(&p) || (named(p.kind) && p.value.len() == 0) { return false }
         if !valid_kiid(&p.kiid) || p.unit == 0 || p.units < p.unit ||
             (p.refbase.len() > 0 && !valid_prefix(&p.refbase)) { return false }
@@ -210,7 +212,7 @@ pub fn valid(s: &Sheet) -> bool {
             if !single_line(&t.name) || !single_line(&t.number) { return false }
         }
         for j in 0..count(&p) {
-            if !inside(pin(&p, j)) { return false }
+            if !inside(pin_at(s, &p, j)) { return false }
         }
     }
     for w in &s.wires {
@@ -223,7 +225,7 @@ pub fn valid(s: &Sheet) -> bool {
 pub fn toggle_junction(s: &mut Sheet, at: Point) -> bool {
     for p in &s.parts {
         for j in 0..count(&p) {
-            if same(pin(&p, j), at) { return false }
+            if same(pin_at(s, &p, j), at) { return false }
         }
     }
     var through: usize = 0

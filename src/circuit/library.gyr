@@ -1,0 +1,404 @@
+use symbols as sy
+use str
+use os.clock
+
+// Share immutable definitions inside the document. An undo record contains
+// only a 1-based reference. Keeping all slices append-only lets the history
+// and the renderer continue to address an older definition after an update.
+pub const COMPONENT: u8 = 54
+pub const MAX_PINS: usize = 32768
+pub const MAX_STROKES: usize = 131072
+pub const TOTAL_PINS: usize = 524288
+pub struct Attributes {
+    pub id: [u8; ..256], pub name: [u8; ..192], pub prefix: [u8; ..16], pub value: [u8; ..192],
+    pub footprint: [u8; ..256], pub description: [u8; ..1024], pub datasheet: [u8; ..1024],
+    pub keywords: [u8; ..512], pub filters: [u8; ..512],
+    pub unit: u16, pub units: u16, pub style: u16, pub styles: u16, pub body_strokes: usize,
+    pub power: bool, pub global: bool, pub on_board: bool, pub in_bom: bool,
+    pub show_names: bool, pub show_numbers: bool,
+}
+pub struct Entry {
+    pub meta: Attributes, pub lo: Point, pub hi: Point,
+    pub pin: usize, pub pins: usize, pub stroke: usize, pub strokes: usize,
+    pub text: usize, pub texts: usize, pub alt: usize, pub alts: usize,
+    pub field: usize, pub fields: usize,
+}
+
+pub struct PinChoice { pub index: u32, pub alternate: u32, pub nc: bool }
+pub struct Library {
+    pub entries: [Entry; >..<], pub pins: [sy.Pin; >..<],
+    pub strokes: [sy.Stroke; >..<], pub texts: [sy.Text; >..<],
+    pub alternates: [sy.Alternate; >..<], pub fields: [sy.Property; >..<],
+    pub choices: [PinChoice; >..<], pub epoch: u64,
+}
+
+pub fn library() -> Library {
+    Library { entries: [], pins: [], strokes: [], texts: [], alternates: [], fields: [], choices: [], epoch: 0 }
+}
+
+pub fn clear_library(a: &mut Library) {
+    a.entries.clear()
+    a.pins.clear()
+    a.strokes.clear()
+    a.texts.clear()
+    a.alternates.clear()
+    a.fields.clear()
+    a.choices.clear()
+    a.epoch = 0
+}
+
+pub fn copy_library(dst: &mut Library, src: &Library) {
+    if dst.epoch == src.epoch { return }
+    clear_library(dst)
+    for v in &src.entries { dst.entries.push(v) }
+    for v in &src.pins { dst.pins.push(v) }
+    for v in &src.strokes { dst.strokes.push(v) }
+    for v in &src.texts { dst.texts.push(v) }
+    for v in &src.alternates { dst.alternates.push(v) }
+    for v in &src.fields { dst.fields.push(v) }
+    for v in &src.choices { dst.choices.push(v) }
+    dst.epoch = src.epoch
+}
+
+fn new_content(a: &mut Library) {
+    a.epoch = clock.realtime_ns().max(a.epoch + 1)
+}
+
+fn attributes(sym: &sy.Symbol, id: &[u8]) -> Attributes {
+    var m = Attributes {
+        id: [], name: sym.name, prefix: sym.prefix, value: sym.value, footprint: sym.footprint,
+        description: sym.description, datasheet: sym.datasheet, keywords: sym.keywords, filters: sym.filters,
+        unit: sym.unit, units: sym.units, style: sym.style, styles: sym.styles, power: sym.power,
+        global: sym.global, on_board: sym.on_board, in_bom: sym.in_bom, show_names: sym.show_names,
+        show_numbers: sym.show_numbers, body_strokes: sym.body_strokes,
+    }
+    m.id.extend(id)
+    m
+}
+
+pub fn set_attributes(sym: &mut sy.Symbol, m: &Attributes) {
+    sym.name = m.name
+    sym.prefix = m.prefix
+    sym.value = m.value
+    sym.footprint = m.footprint
+    sym.description = m.description
+    sym.datasheet = m.datasheet
+    sym.keywords = m.keywords
+    sym.filters = m.filters
+    sym.unit = m.unit
+    sym.units = m.units
+    sym.style = m.style
+    sym.styles = m.styles
+    sym.power = m.power
+    sym.global = m.global
+    sym.on_board = m.on_board
+    sym.in_bom = m.in_bom
+    sym.show_names = m.show_names
+    sym.show_numbers = m.show_numbers
+    sym.body_strokes = m.body_strokes
+}
+
+fn same_attributes(a: &Attributes, b: &Attributes) -> bool {
+    a.unit == b.unit && a.units == b.units && a.style == b.style && a.styles == b.styles &&
+        str.eq(&a.id, &b.id) && str.eq(&a.name, &b.name) && str.eq(&a.prefix, &b.prefix) &&
+        str.eq(&a.value, &b.value) && str.eq(&a.footprint, &b.footprint) &&
+        str.eq(&a.description, &b.description) && str.eq(&a.datasheet, &b.datasheet) &&
+        str.eq(&a.keywords, &b.keywords) && str.eq(&a.filters, &b.filters) &&
+        a.power == b.power && a.global == b.global && a.on_board == b.on_board &&
+        a.in_bom == b.in_bom && a.show_names == b.show_names && a.show_numbers == b.show_numbers &&
+        a.body_strokes == b.body_strokes
+}
+
+fn same_geometry(a: &Library, e: &Entry, b: &sy.Symbol) -> bool {
+    if e.pins != b.pins.len() || e.strokes != b.strokes.len() || e.texts != b.texts.len() ||
+        e.fields != b.fields.len() || e.alts != b.alternates.len() { return false }
+    for i in 0..e.pins {
+        let p = &a.pins[e.pin + i]
+        let q = &b.pins[i]
+        if p.at.x != q.at.x || p.at.y != q.at.y || p.role != q.role || p.length != q.length ||
+            p.angle != q.angle || p.shape != q.shape || p.hidden != q.hidden ||
+            !str.eq(&p.name, &q.name) || !str.eq(&p.number, &q.number) { return false }
+    }
+    for i in 0..e.strokes {
+        let u = a.strokes[e.stroke + i]
+        let v = b.strokes[i]
+        if u.a.x != v.a.x || u.a.y != v.a.y || u.b.x != v.b.x || u.b.y != v.b.y || u.width != v.width { return false }
+    }
+    for i in 0..e.texts {
+        let x = &a.texts[e.text + i]
+        let y = &b.texts[i]
+        if x.at.x != y.at.x || x.at.y != y.at.y || x.size != y.size || x.angle != y.angle ||
+            !str.eq(&x.value, &y.value) { return false }
+    }
+    for i in 0..e.alts {
+        let x = &a.alternates[e.alt + i]
+        let y = &b.alternates[i]
+        if x.pin != y.pin || x.role != y.role || x.shape != y.shape || !str.eq(&x.name, &y.name) { return false }
+    }
+    for i in 0..e.fields {
+        let x = &a.fields[e.field + i]
+        let y = &b.fields[i]
+        if !str.eq(&x.name, &y.name) || !str.eq(&x.value, &y.value) { return false }
+    }
+    true
+}
+
+fn expand(e: &mut Entry, q: sy.Point) -> bool {
+    if !inside(nm(q.x, q.y)) { return false }
+    e.lo = nm(e.lo.x.min(q.x), e.lo.y.min(q.y))
+    e.hi = nm(e.hi.x.max(q.x), e.hi.y.max(q.y))
+    true
+}
+
+pub fn intern(lib: &mut Library, sym: &sy.Symbol, id: &[u8]) -> u32 {
+    if sym.pins.len() > MAX_PINS || sym.strokes.len() > MAX_STROKES || id.len() == 0 || id.len() > 256 ||
+        !single_line(id) || !single_line(&sym.name) || sym.name.len() == 0 || !valid_prefix(&sym.prefix) ||
+        sym.unit == 0 || sym.unit > sym.units || sym.style == 0 || sym.style > sym.styles ||
+        sym.body_strokes > sym.strokes.len() || !single_line(&sym.value) || !single_line(&sym.footprint) { return 0 }
+    let meta = attributes(sym, id)
+    for i in 0..lib.entries.len() {
+        let e = &lib.entries[i]
+        if same_attributes(&e.meta, &meta) && same_geometry(lib, e, sym) { return i as u32 + 1 }
+    }
+    var entry = Entry { meta: meta, lo: nm(0, 0), hi: nm(0, 0), pin: lib.pins.len(), pins: sym.pins.len(),
+        stroke: lib.strokes.len(), strokes: sym.strokes.len(), text: lib.texts.len(), texts: sym.texts.len(),
+        alt: lib.alternates.len(), alts: sym.alternates.len(), field: lib.fields.len(), fields: sym.fields.len() }
+    for p in &sym.pins {
+        if p.number.len() == 0 || !single_line(&p.number) || !single_line(&p.name) ||
+            p.role > sy.UNCONNECTED || p.shape > sy.NON_LOGIC || p.length < 0 || p.length > LIMIT ||
+            p.angle >= 360 || p.angle % 90 != 0 || !expand(&mut entry, p.at) { return 0 }
+    }
+    for v in &sym.strokes {
+        if !expand(&mut entry, v.a) || !expand(&mut entry, v.b) || v.width < 0 || v.width > LIMIT { return 0 }
+    }
+    for t in &sym.texts {
+        if t.size <= 0 || t.size > LIMIT || !expand(&mut entry, t.at) { return 0 }
+    }
+    for a in &sym.alternates {
+        if a.pin >= sym.pins.len() || a.role > sy.UNCONNECTED || a.shape > sy.NON_LOGIC || !single_line(&a.name) { return 0 }
+    }
+    if !lib.entries.try_reserve(1) || !lib.pins.try_reserve(entry.pins) ||
+        !lib.strokes.try_reserve(entry.strokes) || !lib.texts.try_reserve(entry.texts) ||
+        !lib.alternates.try_reserve(entry.alts) || !lib.fields.try_reserve(entry.fields) { return 0 }
+    for p in &sym.pins { lib.pins.push(p) }
+    for l in &sym.strokes { lib.strokes.push(l) }
+    for t in &sym.texts { lib.texts.push(t) }
+    for a in &sym.alternates { lib.alternates.push(a) }
+    for f in &sym.fields { lib.fields.push(f) }
+    lib.entries.push(entry)
+    new_content(lib)
+    lib.entries.len() as u32
+}
+
+pub fn extract(sym: &mut sy.Symbol, lib: &Library, key: u32) -> bool {
+    if key == 0 || key as usize > lib.entries.len() { return false }
+    let e = &lib.entries[key as usize - 1]
+    set_attributes(sym, &e.meta)
+    sym.pins.clear()
+    sym.strokes.clear()
+    sym.texts.clear()
+    sym.alternates.clear()
+    sym.fields.clear()
+    for i in e.pin..e.pin + e.pins { sym.pins.push(lib.pins[i]) }
+    for i in e.stroke..e.stroke + e.strokes { sym.strokes.push(lib.strokes[i]) }
+    for i in e.text..e.text + e.texts { sym.texts.push(lib.texts[i]) }
+    for i in e.alt..e.alt + e.alts { sym.alternates.push(lib.alternates[i]) }
+    for i in e.field..e.field + e.fields { sym.fields.push(lib.fields[i]) }
+    true
+}
+
+pub fn entry(s: &Sheet, p: &Part) -> &Entry { &s.library.entries[p.symbol as usize - 1] }
+
+pub fn from_symbol(s: &mut Sheet, sym: &sy.Symbol, lib_id: &[u8], uid: u64, number: u32, at: Point) -> Option<Part> {
+    let key = intern(&mut s.library, sym, lib_id)
+    if key == 0 || uid == 0 || !inside(at) { return None }
+    var p = make_part(uid, COMPONENT, number, at)
+    p.symbol = key
+    p.pin_count = sym.pins.len() as u32
+    p.unit = sym.unit
+    p.units = sym.units
+    p.package = if p.units > 1 { uid } else { 0 }
+    p.refbase = sym.prefix
+    p.value = sym.value
+    p.footprint = sym.footprint
+    p.exclude_board = !sym.on_board
+    p.exclude_bom = !sym.in_bom
+    Some(p)
+}
+
+pub fn copy_part(dst: &mut Sheet, src: &Sheet, p: &Part) -> Part {
+    var v: Part = p
+    if p.symbol != 0 {
+        var sym = sy.empty()
+        if extract(&mut sym, &src.library, p.symbol) {
+            v.symbol = intern(&mut dst.library, &sym, &entry(src, p).meta.id)
+        } else { v.symbol = 0 }
+    }
+    if p.choice_count != 0 {
+        v.choice = dst.library.choices.len() as u32
+        for i in 0..p.choice_count as usize {
+            dst.library.choices.push(src.library.choices[p.choice as usize + i])
+        }
+        new_content(&mut dst.library)
+    }
+    v
+}
+
+pub fn local_to_world(p: &Part, a: sy.Point) -> Point {
+    let x = if p.mirror { -a.x } else { a.x }
+    let y = a.y
+    let q = match p.turn {
+        1 => nm(-y, x), 2 => nm(-x, -y), 3 => nm(y, -x), _ => nm(x, y),
+    }
+    nm(q.x + p.at.x, q.y + p.at.y)
+}
+
+pub fn pin_at(s: &Sheet, p: &Part, i: usize) -> Point {
+    if p.symbol == 0 { return pin(p, i) }
+    local_to_world(p, s.library.pins[entry(s, p).pin + i].at)
+}
+
+pub fn terminal_number(s: &Sheet, p: &Part, i: usize) -> &[u8] {
+    if p.symbol == 0 { return pin_number(p, i) }
+    &s.library.pins[entry(s, p).pin + i].number
+}
+
+fn choice_slot(s: &Sheet, p: &Part, i: usize) -> usize {
+    let start = p.choice as usize
+    var a = start
+    var b = a + p.choice_count as usize
+    while a < b {
+        let m = a + (b - a) / 2
+        if (s.library.choices[m].index as usize) < i { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+pub fn pin_choice(s: &Sheet, p: &Part, i: usize) -> PinChoice {
+    if p.choice_count != 0 {
+        let pos = choice_slot(s, p, i)
+        if pos < p.choice as usize + p.choice_count as usize && s.library.choices[pos].index as usize == i {
+            return s.library.choices[pos]
+        }
+    }
+    PinChoice { index: i as u32, alternate: 0, nc: false }
+}
+
+pub fn terminal_name(s: &Sheet, p: &Part, i: usize) -> &[u8] {
+    if p.symbol == 0 { return pin_name(p, i) }
+    let alt = pin_choice(s, p, i).alternate
+    if alt != 0 { return &s.library.alternates[entry(s, p).alt + alt as usize - 1].name }
+    &s.library.pins[entry(s, p).pin + i].name
+}
+
+pub fn terminal_role(s: &Sheet, p: &Part, i: usize) -> u8 {
+    if p.symbol == 0 { return role(p, i) }
+    let alt = pin_choice(s, p, i).alternate
+    if alt != 0 { return s.library.alternates[entry(s, p).alt + alt as usize - 1].role }
+    s.library.pins[entry(s, p).pin + i].role
+}
+
+pub fn terminal_marked(s: &Sheet, p: &Part, i: usize) -> bool {
+    if p.symbol == 0 { marked(p, i) } else { pin_choice(s, p, i).nc }
+}
+
+// Overrides are ordered by pin index. Replace the short, sparse set as a
+// unit. Old sets remain accessible to clipboard, history and render drafts.
+fn set_choice(s: &mut Sheet, id: usize, v: PinChoice) -> bool {
+    let p = s.parts[id]
+    let i = v.index as usize
+    if p.symbol == 0 || i >= count(&p) { return false }
+    if v.alternate > 0 {
+        let e = entry(s, &p)
+        let a = v.alternate as usize - 1
+        if a >= e.alts || s.library.alternates[e.alt + a].pin != i { return false }
+    }
+    let a = p.choice as usize
+    let b = a + p.choice_count as usize
+    let pos = choice_slot(s, &p, i)
+    let replacing = pos < b && s.library.choices[pos].index == v.index
+    let keep = v.nc || v.alternate != 0
+    if !replacing && !keep { return true }
+    let start = s.library.choices.len()
+    if !s.library.choices.try_reserve(b - a + 1) { return false }
+    for j in a..pos { s.library.choices.push(s.library.choices[j]) }
+    if keep { s.library.choices.push(v) }
+    let after = pos + if replacing { 1 } else { 0 }
+    for j in after..b { s.library.choices.push(s.library.choices[j]) }
+    s.parts[id].choice_count = (s.library.choices.len() - start) as u32
+    s.parts[id].choice = if s.parts[id].choice_count == 0 { 0 } else { start as u32 }
+    new_content(&mut s.library)
+    true
+}
+
+// Apply an imported set atomically. Sparse choices are ordered by pin so
+// the lookup cost is independent of the total pin count.
+pub fn set_choices(s: &mut Sheet, id: usize, choices: &[PinChoice]) -> bool {
+    if id >= s.parts.len() || s.parts[id].symbol == 0 { return false }
+    let p = s.parts[id]
+    let e = entry(s, &p)
+    for i in 0..choices.len() {
+        let v = choices[i]
+        if v.index as usize >= e.pins || (i != 0 && choices[i - 1].index >= v.index) { return false }
+        let alt = v.alternate as usize
+        if alt > 0 && (alt > e.alts || s.library.alternates[e.alt + alt - 1].pin != v.index as usize) { return false }
+    }
+    let start = s.library.choices.len()
+    if !s.library.choices.try_reserve(choices.len()) { return false }
+    for v in choices { s.library.choices.push(v) }
+    s.parts[id].choice_count = choices.len() as u32
+    s.parts[id].choice = if choices.len() == 0 { 0 } else { start as u32 }
+    if choices.len() > 0 { new_content(&mut s.library) }
+    true
+}
+
+pub fn set_marked(s: &mut Sheet, id: usize, j: usize, yes: bool) -> bool {
+    if id >= s.parts.len() || !physical(s.parts[id].kind) || j >= count(&s.parts[id]) { return false }
+    if s.parts[id].symbol == 0 {
+        if yes { s.parts[id].nc |= 1 << j } else { s.parts[id].nc &= 255 ^ (1 << j) }
+        return true
+    }
+    var v = pin_choice(s, &s.parts[id], j)
+    if v.nc == yes { return true }
+    v.nc = yes
+    set_choice(s, id, v)
+}
+
+pub fn set_alternate(s: &mut Sheet, id: usize, j: usize, alternate: u32) -> bool {
+    if id >= s.parts.len() || j >= count(&s.parts[id]) { return false }
+    var v = pin_choice(s, &s.parts[id], j)
+    v.alternate = alternate
+    set_choice(s, id, v)
+}
+
+pub fn valid_symbol(s: &Sheet, p: &Part) -> bool {
+    if p.kind != COMPONENT { return p.symbol == 0 && p.pin_count == 0 && p.choice_count == 0 }
+    if p.symbol == 0 || p.symbol as usize > s.library.entries.len() || !valid_prefix(&p.refbase) { return false }
+    let e = entry(s, p)
+    if p.pin_count as usize != e.pins || p.unit != e.meta.unit || p.units != e.meta.units ||
+        p.choice as usize + p.choice_count as usize > s.library.choices.len() { return false }
+    for i in 0..p.choice_count as usize {
+        let k = p.choice as usize + i
+        let v = s.library.choices[k]
+        if v.index as usize >= e.pins || (i > 0 && s.library.choices[k - 1].index >= v.index) { return false }
+        let alt = v.alternate as usize
+        if alt > 0 && (alt > e.alts || s.library.alternates[e.alt + alt - 1].pin != v.index as usize) { return false }
+    }
+    true
+}
+
+pub fn draw_shape(s: &Sheet, p: &Part, lines: &mut [Segment; >..<]) {
+    lines.clear()
+    if p.symbol == 0 {
+        let original = shape(p)
+        for l in &original { lines.push(l) }
+        return
+    }
+    let e = entry(s, p)
+    for i in e.stroke..e.stroke + e.strokes {
+        let l = s.library.strokes[i]
+        let a = local_to_world(p, l.a)
+        let b = local_to_world(p, l.b)
+        lines.push(Segment { x: units(a.x), y: units(a.y), u: units(b.x), v: units(b.y) })
+    }
+}
