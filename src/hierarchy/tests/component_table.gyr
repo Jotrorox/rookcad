@@ -1,0 +1,115 @@
+use hierarchy as h
+use project_table as grid
+use circuit as c
+use project
+use os.temp
+use os.dir
+use str
+
+fn table_row(t: &grid.Table, name: &[u8]) -> usize {
+    for row in 0..t.rows.len() {
+        if str.eq(grid.text(t, row, grid.REF), name) { return row }
+    }
+    grid.NONE
+}
+
+#[test]
+fn project_table_changes_only_selected_channel_and_can_return_to_source() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-component-table-", &mut root).unwrap()
+    let path = hierarch_location(&root, "changed.rookpro")
+    var t = grid.empty()
+    assert(h.open_table(&mut t, "examples/hierarchy/filters.rookpro"))
+    let a = table_row(&t, "R101")
+    let b = table_row(&t, "R201")
+    let col = grid.add_field(&mut t, "Quote")
+    assert(a != grid.NONE && b != grid.NONE && col != grid.NONE)
+    assert(str.eq(grid.text(&t, a, grid.VALUE), "1k") && str.eq(grid.text(&t, b, grid.VALUE), "2k"))
+    let original = t.cells[grid.cell(&t, b, grid.VALUE)].raw
+    var raw: [u8; ..192] = []
+    raw.extend(grid.bytes(&t, original))
+    var group = grid.batch()
+    assert(grid.put(&mut t, &mut group, b, grid.REF, "R212"))
+    assert(grid.put(&mut t, &mut group, b, grid.VALUE, "15k"))
+    assert(grid.put(&mut t, &mut group, b, grid.DNP, "1"))
+    assert(grid.put(&mut t, &mut group, b, col, "Per ${i} units"))
+    assert(grid.commit(&mut t, &group))
+    assert(h.save_table(&mut t, &path))
+    assert(!h.save_table(&mut t, &path))
+    assert(h.open_table(&mut t, &path))
+    assert(table_row(&t, "R212") == b && str.eq(grid.text(&t, b, grid.VALUE), "15k"))
+    assert(str.eq(grid.text(&t, b, grid.DNP), "true"))
+    let quote = grid.column(&t, "quote", true)
+    assert(str.eq(grid.text(&t, b, quote), "Per ${i} units") && grid.state(&t, a, quote) == grid.ABSENT)
+    assert(str.eq(grid.text(&t, a, grid.VALUE), "1k") && str.eq(grid.text(&t, a, grid.DNP), "false"))
+    var reset = grid.batch()
+    assert(grid.use_source(&mut t, &mut reset, b, grid.VALUE))
+    assert(grid.use_source(&mut t, &mut reset, b, grid.REF))
+    assert(grid.use_source(&mut t, &mut reset, b, grid.DNP))
+    assert(grid.remove(&mut t, &mut reset, b, quote))
+    assert(grid.commit(&mut t, &reset) && h.save_table(&mut t, ""))
+    assert(!h.save_table(&mut t, "") && str.contains(&t.error, "changed"))
+    assert(h.open_table(&mut t, &path))
+    assert(table_row(&t, "R201") == b && str.eq(grid.text(&t, b, grid.VALUE), &raw))
+    var p = h.empty()
+    assert(h.load(&mut p, &path) && p.overrides.len() == 1 && p.refs.len() == 0)
+    assert(p.overrides[0].sheet == t.rows[a].sheet)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn project_table_unifies_split_packages_and_preserves_or_restores_gate_specific_fields() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-component-table-", &mut root).unwrap()
+    let path = hierarch_location(&root, "assembly.rookpro")
+    let copy = hierarch_location(&root, "changed.rookpro")
+    var p = h.empty()
+    make_split_project(&mut p, &root, false)
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    assert(c.assign_field(&mut s, 0, "Contact", "left") && c.assign_field(&mut s, 0, "Side", "top"))
+    assert(project.write(&s, &p.sheets[0].file))
+    assert(project.load(&mut s, &p.sheets[1].file))
+    assert(c.assign_field(&mut s, 0, "Contact", "right"))
+    assert(project.write(&s, &p.sheets[1].file))
+    assert(h.write(&p, &path))
+    var t = grid.empty()
+    assert(h.open_table(&mut t, &path) && t.rows.len() == 1 && t.rows[0].members == 2)
+    let col = grid.column(&t, "contact", true)
+    let side = grid.column(&t, "side", true)
+    assert(grid.state(&t, 0, col) == grid.VARIES && grid.state(&t, 0, side) == grid.VARIES)
+    var invalid = grid.batch()
+    assert(!grid.use_source(&mut t, &mut invalid, 0, grid.REF))
+    var changes = grid.batch()
+    assert(grid.put(&mut t, &mut changes, 0, grid.REF, "J31"))
+    assert(grid.put(&mut t, &mut changes, 0, grid.MPN, "Duo"))
+    assert(grid.put(&mut t, &mut changes, 0, col, "Both"))
+    assert(grid.commit(&mut t, &changes) && h.save_table(&mut t, &copy))
+    assert(h.load(&mut p, &copy) && h.compile(&mut p))
+    assert(p.refs.len() == 2 && p.overrides.len() == 4 && p.components[1].package == 0)
+    for i in 0..2 {
+        assert(h.read_instance(&mut p, i, &mut s))
+        assert(s.parts[0].number == 31 && str.eq(&s.parts[0].mpn, "Duo"))
+        assert(str.eq(c.find_field(&s, &s.parts[0], "Contact").unwrap(), "Both"))
+        assert(c.find_field(&s, &s.parts[0], "Side").is_some() == (i == 0))
+    }
+    assert(h.open_table(&mut t, &copy))
+    var reset = grid.batch()
+    assert(grid.use_source(&mut t, &mut reset, 0, col))
+    assert(grid.remove(&mut t, &mut reset, 0, side))
+    assert(grid.commit(&mut t, &reset))
+    assert(grid.state(&t, 0, col) == grid.VARIES && grid.state(&t, 0, side) == grid.ABSENT)
+    assert(h.save_table(&mut t, ""))
+    assert(h.load(&mut p, &copy) && h.compile(&mut p))
+    for i in 0..2 {
+        assert(h.read_instance(&mut p, i, &mut s))
+        assert(str.eq(c.find_field(&s, &s.parts[0], "Contact").unwrap(), if i == 0 { "left" } else { "right" }))
+        assert(c.find_field(&s, &s.parts[0], "Side").is_none())
+    }
+    assert(h.open_table(&mut t, &copy))
+    assert(project.load(&mut s, &p.sheets[1].file))
+    assert(c.assign_field(&mut s, 0, "Contact", "changed elsewhere"))
+    assert(project.write(&s, &p.sheets[1].file))
+    assert(!h.save_table(&mut t, "") && str.contains(&t.error, "changed"))
+    dir.remove_all(&root).unwrap()
+}

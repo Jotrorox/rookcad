@@ -1,0 +1,229 @@
+use project_table as grid
+use project
+use circuit as c
+use str
+use fmt
+use collections.map
+use collections.intern
+
+// The unit index is independent of the displayed sort and of any
+// reference numbers being edited. Each instance/local pair receives
+// at most one override, even when it supplies several gates.
+struct UnitIndex {
+    names: intern.Interner,
+    locals: [map.Slot<(usize, u32), usize>; >..],
+    rows: [usize; >..], first: [bool; >..],
+}
+
+fn unit_index() -> UnitIndex { UnitIndex { names: intern.new(), locals: [], rows: [], first: [] } }
+
+fn package_rows(t: &mut grid.Table, p: &Project, index: &mut UnitIndex, create: bool) -> bool {
+    var count: usize = 0
+    for i in 0..p.components.len() {
+        let v = &p.components[i]
+        if v.package > i { return grid.fail(t, "Invalid project package order") }
+        if v.package == i {
+            if create {
+                if grid.add(t, v.sheet, i, v.uid, &v.local) != count { return grid.fail(t, "Project table is full") }
+            } else {
+                if count >= t.rows.len() { return grid.fail(t, "A package was added. Reload the table.") }
+                let row = &t.rows[count]
+                if row.sheet != v.sheet || row.component != i || row.uid != v.uid || !str.eq(&row.local, &v.local) {
+                    return grid.fail(t, "Package identity changed. Reload the table.")
+                }
+            }
+            index.rows.push(count)
+            count += 1
+        } else { index.rows.push(index.rows[v.package]) }
+        let key = (v.sheet, intern.intern(&mut index.names, &v.local))
+        let found = map.insert(&mut index.locals, key, index.rows[i])
+        if let Some(old) = found {
+            if old != index.rows[i] { return grid.fail(t, "Duplicate local references. Annotate the source drawing first.") }
+        }
+        index.first.push(found.is_none())
+    }
+    count == t.rows.len() || grid.fail(t, "Package count changed. Reload the table.")
+}
+
+fn package_row(index: &UnitIndex, sheet: usize, local: &[u8]) -> usize {
+    let name = match intern.lookup(&index.names, local) { Some(id) => id, None => return NONE }
+    map.get(&index.locals, (sheet, name)).unwrap_or(NONE)
+}
+
+fn flag_text(value: bool) -> &[u8] { if value { "true" } else { "false" } }
+
+fn observe_part(t: &mut grid.Table, row: usize, s: &c.Sheet, v: &Component, offset: u32, raw: bool) -> bool {
+    if v.source_index >= s.parts.len() { return false }
+    let part = &s.parts[v.source_index]
+    if part.uid != v.uid { return false }
+    grid.member(t, row, v.sheet, v.uid, &v.local, part.locked, raw)
+    grid.stamp(t, row, &v.kiid)
+    var id: [u8; 64] = undefined
+    let size = fmt.write(&mut id, "{}/{}/{}", s.project, part.unit, part.units).unwrap()
+    grid.stamp(t, row, &id[0..size])
+    if part.symbol != 0 { grid.stamp(t, row, &c.entry(s, part).meta.id) }
+    var name: [u8; 64] = undefined
+    let len = fmt.write(&mut name, "{}{}", c.ref_prefix(part), part.number + offset).unwrap_or(0)
+    if len == 0 || !grid.observe(t, row, grid.REF, &name[0..len], raw) ||
+        !grid.observe(t, row, grid.VALUE, &part.value, raw) ||
+        !grid.observe(t, row, grid.FOOTPRINT, &part.footprint, raw) ||
+        !grid.observe(t, row, grid.MPN, &part.mpn, raw) ||
+        !grid.observe(t, row, grid.DNP, flag_text(part.dnp), raw) ||
+        !grid.observe(t, row, grid.BOM, flag_text(part.exclude_bom), raw) ||
+        !grid.observe(t, row, grid.BOARD, flag_text(part.exclude_board), raw) { return false }
+    for i in 0..c.field_count(s, part) {
+        let field = c.field_at(s, part, i)
+        let col = grid.add_field(t, field.name)
+        if col == NONE || !grid.observe(t, row, col, field.value, raw) { return false }
+    }
+    true
+}
+
+fn table_sheet(t: &mut grid.Table, p: &mut Project, index: &UnitIndex, sheet: usize) -> bool {
+    let src = &p.sheets[sheet]
+    var s = c.empty()
+    var local: [Reference; >..<] = []
+    if !project.load(&mut s, &src.file) || !current(&src.file, src.updated, src.bytes) {
+        return grid.fail(t, "Drawing changed during project table load")
+    }
+    for i in src.first..src.end {
+        if !observe_part(t, index.rows[i], &s, &p.components[i], src.offset, true) {
+            return grid.fail(t, "Invalid drawing identity or property table capacity exceeded")
+        }
+    }
+    if !apply_instance(p, sheet, &mut s, &mut local) { return grid.fail(t, &p.error) }
+    for i in src.first..src.end {
+        if !observe_part(t, index.rows[i], &s, &p.components[i], 0, false) {
+            return grid.fail(t, "Invalid component or too many project properties")
+        }
+    }
+    true
+}
+
+fn mark_overrides(t: &mut grid.Table, p: &Project, index: &UnitIndex) -> bool {
+    for v in &p.refs {
+        let row = package_row(index, v.sheet, &v.old)
+        if row == NONE { return false }
+        let id = grid.cell(t, row, grid.REF)
+        t.cells[id].overridden = true
+        grid.stamp(t, row, &t.sources[v.sheet].id)
+        grid.stamp(t, row, "Reference")
+        grid.stamp(t, row, &v.replacement)
+    }
+    for v in &p.overrides {
+        let row = package_row(index, v.sheet, &v.reference)
+        if row == NONE { return false }
+        var col = grid.column(t, &v.field, v.custom)
+        if col == NONE { col = grid.add_field(t, &v.field) }
+        if col == NONE { return false }
+        let id = grid.ensure(t, row, col)
+        if id == NONE { return false }
+        t.cells[id].overridden = true
+        grid.stamp(t, row, &t.sources[v.sheet].id)
+        grid.stamp(t, row, &v.field)
+        grid.stamp(t, row, if v.remove { "remove" } else { "set" })
+        grid.stamp(t, row, &v.value)
+    }
+    true
+}
+
+pub fn open_table(t: &mut grid.Table, name: &[u8]) -> bool {
+    var p = empty()
+    if !load(&mut p, name) || !compile(&mut p) { return grid.fail(t, &p.error) }
+    grid.begin(t)
+    t.modified = p.changed
+    t.bytes = p.bytes
+    t.components = p.components.len()
+    for v in &p.sheets {
+        t.sources.push(grid.Source { id: v.id, file: v.file, updated: v.updated, bytes: v.bytes })
+    }
+    var index = unit_index()
+    if !package_rows(t, &p, &mut index, true) { return false }
+    for sheet in 0..p.sheets.len() { if !table_sheet(t, &mut p, &index, sheet) { return false } }
+    if !mark_overrides(t, &p, &index) { return grid.fail(t, "Unresolved project table parameter") }
+    if !current_project(&p) { return grid.fail(t, "Project changed while opening the table") }
+    grid.finish(t)
+    t.manifest = p.manifest
+    true
+}
+
+fn same_inputs(t: &grid.Table, p: &Project) -> bool {
+    if p.changed != t.modified || p.bytes != t.bytes || t.sources.len() != p.sheets.len() ||
+        p.components.len() != t.components { return false }
+    for i in 0..t.sources.len() {
+        let a = &t.sources[i]
+        let b = &p.sheets[i]
+        if !str.eq(&a.id, &b.id) || !str.eq(&a.file, &b.file) || a.updated != b.updated || a.bytes != b.bytes { return false }
+    }
+    true
+}
+
+fn retain_parameters(t: &grid.Table, p: &Project, next: &mut Project, index: &UnitIndex) -> bool {
+    next.refs.clear()
+    next.overrides.clear()
+    for m in &p.refs {
+        let row = package_row(index, m.sheet, &m.old)
+        if row == NONE { return false }
+        if !grid.changed(t, grid.cell(t, row, grid.REF)) { next.refs.push(m) }
+    }
+    for x in &p.overrides {
+        let row = package_row(index, x.sheet, &x.reference)
+        let col = grid.column(t, &x.field, x.custom)
+        if row == NONE || col == NONE { return false }
+        if !grid.changed(t, grid.cell(t, row, col)) { next.overrides.push(x) }
+    }
+    true
+}
+
+fn set_parameters(t: &grid.Table, p: &Project, next: &mut Project, index: &UnitIndex) -> bool {
+    for i in 0..p.components.len() {
+        if !index.first[i] { continue }
+        let v = &p.components[i]
+        let row = &t.rows[index.rows[i]]
+        if row.changed == 0 { continue }
+        var id = row.head
+        while id != NONE {
+            let item = &t.cells[id]
+            if grid.changed(t, id) && !grid.inherit(t, id) {
+                let col = item.column
+                let value = grid.bytes(t, item.value)
+                if col == grid.REF {
+                    if !remap(next, v.sheet, &v.local, value) { return false }
+                } else if !append_override(next, v.sheet, &v.local, &t.columns[col], value,
+                    col >= grid.CUSTOM, item.value.kind == grid.ABSENT) { return false }
+            }
+            id = item.next
+        }
+    }
+    true
+}
+
+// An empty destination explicitly applies the edit to the loaded
+// manifest. A name always creates an exclusive copy. Neither path writes
+// to the shared .rooksch drawings.
+pub fn save_table(t: &mut grid.Table, destination: &[u8]) -> bool {
+    if t.manifest.len() == 0 { return grid.fail(t, "Open a project table first") }
+    var p = empty()
+    if !load(&mut p, &t.manifest) || !compile(&mut p) { return grid.fail(t, &p.error) }
+    if !same_inputs(t, &p) { return grid.fail(t, "Manifest or source drawing changed. Reload before applying.") }
+    var index = unit_index()
+    if !package_rows(t, &p, &mut index, false) { return false }
+    var stage = empty()
+    copy_manifest(&mut stage, &p)
+    if !retain_parameters(t, &p, &mut stage, &index) || !set_parameters(t, &p, &mut stage, &index) {
+        return grid.fail(t, "Invalid parameter or too many project overrides")
+    }
+    if !compile(&mut stage) { return grid.fail(t, &stage.error) }
+    if !same_inputs(t, &stage) || !current_project(&p) { return grid.fail(t, "Project changed while applying component edits") }
+    for i in 0..p.components.len() {
+        let v = &stage.components[i]
+        if v.uid != p.components[i].uid || v.package != p.components[i].package ||
+            !str.eq(&v.reference, grid.text(t, index.rows[i], grid.REF)) {
+            return grid.fail(t, "Edits would split or combine physical packages. Review references and unit fields.")
+        }
+    }
+    t.error.clear()
+    if destination.len() > 0 { return write(&stage, destination) || grid.fail(t, "Choose a new writable .rookpro file") }
+    if t.changed == 0 { return true }
+    save(&mut stage) || grid.fail(t, &stage.error)
+}
