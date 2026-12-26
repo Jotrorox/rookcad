@@ -1,0 +1,54 @@
+use hierarchy as h
+use os.file
+use os.temp
+use os.dir
+use str
+use encoding.json
+
+fn check_patterns(p: &mut h.Project) {
+    assert(h.compile(p) && p.errors == 0)
+    for pin in ["J1.1", "J2.1", "J3.1", "J4.1", "GND"] {
+        let v = &p.nets[h.find_net(p, pin).unwrap()]
+        let label = if str.eq(pin, "GND") { "Default" } else if str.eq(&v.name, "headers:IN2") {
+            "Override"
+        } else if str.starts_with(&v.name, "headers:IN") { "Input" } else { "Signal" }
+        assert(v.class < p.classes.len() && str.eq(&p.classes[v.class].name, label))
+        assert((v.pattern == h.NONE) == str.eq(label, "Override"))
+    }
+    assert(p.classes[1].diff_pair_width_nm == 150000 && p.classes[1].diff_pair_gap_nm == 200000)
+    assert(p.classes[1].microvia_diameter_nm == 250000 && p.classes[1].microvia_drill_nm == 100000)
+}
+
+#[test]
+fn explicit_rules_precede_pattern_matches_and_default_is_last() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-patterns-", &mut root).unwrap()
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    p.classes.clear()
+    p.assignments.clear()
+    assert(h.set_class(&mut p, "Default", "pattern *", 180000, 180000))
+    assert(h.set_class(&mut p, "Input", "pattern /IN?", 220000, 150000))
+    assert(h.set_class(&mut p, "Signal", "pattern /*", 260000, 200000))
+    assert(h.set_class(&mut p, "Override", "headers:IN2", 240000, 200000))
+    p.classes[1].diff_pair_width_nm = 150000
+    p.classes[1].diff_pair_gap_nm = 200000
+    p.classes[1].microvia_diameter_nm = 250000
+    p.classes[1].microvia_drill_nm = 100000
+    check_patterns(&mut p)
+    let manifest = hierarch_location(&root, "pattern.rookpro")
+    assert(h.write(&p, &manifest))
+    var q = h.empty()
+    assert(h.load(&mut q, &manifest))
+    check_patterns(&mut q)
+    let output = hierarch_location(&root, "export")
+    assert(h.bundle(&mut q, &output))
+    var text: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(&output, "RookCAD.kicad_pro"), &mut text).unwrap()
+    var nodes: [json.Node; 1024] = [json.NODE; 1024]
+    let settings = json.get(json.parse(&text, &mut nodes).unwrap(), "net_settings")
+    assert(json.len(json.get(settings, "netclass_patterns")) == 3)
+    let assignments = json.get(settings, "netclass_assignments")
+    assert(json.len(assignments) == 1 && json.has(assignments, "/IN2"))
+    dir.remove_all(&root).unwrap()
+}

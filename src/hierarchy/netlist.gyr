@@ -6,7 +6,7 @@ use storage
 // Index links by net once, preserving manifest, component and pin order.
 struct Members { first: usize, label: usize }
 
-fn emit_netlist(p: &mut Project, data: &mut [u8]) -> usize {
+fn emit_netlist(p: &mut Project, book: &Book, data: &mut [u8]) -> usize {
     var groups: [Members; >..] = []
     var pins: [usize; >..] = []
     var labels: [usize; >..] = []
@@ -26,7 +26,11 @@ fn emit_netlist(p: &mut Project, data: &mut [u8]) -> usize {
         groups[index].label = k
     }
     var w = json.pretty(data, 2)
-    w.begin_object().key("version").uint(1).key("sheets").begin_array()
+    w.begin_object().key("version").uint(1)
+    if book.root < book.pages.len() { w.key("kicad_root").str(&book.pages[book.root].doc) }
+    w.key("aliases").begin_array()
+    for alias in &p.aliases { json.encode(&mut w, &alias) }
+    w.end().key("sheets").begin_array()
     for item in &p.sheets {
         w.begin_object().key("id").str(&item.id)
         if item.parent != NONE { w.key("parent").str(&p.sheets[item.parent].id) }
@@ -67,7 +71,11 @@ fn emit_netlist(p: &mut Project, data: &mut [u8]) -> usize {
         w.begin_object().key("name").str(&net.name).key("global").boolean(net.global)
         w.key("powered").boolean(net.powered)
         if net.class != NONE { w.key("class").str(&p.classes[net.class].name) }
-        if net.pair != NONE { w.key("pair").str(&p.pairs[net.pair].name) }
+        if book.root < book.pages.len() && net.label != NONE { w.key("kicad_name").str(&k_net_name(p, book, net)) }
+        if net.pair != NONE {
+            w.key("pair").str(&p.pairs[net.pair].name)
+            w.key("positive").boolean(net.positive)
+        }
         w.key("labels").begin_array()
         var j = groups[i].label
         while j != NONE {
@@ -106,12 +114,12 @@ fn emit_netlist(p: &mut Project, data: &mut [u8]) -> usize {
     w.written()
 }
 
-fn netlist(p: &mut Project, destination: &[u8]) -> bool {
+fn netlist(p: &mut Project, book: &Book, destination: &[u8]) -> bool {
     var data: [u8; >..] = []
     var small: [u8; 1] = undefined
-    let size = emit_netlist(p, &mut small)
+    let size = emit_netlist(p, book, &mut small)
     if size == 0 { return fail(p, "Project properties changed during netlist export") }
-    if size > 256 * 1024 * 1024 || !storage.grow(&mut data, size) || emit_netlist(p, &mut data) != size {
+    if size > 256 * 1024 * 1024 || !storage.grow(&mut data, size) || emit_netlist(p, book, &mut data) != size {
         return fail(p, "Cannot allocate project netlist")
     }
     if !current_project(p) { return fail(p, "Project changed while generating netlist") }
@@ -122,5 +130,6 @@ pub fn write_netlist(p: &mut Project, destination: &[u8]) -> bool {
     if p.overlay { return fail(p, "Save the active sheet before netlist export") }
     if !compile(p) { return false }
     if p.errors > 0 { return fail(p, "Fix project errors before netlist export") }
-    netlist(p, destination)
+    let book = new_book()
+    netlist(p, &book, destination)
 }

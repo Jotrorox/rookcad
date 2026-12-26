@@ -231,12 +231,22 @@ netlist records the resolved properties for each instance.
 
 Use **Nets → Actions** to assign classes, define differential pairs, add
 global names or author bus aliases. A class has a unique `name`, a list
-of `nets` and these optional nonnegative integer settings.
+of `nets`, optional `patterns` and the optional nonnegative integer settings
+below. In the editor or with `--project-class`, enter `pattern /USB*` to
+apply a class to matching local nets. Patterns use KiCad board names such
+as `/input/CLK` for local nets and `GND` for globals. Matching is case
+sensitive. `*` matches any number of bytes, `?` one byte and square brackets
+are literal. An explicit assignment wins. Among matching patterns the
+earliest class in the manifest wins, with `Default` last. KiCad export
+keeps patterns so newly named nets can match them later.
 
 | Setting | Meaning |
 | --- | --- |
 | `width_nm`, `clearance_nm` | Trace width and spacing |
 | `via_diameter_nm`, `via_drill_nm` | Via and drill diameters. Drill must be smaller than via. |
+| `microvia_diameter_nm`, `microvia_drill_nm` | Microvia and drill diameters |
+| `diff_pair_width_nm`, `diff_pair_gap_nm` | Pair trace width and copper gap |
+| `diff_pair_via_gap_nm` | Gap between vias in a differential pair |
 | `impedance_ohms`, `max_length_nm` | Design targets for board layout |
 
 The optional top-level `pairs` array accepts objects like

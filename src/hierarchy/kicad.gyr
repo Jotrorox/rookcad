@@ -400,6 +400,15 @@ fn k_net_name(p: &Project, b: &Book, n: &Net) -> Qualified {
     name
 }
 
+// The KiCad project stores assignments using global names or slash paths.
+// Import and export must resolve these names against the same net partition.
+pub fn kicad_signals(p: &Project, out: &mut [Qualified; >..]) -> bool {
+    var book = new_book()
+    if !layout(p, &mut book) || !out.try_reserve(p.nets.len()) { return false }
+    for net in &p.nets { out.push(k_net_name(p, &book, &net)) }
+    true
+}
+
 fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
     var w = json.pretty(data, 2)
     w.begin_object().key("meta").begin_object().key("filename").str("RookCAD.kicad_pro")
@@ -413,10 +422,13 @@ fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
         if default_class { standard = true }
         w.begin_object().key("name").str(&rule.name)
         w.key("priority").uint(if default_class { 2147483647 } else { (i + p.pairs.len()) as u64 })
-        if rule.width_nm > 0 {
-            w.key("track_width").float(rule.width_nm as f64 / 1000000.0)
-            w.key("diff_pair_width").float(rule.width_nm as f64 / 1000000.0)
-        }
+        let pair_width = if rule.diff_pair_width_nm != 0 { rule.diff_pair_width_nm } else { rule.width_nm }
+        if rule.width_nm > 0 { w.key("track_width").float(rule.width_nm as f64 / 1000000.0) }
+        if pair_width > 0 { w.key("diff_pair_width").float(pair_width as f64 / 1000000.0) }
+        if rule.diff_pair_gap_nm > 0 { w.key("diff_pair_gap").float(rule.diff_pair_gap_nm as f64 / 1000000.0) }
+        if rule.diff_pair_via_gap_nm > 0 { w.key("diff_pair_via_gap").float(rule.diff_pair_via_gap_nm as f64 / 1000000.0) }
+        if rule.microvia_diameter_nm > 0 { w.key("microvia_diameter").float(rule.microvia_diameter_nm as f64 / 1000000.0) }
+        if rule.microvia_drill_nm > 0 { w.key("microvia_drill").float(rule.microvia_drill_nm as f64 / 1000000.0) }
         if rule.clearance_nm > 0 { w.key("clearance").float(rule.clearance_nm as f64 / 1000000.0) }
         if rule.via_diameter_nm > 0 { w.key("via_diameter").float(rule.via_diameter_nm as f64 / 1000000.0) }
         if rule.via_drill_nm > 0 { w.key("via_drill").float(rule.via_drill_nm as f64 / 1000000.0) }
@@ -435,10 +447,11 @@ fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
     w.end().key("netclass_assignments").begin_object()
     for n in &p.nets {
         let pair = n.pair != NONE && p.pairs[n.pair].gap_nm > 0
-        if n.class == NONE && !pair { continue }
+        let explicit = n.class != NONE && n.pattern == NONE
+        if !explicit && !pair { continue }
         let name = k_net_name(p, b, &n)
         w.key(&name).begin_array()
-        if n.class != NONE { w.str(&p.classes[n.class].name) }
+        if explicit { w.str(&p.classes[n.class].name) }
         if pair {
             var rule: Qualified = []
             rule.extend("RookPair_")
@@ -447,7 +460,13 @@ fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
         }
         w.end()
     }
-    w.end().key("netclass_patterns").begin_array().end().end()
+    w.end().key("netclass_patterns").begin_array()
+    for item in &p.assignments {
+        if item.pattern {
+            w.begin_object().key("netclass").str(&p.classes[item.class].name).key("pattern").str(&item.signal).end()
+        }
+    }
+    w.end().end()
     w.key("sheets").begin_array()
     for i in 0..b.pages.len() {
         w.begin_array().str(&b.pages[i].doc)
@@ -505,7 +524,7 @@ pub fn bundle(p: &mut Project, path_name: &[u8]) -> bool {
         }
     }
     if !write_rules(p, &book, &file_at(path_name, "RookCAD.kicad_pro")) ||
-        !netlist(p, &file_at(path_name, "RookCAD.net.json")) {
+        !netlist(p, &book, &file_at(path_name, "RookCAD.net.json")) {
         discard_bundle(path_name, &book, &files, book.pages.len(), false)
         if p.error.len() == 0 { return fail(p, "Cannot export net constraints") }
         return false
