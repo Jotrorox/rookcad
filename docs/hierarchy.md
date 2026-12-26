@@ -327,7 +327,8 @@ keeps patterns so newly named nets can match them later.
    dimensions without permanently assigning any signal.
 2. Run **Place net class flag** from Commands. Enter the same class name,
    pick a shape and choose **Place on sheet**. Place its stem on a wire,
-   label, pin or an imported bus. Rotate the flag with **R**.
+   label, pin, an imported bus or the border of a rule area. Rotate the
+   flag with **R**.
 3. Save the sheet and run **Project electrical checks**. Moving the flag
    to another wire transfers the assignment. An unconnected flag, a
    crossing with two possible nets or an unknown name produces a
@@ -339,6 +340,16 @@ applies its class. To change it, select the flag and open **Edit drawing
 properties**. The project keeps the graphical assignment in the drawing
 so that deleting the flag releases its target. A matching pattern can
 then take effect.
+
+Use **Draw rule area** to assign many signals at once. Choose a rectangle
+or toggle **Shape** for a polygon. Attach the net class flag to the
+border. The project includes wires and buses crossing the area, pins and
+label attachment points on or inside it. A caption drawn across the
+border has no effect on its own. Rule areas preserve their vertices
+independently of dash style, rotation and reflection. Group an area with
+its flag to move them together. A flag left behind with no other
+attachment raises a project error. A flagged area without nets raises a
+warning.
 
 ### Differential pairs
 

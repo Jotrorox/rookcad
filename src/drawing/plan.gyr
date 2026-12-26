@@ -14,6 +14,7 @@ struct Item {
     color: Option<[u8; ..7]>, width: Option<f64>, style: Option<[u8; ..16]>,
     fill: Option<bool>, text: Option<Content>, size: Option<f64>, image: Option<[u8; ..2048]>,
     threshold: Option<u8>, invert: Option<bool>, locked: Option<bool>, group: Option<u32>,
+    shape: Option<[u8; ..16]>, stem: Option<f64>, hidden: Option<bool>,
 }
 
 fn fail(issue: &mut Issue, msg: &[u8]) -> bool {
@@ -30,7 +31,7 @@ fn recognized(v: json.Value) -> bool {
         let key = json.key(item)
         var bit: u32 = 1
         var found = false
-        var names = str.split("kind at end through color width style fill text size image threshold invert locked group", 32)
+        var names = str.split("kind at end through color width style fill text size image threshold invert locked group vertices shape stem hidden", 32)
         while let Some(name) = str.next(&mut names) {
             if json.eq(key, name) {
                 if seen & bit != 0 || json.is_null(item) { return false }
@@ -56,25 +57,59 @@ fn coordinate(pair: [f64; 2], base: c.Point) -> Option<c.Point> {
     Some(c.nm(x - base.x, y - base.y))
 }
 
-fn append_item(s: &mut c.Sheet, o: &Item, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
+fn plan_contour(s: &mut c.Sheet, v: &Spec, id: u64, at: c.Point, path_points: json.Value) -> Option<c.Part> {
+    if !json.is_array(path_points) || json.len(path_points) < 1 || json.len(path_points) >= MAX_VERTICES { return None }
+    var points: [c.Point; >..] = []
+    points.push(at)
+    var it = json.iter(path_points)
+    while let Some(item) = json.next(&mut it) {
+        let pair = match json.decode<[f64; 2]>(item) { Ok(q) => q, Err(_) => return None }
+        let q = match coordinate(pair, c.nm(0, 0)) { Some(q) => q, None => return None }
+        points.push(q)
+    }
+    make_contour(s, v.kind, v.style, id, &points)
+}
+
+fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
     let kind = match &o.kind[0..o.kind.len()] {
         "line" => LINE, "arrow" => ARROW, "rectangle" => RECT, "circle" => CIRCLE,
         "arc" => ARC, "text" => TEXT, "text_box" => BOX, "bitmap" => BITMAP,
+        "net_class" => FLAG_DOT, "rule_area" => RULE_AREA, "polyline" => POLYLINE,
         _ => return fail(issue, "Unknown drawing kind."),
     }
-    let label = kind == TEXT || kind == BOX
+    let flag = kind == FLAG_DOT
+    let path_given = json.exists(vertices)
+    let label = kind == TEXT || kind == BOX || flag
     let image = kind == BITMAP
-    if (kind != TEXT && !image) != o.end.is_some() || (kind == ARC) != o.through.is_some() ||
+    if (kind != TEXT && !image && !flag && !path_given) != o.end.is_some() || (kind == ARC) != o.through.is_some() ||
+        (!flag && (o.shape.is_some() || o.stem.is_some() || o.hidden.is_some())) ||
+        (path_given && !contour_kind(kind)) || (!path_given && kind == POLYLINE) ||
         label != o.text.is_some() || image != o.image.is_some() ||
         (!image && (o.threshold.is_some() || o.invert.is_some())) ||
         (!label && o.size.is_some()) || (o.fill.is_some() && kind != RECT && kind != CIRCLE) ||
-        (o.style.is_some() && (image || kind == TEXT)) || (o.width.is_some() && kind == TEXT) {
+        (o.style.is_some() && (image || flag || kind == TEXT)) || (o.width.is_some() && kind == TEXT) {
         return fail(issue, "Missing or incompatible geometry, image, text or pen setting for this kind.")
     }
     let at = match coordinate(o.at, c.nm(0, 0)) {
         Some(q) => q, None => return fail(issue, "Start point exceeds the schematic area."),
     }
     var v = spec(kind)
+    if kind == RULE_AREA { v = rectangle_area(c.nm(0, 0)) }
+    if flag {
+        v = directive(FLAG_DOT, "")
+        if let Some(shape) = o.shape {
+            let name: &[u8] = &shape
+            v.kind = match name {
+                "dot" => FLAG_DOT, "circle" => FLAG_ROUND, "diamond" => FLAG_DIAMOND, "rectangle" => FLAG_BOX,
+                _ => return fail(issue, "Unknown net class flag shape."),
+            }
+        }
+        if let Some(stem) = o.stem {
+            v.delta.y = -metric(stem).unwrap_or(0)
+            v.mid.y = v.delta.y - 2 * c.GRID
+        }
+        v.hidden = o.hidden.unwrap_or(false)
+    }
     if let Some(q) = o.end {
         v.delta = match coordinate(q, at) { Some(p) => p, None => return fail(issue, "Invalid end point.") }
     }
@@ -101,7 +136,11 @@ fn append_item(s: &mut c.Sheet, o: &Item, dir: &[u8], group: u64, issue: &mut Is
         return fail(issue, "Use a #RRGGBB color and a width between 0.01 and 2.55 mm.")
     }
     let id = c.fresh()
-    var part = if let Some(image_path) = o.image {
+    var part = if path_given {
+        match plan_contour(s, &v, id, at, vertices) {
+            Some(p) => p, None => return fail(issue, "Invalid contour. Use absolute points and up to 8192 vertices including the start."),
+        }
+    } else if let Some(image_path) = o.image {
         if image_path.len() == 0 || str.find(&image_path, 0).is_some() { return fail(issue, "Expected an image path.") }
         var joined: [u8; >..] = []
         path.join(&mut joined, dir, &image_path)
@@ -153,7 +192,7 @@ pub fn apply_plan(s: &mut c.Sheet, bytes: &[u8], dir: &[u8], issue: &mut Issue) 
             if let Some(id) = map.get(&groups, token) { group = id } else { group = c.fresh()
                 let _ = map.insert(&mut groups, token, group) }
         }
-        if !append_item(&mut staged, &item, dir, group, issue) { return false }
+        if !append_item(&mut staged, &item, json.get(obj, "vertices"), dir, group, issue) { return false }
     }
     if !c.valid(&staged) { return fail(issue, "The resulting sheet is invalid.") }
     c.copy(s, &staged)

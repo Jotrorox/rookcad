@@ -14,12 +14,14 @@ in Commands. The pointer shows a preview and measurements in millimetres.
 | Tool | Points to choose |
 | --- | --- |
 | Line, arrow | Start and end. Shift constrains the direction to 45° increments. |
+| Polyline | Under **Line**, toggle **Shape**. Click the corners and press Enter to finish. Click the first point to close the path. |
 | Rectangle | Opposite corners. Hold Shift to draw a square. |
 | Circle | Center and any point on the circumference. |
 | Arc | Start, a point on the curve, then the end. Use three distinct points away from a straight line. |
 | Text | Center of the text. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
 | Text box | Two corners. The text scales down as needed to fit the box. |
 | Bitmap | Upper-left corner of the traced image. |
+| Rule area | Draw opposite corners or toggle **Shape** to draw a polygon. Press Enter to close a polygon of at least three corners. |
 | Net class flag | Attach the stem to a signal. A project can use that signal's [net class](hierarchy.md#place-a-net-class-flag) for the PCB handoff. |
 
 Press **Tab** while drawing to adjust the pen. **Backspace** retracts a
@@ -27,6 +29,11 @@ point. **Esc** or right-click cancels a placement. Turn on **Repeat
 placement** to draw several objects with the same settings. Click the
 stroke of a hollow shape to select it. You can still select circuit
 components inside its border.
+
+A polyline or polygon is one object with up to 8192 points. The editor
+keeps the original corners when you restyle or resize it. Scaling uses
+the first corner as its origin. A rule area applies a net class when a
+flag is on its border. An ordinary rectangle has no electrical effect.
 
 To enter an exact size, edit the offsets or toggle **Set size on the
 canvas** to **Use exact dimensions**. The second point and arc point are
@@ -107,8 +114,10 @@ null properties are rejected.
 
 | Property | Meaning |
 | --- | --- |
-| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box` or `bitmap` |
-| `end` | Second absolute point. Required except for text and bitmaps. |
+| `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `bitmap`, `polyline`, `rule_area` or `net_class` |
+| `end` | Second absolute point for two-point shapes, arcs and rectangular rule areas. |
+| `vertices` | Absolute points after `at` for a polyline or polygonal rule area. Omit `end`. |
+| `shape`, `stem`, `hidden` | A `net_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
 | `through` | Absolute point on the arc, required for arcs only. |
 | `text`, `size` | Text and text boxes require text. The optional size is in mm. |
 | `width` | Stroke width or bitmap pixel pitch in mm. Omit for plain text. |
@@ -117,11 +126,26 @@ null properties are rejected.
 | `image`, `threshold`, `invert` | A bitmap requires a path relative to the plan file or an absolute path. Threshold defaults to 128 and accepts 1 through 255. Inversion defaults to false. |
 | `group`, `locked` | Equal positive group numbers create one group within the plan. Locking is optional and defaults to false. |
 
+For example, the following plan adds a polygonal rule area and a
+leader. Grouping keeps the class flag and border together. Define
+`Signal` in the project before running project checks.
+
+```json
+[
+  { "kind": "rule_area", "at": [5, 1], "vertices": [[10, 1], [9, 6], [5, 4]],
+    "group": 2 },
+  { "kind": "net_class", "at": [5, 1], "text": "Signal", "shape": "diamond",
+    "stem": 3, "group": 2 },
+  { "kind": "polyline", "at": [0, 1.5], "vertices": [[2, 3], [4, 2.1]] }
+]
+```
+
 ## Interchange
 
 [Publishing](publishing.md) preserves the same geometry in PDF, SVG and
 the page preview. PDF and SVG draw solid fills and image runs as vector
 shapes, keeping the result sharp at print resolution. KiCad export uses
-native graphic lines, rectangles, circles, arcs, text and text boxes.
+native graphic lines, polylines, rectangles, circles, arcs, text, text
+boxes, rule areas and directive labels.
 Arrowheads and bitmap runs become separate polylines. Keep the native
 sheet to retain the editable arrow and image as single objects.
