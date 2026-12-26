@@ -344,7 +344,7 @@ project file or a directory of KiCad projects. The second example uses
 the example library shared between the two supplied projects.
 
 ```sh
-python3 tools/check-kicad.py /path/to/kicad/demos --keep build/import-check
+python3 tools/check-kicad.py /path/to/kicad/demos --review-copy --keep build/import-check
 ROOKCAD_FOOTPRINT_PATH="$PWD/examples/exchange/fp-lib-table" \
     python3 tools/check-kicad.py examples/exchange --round-trip
 ```
@@ -360,17 +360,18 @@ the native projects, diagnostic snapshots, command logs and a JSON summary.
 Supply `--rookcad PATH` and `--kicad-cli PATH` to choose binaries.
 
 The default mode prints the native electrical check counts even for
-projects with findings. `--round-trip` also requires the production
-handoff to succeed and asks KiCad to read the new bundle. This checks
+projects with findings. `--review-copy` also asks KiCad to reopen the new
+schematics written by `--project-schematic`. Use `--round-trip` to require
+the production handoff and have KiCad open the full bundle. This checks
 electrical connectivity. Review artwork, warnings, footprint choices,
 constraints and library mappings separately.
 
 The [KiCad 10.0.0 demo tree](https://gitlab.com/kicad/code/kicad/-/tree/10.0.0/demos)
 was checked with KiCad CLI 10.0.9. All 35 projects with a matching root
-schematic imported with identical physical pin grouping, covering 18,777
-pins on 5,360 nets across 153 sheet instances. The microwave example is
-board-only. The two supplied exchange projects also passed the reverse
-comparison. The demo files are external and are not needed to build RookCAD.
+schematic had identical physical pin grouping on import and after KiCad
+reopened the exported review copies. This covers 18,777 physical pins on
+5,360 nets across 153 sheet instances. The microwave example is board-only.
+The two supplied exchange projects also passed the full bundle comparison. The demo files are external and are not needed to build RookCAD.
 
 ## Independent check with KiCad
 

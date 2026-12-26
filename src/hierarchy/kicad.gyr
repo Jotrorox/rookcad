@@ -347,7 +347,7 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
     true
 }
 
-fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8], flat: &c.Sheet, symbols: &handoff.PackageIndex) -> bool {
+fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8], flat: &c.Sheet, symbols: &handoff.PackageIndex, review: bool) -> bool {
     var page = c.empty()
     var placed = empty_placements()
     if i < p.sheets.len() {
@@ -373,7 +373,7 @@ fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8], flat: &c
     if !draw_page(&mut w, p, b, i, &hierarchy, &tree, &raw, &placed) || fmt.written(&w) != size {
         return fail(p, "KiCad page changed during export")
     }
-    if i == b.root { return file.write_atomic_mode(destination, &encoded, 0x180).is_ok() }
+    if i == b.root && !review { return file.write_atomic_mode(destination, &encoded, 0x180).is_ok() }
     create_file(destination, &encoded)
 }
 
@@ -475,11 +475,12 @@ fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
     w.written()
 }
 
-fn write_rules(p: &Project, b: &Book, destination: &[u8]) -> bool {
+fn write_rules(p: &Project, b: &Book, destination: &[u8], review: bool) -> bool {
     var data: [u8; >..] = []
     var dry: [u8; 1] = undefined
     let size = rules_size(p, b, &mut dry)
     if size > 128 * 1024 * 1024 || !storage.grow(&mut data, size) || rules_size(p, b, &mut data) != size { return false }
+    if review { return create_file(destination, &data) }
     file.write_atomic_mode(destination, &data, 0x180).is_ok()
 }
 
@@ -491,7 +492,15 @@ fn file_at(base: &[u8], name: &[u8]) -> Path {
     full
 }
 
-fn discard_bundle(path_name: &[u8], b: &Book, files: &handoff.Copies, pages: usize, listing: bool) {
+fn discard_bundle(path_name: &[u8], b: &Book, files: &handoff.Copies, pages: usize, listing: bool, review: bool, rules: bool) {
+    if review {
+        for i in 0..pages { let _ = file.remove(&file_at(path_name, &b.pages[i].file)) }
+        for name in ["RookCAD.kicad_sym", "sym-lib-table"] { let _ = file.remove(&file_at(path_name, name)) }
+        if rules { let _ = file.remove(&file_at(path_name, "RookCAD.kicad_pro")) }
+        if listing { let _ = file.remove(&file_at(path_name, "RookCAD.net.json")) }
+        let _ = dir.remove(path_name)
+        return
+    }
     handoff.discard_copies(files, path_name)
     for i in 0..pages {
         if i != b.root { let _ = file.remove(&file_at(path_name, &b.pages[i].file)) }
@@ -503,34 +512,49 @@ fn discard_bundle(path_name: &[u8], b: &Book, files: &handoff.Copies, pages: usi
 }
 
 pub fn bundle(p: &mut Project, path_name: &[u8]) -> bool {
+    export_sheets(p, path_name, false)
+}
+
+// The review path is independent of flattening, component sourcing and
+// PCB readiness. All sheets still go through the ordinary compiler and
+// every output is accompanied by a report of unresolved diagnostics.
+pub fn schematic_copy(p: &mut Project, path_name: &[u8]) -> bool {
+    export_sheets(p, path_name, true)
+}
+
+fn export_sheets(p: &mut Project, path_name: &[u8], review: bool) -> bool {
     if path_name.len() == 0 || path_name.len() > 1980 { return fail(p, "Invalid destination directory") }
     var flat = c.empty()
-    if !assemble(p, &mut flat) { return false }
+    if review {
+        if !review_models(p, &mut flat) { return false }
+    } else if !assemble(p, &mut flat) { return false }
     var book = new_book()
     if !layout(p, &mut book) { return fail(p, "Could not lay out project sheets") }
     // Use the ordinary KiCad handoff for package validation, local library,
     // symbol table and BOM. The fresh directory belongs to this invocation.
     var files = handoff.copies()
-    if !handoff.bundle_tracked(&flat, path_name, &p.manifest, "", &mut files) {
+    if review {
+        if !handoff.symbol_files(&flat, path_name) { return fail(p, "Choose a new writable directory for the schematic review copy") }
+    } else if !handoff.bundle_tracked(&flat, path_name, &p.manifest, "", &mut files) {
         return fail(p, "Check footprints and choose a new writable directory for the KiCad project")
     }
     var symbols = handoff.package_index()
     handoff.index_packages(&flat, &mut symbols)
     for i in 0..book.pages.len() {
-        if !render_page(p, &book, i, &file_at(path_name, &book.pages[i].file), &flat, &symbols) {
-            discard_bundle(path_name, &book, &files, i, false)
+        if !render_page(p, &book, i, &file_at(path_name, &book.pages[i].file), &flat, &symbols, review) {
+            discard_bundle(path_name, &book, &files, i, false, review, false)
             if p.error.len() == 0 { return fail(p, "Cannot write KiCad page") }
             return false
         }
     }
-    if !write_rules(p, &book, &file_at(path_name, "RookCAD.kicad_pro")) ||
-        !netlist(p, &book, &file_at(path_name, "RookCAD.net.json")) {
-        discard_bundle(path_name, &book, &files, book.pages.len(), false)
+    let rules = write_rules(p, &book, &file_at(path_name, "RookCAD.kicad_pro"), review)
+    if !rules || !write_network(p, &book, &file_at(path_name, "RookCAD.net.json"), review) {
+        discard_bundle(path_name, &book, &files, book.pages.len(), false, review, rules)
         if p.error.len() == 0 { return fail(p, "Cannot export net constraints") }
         return false
     }
     if !current_project(p) {
-        discard_bundle(path_name, &book, &files, book.pages.len(), true)
+        discard_bundle(path_name, &book, &files, book.pages.len(), true, review, true)
         return fail(p, "Project changed during KiCad export")
     }
     true

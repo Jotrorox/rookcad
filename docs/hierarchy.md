@@ -34,6 +34,7 @@ design=examples/hierarchy/filters.rookpro
 ./rookcad --project-probe "$design" R201.1
 ./rookcad --project-netlist "$design" filter-netlist.json
 ./rookcad --project-report "$design" filter-review.json
+./rookcad --project-schematic "$design" filter-review
 ./rookcad --project-bundle "$design" filter-board
 ```
 
@@ -381,6 +382,13 @@ sheet instance and object ID. `errors` and `warnings` count all findings.
 when it can compile the project and create a fresh file. Use
 `--project-check` for a failing exit status on electrical errors.
 `--project-netlist` still requires a clean error count.
+
+Choose **Actions → Export schematic for review** on any project tab or run
+`--project-schematic DESIGN.rookpro NEW_DIRECTORY`. This writes a KiCad
+project, its drawings and local symbol library, plus the same diagnostic
+snapshot in `RookCAD.net.json`. Save open sheets first. Review copies can
+contain electrical errors and unresolved footprint links. They omit the
+BOM and footprint libraries. Use `--project-bundle` for the checked handoff.
 
 Driver conflicts, pin compatibility, input drive and power checks use the
 complete project net. Each diagnostic follows the rule severity, pin-pair

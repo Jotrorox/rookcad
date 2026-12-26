@@ -1,0 +1,65 @@
+use hierarchy as h
+use editor as ed
+use project
+use circuit as c
+use os.file
+use os.process
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn schematic_review_reports_open_pins_but_keeps_release_and_overwrite_guards() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-review-copy-", &mut root).unwrap()
+    var p = h.empty()
+    hierarch_channels(&root, &mut p)
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    var part = c.part(c.RES, 42, c.pt(30, 0))
+    part.footprint.clear()
+    assert(c.place(&mut s, part) && project.write(&s, &p.sheets[0].file))
+    assert(h.compile(&mut p) && p.errors > 0)
+    let failures = p.errors
+    let bundle = hierarch_location(&root, "release")
+    let review = hierarch_location(&root, "review")
+    assert(!h.bundle(&mut p, &bundle) && !file.exists(&bundle))
+    assert(!h.write_netlist(&mut p, &hierarch_location(&root, "nets.json")))
+    assert(h.schematic_copy(&mut p, &review) && p.errors == failures)
+    for name in ["RookCAD.kicad_sch", "RookCAD.kicad_pro", "RookCAD.kicad_sym", "sym-lib-table", "Sheet-2.kicad_sch", "Sheet-3.kicad_sch"] {
+        assert(file.is_file(&hierarch_location(&review, name)))
+    }
+    assert(!file.exists(&hierarch_location(&review, "BOM.csv")) && !file.exists(&hierarch_location(&review, "fp-lib-table")))
+    let report = hierarch_location(&review, "RookCAD.net.json")
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&report, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "\"report\": \"project-check\"") && str.contains(&bytes, "\"severity\": \"error\""))
+    assert(str.contains(&bytes, "\"reference\": \"R42\""))
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) { hierarch_kicad_cli(&review, false) }
+    assert(!h.schematic_copy(&mut p, &review))
+    var again: [u8; >..] = []
+    let _ = file.read_to(&report, &mut again).unwrap()
+    assert(str.eq(&bytes, &again))
+    assert(h.compile_active(&mut p, 0, &s))
+    assert(!h.schematic_copy(&mut p, &bundle) && !file.exists(&bundle))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn navigator_offers_schematic_review_from_each_tab() {
+    var e = ed.init()
+    e.hierarchy.manifest.extend("example.rookpro")
+    for tab in [ed.SHEETS_TAB, ed.PARTS_TAB, ed.NETS_TAB, ed.ISSUES_TAB, ed.PORTS_TAB, ed.TARGETS_TAB] {
+        e.hierarchy.tab = tab
+        var found = false
+        let list = ed.hierarchy_actions(&e)
+        for i in 0..list.len() {
+            if list[i] == ed.PROJECT_SCHEMATIC {
+                assert(ed.hierarchy_action(&mut e, i) == ed.PROJECT_SCHEMATIC)
+                found = true
+            }
+        }
+        assert(found && list.len() <= 13)
+    }
+}

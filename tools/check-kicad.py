@@ -133,9 +133,9 @@ def check_one(sch, folder, args):
     run(args.rookcad, "--project-report", manifest, review)
     report = json.loads(review.read_text(encoding="utf-8"))
     nets = compare(expected, native_nodes(report), "Imported schematic")
-    if args.round_trip:
+    if args.round_trip or args.review_copy:
         bundle = folder / "bundle"
-        run(args.rookcad, "--project-bundle", manifest, bundle)
+        run(args.rookcad, "--project-schematic" if args.review_copy else "--project-bundle", manifest, bundle)
         compare(expected, export(bundle / "RookCAD.kicad_sch", "round-trip.xml"), "Exported schematic")
     return {
         "sheets": len(report["sheets"]), "pins": len(expected), "nets": nets,
@@ -149,7 +149,9 @@ def main():
     parser.add_argument("--rookcad", type=Path, default=Path("./rookcad"))
     parser.add_argument("--kicad-cli", default="kicad-cli")
     parser.add_argument("--keep", type=Path, help="Create this new directory for the inputs to each comparison and the results")
-    parser.add_argument("--round-trip", action="store_true", help="Also require a checked KiCad bundle and compare its pins")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--review-copy", action="store_true", help="Compare the exported schematic even with ERC errors or missing footprints")
+    checks.add_argument("--round-trip", action="store_true", help="Also require a checked KiCad bundle and compare its pins")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for each command")
     args = parser.parse_args()
     args.rookcad = args.rookcad.resolve()
