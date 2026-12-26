@@ -9,9 +9,10 @@ use collections.vec
 // because two lines happen to cross.
 struct Anchor { at: c.Point, junction: bool, split: bool, feeder: bool }
 struct Geometry {
+    segments: [map.Slot<BusSpan, usize>; >..],
     anchors: [Anchor; >..<], opens: [map.Slot<c.Point, usize>; >..], keep_feeders: bool,
 }
-fn geometry() -> Geometry { Geometry { anchors: [], opens: [], keep_feeders: false } }
+fn geometry() -> Geometry { Geometry { segments: [], anchors: [], opens: [], keep_feeders: false } }
 
 fn retain_feeder(g: &mut Geometry) -> bool {
     g.keep_feeders = true
@@ -119,7 +120,7 @@ fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..],
     true
 }
 
-fn import_wire(s: &mut c.Sheet, t: &sx.Tree, node: usize, g: &mut Geometry, r: &mut Report) -> bool {
+fn import_wire(s: &mut c.Sheet, t: &sx.Tree, node: usize, g: &mut Geometry, info: &mut Structure, r: &mut Report) -> bool {
     let uuid = item_id(t, node)
     let pts = sx.child(t, node, "pts")
     let first = sx.child(t, pts, "xy")
@@ -130,6 +131,19 @@ fn import_wire(s: &mut c.Sheet, t: &sx.Tree, node: usize, g: &mut Geometry, r: &
     let a = match origin(t, first) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
     let b = match origin(t, second) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
     if c.same(a, b) { return fail(r, "Wire has identical endpoints", uuid) }
+    // Coincident wire records on a legacy drawing describe one
+    // conductor. Keep the redundant records addressable for source
+    // updates without adding degrees, junctions or parallel edges.
+    let key = bus_span(a, b, FEEDER)
+    if let Some(i) = map.get(&g.segments, key) {
+        if info.duplicates.len() >= c.WIRES || !info.duplicates.try_reserve(1) { return fail(r, "Too many repeated wires", uuid) }
+        info.duplicates.push(DuplicateWire { original: info.wire_source[i], copy: node, reversed: !c.same(s.wires[i].a, a) })
+        warn(r, "Coincident wires use one editable conductor", uuid)
+        r.simplified += 1
+        return true
+    }
+    let _ = map.insert(&mut g.segments, key, s.wires.len())
+    info.wire_source.push(node)
     if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) || !anchor(g, a, false) || !anchor(g, b, false) {
         return fail(r, "Too many wires or anchors", "")
     }

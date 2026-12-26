@@ -293,6 +293,10 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   written in descending order. Group members match by name after removing
   each side's prefix. Unused members keep separate port anchors. KiCad
   bundles write these individual ports and retain the original bus artwork.
+- Two exact copies of a wire are one editable conductor. The importer
+  reports this simplification. Source updates move or delete both records,
+  preserving each UUID and stroke when moved. Coincident graphical bus
+  entries remain separate. Empty net class markers stay in the source.
 - Net labels and sheet pins resolve printable KiCad escapes such as
   `GPIO{slash}AD0` to the same electrical name as `GPIO/AD0`. Updating
   an unedited label in a source copy preserves its original spelling.

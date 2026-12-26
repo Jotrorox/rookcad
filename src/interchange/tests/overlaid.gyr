@@ -1,0 +1,41 @@
+use circuit as c
+use interchange as ix
+use os.temp
+use os.dir
+use str
+
+#[test]
+fn coincident_wires_share_an_edit_and_keep_both_source_ids() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-coincident-wire-", &mut root).unwrap()
+    let source = exchange_file(&root, "original.kicad_sch")
+    let fresh = exchange_file(&root, "same.kicad_sch")
+    let edited = exchange_file(&root, "moved.kicad_sch")
+    let cleared = exchange_file(&root, "removed.kicad_sch")
+    var rows: [u8; >..] = []
+    rows.extend("(wire(pts(xy 0 5)(xy 12 5))(uuid \"00000000-0000-0000-0000-000000000002\"))")
+    rows.extend("(wire(pts(xy 12 5)(xy 0 5))(stroke(width 0.3)(type default))(uuid \"00000000-0000-0000-0000-000000000003\"))")
+    rows.extend("(netclass_flag \"\"(at 12 5)(uuid \"00000000-0000-0000-0000-000000000004\")(property \"Netclass\" \"\"))")
+    exchange_write(&source, &rows)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    assert(s.wires.len() == 1 && s.parts.len() == 0 && r.simplified == 1 && r.ignored == 1)
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var bytes: [u8; 8192] = undefined
+    let size = exchange_data(&fresh, &mut bytes)
+    assert(str.contains(&bytes[0..size], &rows))
+    s.wires[0].a.y += 1000000
+    s.wires[0].b.y += 1000000
+    let expected = s.wires[0]
+    assert(ix.update(&s, &source, &edited, &mut r))
+    let changed = exchange_data(&edited, &mut bytes)
+    assert(str.contains(&bytes[0..changed], "000000000003") && str.contains(&bytes[0..changed], "(width 0.3)"))
+    assert(ix.read(&mut s, &edited, &mut r))
+    assert(s.wires.len() == 1 && r.simplified == 1 && c.same(s.wires[0].a, expected.a))
+    s.wires.clear()
+    assert(ix.update(&s, &edited, &cleared, &mut r))
+    let remaining = exchange_data(&cleared, &mut bytes)
+    assert(!str.contains(&bytes[0..remaining], "(wire") && str.contains(&bytes[0..remaining], "netclass_flag"))
+    dir.remove_all(&root).unwrap()
+}
