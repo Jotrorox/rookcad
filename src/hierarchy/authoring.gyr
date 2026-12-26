@@ -149,10 +149,17 @@ pub fn set_ref(p: &mut Project, sheet: usize, old: &[u8], replacement: &[u8]) ->
     true
 }
 
-fn append_override(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: &[u8]) -> bool {
+fn assembly_field(field: &[u8]) -> bool {
+    str.eq_ignore_case(field, "DNP") || str.eq_ignore_case(field, "ExcludeBOM") || str.eq_ignore_case(field, "ExcludeBoard")
+}
+
+fn append_override(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: &[u8], custom: bool, remove: bool) -> bool {
     if sheet >= p.sheets.len() || split_ref(reference).is_none() || !nonempty(field) || field.len() > c.MAX_FIELD_NAME ||
         !clean(value) || value.len() > c.MAX_FIELD_VALUE || p.overrides.len() >= c.PARTS { return false }
-    var x = Override { sheet: sheet, reference: [], field: [], value: [] }
+    if (custom || remove) && !c.valid_field(field, value) { return false }
+    if remove && (value.len() > 0 || (!custom && assembly_field(field))) { return false }
+    // A user field may have the same spelling as an assembly flag.
+    var x = Override { sheet: sheet, reference: [], field: [], value: [], custom: custom && assembly_field(field), remove: remove }
     x.reference.extend(reference)
     x.field.extend(field)
     x.value.extend(value)
@@ -161,10 +168,21 @@ fn append_override(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8]
 }
 
 pub fn set_field(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: &[u8]) -> bool {
-    if !append_override(p, sheet, reference, field, value) { return fail(p, "Invalid channel parameter") }
+    put_parameter(p, sheet, reference, field, value, false, false)
+}
+
+// None hides an inherited field. Some("") keeps the property with an
+// explicitly empty value. The reusable drawing is left untouched.
+pub fn set_custom(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: Option<&[u8]>) -> bool {
+    if let Some(text) = value { return put_parameter(p, sheet, reference, field, text, true, false) }
+    put_parameter(p, sheet, reference, field, "", true, true)
+}
+
+fn put_parameter(p: &mut Project, sheet: usize, reference: &[u8], field: &[u8], value: &[u8], custom: bool, remove: bool) -> bool {
+    if !append_override(p, sheet, reference, field, value, custom, remove) { return fail(p, "Invalid channel parameter") }
     let last = p.overrides.len() - 1
     for i in 0..last {
-        if p.overrides[i].sheet == sheet && str.eq(&p.overrides[i].reference, reference) &&
+        if p.overrides[i].sheet == sheet && p.overrides[i].custom == p.overrides[last].custom && str.eq(&p.overrides[i].reference, reference) &&
             str.eq_ignore_case(&p.overrides[i].field, field) {
             p.overrides[i] = p.overrides[last]
             let _ = p.overrides.pop()

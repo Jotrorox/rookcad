@@ -85,20 +85,29 @@ fn apply_instance(p: &mut Project, index: usize, s: &mut c.Sheet, local: &mut [R
         s.parts[i].number = number
     }
     var fields = intern.new()
-    var used: [map.Slot<(u32, u32), bool>; >..] = []
-    for x in &p.overrides {
-        if x.sheet != index { continue }
-        let key = match intern.lookup(&pool, &x.reference) {
-            Some(id) => id, None => return problem(p, "Parameter points at missing part ", &x.reference),
-        }
-        var normal = x.field
-        for j in 0..normal.len() { if normal[j] >= 65 && normal[j] <= 90 { normal[j] += 32 } }
-        let field = intern.intern(&mut fields, &normal)
-        if map.insert(&mut used, (key, field), true).is_some() { return problem(p, "Duplicate parameter ", &x.field) }
-        var i = map.get(&heads, key).unwrap()
-        while i != NONE {
-            if !apply_field(s, i, &x.field, &x.value) { return problem(p, "Invalid parameter ", &x.field) }
-            i = next[i]
+    var used: [map.Slot<(u32, u32, bool), bool>; >..] = []
+    // Free inherited slots before assigning new properties. A package
+    // with a full field table can then exchange one key for another.
+    for pass in 0..2 {
+        for x in &p.overrides {
+            if x.sheet != index || x.remove != (pass == 0) { continue }
+            let key = match intern.lookup(&pool, &x.reference) {
+                Some(id) => id, None => return problem(p, "Parameter points at missing part ", &x.reference),
+            }
+            var normal = x.field
+            for j in 0..normal.len() { if normal[j] >= 65 && normal[j] <= 90 { normal[j] += 32 } }
+            let field = intern.intern(&mut fields, &normal)
+            if map.insert(&mut used, (key, field, x.custom), true).is_some() { return problem(p, "Duplicate parameter ", &x.field) }
+            var i = map.get(&heads, key).unwrap()
+            while i != NONE {
+                let ok = if x.remove {
+                    c.find_field(s, &s.parts[i], &x.field).is_none() || c.erase_field(s, i, &x.field)
+                } else if x.custom {
+                    c.assign_field(s, i, &x.field, &x.value)
+                } else { apply_field(s, i, &x.field, &x.value) }
+                if !ok { return problem(p, "Invalid parameter ", &x.field) }
+                i = next[i]
+            }
         }
     }
     instance_waivers(p, index, s)
