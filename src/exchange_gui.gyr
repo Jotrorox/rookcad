@@ -3,6 +3,7 @@ use editor.Editor
 use project
 use circuit as c
 use interchange as ix
+use interchange.preview as pv
 use interchange.projects as kp
 use win
 use win.Key
@@ -77,22 +78,27 @@ fn review_gui(e: &mut Editor, path: &[u8], creating: bool) {
         else { row.field.extend(ix.title(v.kind)) }
         if !ed.review_push(e, row) { return }
     }
-    for i in 0..p.board.placements.len() {
-        if let Some(q) = ix.locate(&p, &e.sheet, i) {
-            var row = ed.ReviewRow { key: q.reference, field: [], pad: [], schematic: review_position(q.schematic),
-                board: review_position(q.board), forward: false, back: false, selected: false, part: q.part }
-            row.field.extend(&q.layer)
-            let other = &p.board.placements[i].reference
-            if !str.eq(other, &row.key) {
-                row.field.extend("  ")
-                row.field.extend(other)
-            }
-            if !ed.review_push(e, row) { return }
+    if !ix.preview(&mut e.exchange.board, &p, &e.sheet) {
+        pv.reset(&mut e.exchange.board)
+        e.exchange.board.partial = true
+    }
+    for i in 0..e.exchange.board.parts.len() {
+        let q = e.exchange.board.parts[i]
+        let at = c.nm((q.at.x * 1000000.0).round() as i64, (q.at.y * 1000000.0).round() as i64)
+        var row = ed.ReviewRow { key: q.reference, field: [], pad: [], schematic: [],
+            board: review_position(at), forward: false, back: false, selected: false, part: q.part }
+        if q.part < e.sheet.parts.len() { row.schematic = review_position(q.schematic) }
+        row.field.extend(if q.back { "B.Cu" } else { "F.Cu" })
+        if !str.eq(&q.source, &row.key) {
+            row.field.extend("  ")
+            row.field.extend(&q.source)
         }
+        if !ed.review_push(e, row) { return }
     }
     if p.changes.len() > 0 && ix.selected(&p, false) == 0 && ix.selected(&p, true) > 0 {
         ed.exchange_direction(e, true)
     }
+    ed.exchange_start(e)
 }
 
 fn focus_from_review(e: &mut Editor) {
@@ -103,11 +109,26 @@ fn focus_from_review(e: &mut Editor) {
         ed.note(e, "No matching symbol on this sheet")
         return
     }
-    let at = e.sheet.parts[v.part].at
+    let pad = ed.exchange_pad(e)
+    if pad != pv.NO && e.exchange.board.pads[pad].part >= e.sheet.parts.len() {
+        ed.note(e, "No schematic terminal for this pad")
+        return
+    }
     e.menu = 0
     ed.clear_group(e)
+    if pad != pv.NO {
+        let q = e.exchange.board.pads[pad]
+        e.selected = q.part
+        ed.focus(e, q.schematic)
+        e.highlight = Some(q.schematic)
+        var buf: [u8; 448] = undefined
+        let n = fmt.write(&mut buf, "{}.{}    {}    PCB  {:.4}, {:.4} mm", &v.key, &q.number,
+            &e.exchange.board.names[q.net], q.at.x, q.at.y).unwrap()
+        ed.note(e, &buf[0..n])
+        return
+    }
     e.selected = v.part
-    ed.focus(e, at)
+    ed.focus(e, e.sheet.parts[v.part].at)
     if e.exchange.placements {
         var buf: [u8; 416] = undefined
         let n = fmt.write(&mut buf, "{}    PCB  {}    {} mm", &v.key, &v.field, &v.board).unwrap()

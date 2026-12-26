@@ -1,0 +1,237 @@
+use editor as ed
+use editor.Editor
+use interchange.preview as pv
+use gfx
+use fmt
+use str
+
+const MAP_X: f32 = 248.0
+const MAP_Y: f32 = 92.0
+const MAP_W: f32 = 550.0
+const MAP_H: f32 = 296.0
+const MAP_PAPER: u32 = 0x101921
+const MAP_FRONT: u32 = 0xEEA26C
+const MAP_BACK: u32 = 0x76ABEB
+
+fn map_window(e: &Editor, x: f32, y: f32) -> pv.Window {
+    let foot = if e.exchange.zoomed { ed.exchange_foot(e, e.row) } else { pv.NO }
+    pv.fit(&e.exchange.board, foot, x + MAP_X, y + MAP_Y, MAP_W, MAP_H)
+}
+
+fn can_locate(e: &Editor) -> bool {
+    let pad = ed.exchange_pad(e)
+    let foot = ed.exchange_foot(e, e.row)
+    let m = &e.exchange.board
+    if pad < m.pads.len() { return m.pads[pad].part < e.sheet.parts.len() }
+    foot < m.parts.len() && m.parts[foot].part < e.sheet.parts.len()
+}
+
+fn board_click(e: &mut Editor, x: f32, y: f32) -> u8 {
+    if y >= REVIEW_TOP && y < REVIEW_FOOT && x >= 18.0 && x < 238.0 {
+        let i = review_first(e) + ((y - REVIEW_TOP) / REVIEW_STEP) as usize
+        if i < ed.exchange_rows(e) { e.row = i
+            e.exchange.pad = pv.NO }
+    } else if x >= MAP_X && x < MAP_X + MAP_W && y >= MAP_Y && y < MAP_Y + MAP_H {
+        let v = map_window(e, 0.0, 0.0)
+        let (foot, pad) = pv.pick(&e.exchange.board, v, x, y)
+        if foot != pv.NO { ed.exchange_pick(e, foot, pad) }
+    } else if y >= REVIEW_FOOT + 32.0 && y <= REVIEW_FOOT + 66.0 {
+        if x >= 18.0 && x < 100.0 { e.menu = 0 }
+        if x >= 108.0 && x < 245.0 { e.exchange.zoomed = !e.exchange.zoomed }
+        if x >= 392.0 && x < 505.0 { ed.exchange_cycle(e, false) }
+        if x >= 513.0 && x < 626.0 { ed.exchange_cycle(e, true) }
+        if x >= 634.0 && x < 798.0 && can_locate(e) { return ed.FOCUS_PCB }
+    }
+    0
+}
+
+fn board_grid(d: &mut Draw, v: pv.Window, x: f32, y: f32) {
+    var step = v.zoom
+    if step <= 0.0 { return }
+    while step < 20.0 { step *= 10.0 }
+    while step > 52.0 { step *= 0.5 }
+    let y0 = v.top + ((y - v.top) / step).ceil() * step
+    var u = v.left + ((x - v.left) / step).ceil() * step
+    while u < x + MAP_W {
+        var t = y0
+        while t < y + MAP_H {
+            rect(d, u - 0.8, t - 0.8, 1.6, 1.6, 0.8, 0x2C3949)
+            t += step
+        }
+        u += step
+    }
+}
+
+fn board_ink(k: u8) -> u32 {
+    match k {
+        pv.FRONT => MAP_FRONT,
+        pv.BACK => MAP_BACK,
+        pv.EDGE => 0xAEBDCC,
+        pv.BODY => 0x687A8A,
+        pv.SILK => 0xBECCD7,
+        _ => 0x9086AD,
+    }
+}
+
+fn board_lines(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize) -> bool {
+    for s in &m.lines {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+        let (a, b) = pv.screen(v, s.a)
+        let (u, t) = pv.screen(v, s.b)
+        let w = (s.width as f32 * v.zoom).max(if s.kind == pv.EDGE { 1.5 } else { 0.9 })
+        if a.max(u) + w < x || b.max(t) + w < y || a.min(u) - w > x + MAP_W || b.min(t) - w > y + MAP_H { continue }
+        ln(d, a, b, u, t, w, if s.net != 0 && s.net == net { MINT } else { board_ink(s.kind) })
+    }
+    true
+}
+
+fn board_contact(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, radius: f32, angle: f32, color: u32) {
+    let a = d.scale
+    gfx.turned_rect(d.r, (x - w * 0.5) * a, (y - h * 0.5) * a, w * a, h * a,
+        radius * a, x * a, y * a, angle, gfx.rgb(color))
+}
+
+fn board_pads(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize, active: usize) -> bool {
+    for i in 0..m.pads.len() {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+        let p = &m.pads[i]
+        let (u, t) = pv.screen(v, p.at)
+        let w = (p.width as f32 * v.zoom).max(1.0)
+        let h = (p.height as f32 * v.zoom).max(1.0)
+        let reach = w.max(h)
+        if u + reach < x || u - reach > x + MAP_W || t + reach < y || t - reach > y + MAP_H { continue }
+        let angle = -p.angle as f32
+        let radius = p.radius as f32 * v.zoom
+        let ink = if p.net == net && net != 0 { MINT } else if p.foot == pv.NO { 0xABBBCD }
+            else if m.parts[p.foot].back { MAP_BACK } else { MAP_FRONT }
+        if active == i {
+            board_contact(d, u, t, w + 7.0, h + 7.0, radius + 3.5, angle, FG)
+            board_contact(d, u, t, w + 4.0, h + 4.0, radius + 2.0, angle, MAP_PAPER)
+        }
+        board_contact(d, u, t, w, h, radius, angle, ink)
+        var span = w.min(h)
+        if p.drill_x > 0.0 {
+            let a = p.drill_x as f32 * v.zoom
+            let b = p.drill_y as f32 * v.zoom
+            span = a.min(b)
+            board_contact(d, u, t, a, b, span * 0.5, angle, MAP_PAPER)
+        }
+        if p.number.len() > 0 {
+            let size = (span * 0.62).min(span / p.number.len() as f32).min(14.0)
+            if size > 8.5 { mono(d, u, t + size * 0.32, size, &p.number, if p.drill_x > 0.0 { FG } else { MAP_PAPER }, true) }
+        }
+    }
+    true
+}
+
+fn board_mark(d: &mut Draw, v: pv.Window, f: &pv.Foot, active: bool) {
+    let (a, b) = pv.screen(v, pv.xy(f.bounds.x, f.bounds.y))
+    let (u, t) = pv.screen(v, pv.xy(f.bounds.u, f.bounds.v))
+    if active {
+        for i in 0..4 {
+            let left = i % 2 == 0
+            let top = i < 2
+            let x = if left { a - 4.0 } else { u + 4.0 }
+            let y = if top { b - 4.0 } else { t + 4.0 }
+            ln(d, x, y, x + (if left { 7.0 } else { -7.0 }), y, 1.5, MINT)
+            ln(d, x, y, x, y + (if top { 7.0 } else { -7.0 }), 1.5, MINT)
+        }
+    }
+    let width = f.source.len() as f32 * 7.0 + 10.0
+    if active || (u - a >= width + 10.0 && t - b > 24.0) {
+        let x = (a + u) * 0.5
+        rect(d, x - width * 0.5, b - 24.0, width, 18.0, 4.0, if active { ACTIVE } else { MAP_PAPER })
+        mono(d, x, b - 11.0, 11.0, &f.source, if active { MINT } else { FG }, true)
+    }
+}
+
+fn board_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, foot: usize, pad: usize) {
+    let m = &e.exchange.board
+    let a = d.scale
+    let v = map_window(e, x, y)
+    let u = x + MAP_X
+    let t = y + MAP_Y
+    rect(d, u, t, MAP_W, MAP_H, 7.0, MAP_PAPER)
+    if m.parts.len() == 0 && m.lines.len() == 0 {
+        text(d, u + 18.0, t + MAP_H * 0.5, 14.0, if e.exchange.creating { "Resolve footprint conflicts to preview this board" }
+            else if m.partial { "Board preview unavailable" } else { "No board geometry" }, MUTED)
+        return
+    }
+    gfx.push_clip(d.r, u * a, t * a, MAP_W * a, MAP_H * a)
+    board_grid(d, v, u, t)
+    let net: usize = if pad == pv.NO { 0 } else { m.pads[pad].net }
+    var partial = m.partial
+    if !board_lines(d, m, v, u, t, net) { partial = true }
+    if !board_pads(d, m, v, u, t, net, pad) { partial = true }
+    for i in 0..m.parts.len() {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { partial = true
+            break }
+        let f = &m.parts[i]
+        let (sx, sy) = pv.screen(v, f.at)
+        if i != foot && sx >= u && sx < u + MAP_W && sy >= t && sy < t + MAP_H { board_mark(d, v, f, false) }
+    }
+    if foot < m.parts.len() { board_mark(d, v, &m.parts[foot], true) }
+    gfx.pop_clip(d.r)
+    if partial || e.exchange.creating {
+        rect(d, u + 8.0, t + 8.0, 126.0, 20.0, 4.0, PANEL)
+        mono(d, u + 71.0, t + 22.0, 11.0, if partial { "Partial preview" } else { "Placement draft" }, WARM, true)
+    }
+}
+
+fn board_details(d: &mut Draw, e: &Editor, x: f32, y: f32, foot: usize, pad: usize) {
+    let m = &e.exchange.board
+    if foot >= m.parts.len() { return }
+    let f = &m.parts[foot]
+    var buf: [u8; 440] = undefined
+    var at = f.at
+    if pad < m.pads.len() {
+        let p = &m.pads[pad]
+        at = p.at
+        let n = fmt.write(&mut buf, "{}.{}   {}", &f.source, &p.number, &m.names[p.net]).unwrap()
+        review_text(d, x + MAP_X, y + 409.0, &buf[0..n], 42, MINT)
+    } else {
+        let n = fmt.write(&mut buf, "{}   {}    {} pads", &f.source, if f.back { "B.Cu" } else { "F.Cu" }, f.end - f.first).unwrap()
+        review_text(d, x + MAP_X, y + 409.0, &buf[0..n], 42, MINT)
+    }
+    let n = fmt.write(&mut buf, "{:.4}, {:.4} mm", at.x, at.y).unwrap()
+    review_text(d, x + 570.0, y + 409.0, &buf[0..n], 31, FG)
+    review_text(d, x + MAP_X, y + 430.0, &f.footprint, 44, MUTED)
+    if !can_locate(e) { review_text(d, x + 591.0, y + 430.0, "No schematic link", 28, WARM) }
+    else if !str.eq(&f.reference, &f.source) {
+        let k = fmt.write(&mut buf, "Schematic  {}", &f.reference).unwrap()
+        review_text(d, x + 591.0, y + 430.0, &buf[0..k], 28, BLUE)
+    }
+}
+
+fn board_panel(d: &mut Draw, e: &Editor, x: f32, y: f32) {
+    let rows = ed.exchange_rows(e)
+    let foot = ed.exchange_foot(e, e.row)
+    let pad = ed.exchange_pad(e)
+    text(d, x + 24.0, y + 105.0, 12.0, "PCB ref", MUTED)
+    text(d, x + 123.0, y + 105.0, 12.0, "Layer", MUTED)
+    text(d, x + 183.0, y + 105.0, 12.0, "Pads", MUTED)
+    rect(d, x + 18.0, y + 114.0, 218.0, 1.0, 0.0, EDGE)
+    if rows == 0 { text(d, x + 24.0, y + 147.0, 13.0, if e.query.len() == 0 { "No placements" } else { "No matching placements" }, MUTED) }
+    let start = review_first(e).min(rows)
+    for i in start..(start + ed.REVIEW_ROWS).min(rows) {
+        let at = y + REVIEW_TOP + (i - start) as f32 * REVIEW_STEP
+        let hot = e.mx >= x + 18.0 && e.mx < x + 238.0 && e.my >= at && e.my < at + REVIEW_STEP
+        if hot || i == e.row { rect(d, x + 18.0, at, 218.0, 31.0, 5.0, if i == e.row { ACTIVE } else { HOVER }) }
+        let f = &e.exchange.board.parts[ed.exchange_foot(e, i)]
+        review_text(d, x + 24.0, at + 20.0, &f.source, 13, if i == e.row { MINT } else { FG })
+        mono(d, x + 123.0, at + 20.0, 12.0, if f.back { "B.Cu" } else { "F.Cu" }, if f.back { MAP_BACK } else { MAP_FRONT }, false)
+        var buf: [u8; 32] = undefined
+        let k = fmt.write(&mut buf, "{}", f.end - f.first).unwrap()
+        mono(d, x + 185.0, at + 20.0, 12.0, &buf[0..k], FG, false)
+    }
+    board_preview(d, e, x, y, foot, pad)
+    board_details(d, e, x, y, foot, pad)
+    let y0 = y + REVIEW_FOOT
+    rect(d, x + 18.0, y0, 780.0, 1.0, 0.0, EDGE)
+    text(d, x + 20.0, y0 + 20.0, 12.0, "Click a pad to trace its net      Left / Right   Cycle pads      Tab   Review changes      Enter   Locate", MUTED)
+    review_button(d, x + 18.0, y0 + 32.0, 82.0, "Close", false)
+    review_button(d, x + 108.0, y0 + 32.0, 137.0, if e.exchange.zoomed { "Fit board" } else { "Fit footprint" }, false)
+    review_button(d, x + 392.0, y0 + 32.0, 113.0, "Previous pad", false)
+    review_button(d, x + 513.0, y0 + 32.0, 113.0, "Next pad", false)
+    review_button(d, x + 634.0, y0 + 32.0, 164.0, "Locate schematic", can_locate(e))
+}

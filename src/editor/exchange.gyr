@@ -1,4 +1,5 @@
 use circuit as c
+use interchange.preview as pv
 use str
 use win.Key
 
@@ -32,10 +33,11 @@ pub struct Exchange {
     pub revision: u64, pub fingerprint: u64,
     pub conflicts: usize, pub changes: usize, pub selected: usize,
     pub placements: bool, pub reverse: bool, pub rows: [ReviewRow; >..<],
+    pub board: pv.BoardMap, pub pad: usize, pub zoomed: bool, change_row: usize,
 }
 pub fn exchange() -> Exchange {
     Exchange { path: [], source: [], creating: false, revision: 0, fingerprint: 0, conflicts: 0, changes: 0,
-        selected: 0, placements: false, reverse: false, rows: [] }
+        selected: 0, placements: false, reverse: false, rows: [], board: pv.empty(), pad: pv.NO, zoomed: false, change_row: 0 }
 }
 pub struct ReviewRow {
     pub key: [u8; ..32], pub field: [u8; ..48], pub pad: [u8; ..32],
@@ -50,6 +52,10 @@ static var fresh: bool = false
 
 pub fn reset_exchange(e: &mut Editor) {
     fresh = false
+    pv.reset(&mut e.exchange.board)
+    e.exchange.pad = pv.NO
+    e.exchange.zoomed = false
+    e.exchange.change_row = 0
     e.exchange.rows.clear()
     e.exchange.path.clear()
     e.exchange.source.clear()
@@ -87,6 +93,16 @@ pub fn review_push(e: &mut Editor, row: ReviewRow) -> bool {
     true
 }
 
+fn matches_foot(m: &pv.BoardMap, id: usize, query: &[u8]) -> bool {
+    let f = &m.parts[id]
+    if matches(&f.uuid, query) || matches(&f.footprint, query) { return true }
+    for i in f.first..f.end {
+        let pad = &m.pads[i]
+        if matches(&m.names[pad.net], query) { return true }
+    }
+    false
+}
+
 pub fn exchange_rows(e: &Editor) -> usize {
     if fresh && last_tab == e.exchange.placements && str.eq(&last_query, &e.query) { return filtered.len() }
     filtered.clear()
@@ -98,7 +114,8 @@ pub fn exchange_rows(e: &Editor) -> usize {
     for i in a..b {
         let v = &e.exchange.rows[i]
         if e.query.len() == 0 || matches(&v.key, &e.query) || matches(&v.board, &e.query) ||
-            matches(&v.schematic, &e.query) || matches(&v.field, &e.query) || matches(&v.pad, &e.query) {
+            matches(&v.schematic, &e.query) || matches(&v.field, &e.query) || matches(&v.pad, &e.query) ||
+            (last_tab && matches_foot(&e.exchange.board, i - a, &e.query)) {
             filtered.push(i).unwrap()
         }
     }
@@ -106,6 +123,105 @@ pub fn exchange_rows(e: &Editor) -> usize {
 }
 
 pub fn exchange_row(e: &Editor, index: usize) -> ReviewRow { e.exchange.rows[filtered[index]] }
+
+pub fn exchange_foot(e: &Editor, row: usize) -> usize {
+    if !e.exchange.placements || row >= exchange_rows(e) { return pv.NO }
+    filtered[row] - e.exchange.changes
+}
+
+pub fn exchange_pad(e: &Editor) -> usize {
+    let pad = e.exchange.pad
+    if pad < e.exchange.board.pads.len() && e.exchange.board.pads[pad].foot == exchange_foot(e, e.row) { pad }
+    else { pv.NO }
+}
+
+fn select_review_row(e: &mut Editor, index: usize) {
+    for i in 0..exchange_rows(e) {
+        if filtered[i] == index {
+            e.row = i
+            return
+        }
+    }
+    e.query.clear()
+    e.row = if e.exchange.placements { index - e.exchange.changes } else { index }
+}
+
+pub fn exchange_pick(e: &mut Editor, foot: usize, pad: usize) {
+    if foot >= e.exchange.board.parts.len() { return }
+    e.exchange.placements = true
+    e.exchange.pad = pad
+    select_review_row(e, e.exchange.changes + foot)
+}
+
+pub fn exchange_cycle(e: &mut Editor, next: bool) {
+    let foot = exchange_foot(e, e.row)
+    if foot >= e.exchange.board.parts.len() { return }
+    let f = &e.exchange.board.parts[foot]
+    if f.first >= f.end { return }
+    let pad = exchange_pad(e)
+    if next { e.exchange.pad = if pad == pv.NO || pad + 1 == f.end { f.first } else { pad + 1 } }
+    else { e.exchange.pad = if pad == pv.NO || pad == f.first { f.end - 1 } else { pad - 1 } }
+}
+
+fn same_review_part(e: &Editor, i: usize, j: usize) -> bool {
+    i < e.sheet.parts.len() && j < e.sheet.parts.len() && c.same_package(&e.sheet.parts[i], &e.sheet.parts[j])
+}
+
+// Keep the target when switching between an ECO and its affected package.
+// The schematic lead may be a different unit from the selected pad.
+fn exchange_tab(e: &mut Editor) {
+    let present = e.row < exchange_rows(e)
+    if e.exchange.placements {
+        let foot = exchange_foot(e, e.row)
+        let pad = exchange_pad(e)
+        e.exchange.placements = false
+        e.row = 0
+        if !present || foot >= e.exchange.board.parts.len() { return }
+        let f = &e.exchange.board.parts[foot]
+        var best = pv.NO
+        for i in 0..e.exchange.changes {
+            let v = &e.exchange.rows[i]
+            if same_review_part(e, v.part, f.part) || str.eq(&v.key, &f.source) {
+                if best == pv.NO || i == e.exchange.change_row { best = i }
+                if pad != pv.NO && str.eq(&e.exchange.board.pads[pad].number, &v.pad) { best = i
+                    break }
+            }
+        }
+        if best != pv.NO { select_review_row(e, best) }
+        return
+    }
+    if present { e.exchange.change_row = filtered[e.row] }
+    e.exchange.placements = true
+    e.exchange.pad = pv.NO
+    e.row = 0
+    if !present { return }
+    let v = e.exchange.rows[e.exchange.change_row]
+    for i in 0..e.exchange.board.parts.len() {
+        let f = &e.exchange.board.parts[i]
+        if same_review_part(e, v.part, f.part) || (f.part >= e.sheet.parts.len() && str.eq(&f.source, &v.key)) {
+            var pad = pv.NO
+            for j in f.first..f.end {
+                if v.pad.len() > 0 && str.eq(&v.pad, &e.exchange.board.pads[j].number) { pad = j
+                    break }
+            }
+            exchange_pick(e, i, pad)
+            return
+        }
+    }
+}
+
+pub fn exchange_start(e: &mut Editor) {
+    if e.selected >= e.sheet.parts.len() { return }
+    for i in 0..exchange_rows(e) {
+        if same_review_part(e, e.selected, e.exchange.rows[filtered[i]].part) { e.row = i
+            return }
+    }
+    for i in 0..e.exchange.board.parts.len() {
+        if same_review_part(e, e.selected, e.exchange.board.parts[i].part) { exchange_pick(e, i, pv.NO)
+            return }
+    }
+}
+
 pub fn exchange_toggle(e: &mut Editor, index: usize) {
     if index >= exchange_rows(e) { return }
     e.row = index
@@ -127,6 +243,10 @@ pub fn review_all(e: &mut Editor) {
 }
 
 pub fn exchange_direction(e: &mut Editor, reverse: bool) {
+    if reverse == e.exchange.reverse {
+        if e.exchange.placements { exchange_tab(e) }
+        return
+    }
     e.exchange.reverse = reverse
     e.exchange.placements = false
     e.exchange.selected = 0
@@ -140,17 +260,14 @@ pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
     match k {
         Key.Escape => { e.menu = 0 }
         Key.Return | Key.PadEnter => {
-            if e.exchange.placements { return FOCUS_PCB }
+            if e.exchange.placements && e.row < n { return FOCUS_PCB }
             exchange_toggle(e, e.row)
         }
-        Key.Tab => {
-            e.exchange.placements = !e.exchange.placements
-            e.row = 0
-        }
+        Key.Tab => exchange_tab(e),
         Key.Up => scroll_menu(e, false),
         Key.Down => scroll_menu(e, true),
-        Key.Left => exchange_direction(e, false),
-        Key.Right => exchange_direction(e, true),
+        Key.Left => { if e.exchange.placements { exchange_cycle(e, false) } else { exchange_direction(e, false) } }
+        Key.Right => { if e.exchange.placements { exchange_cycle(e, true) } else { exchange_direction(e, true) } }
         Key.PageDown => { e.row = (e.row + REVIEW_ROWS).min(last) }
         Key.PageUp => { e.row = e.row.max(REVIEW_ROWS) - REVIEW_ROWS }
         Key.Home => { e.row = 0 }
