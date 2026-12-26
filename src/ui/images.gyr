@@ -7,6 +7,7 @@ use gfx
 use gfx.xform.Transform
 use gpu
 use img.ops
+use img.png
 
 // The canvas, print proof and placement ghost use the same GPU texture.
 // A changed library epoch invalidates symbol keys. Panning, zooming and
@@ -78,15 +79,19 @@ fn picture_area(r: &mut gfx.Renderer, tex: &gpu.Texture, s: &c.Sheet, p: &c.Part
     if let Some(area) = cached(key, gray) { return Some(area) }
     var rgba: [u8; >..] = []
     let (w, h) = match dr.image_pixels(s, p, &mut rgba) { Some(size) => size, None => return None }
+    fit_pixels(r, tex, key, w, h, &mut rgba, gray)
+}
+
+fn fit_pixels(r: &mut gfx.Renderer, tex: &gpu.Texture, key: u64, w: usize, h: usize, rgba: &mut [u8], gray: bool) -> Option<Region> {
     let side = gpu.raw_texture(tex).width
     if w > side as usize || h > side as usize {
         var filtered: [u8; >..] = []
-        let small = match ops.thumbnail(w as u32, h as u32, &rgba, side, side, &mut filtered) {
+        let small = match ops.thumbnail(w as u32, h as u32, rgba, side, side, &mut filtered) {
             Ok(v) => v, Err(_) => return None,
         }
         return cache_pixels(r, tex, key, small.width, small.height, &mut filtered, gray)
     }
-    cache_pixels(r, tex, key, w as u32, h as u32, &mut rgba, gray)
+    cache_pixels(r, tex, key, w as u32, h as u32, rgba, gray)
 }
 
 fn photo(r: &mut gfx.Renderer, tex: &gpu.Texture, area: Region, x: f32, y: f32, w: f32, h: f32, turn: u8, mirror: bool, opacity: f32) {
@@ -156,4 +161,27 @@ fn proof_images(d: &mut Draw, e: &Editor, left: f32, top: f32, k: f32) {
             break
         }
     }
+}
+
+fn pending_picture(r: &mut gfx.Renderer, tex: &gpu.Texture, a: &ed.Artwork) -> Option<Region> {
+    let key = a.photo_id | 0x8000000000000000
+    if let Some(area) = cached(key, false) { return Some(area) }
+    var rgba: [u8; >..] = []
+    let size = match png.decode(&a.encoded, &mut rgba) { Ok(v) => v, Err(_) => return None }
+    fit_pixels(r, tex, key, size.width as usize, size.height as usize, &mut rgba, false)
+}
+
+fn preview_photo(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, h: f32) {
+    let tex = match d.images { Some(v) => v, None => return }
+    let a = &e.art
+    let edit = a.index < e.sheet.parts.len()
+    let turn = if edit { e.sheet.parts[a.index].turn } else { 0 }
+    let mirror = edit && e.sheet.parts[a.index].mirror
+    let region = if a.encoded.len() != 0 { pending_picture(d.r, tex, a) } else if edit { picture_area(d.r, tex, &e.sheet, &e.sheet.parts[a.index], false) } else { None }
+    if let Some(area) = region {
+        let sw = area.w as f32
+        let sh = area.h as f32
+        let z = if turn % 2 == 0 { ((w - 18.0) / sw).min((h - 18.0) / sh) } else { ((w - 18.0) / sh).min((h - 18.0) / sw) }
+        photo(d.r, tex, area, (x + w * 0.5) * d.scale, (y + h * 0.5) * d.scale, sw * z * d.scale, sh * z * d.scale, turn, mirror, 1.0)
+    } else { mono(d, x + w * 0.5, y + h * 0.5, 12.0, "No image selected", MUTED, true) }
 }

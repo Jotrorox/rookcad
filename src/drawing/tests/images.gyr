@@ -1,4 +1,5 @@
 use drawing as dr
+use editor as ed
 use project
 use circuit as c
 use str
@@ -80,4 +81,57 @@ fn image_mirror_rotation_and_alpha_are_lossless_for_all_orientations() {
     var pixels: [u8; >..] = []
     assert(dr.image_pixels(&s, &converted, &mut pixels).is_some())
     assert(str.eq(&pixels, &[48, 132, 255, 255]))
+}
+
+#[test]
+fn picture_controls_retain_size_across_trace_and_replace_with_one_undo() {
+    var e = ed.init()
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    ed.motion(&mut e, 400.0, 310.0)
+    ed.graphic_command(&mut e, ed.GRAPHIC_BITMAP)
+    assert(e.art.item.kind == dr.IMAGE && !ed.graphic_apply(&mut e))
+    assert(ed.graphic_file(&mut e.art, "examples/drawing/rook.ppm"))
+    ed.graphic_control(&mut e, ed.ART_X, false)
+    ed.graphic_replace(&mut e.art, "18", false, false)
+    ed.graphic_control(&mut e, ed.ART_TRACE, false)
+    assert(e.art.item.kind == dr.BITMAP && e.art.bitmap.nx == 9)
+    ed.graphic_control(&mut e, ed.ART_EMBED, false)
+    assert(e.art.item.kind == dr.IMAGE && e.art.item.delta.y == 20000000)
+    assert(ed.graphic_apply(&mut e))
+    ed.action(&mut e, ed.TURN)
+    ed.action(&mut e, ed.MIRROR)
+    ed.press(&mut e, 1, false)
+    let before = e.sheet.parts[0]
+    assert(dr.embedded(&before) && before.turn % 2 == 1 && before.mirror)
+
+    var root: [u8; >..] = []
+    temp.create_dir("rook-picture-", &mut root).unwrap()
+    let path = artwork_path(&root, "replacement.ppm")
+    file.write_all(&path, "P3 3 2 1   0 1 1  1 1 0  1 0 1   0 0 0  1 1 1  1 0 0").unwrap()
+    ed.graphic_command(&mut e, ed.GRAPHIC_EDIT)
+    assert(e.art.index == 0 && e.art.encoded.len() == 0)
+    assert(ed.graphic_file(&mut e.art, &path))
+    assert(e.art.item.delta.x == 18000000 && e.art.item.delta.y == 12000000)
+    let id = e.art.photo_id
+    file.write_all(&path, "P3 invalid").unwrap()
+    assert(!ed.graphic_file(&mut e.art, &path) && e.art.photo_id == id)
+    dir.remove_all(&root).unwrap()
+    assert(ed.graphic_apply(&mut e))
+    let changed = e.sheet.parts[0]
+    assert(changed.uid == before.uid && changed.symbol != before.symbol && c.same(changed.at, before.at))
+    assert(changed.turn == before.turn && changed.mirror && changed.group == before.group)
+    var pixels: [u8; >..] = []
+    assert(dr.image_pixels(&e.sheet, &changed, &mut pixels).is_some() && pixels.len() == 24)
+    assert(pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 255)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[0].symbol == before.symbol)
+    ed.undo(&mut e, true)
+    assert(e.sheet.parts[0].symbol == changed.symbol)
+    e.selected = 0
+    assert(ed.edit_graphic(&mut e))
+    ed.graphic_control(&mut e, ed.ART_Y, false)
+    ed.graphic_replace(&mut e.art, "0", false, false)
+    assert(!ed.graphic_apply(&mut e) && e.sheet.parts[0].symbol == changed.symbol)
+    ed.graphic_control(&mut e, ed.ART_CANCEL, false)
+    assert(e.sheet.parts[0].symbol == changed.symbol)
 }
