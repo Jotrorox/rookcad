@@ -1,0 +1,221 @@
+use sexpr as sx
+use str
+use collections.map
+use circuit as c
+
+// Board geometry remains in source space. A placement at (x, y) on a
+// board is not a request to reposition the symbol on the schematic.
+pub struct Placement {
+    pub reference: [u8; ..32], pub value: [u8; ..192], pub footprint: [u8; ..256],
+    pub uuid: [u8; ..36], pub symbol: [u8; ..36], pub at: c.Point, pub angle: f64,
+    pub back: bool, pub locked: bool, pub board_only: bool, pub dnp: bool,
+    pub first: usize, pub pads: usize, node: usize, ref_node: usize, val_node: usize,
+}
+
+struct Pad { node: usize, net: usize, owner: usize }
+struct BoardNet { id: u32, name: usize, declaration: usize, routed: bool }
+struct Binding { net: usize, node: usize, name: usize, owner: usize }
+
+// Net zero always represents an unassigned pad. Old boards have a numbered
+// net table. KiCad 10 boards instead name nets at each pad, track and via.
+pub struct Board {
+    pub placements: [Placement; >..<], src: Document, path: [u8; ..2048], pub version: u32,
+    pads: [Pad; >..<], nets: [BoardNet; >..<], uses: [Binding; >..<],
+    numeric: bool, last_code: u32,
+}
+pub fn board() -> Board {
+    Board { src: document(), path: [], placements: [], pads: [], nets: [], uses: [], numeric: false, last_code: 0, version: 0 }
+}
+
+fn uuid_ok(id: &[u8]) -> bool {
+    if id.len() != 36 { return false }
+    var set = false
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if id[i] != b'-' { return false }
+        } else {
+            if !str.is_hex(id[i]) { return false }
+            if id[i] != b'0' { set = true }
+        }
+    }
+    set
+}
+
+fn item_id(t: &sx.Tree, k: usize) -> &[u8] {
+    let v = attribute(t, k, "uuid")
+    if v.len() != 0 { v } else { attribute(t, k, "tstamp") }
+}
+
+fn flag_node(t: &sx.Tree, node: usize, key: &[u8]) -> usize {
+    var i = sx.first(t, node)
+    while i != sx.NONE {
+        if str.eq(sx.text(t, i), key) { return i }
+        i = sx.next(t, i)
+    }
+    sx.NONE
+}
+
+fn board_prop(t: &sx.Tree, k: usize, key: &[u8]) -> usize {
+    let v = property(t, k, key)
+    if v != sx.NONE { return sx.nth(t, v, 2) }
+    var item = sx.child(t, k, "fp_text")
+    while item != sx.NONE {
+        if str.eq(sx.head(t, item), "fp_text") && str.eq_ignore_case(sx.arg(t, item, 1), key) { return sx.nth(t, item, 2) }
+        item = sx.next(t, item)
+    }
+    sx.NONE
+}
+
+fn board_position(t: &sx.Tree, k: usize) -> Option<c.Point> {
+    let at = sx.child(t, k, "at")
+    let x = sx.nm(t, at, 1).unwrap_or(c.LIMIT + 1)
+    let y = sx.nm(t, at, 2).unwrap_or(c.LIMIT + 1)
+    let p = c.nm(x, y)
+    if c.inside(p) { Some(p) } else { None }
+}
+
+fn add_placement(b: &mut Board, k: usize, r: &mut Report) -> bool {
+    let t = &b.src.tree
+    let ref_node = board_prop(t, k, "Reference")
+    let val_node = board_prop(t, k, "Value")
+    let reference = sx.text(t, ref_node)
+    let val = sx.text(t, val_node)
+    let package = sx.arg(t, k, 1)
+    let link = attribute(t, k, "path")
+    let tail = if let Some(i) = str.rfind(link, b'/') { &link[i + 1..link.len()] } else { link }
+    let uid = item_id(t, k)
+    if reference.len() == 0 || reference.len() > 32 || val.len() > 192 || package.len() > 256 ||
+        (uid.len() > 0 && !uuid_ok(uid)) || (tail.len() > 0 && !uuid_ok(tail)) {
+        return fail(r, "Unsupported board footprint identity or field length", reference)
+    }
+    let attr = sx.child(t, k, "attr")
+    let at = match board_position(t, k) { Some(pt) => pt, None => return fail(r, "Invalid footprint position", reference) }
+    let orientation = sx.number(t, sx.child(t, k, "at"), 3).unwrap_or(0.0)
+    var place = Placement {
+        reference: [], value: [], footprint: [], uuid: [], symbol: [], at: at, angle: orientation,
+        back: str.eq(attribute(t, k, "layer"), "B.Cu"),
+        locked: flag_node(t, k, "locked") != sx.NONE || str.eq(attribute(t, k, "locked"), "yes"),
+        board_only: flag_node(t, attr, "board_only") != sx.NONE, dnp: flag_node(t, attr, "dnp") != sx.NONE,
+        first: b.pads.len(), pads: 0, node: k, ref_node: ref_node, val_node: val_node,
+    }
+    place.reference.extend(reference)
+    place.value.extend(val)
+    place.footprint.extend(package)
+    place.uuid.extend(uid)
+    place.symbol.extend(tail)
+    if b.placements.len() >= c.PARTS || !b.placements.try_reserve(1) { return fail(r, "Too many footprints on board", "") }
+    b.placements.push(place)
+    true
+}
+
+fn net_text(b: &Board, index: usize) -> &[u8] {
+    sx.text(&b.src.tree, b.nets[index].name)
+}
+pub fn pad_number(b: &Board, index: usize) -> &[u8] {
+    if index >= b.pads.len() { return "" }
+    sx.arg(&b.src.tree, b.pads[index].node, 1)
+}
+pub fn pad_net(b: &Board, index: usize) -> &[u8] {
+    if index >= b.pads.len() { return "" }
+    net_text(b, b.pads[index].net)
+}
+
+fn parse_board(b: &mut Board, r: &mut Report) -> bool {
+    let t = &b.src.tree
+    b.version = str.parse_u32(attribute(t, sx.ROOT, "version")).unwrap_or(0)
+    b.numeric = b.version < 20250000 || sx.child(t, sx.ROOT, "net") != sx.NONE
+    b.last_code = 0
+    b.nets.push(BoardNet { id: 0, name: sx.NONE, declaration: sx.NONE, routed: false })
+    var codes: [map.Slot<u32, usize>; >..] = []
+    var names: [map.Slot<&[u8], usize>; >..] = []
+    var k = sx.child(t, sx.ROOT, "net")
+    while k != sx.NONE {
+        let n = k
+        k = sx.next(t, n)
+        if !str.eq(sx.head(t, n), "net") { continue }
+        let id = str.parse_u32(sx.arg(t, n, 1)).unwrap_or(0xFFFFFFFF)
+        let token = sx.nth(t, n, 2)
+        let name = sx.text(t, token)
+        if token == sx.NONE || sx.list(t, token) || id >= 0x7FFFFFFF || (id == 0) != (name.len() == 0) {
+            return fail(r, "Invalid board net declaration", name)
+        }
+        let index = if id == 0 { 0 } else { b.nets.len() }
+        if map.insert(&mut codes, id, index).is_some() || map.insert(&mut names, name, index).is_some() {
+            return fail(r, "Duplicate board net identifier", name)
+        }
+        b.last_code = b.last_code.max(id)
+        if id > 0 {
+            if !b.nets.try_reserve(1) { return fail(r, "Too many board nets", "") }
+            b.nets.push(BoardNet { id: id, name: token, declaration: n, routed: false })
+        }
+    }
+
+    // Visit *all* net bindings in source order. A zone or a via can be the
+    // sole evidence that an otherwise simple pad change would affect copper.
+    var stack: [usize; ..256] = []
+    k = sx.first(t, sx.ROOT)
+    while k != sx.NONE || stack.len() > 0 {
+        if k == sx.NONE {
+            k = sx.next(t, stack.pop().unwrap())
+            continue
+        }
+        if !sx.list(t, k) {
+            k = sx.next(t, k)
+            continue
+        }
+        let parent = if stack.len() == 0 { sx.ROOT } else { stack[stack.len() - 1] }
+        let tag = sx.head(t, k)
+        if parent == sx.ROOT && str.eq(tag, "footprint") {
+            if !add_placement(b, k, r) { return false }
+        } else if str.eq(tag, "pad") && b.placements.len() > 0 && b.placements[b.placements.len() - 1].node == parent {
+            let at = b.placements.len() - 1
+            if !b.pads.try_reserve(1) { return fail(r, "Too many pads", "") }
+            b.placements[at].pads += 1
+            b.pads.push(Pad { node: k, net: 0, owner: at })
+        } else if parent != sx.ROOT && str.eq(tag, "net") {
+            let token = sx.nth(t, k, if b.numeric { 2 } else { 1 })
+            let name = sx.text(t, token)
+            var net: usize = 0
+            if b.numeric {
+                let code = str.parse_u32(sx.arg(t, k, 1)).unwrap_or(0xFFFFFFFF)
+                if code != 0 {
+                    net = match map.get(&codes, code) { Some(i) => i, None => return fail(r, "Unknown board net number", sx.arg(t, k, 1)) }
+                }
+                if token != sx.NONE && !str.eq(net_text(b, net), name) {
+                    return fail(r, "Board pad has inconsistent net number and name", name)
+                }
+            } else if token == sx.NONE || sx.list(t, token) {
+                return fail(r, "Invalid named board net", "")
+            } else if name.len() > 0 {
+                net = map.get(&names, name).unwrap_or(b.nets.len())
+                if net == b.nets.len() {
+                    if !b.nets.try_reserve(1) { return fail(r, "Too many board nets", "") }
+                    let _ = map.insert(&mut names, name, net)
+                    b.nets.push(BoardNet { id: 0, name: token, declaration: sx.NONE, routed: false })
+                }
+            }
+            if b.pads.len() > 0 && b.pads[b.pads.len() - 1].node == parent {
+                let i = b.pads.len() - 1
+                if sx.child(t, parent, "net") != k { return fail(r, "Pad assigned to multiple nets", name) }
+                b.pads[i].net = net
+            } else if net > 0 { b.nets[net].routed = true }
+            if !b.uses.try_reserve(1) { return fail(r, "Too many board net bindings", "") }
+            b.uses.push(Binding { net: net, node: k, name: token, owner: parent })
+        }
+        if stack.push(k).is_none() { return fail(r, "Board nesting limit exceeded", "") }
+        k = sx.first(t, k)
+    }
+    true
+}
+
+pub fn read_board(b: &mut Board, name: &[u8], r: &mut Report) -> bool {
+    r = report()
+    b.path.clear()
+    b.nets.clear()
+    b.pads.clear()
+    b.uses.clear()
+    b.placements.clear()
+    if !read_doc(&mut b.src, name, "kicad_pcb", r) || !parse_board(b, r) { return false }
+    b.path.extend(name)
+    true
+}

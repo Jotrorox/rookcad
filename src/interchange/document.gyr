@@ -1,0 +1,192 @@
+use sexpr as sx
+use str
+use str.utf8
+use os.file
+use os.sys
+use storage
+use collections.vec
+use fmt
+
+// All imports are staged. Source spans also let PCB updates leave routing,
+// manufacturer fields, comments, drawing details and extension nodes alone.
+const MAX_FILE: usize = 128 * 1024 * 1024
+struct Document { data: [u8; >..<], tree: sx.Tree }
+fn document() -> Document { Document { data: [], tree: sx.tree() } }
+
+pub struct Report {
+    pub message: [u8; ..256], pub warnings: usize, pub symbols: usize,
+    pub wires: usize, pub labels: usize, pub sheets: usize,
+    pub ignored: usize, pub simplified: usize,
+}
+pub fn report() -> Report {
+    Report { message: [], warnings: 0, symbols: 0, wires: 0, labels: 0, sheets: 0, ignored: 0, simplified: 0 }
+}
+
+fn describe(r: &mut Report, text: &[u8], detail: &[u8]) {
+    r.message.clear()
+    r.message.extend(text)
+    if detail.len() > 0 && text.len() < 254 {
+        r.message.extend("  ")
+        let n = utf8.valid_up_to(&detail[0..detail.len().min(256 - r.message.len())])
+        r.message.extend(&detail[0..n])
+    }
+}
+fn fail(r: &mut Report, reason: &[u8], detail: &[u8]) -> bool {
+    describe(r, reason, detail)
+    false
+}
+fn warn(r: &mut Report, reason: &[u8], detail: &[u8]) {
+    if r.warnings == 0 { describe(r, reason, detail) }
+    r.warnings += 1
+}
+fn attribute(t: &sx.Tree, id: usize, key: &[u8]) -> &[u8] {
+    sx.arg(t, sx.child(t, id, key), 1)
+}
+
+fn property(t: &sx.Tree, id: usize, key: &[u8]) -> usize {
+    var k = sx.child(t, id, "property")
+    while k != sx.NONE {
+        if str.eq(sx.head(t, k), "property") && str.eq_ignore_case(sx.arg(t, k, 1), key) { return k }
+        k = sx.next(t, k)
+    }
+    sx.NONE
+}
+fn value(t: &sx.Tree, id: usize, name: &[u8]) -> &[u8] {
+    sx.arg(t, property(t, id, name), 2)
+}
+
+fn load_bytes(out: &mut [u8; >..<], name: &[u8]) -> bool {
+    out.clear()
+    if name.len() == 0 || name.len() > 2048 || str.find(name, 0).is_some() || !file.is_file(name) { return false }
+    let f = match file.open(name) { Ok(f) => f, Err(_) => return false }
+    let n = file.size(&f).unwrap_or(0)
+    let ok = n > 0 && n <= MAX_FILE as u64 && storage.grow(out, n as usize) && file.read_exact_at(&f, out, 0).is_ok()
+    let closed = file.close(f).is_ok()
+    ok && closed
+}
+
+fn read_doc(d: &mut Document, name: &[u8], kind: &[u8], r: &mut Report) -> bool {
+    if !load_bytes(&mut d.data, name) { return fail(r, "Cannot read file or file exceeds 128 MiB", name) }
+    if !sx.parse(&mut d.tree, &d.data) {
+        var buf: [u8; 32] = undefined
+        let n = fmt.write(&mut buf, "{}", d.tree.error).unwrap()
+        return fail(r, "Malformed KiCad document at byte", &buf[0..n])
+    }
+    if !str.eq(sx.head(&d.tree, sx.ROOT), kind) { return fail(r, "Expected KiCad document type", kind) }
+    if str.parse_u32(attribute(&d.tree, sx.ROOT, "version")).unwrap_or(0) < 20200000 {
+        return fail(r, "Expected a KiCad 6 or newer document", name)
+    }
+    true
+}
+
+// Like the native handoff writer, use an exclusive create. Input and output
+// can never alias, even through symlinks or case folding on the host.
+fn write_new(name: &[u8], data: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 2048 || str.find(name, 0).is_some() { return false }
+    var f = match file.open_with(name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, file.MODE) {
+        Ok(f) => f, Err(_) => return false,
+    }
+    let wrote = file.write(&mut f, data).is_ok() && file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if !wrote || !closed { let _ = file.remove(name) }
+    wrote && closed
+}
+
+fn quote(out: &mut [u8; >..], bytes: &[u8]) {
+    out.push(34)
+    for b in bytes {
+        match b {
+            34 | 92 => { out.push(92)
+                out.push(b) }
+            9 => out.extend("\\t"),
+            10 => out.extend("\\n"),
+            13 => out.extend("\\r"),
+            _ => out.push(b),
+        }
+    }
+    out.push(34)
+}
+
+fn mm(out: &mut [u8; >..], v: i64) {
+    if v < 0 { out.push(45) }
+    let n = v.abs()
+    str.push_i64(out, n / 1000000)
+    var tail = n % 1000000
+    if tail == 0 { return }
+    out.push(46)
+    var k: i64 = 100000
+    while tail != 0 {
+        out.push(48 + (tail / k) as u8)
+        tail %= k
+        k /= 10
+    }
+}
+
+struct Edit { start: usize, end: usize, at: usize, size: usize }
+struct Patches { edits: [Edit; >..], text: [u8; >..], failed: bool }
+fn patches() -> Patches { Patches { edits: [], text: [], failed: false } }
+
+fn replace(p: &mut Patches, start: usize, end: usize, text: &[u8]) {
+    if p.failed { return }
+    if start > end || p.text.len() + text.len() > MAX_FILE || !p.text.try_reserve(text.len()) ||
+        !p.edits.try_reserve(1) { p.failed = true
+        return }
+    p.edits.push(Edit { start: start, end: end, at: p.text.len(), size: text.len() })
+    p.text.extend(text)
+}
+
+fn change(p: &mut Patches, t: &sx.Tree, node: usize, text: &[u8]) {
+    let (a, b) = sx.span(t, node)
+    if a >= b { p.failed = true
+        return }
+    replace(p, a, b, text)
+}
+
+fn insert(p: &mut Patches, t: &sx.Tree, parent: usize, text: &[u8]) {
+    let (a, b) = sx.span(t, parent)
+    if a >= b || !sx.list(t, parent) { p.failed = true
+        return }
+    replace(p, b - 1, b - 1, text)
+}
+
+fn set_string(p: &mut Patches, t: &sx.Tree, node: usize, text: &[u8]) {
+    if node == sx.NONE || sx.list(t, node) { p.failed = true
+        return }
+    if str.eq(sx.text(t, node), text) { return }
+    var bytes: [u8; >..] = []
+    quote(&mut bytes, text)
+    change(p, t, node, &bytes)
+}
+
+fn edit_before(a: Edit, b: Edit) -> bool {
+    if a.start != b.start { return a.start < b.start }
+    if a.end != b.end { return a.end < b.end }
+    a.at < b.at
+}
+
+// Keep the original file order independently of the order the user
+// selected changes in. Conflicting replacements abort the whole write.
+fn patch_bytes(p: &mut Patches, src: &[u8], out: &mut [u8; >..]) -> bool {
+    if p.failed || src.len() > MAX_FILE { return false }
+    vec.sort(&mut p.edits, edit_before)
+    var consumed: usize = 0
+    for v in &p.edits {
+        if v.start < consumed || v.end > src.len() { return false }
+        let count = v.start - consumed + v.size
+        if out.len() + count > MAX_FILE || !out.try_reserve(count) { return false }
+        out.extend(&src[consumed..v.start])
+        out.extend(&p.text[v.at..v.at + v.size])
+        consumed = v.end
+    }
+    if out.len() + src.len() - consumed > MAX_FILE || !out.try_reserve(src.len() - consumed) { return false }
+    out.extend(&src[consumed..src.len()])
+    true
+}
+
+fn save_patches(name: &[u8], d: &Document, p: &mut Patches) -> bool {
+    var out: [u8; >..] = []
+    if !patch_bytes(p, &d.data, &mut out) { return false }
+    // Parse the result again before creating a user-visible output file.
+    var checked = sx.tree()
+    sx.parse(&mut checked, &out) && str.eq(sx.head(&checked, sx.ROOT), sx.head(&d.tree, sx.ROOT)) && write_new(name, &out)
+}
