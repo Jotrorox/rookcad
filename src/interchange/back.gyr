@@ -1,4 +1,5 @@
 use circuit as c
+use drawing as dr
 use str
 use sexpr as sx
 use collections.map
@@ -47,7 +48,61 @@ pub fn selected(p: &Plan, reverse: bool) -> usize {
     count
 }
 
+// A longer value or reference can extend the visible symbol across an
+// area edge. Such a change would silently modify package rules in the
+// opposite direction to the selected board edits. Check the entire batch.
+fn reviewed_areas(p: &Plan, next: &c.Sheet, r: &mut Report) -> bool {
+    var graphic = false
+    var active = false
+    for part in &next.parts {
+        if part.area_rules != 0 { active = true }
+        if dr.component_flag(part) { graphic = true }
+    }
+    if active {
+        var masks: [u8; >..] = []
+        c.area_effects(next, &mut masks)
+        for i in 0..next.parts.len() {
+            if c.area_mask(&masks, i) != p.packages[i].area {
+                return fail(r, "Change crosses a rule area. Move the field or edit the boundary first.", &ref_name(&next.parts[i]))
+            }
+        }
+    }
+    if !graphic { return true }
+    var owners: [usize; >..] = []
+    for pack in &p.packages { owners.push(pack.lead) }
+    var classes: [dr.ComponentClass; >..<] = []
+    var unused: [dr.UnusedFlag; >..] = []
+    if !dr.collect_classes(next, &owners, &mut classes, &mut unused) { return fail(r, "Cannot verify component classes", "") }
+    dr.order_classes(&mut classes)
+    var i: usize = 0
+    for item in &classes {
+        if !item.graphic { continue }
+        while i < p.classes.len() && !p.classes[i].graphic { i += 1 }
+        if i >= p.classes.len() || p.classes[i].package != item.package || !str.eq(&p.classes[i].name, &item.name) {
+            return fail(r, "Change would alter a component class. Check rule area edges.", &item.name)
+        }
+        i += 1
+    }
+    while i < p.classes.len() {
+        if p.classes[i].graphic { return fail(r, "Change would remove a component class. Check rule area edges.", &p.classes[i].name) }
+        i += 1
+    }
+    true
+}
+
 pub fn back(p: &Plan, s: &mut c.Sheet) -> bool {
+    var r = report()
+    back_report(p, s, &mut r)
+}
+
+pub fn back_report(p: &Plan, s: &mut c.Sheet, r: &mut Report) -> bool {
+    reset_report(r)
+    if apply_back(p, s, r) { return true }
+    if r.message.len() == 0 { describe(r, "Check for stale files, duplicate references or changed connections.", "") }
+    false
+}
+
+fn apply_back(p: &Plan, s: &mut c.Sheet, r: &mut Report) -> bool {
     if selected(p, true) == 0 || !current(p, s) { return false }
     var next = c.empty()
     c.copy(&mut next, s)
@@ -113,7 +168,7 @@ pub fn back(p: &Plan, s: &mut c.Sheet) -> bool {
             if lead == i && map.insert(&mut refs, designator(&ref_name(&next.parts[i])), true).is_some() { return false }
         }
     }
-    if !c.valid(&next) || !c.preserves_pins(s, &next) { return false }
+    if !c.valid(&next) || !c.preserves_pins(s, &next) || !reviewed_areas(p, &next, r) { return false }
     c.copy(s, &next)
     true
 }
