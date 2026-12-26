@@ -1,0 +1,62 @@
+use collections.map
+use str
+
+fn off_step(q: Point, step: i64) -> bool { q.x % step != 0 || q.y % step != 0 }
+
+fn check_component_grid(g: &mut Graph, s: &Sheet) {
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if g.erc.parts[i].unknown { continue }
+        if v.kind == ART && (str.eq(&v.value, BUS_RUN_TAG) || str.eq(&v.value, BUS_ENTRY_TAG)) {
+            if let Some((a, b)) = bus_segment(s, v) {
+                if off_step(a, s.grid) { add_issue(g, s, OFF_GRID_ENDPOINT, i, a, NONE) }
+                if (str.eq(&v.value, BUS_ENTRY_TAG) || !off_step(a, s.grid)) && off_step(b, s.grid) {
+                    add_issue(g, s, OFF_GRID_ENDPOINT, i, b, NONE)
+                }
+            }
+        } else if physical(v.kind) || v.kind == POWER_FLAG || supply_label(v) {
+            for j in 0..count(v) {
+                let at = g.pins_now[g.pin_start[i] + j]
+                if !off_step(at, s.grid) || terminal_role(s, v, j) == UNCONNECTED { continue }
+                // One placement fix can bring hundreds of pads back
+                // onto the grid. Pick the first unwaived contact.
+                let before = g.erc.count + g.erc.deferred.len()
+                add_issue(g, s, OFF_GRID_ENDPOINT, i, at, j)
+                if before != g.erc.count + g.erc.deferred.len() { break }
+            }
+        }
+    }
+}
+
+// Named nets can be joined across the page by labels. An unnamed wire
+// island has no such path and can be diagnosed on this drawing alone.
+// Count arms, not total degree, so a pin on a tee is not a four-way join.
+fn check_connections(g: &mut Graph, s: &Sheet) {
+    let grid = severity(&s.policy, OFF_GRID_ENDPOINT) > IGNORE && s.grid > 0
+    let floating = severity(&s.policy, ISOLATED_WIRE) > IGNORE
+    let crosses = severity(&s.policy, FOUR_WAY) > IGNORE
+    if !grid && !floating && !crosses { return }
+    if grid { check_component_grid(g, s) }
+    var runs: [map.Slot<usize, bool>; >..] = []
+    var arms: [map.Slot<usize, usize>; >..] = []
+    for i in 0..s.wires.len() {
+        let w = &s.wires[i]
+        let a = g.wire_a[i]
+        let b = g.wire_b[i]
+        if grid {
+            if off_step(w.a, s.grid) { add_issue(g, s, OFF_GRID_ENDPOINT, PARTS + i, w.a, NONE) } else if off_step(w.b, s.grid) { add_issue(g, s, OFF_GRID_ENDPOINT, PARTS + i, w.b, NONE) }
+        }
+        let r = g.erc.anchors[a].net as usize
+        if floating && g.erc.anchors[r].terminals == 0 && g.table[r].label == NONE &&
+            map.insert(&mut runs, r, true).is_none() {
+            add_issue(g, s, ISOLATED_WIRE, PARTS + i, w.a, NONE)
+        }
+        if !crosses { continue }
+        for k in [a, b] {
+            if g.table[k].degree < 4 { continue }
+            let count = map.get(&arms, k).unwrap_or(0) + 1
+            let _ = map.insert(&mut arms, k, count)
+            if count == 4 { add_issue(g, s, FOUR_WAY, PARTS + i, g.table[k].at, NONE) }
+        }
+    }
+}
