@@ -264,6 +264,27 @@ cp -R examples/exchange/Example.pretty examples/exchange/fp-lib-table "$work/reb
 kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
 ```
 
+## Inspect the import report
+
+A project import with warnings writes `import-report.json` next to
+`project.rookpro`. To request that report for a single sheet, supply
+a new JSON filename as the last argument.
+
+```sh
+./rookcad --import-kicad "$sample.kicad_sch" "$work/review.rooksch" "$work/import.json"
+```
+
+The report lists each issue with a category, message and, where available,
+the affected item UUID and a sample such as the field or net name.
+`instance` is the one-based sheet index in the manifest. Zero denotes the
+project as a whole. A shared sheet can appear once for each use.
+`source-only` marks data that remains in KiCad. `simplified` means the
+native representation differs. An `advisory` calls for a review, for
+example if a symbol needed a reference or a footprint could not be copied.
+The summary counts all warnings. Up to 65,536 details are included and
+`unlisted` counts the remainder. These import warnings are separate from
+electrical rule checks.
+
 ## Import and round-trip boundaries
 
 - The reader accepts modern S-expression files and was exercised with KiCad

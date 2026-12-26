@@ -1,0 +1,84 @@
+use str.utf8
+use storage
+use encoding.json
+
+pub const SOURCE_ONLY: u8 = 1
+pub const SIMPLIFIED: u8 = 2
+pub const ADVISORY: u8 = 3
+const MAX_NOTICES: usize = 65536
+
+// Sheet instance numbers follow the generated manifest, starting at 1.
+// Instance 0 denotes the project settings or an overall conversion issue.
+pub struct Notice {
+    pub instance: usize, pub kind: u8,
+    pub message: [u8; ..128], pub detail: [u8; ..192], pub uuid: [u8; ..36],
+}
+
+pub fn warning_name(kind: u8) -> &[u8] {
+    match kind { SOURCE_ONLY => "source-only", SIMPLIFIED => "simplified", _ => "advisory" }
+}
+
+pub fn warning(r: &mut Report, kind: u8, instance: usize, message: &[u8], detail: &[u8], uuid: &[u8]) {
+    if r.warnings == 0 { describe(r, message, if detail.len() > 0 { detail } else { uuid }) }
+    r.warnings += 1
+    if kind == SOURCE_ONLY { r.ignored += 1 }
+    if kind == SIMPLIFIED { r.simplified += 1 }
+    if r.items.len() >= MAX_NOTICES || !r.items.try_reserve(1) { return }
+    var n = Notice { instance: instance, kind: kind, message: [], detail: [], uuid: [] }
+    n.message.extend(&message[0..utf8.valid_up_to(&message[0..message.len().min(128)])])
+    n.detail.extend(&detail[0..utf8.valid_up_to(&detail[0..detail.len().min(192)])])
+    if uuid_ok(uuid) { n.uuid.extend(uuid) }
+    r.items.push(n)
+}
+
+// An ambiguous routing pass can retry with the full set of leads.
+// Restore both the counters and the log to avoid duplicate diagnostics.
+struct Checkpoint {
+    message: [u8; ..256], warnings: usize, symbols: usize, wires: usize, labels: usize,
+    sheets: usize, ignored: usize, simplified: usize, count: usize,
+}
+
+fn checkpoint(r: &Report) -> Checkpoint {
+    Checkpoint { message: r.message, warnings: r.warnings, symbols: r.symbols, wires: r.wires,
+        labels: r.labels, sheets: r.sheets, ignored: r.ignored, simplified: r.simplified, count: r.items.len() }
+}
+
+fn restore(r: &mut Report, v: &Checkpoint) {
+    r.message = v.message
+    r.warnings = v.warnings
+    r.symbols = v.symbols
+    r.wires = v.wires
+    r.labels = v.labels
+    r.sheets = v.sheets
+    r.ignored = v.ignored
+    r.simplified = v.simplified
+    while r.items.len() > v.count { let _ = r.items.pop() }
+}
+
+pub fn reset_report(r: &mut Report) {
+    r.items.clear()
+    restore(r, &Checkpoint { message: [], warnings: 0, symbols: 0, wires: 0, labels: 0, sheets: 0, ignored: 0, simplified: 0, count: 0 })
+}
+
+pub fn write_report(r: &Report, path: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    var needed: usize = 512
+    for n in &r.items { needed += 160 + n.uuid.len() + (n.message.len() + n.detail.len()) * 6 }
+    if !storage.grow(&mut data, needed) { return false }
+    var w = json.writer(&mut data)
+    w.begin_object().key("version").uint(1).key("sheets").uint(r.sheets as u64)
+    w.key("symbols").uint(r.symbols as u64).key("labels").uint(r.labels as u64).key("wires").uint(r.wires as u64)
+    w.key("warnings").uint(r.warnings as u64).key("source_only").uint(r.ignored as u64)
+    w.key("simplified").uint(r.simplified as u64).key("unlisted").uint((r.warnings - r.items.len()) as u64)
+    w.key("items").begin_array()
+    for n in &r.items {
+        w.begin_object().key("instance").uint(n.instance as u64).key("kind").str(warning_name(n.kind))
+        w.key("message").str(&n.message)
+        if n.detail.len() > 0 { w.key("detail").str(&n.detail) }
+        if n.uuid.len() > 0 { w.key("uuid").str(&n.uuid) }
+        w.end()
+    }
+    w.end().end()
+    let count = match w.finish() { Ok(n) => n, Err(_) => return false }
+    write_new(path, &data[0..count])
+}
