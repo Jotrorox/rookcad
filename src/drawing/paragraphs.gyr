@@ -1,0 +1,121 @@
+use symbols as sy
+use circuit as c
+use str
+use str.utf8
+
+// Retained text runs are individually renderable by readers of old files.
+// Keep the original paragraphs as well when layout adds soft breaks or
+// expands tabs. Changing the box or font must reflow the original words.
+const PARAGRAPH: &[u8] = "RookCAD:DrawingText"
+
+fn store_content(out: &mut sy.Symbol, data: &[u8]) -> bool {
+    var start: usize = 0
+    while start < data.len() {
+        let n = utf8.valid_up_to(&data[start..(start + 512).min(data.len())])
+        if n == 0 || !out.fields.try_reserve(1) { return false }
+        var chunk = sy.Property { name: [], value: [] }
+        chunk.name.extend(PARAGRAPH)
+        chunk.value.extend(&data[start..start + n])
+        out.fields.push(chunk)
+        start += n
+    }
+    true
+}
+
+pub fn stored_content(s: &c.Sheet, p: &c.Part) -> Option<Content> {
+    if p.kind != c.ART || !c.valid_symbol(s, p) { return None }
+    let entry = c.entry(s, p)
+    if entry.fields == 0 || entry.fields > 5 || entry.field + entry.fields > s.library.fields.len() { return None }
+    var out: Content = []
+    for i in entry.field..entry.field + entry.fields {
+        let f = &s.library.fields[i]
+        if !str.eq(&f.name, PARAGRAPH) || out.len() + f.value.len() > 2048 { return None }
+        out.extend(&f.value)
+    }
+    Some(out)
+}
+
+// Prefer whole words even if that means shrinking an oversized word.
+// The hard run boundary is in bytes and must never split a UTF-8 scalar.
+fn row_end(text: &[u8], limit: f64) -> usize {
+    let n = utf8.valid_up_to(&text[0..text.len().min(256)])
+    var word: usize = 0
+    var best: usize = 0
+    var width: f64 = 0.0
+    for i in 0..n + 1 {
+        if i == n && n < text.len() && text[n] != 32 { return if best > 0 { best } else { n } }
+        if i < n && text[i] != 32 { continue }
+        width += span(&text[word..i])
+        if width > limit && best > 0 { return best }
+        if i > word { best = i }
+        width += 0.65
+        word = i + 1
+    }
+    n
+}
+
+// The text editor also uses this mapping for hit testing, selection and
+// IME composition. Reserve room for 32 additional bytes of marked text.
+pub type DisplayLine = [u8; ..16640]
+pub type Positions = [u16; ..2081]
+pub fn display_line(raw: &[u8], expanded: &mut DisplayLine, positions: &mut Positions) -> bool {
+    if raw.len() > 2080 { return false }
+    expanded.clear()
+    positions.clear()
+    var column: usize = 0
+    for b in raw {
+        positions.push(expanded.len() as u16).unwrap()
+        if b == 9 {
+            let spaces = 8 - column % 8
+            for _i in 0..spaces { expanded.push(32).unwrap() }
+            column += spaces
+        } else {
+            if (b & 192) != 128 { column += 1 }
+            expanded.push(b).unwrap()
+        }
+    }
+    positions.push(expanded.len() as u16).unwrap()
+    true
+}
+
+fn paragraph(out: &mut sy.Symbol, raw: &[u8], limit: f64, changed: &mut bool) -> bool {
+    if raw.len() == 0 { return text_line(out, "", 0, 0, 1) }
+    var expanded: DisplayLine = []
+    var positions: Positions = []
+    if !display_line(raw, &mut expanded, &mut positions) { return false }
+    var width = limit
+    if str.find(raw, 9).is_some() {
+        // Eight character stops. Explicit columns should shrink together.
+        changed = true
+        width = 100000.0
+    } else if str.contains(raw, "    ") || str.contains(raw, "${") {
+        // Preserve aligned columns and template lines until publication.
+        width = 100000.0
+    }
+    var start: usize = 0
+    while start < expanded.len() {
+        let n = row_end(&expanded[start..expanded.len()], width)
+        if n == 0 || !text_line(out, &expanded[start..start + n], 0, 0, 1) { return false }
+        start += n
+        if start < expanded.len() {
+            changed = true
+            while start < expanded.len() && expanded[start] == 32 { start += 1 }
+        }
+    }
+    true
+}
+
+fn layout_rows(out: &mut sy.Symbol, v: &Spec) -> bool {
+    var lines = str.split(&v.text, 10)
+    var changed = false
+    var width = v.delta.x.abs() as f64
+    let size = v.style.size as f64
+    if let Some(inset) = v.typeface.margins { width -= (inset[0] + inset[2]) as f64 } else { width -= size * 1.6 }
+    let limit = width / (if v.typeface.width > 0 { v.typeface.width as f64 } else { size })
+    while let Some(row) = str.next(&mut lines) {
+        if v.kind == TEXT {
+            if !text_line(out, row, 0, 0, 1) { return false }
+        } else if !paragraph(out, row, limit, &mut changed) { return false }
+    }
+    !changed || store_content(out, &v.text)
+}

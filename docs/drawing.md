@@ -57,8 +57,13 @@ through the project navigator.
   border of a shape leaves its fill visible. A text box can also have
   neither. A filled polyline connects the last point to the first for the
   interior. The outline only follows the segments you placed.
-- Text size ranges from 0.01 to 20 mm. Each drawing supports 32 lines,
-  256 UTF-8 bytes per line and 2048 bytes overall. Text stays readable
+- Text size ranges from 0.01 to 20 mm. Each drawing supports 32 explicit
+  lines and 2048 UTF-8 bytes overall. Free notes allow 256 bytes per line.
+  Text boxes wrap long paragraphs and keep your original line breaks for
+  editing, search, replacement and KiCad export. Resize the box to reflow
+  the text. Paste a tabbed table or press Ctrl+Tab to insert a tab. Tabs
+  advance to the next multiple of eight characters. Aligned columns and
+  template lines shrink to fit the box. Text stays readable
   when a shape rotates through a half turn. PDF and SVG expand variables
   such as `${PROJECT}`, `${VARIANT}` and `${PAGE}` in notes and text boxes.
   The editor keeps the source expressions for future releases.
