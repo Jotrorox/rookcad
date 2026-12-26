@@ -34,11 +34,11 @@ pub const DEFAULT: Style = Style { color: 0x486684, width: NORMAL, size: 1524000
 // to them never rewrite the drawing or allocate a fresh definition.
 pub struct Spec {
     pub kind: u8, pub delta: c.Point, pub mid: c.Point,
-    pub style: Style, pub typeface: Typeface, pub text: Content, pub hidden: bool, pub image_scale: Option<f64>,
+    pub style: Style, pub typeface: Typeface, pub text: Content, pub hidden: bool, pub component: bool, pub image_scale: Option<f64>,
 }
 
 pub fn spec(kind: u8) -> Spec {
-    Spec { kind: kind, delta: c.nm(0, 0), mid: c.nm(0, 0), style: DEFAULT, typeface: TYPE, text: [], hidden: false, image_scale: None }
+    Spec { kind: kind, delta: c.nm(0, 0), mid: c.nm(0, 0), style: DEFAULT, typeface: TYPE, text: [], hidden: false, component: false, image_scale: None }
 }
 
 pub fn name(kind: u8) -> &[u8] {
@@ -67,7 +67,7 @@ pub fn valid(v: &Spec) -> bool {
     if v.kind == TEXT || v.kind == BOX {
         if !valid_type(&v.typeface) || (v.kind == TEXT && v.typeface.margins.is_some()) { return false }
     } else if !same_type(&v.typeface, &TYPE) { return false }
-    if v.hidden && !flag_kind(v.kind) { return false }
+    if (v.hidden || v.component) && !flag_kind(v.kind) { return false }
     if let Some(scale) = v.image_scale {
         if v.kind != IMAGE || !(scale > 0.0 && scale <= c.LIMIT as f64) { return false }
     }
@@ -180,7 +180,7 @@ pub fn read(s: &c.Sheet, p: &c.Part) -> Option<Spec> {
     let object = match json.parse(&entry.meta.description, &mut nodes) { Ok(v) => v, Err(_) => return None }
     let raw = match json.decode<Drawing>(object) { Ok(v) => v, Err(_) => return None }
     if raw.version != 1 { return None }
-    var v = Spec { kind: raw.kind, delta: raw.delta, mid: raw.mid, style: raw.style, typeface: raw.typeface.unwrap_or(TYPE), text: [], hidden: false, image_scale: raw.image_scale }
+    var v = Spec { kind: raw.kind, delta: raw.delta, mid: raw.mid, style: raw.style, typeface: raw.typeface.unwrap_or(TYPE), text: [], hidden: false, component: false, image_scale: raw.image_scale }
     if v.kind == TABLE {
         if !table_part(p) || entry.fields == 0 || entry.texts < 2 { return None }
     } else if v.kind == IMAGE {
@@ -188,6 +188,8 @@ pub fn read(s: &c.Sheet, p: &c.Part) -> Option<Spec> {
     } else if contour_kind(v.kind) {
         if entry.texts < (if v.kind == RULE_AREA { 3 } else { 2 }) || entry.texts > MAX_VERTICES { return None }
     } else if flag_kind(v.kind) {
+        if !directive_flag(p) { return None }
+        v.component = component_flag(p)
         v.hidden = entry.texts == 0
         v.text.extend(&entry.meta.value)
     } else if v.kind == TEXT || v.kind == BOX {
@@ -232,7 +234,7 @@ fn instance(s: &mut c.Sheet, sym: &mut sy.Symbol, v: &Spec, uid: u64, at: c.Poin
         part.value.extend(AREA_TAG)
     } else if flag_kind(v.kind) {
         part.value.clear()
-        part.value.extend(CLASS_TAG)
+        part.value.extend(if v.component { COMPONENT_CLASS_TAG } else { CLASS_TAG })
     }
     let (a, b) = c.symbol_bounds(s, &part)
     if !c.inside(a) || !c.inside(b) { return None }
@@ -248,7 +250,7 @@ pub fn make(s: &mut c.Sheet, v: &Spec, uid: u64, at: c.Point) -> Option<c.Part> 
 pub fn replace(s: &mut c.Sheet, i: usize, v: &Spec) -> bool {
     if i >= s.parts.len() || !valid(v) { return false }
     let original = s.parts[i]
-    if original.kind != c.ART || original.locked || table_part(&original) || class_flag(&original) != flag_kind(v.kind) { return false }
+    if original.kind != c.ART || original.locked || table_part(&original) || directive_flag(&original) != flag_kind(v.kind) { return false }
     var sym = sy.empty()
     if v.kind == IMAGE {
         if !rescale_image(&mut sym, s, &original, v) { return false }
@@ -259,7 +261,9 @@ pub fn replace(s: &mut c.Sheet, i: usize, v: &Spec) -> bool {
         if !scale_contour(&mut sym, s, &original, v) { return false }
     } else if rule_area(&original) || !geometry(&mut sym, v) { return false }
     let next = match instance(s, &mut sym, v, original.uid, original.at) { Some(p) => p, None => return false }
-    use_definition(s, i, next.symbol)
+    if !use_definition(s, i, next.symbol) { return false }
+    if flag_kind(v.kind) { s.parts[i].value = next.value }
+    true
 }
 
 fn use_definition(s: &mut c.Sheet, i: usize, symbol: u32) -> bool {

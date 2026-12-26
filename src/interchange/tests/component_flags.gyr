@@ -1,0 +1,67 @@
+use circuit as c
+use interchange as ix
+use os.temp
+use os.dir
+use str
+use drawing as dr
+use handoff
+use project
+
+#[test]
+fn component_flag_accepts_unused_netclass_and_preserves_source_fields() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-component-", &mut root).unwrap()
+    let source = exchange_file(&root, "original.kicad_sch")
+    let fresh = exchange_file(&root, "same.kicad_sch")
+    let edited = exchange_file(&root, "renamed.kicad_sch")
+    let switched = exchange_file(&root, "changed.kicad_sch")
+    let native = exchange_file(&root, "test.rooksch")
+    let body = "(netclass_flag \"\"(length 2.54)(shape round)(at 12 5 90)(uuid \"00000000-0000-0000-0000-000000000004\")(property \"Netclass\" \"\")(property \"Component Class\" \"Stage 1\" (at 14.54 3 0)(effects (font (size 1.27 1.27)(italic yes))(justify left))))"
+    exchange_write(&source, body)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    assert(s.parts.len() == 1 && r.ignored == 0 && r.simplified == 0 && dr.component_flag(&s.parts[0]))
+    assert(project.write_new(&s, &native) && project.load(&mut s, &native))
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var bytes: [u8; 8192] = undefined
+    let size = exchange_data(&fresh, &mut bytes)
+    assert(str.contains(&bytes[0..size], body))
+    var flag = dr.read(&s, &s.parts[0]).unwrap()
+    assert(flag.component && str.eq(&flag.text, "Stage 1"))
+    flag.text.clear()
+    flag.text.extend("Stage 2")
+    assert(dr.replace(&mut s, 0, &flag))
+    assert(ix.update(&s, &source, &edited, &mut r))
+    let changed = exchange_data(&edited, &mut bytes)
+    assert(str.contains(&bytes[0..changed], "(property \"Component Class\" \"Stage 2\""))
+    assert(str.contains(&bytes[0..changed], "(italic yes)") && str.contains(&bytes[0..changed], "(justify left)"))
+    var data: [u8; >..] = []
+    assert(handoff.schematic_bytes(&s, &mut data) && str.contains(&data, "(property \"Component Class\" \"Stage 2\""))
+    flag.component = false
+    assert(dr.replace(&mut s, 0, &flag) && dr.class_flag(&s.parts[0]))
+    assert(ix.update(&s, &edited, &switched, &mut r))
+    assert(ix.read(&mut s, &switched, &mut r))
+    assert(s.parts.len() == 1 && dr.class_flag(&s.parts[0]) && !dr.read(&s, &s.parts[0]).unwrap().component)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn net_and_component_directives_on_the_same_marker_have_distinct_identifiers() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-mixed-", &mut root).unwrap()
+    let source = exchange_file(&root, "original.kicad_sch")
+    let fresh = exchange_file(&root, "same.kicad_sch")
+    let body = "(directive_label \"\"(at 12 5)(uuid \"00000000-0000-0000-0000-000000000003\")(property \"Netclass\" \"Power\")(property \"Component Class\" \"Heater\")(property \"Component Class\" \"Hot\"))"
+    exchange_write(&source, body)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r) && r.ignored == 0 && r.simplified == 0)
+    assert(s.parts.len() == 3 && dr.class_flag(&s.parts[0]) && dr.component_flag(&s.parts[1]) && dr.component_flag(&s.parts[2]))
+    assert(s.parts[1].uid != s.parts[2].uid && s.parts[0].uid != s.parts[1].uid)
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var bytes: [u8; 8192] = undefined
+    let length = exchange_data(&fresh, &mut bytes)
+    assert(str.contains(&bytes[0..length], body))
+    dir.remove_all(&root).unwrap()
+}
