@@ -1,4 +1,6 @@
 use simulation as sim
+use publish as books
+use circuit as c
 use fmt
 use str
 use win
@@ -17,10 +19,10 @@ pub const SIM_CLOSE: u8 = 229
 
 pub struct SimWindow {
     pub session: u64, pub revision: u64, pub running: bool, pub pending: bool, pub cancel: bool,
-    pub source: [u8; ..2048], pub folder: [u8; ..2048], pub message: [u8; ..256], pub ok: bool,
+    pub variant: books.Key, pub source: [u8; ..2048], pub folder: [u8; ..2048], pub message: [u8; ..256], pub ok: bool,
 }
 const SIM_EMPTY: SimWindow = SimWindow { session: 0, revision: 0, running: false, pending: false, cancel: false,
-    source: [], folder: [], message: [], ok: true }
+    variant: [], source: [], folder: [], message: [], ok: true }
 static var simulation: SimWindow = SIM_EMPTY
 static var worker_session: u64 = 0
 static var setup_bytes: [u8; ..2 * 1024 * 1024] = []
@@ -68,6 +70,41 @@ pub fn sim_open(e: &mut Editor) {
     e.menu = SIMULATE
 }
 
+// Keep a simulation's assembly choice separate from the publisher. A
+// changed or missing recipe must be resolved again before a run or export.
+pub fn sim_variant(e: &Editor) {
+    if simulation.running { return }
+    let names = &e.printing.names
+    var prev: usize = 0
+    for i in 0..names.len() {
+        if str.eq(&simulation.variant, &names[i]) { prev = i + 1
+            break }
+    }
+    simulation.variant.clear()
+    if prev < names.len() { simulation.variant = names[prev] }
+    editing.stale = sim.result_cases() > 0
+    sim_notice(true, "Assembly selection applies to the next simulation and netlist export.")
+}
+
+fn sim_perform(s: &c.Sheet, worker: &mut sim.Worker, code: u8, path: &[u8]) -> sim.Status {
+    match code {
+        SIM_TEMPLATE => sim.setup(s, path),
+        SIM_RUN => sim.launch(worker, s, &setup_bytes, path),
+        _ => sim.save_deck(s, &setup_bytes, path),
+    }
+}
+
+fn sim_assembly(e: &Editor, worker: &mut sim.Worker, code: u8, path: &[u8]) -> sim.Status {
+    if simulation.variant.len() == 0 { return sim_perform(&e.sheet, worker, code, path) }
+    var opt = books.settings()
+    var assembly = c.empty()
+    if !books.resolve_ticket(&mut opt, &e.printing.ticket) || !books.select_variant(&mut opt, &simulation.variant) ||
+        !books.effective_sheet(&mut assembly, &e.sheet, &opt) {
+        return sim.Status { ok: false, message: "Check the selected variant and reload its publishing settings." }
+    }
+    sim_perform(&assembly, worker, code, path)
+}
+
 pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
     if code == SIM_CLOSE { editing.picking = 0
         sim_wave_release()
@@ -79,7 +116,6 @@ pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
         return
     }
     if code == SIM_COPY && simulation.folder.len() > 0 {
-        win.clipboard_set(&simulation.folder)
         sim_notice(true, "Results folder copied to clipboard.")
         return
     }
@@ -100,10 +136,10 @@ pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
         sim_notice(true, "Preparing simulation…")
         return
     }
+    var idle = sim.worker()
     let status = match code {
         SIM_SAVE => sim.save_settings(&setup_bytes, path),
-        SIM_TEMPLATE => sim.setup(&e.sheet, path),
-        SIM_EXPORT => sim.save_deck(&e.sheet, &setup_bytes, path),
+        SIM_TEMPLATE | SIM_EXPORT => sim_assembly(e, &mut idle, code, path),
         _ => return,
     }
     if status.ok && code == SIM_SAVE {
@@ -143,7 +179,7 @@ pub fn sim_step(e: &mut Editor, worker: &mut sim.Worker) -> bool {
             return true
         }
         worker_session = e.session
-        let status = sim.launch(worker, &e.sheet, &setup_bytes, &simulation.folder)
+        let status = sim_assembly(e, worker, SIM_RUN, &simulation.folder)
         if !status.ok { sim_done(e, status)
             return true }
     }
