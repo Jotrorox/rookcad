@@ -8,12 +8,56 @@ fn property_hidden(t: &sx.Tree, node: usize) -> bool {
     (h != sx.NONE && !str.eq(sx.arg(t, h, 1), "no")) || flag_node(t, node, "hide") != sx.NONE
 }
 
-fn read_anchor(t: &sx.Tree, object: usize, p: &c.Part, key: &[u8]) -> c.FieldAnchor {
-    let field = property(t, object, key)
-    if field == sx.NONE { return c.AUTO_ANCHOR }
-    var a = if let Some(q) = origin(t, sx.child(t, field, "at")) { c.position_field(p, q) } else { c.AUTO_ANCHOR }
-    a.hidden = property_hidden(t, field) || property_hidden(t, sx.child(t, field, "effects"))
-    a
+fn import_layouts(s: &mut c.Sheet, p: &mut c.Part, t: &sx.Tree, object: usize, r: &mut Report) -> bool {
+    var rows: c.FieldLayouts = []
+    var node = sx.child(t, object, "property")
+    while node != sx.NONE {
+        let f = node
+        node = sx.next(t, f)
+        if !str.eq(sx.head(t, f), "property") { continue }
+        let key = sx.arg(t, f, 1)
+        let slot = c.display_slot(s, p, key)
+        if slot == c.NONE { continue }
+        let effects = sx.child(t, f, "effects")
+        let font = sx.child(t, effects, "font")
+        let at = sx.child(t, f, "at")
+        let hidden = property_hidden(t, f) || property_hidden(t, effects)
+        var v = c.default_layout(slot)
+        if let Some(q) = origin(t, at) {
+            if slot < c.FIELD_FOOTPRINT || !hidden || !c.same(q, p.at) { v.anchor = c.position_field(p, q) }
+        }
+        v.anchor.hidden = hidden
+        let text = &mut v.style
+        let size = sx.child(t, font, "size")
+        let h = sx.nm(t, size, 1).unwrap_or(c.GRID)
+        let w = sx.nm(t, size, 2).unwrap_or(h)
+        let stroke = sx.nm(t, sx.child(t, font, "thickness"), 1).unwrap_or(0)
+        var exact = at == sx.NONE || origin(t, at).is_some()
+        if h > 0 && h <= 20000000 && w > 0 && w <= 20000000 && stroke >= 0 && stroke <= 20000000 {
+            text.height = h
+            text.width = if h == w { 0 } else { w }
+            text.thickness = stroke
+        } else { exact = false }
+        let face = attribute(t, font, "face")
+        if face.len() <= 128 && one_line(face) { text.face.extend(face) } else { exact = false }
+        if let Some(angle) = turn(t, f) { text.rotated = angle % 2 == 1 } else { exact = false }
+        text.bold = yes_or_token(t, font, "bold")
+        text.italic = yes_or_token(t, font, "italic")
+        text.ink = art_color(t, font)
+        text.show_name = yes_or_token(t, f, "show_name")
+        text.manual = yes_or_token(t, f, "do_not_autoplace")
+        let alignment = sx.child(t, effects, "justify")
+        var j = sx.nth(t, alignment, 1)
+        while j != sx.NONE {
+            let code = sx.text(t, j)
+            if str.eq(code, "left") { text.horizontal = c.ALIGN_START } else if str.eq(code, "right") { text.horizontal = c.ALIGN_END } else if str.eq(code, "top") { text.vertical = c.ALIGN_START } else if str.eq(code, "bottom") { text.vertical = c.ALIGN_END } else { exact = false }
+            j = sx.next(t, j)
+        }
+        text.follows = !hidden || v.anchor.fixed || !c.same_field_style(text, &c.DEFAULT_FIELD_STYLE)
+        if !exact { warning(r, SIMPLIFIED, r.sheets + 1, "Simplified property lettering", key, item_id(t, object)) }
+        if !c.stage_layout(p, &mut rows, v) { return fail(r, "Invalid property placement", key) }
+    }
+    c.store_layouts(s, p, &rows) || fail(r, "Cannot store property positions", value(t, object, "Reference"))
 }
 
 fn reveal(edits: &mut Patches, t: &sx.Tree, node: usize) {

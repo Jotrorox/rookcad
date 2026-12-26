@@ -1,0 +1,68 @@
+use circuit as c
+use interchange as ix
+use handoff
+use os.temp
+use os.file
+use os.dir
+use str
+
+fn lettered_source(path: &[u8]) {
+    var src: [u8; >..] = []
+    exchange_symbol(&mut src)
+    let mark = "(property \"Grade\" \"A\""
+    let pos = str.find_str(&src, mark).unwrap() + mark.len()
+    var out: [u8; >..] = []
+    out.extend(&src[0..pos])
+    out.extend(" (at 45.72 31.75 90)(show_name yes)(do_not_autoplace yes)(supplier 42)")
+    out.extend("(effects (font (size 1.016 0.9)(face \"Liberation Sans\")(bold yes)(italic yes)")
+    out.extend("(color 42 100 204 1)(thickness 0.18)(vendor_pen x))(justify left top)(private_setting 0))")
+    out.extend(&src[pos..src.len()])
+    file.write_all(path, &out).unwrap()
+}
+
+fn visible_gate(s: &c.Sheet) -> usize {
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if c.physical(p.kind) && p.unit == 1 { return i }
+    }
+    c.NONE
+}
+
+#[test]
+fn placed_field_orientation_and_font_are_per_unit_and_survive_regeneration() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-placed-field-", &mut folder).unwrap()
+    let source = exchange_file(&folder, "unit.kicad_sch")
+    let unchanged = exchange_file(&folder, "copy.kicad_sch")
+    let fresh = exchange_file(&folder, "fresh.kicad_sch")
+    lettered_source(&source)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    let i = visible_gate(&s)
+    let p = &s.parts[i]
+    let slot = c.display_slot(&s, p, "Grade")
+    let v = c.field_layout(&s, p, slot)
+    assert(v.anchor.fixed && !v.anchor.hidden)
+    assert(str.eq(&c.display_text(&s, p, &v), "Grade: A"))
+    let t = &v.style
+    assert(t.show_name && t.manual && t.bold && t.italic && t.rotated && t.follows)
+    assert(t.height == 1016000 && t.width == 900000 && t.thickness == 180000 && t.ink == Some(0x2A64CC))
+    assert(str.eq(&t.face, "Liberation Sans") && t.horizontal == c.ALIGN_START && t.vertical == c.ALIGN_START)
+    let page = c.page_style(p, v.style)
+    assert(!page.rotated && page.horizontal == c.ALIGN_END && page.vertical == c.ALIGN_START)
+    assert(ix.update(&s, &source, &unchanged, &mut r))
+    var a: [u8; >..] = []
+    var b: [u8; >..] = []
+    let _ = file.read_to(&source, &mut a).unwrap()
+    let _ = file.read_to(&unchanged, &mut b).unwrap()
+    assert(str.eq(&a, &b))
+    var rebuilt: [u8; >..] = []
+    assert(handoff.schematic_bytes(&s, &mut rebuilt))
+    file.write_all(&fresh, &rebuilt).unwrap()
+    var second = c.empty()
+    assert(ix.read(&mut second, &fresh, &mut r))
+    let gate = &second.parts[visible_gate(&second)]
+    assert(c.same_field_layout(&v, &c.field_layout(&second, gate, c.display_slot(&second, gate, "Grade"))))
+    dir.remove_all(&folder).unwrap()
+}
