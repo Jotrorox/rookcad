@@ -1,0 +1,131 @@
+use circuit as c
+use project
+use collections.intern
+use collections.map
+use os.file
+use fmt
+use str
+
+fn reference(p: &c.Part) -> Reference {
+    var text: [u8; 64] = undefined
+    let size = fmt.write(&mut text, "{}{}", c.ref_prefix(p), p.number).unwrap_or(0)
+    var name: Reference = []
+    name.extend(&text[0..size])
+    name
+}
+
+fn assign<n: usize>(out: &mut [u8; ..n], text: &[u8]) -> bool {
+    if text.len() > n { return false }
+    var value: [u8; ..n] = []
+    value.extend(text)
+    out = value
+    true
+}
+
+fn on_or_off(value: &[u8]) -> Option<bool> {
+    if str.eq_ignore_case(value, "true") || str.eq(value, "1") { return Some(true) }
+    if str.eq_ignore_case(value, "false") || str.eq(value, "0") { return Some(false) }
+    None
+}
+
+fn apply_field(part: &mut c.Part, key: &[u8], value: &[u8]) -> bool {
+    if str.eq_ignore_case(key, "Value") { return assign(&mut part.value, value) }
+    if str.eq_ignore_case(key, "MPN") { return assign(&mut part.mpn, value) }
+    if str.eq_ignore_case(key, "Footprint") { return assign(&mut part.footprint, value) }
+    if str.eq_ignore_case(key, "DNP") {
+        part.dnp = match on_or_off(value) { Some(b) => b, None => return false }
+        return true
+    }
+    if str.eq_ignore_case(key, "ExcludeBOM") {
+        part.exclude_bom = match on_or_off(value) { Some(b) => b, None => return false }
+        return true
+    }
+    if str.eq_ignore_case(key, "Reference") || str.find(key, 61).is_some() { return false }
+    for j in 0..part.fields.len() {
+        if str.eq_ignore_case(&part.fields[j].name, key) { return assign(&mut part.fields[j].value, value) }
+    }
+    var field = c.Field { name: [], value: [] }
+    assign(&mut field.name, key) && assign(&mut field.value, value) && part.fields.push(field).is_some()
+}
+
+// All mappings use the *original* reference, so R1 -> R2 and R2 -> R1
+// constitute a proper swap. Apply a parameter to every unit of its package.
+fn apply_instance(p: &mut Project, index: usize, s: &mut c.Sheet, local: &mut [Reference; >..<]) -> bool {
+    local.clear()
+    let sheet = &p.sheets[index]
+    var pool = intern.new()
+    var remaps: [map.Slot<u32, u32>; >..] = []
+    var heads: [map.Slot<u32, usize>; >..] = []
+    var next: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if !c.physical(v.kind) {
+            local.push([])
+            next.push(NONE)
+            continue
+        }
+        let name = reference(v)
+        let id = intern.intern(&mut pool, &name)
+        local.push(name)
+        next.push(map.insert(&mut heads, id, i).unwrap_or(NONE))
+    }
+    for m in &p.refs {
+        if m.sheet != index { continue }
+        let key = match intern.lookup(&pool, &m.old) {
+            Some(id) => id, None => return problem(p, "Reference map points at missing part ", &m.old),
+        }
+        let (_, number) = match split_ref(&m.replacement) { Some(pair) => pair, None => return false }
+        if map.insert(&mut remaps, key, number).is_some() { return problem(p, "Duplicate mapping for ", &m.old) }
+    }
+    for i in 0..s.parts.len() {
+        if local[i].len() == 0 { continue }
+        let id = intern.lookup(&pool, &local[i]).unwrap()
+        let number = map.get(&remaps, id).unwrap_or(s.parts[i].number + sheet.offset)
+        if number == 0 || number > 999999 { return problem(p, "Reference offset overflows on ", &sheet.id) }
+        s.parts[i].number = number
+    }
+    var fields = intern.new()
+    var used: [map.Slot<(u32, u32), bool>; >..] = []
+    for x in &p.overrides {
+        if x.sheet != index { continue }
+        let key = match intern.lookup(&pool, &x.reference) {
+            Some(id) => id, None => return problem(p, "Parameter points at missing part ", &x.reference),
+        }
+        var normal = x.field
+        for j in 0..normal.len() { if normal[j] >= 65 && normal[j] <= 90 { normal[j] += 32 } }
+        let field = intern.intern(&mut fields, &normal)
+        if map.insert(&mut used, (key, field), true).is_some() { return problem(p, "Duplicate parameter ", &x.field) }
+        var i = map.get(&heads, key).unwrap()
+        while i != NONE {
+            if !apply_field(&mut s.parts[i], &x.field, &x.value) { return problem(p, "Invalid parameter ", &x.field) }
+            i = next[i]
+        }
+    }
+    true
+}
+
+fn read_raw(p: &mut Project, i: usize, s: &mut c.Sheet) -> bool {
+    if i >= p.sheets.len() { return fail(p, "Unknown sheet instance") }
+    let instance = &mut p.sheets[i]
+    let name = &instance.file
+    let m = match file.stat(name) {
+        Ok(v) => v, Err(_) => return problem(p, "Could not read sheet ", name),
+    }
+    if !file.is_file(name) || !project.load(s, name) || !current(name, m.mtime, m.size) {
+        return problem(p, "Invalid or changed sheet ", name)
+    }
+    instance.updated = m.mtime
+    instance.bytes = m.size
+    true
+}
+
+// Read into temporary storage. A failed parameter or reference operation
+// cannot replace the sheet the caller is currently editing.
+pub fn read_instance(p: &mut Project, i: usize, out: &mut c.Sheet) -> bool {
+    var staged = c.empty()
+    var local: [Reference; >..<] = []
+    p.error.clear()
+    if !read_raw(p, i, &mut staged) || !apply_instance(p, i, &mut staged, &mut local) { return false }
+    c.copy(out, &staged)
+    true
+}
