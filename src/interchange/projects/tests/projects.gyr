@@ -1,0 +1,68 @@
+use hierarchy as h
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+
+fn import_path(base: &[u8], name: &[u8]) -> h.Path {
+    var p: h.Path = []
+    p.extend(base)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn kicad_instance_reference_and_port_paths() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-", &mut root).unwrap()
+    let destination = import_path(&root, "native")
+    let source = "examples/exchange/channels/main.kicad_pro"
+    var r = kp.empty()
+    assert(kp.convert(&mut r, source, &destination))
+    assert(r.files == 2 && r.report.sheets == 3 && r.errors == 0)
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest) && h.compile(&mut p))
+    assert(p.sheets.len() == 3 && p.links.len() == 2 && p.nets.len() == 3 && p.refs.len() == 1)
+    assert(str.eq(&p.sheets[1].file, &p.sheets[2].file))
+    let a = h.find_net(&p, "SENSOR_A").unwrap()
+    let b = h.find_net(&p, "SENSOR_B").unwrap()
+    let gnd = h.find_net(&p, "GND").unwrap()
+    assert(a != b && b != gnd && a != gnd)
+    assert(h.find_net(&p, "R1.1").unwrap() == a && h.find_net(&p, "R2.1").unwrap() == b)
+    assert(h.find_net(&p, "R1.2").unwrap() == gnd && h.find_net(&p, "R2.2").unwrap() == gnd)
+    assert(!kp.convert(&mut r, source, &destination))
+    assert(file.is_file(&import_path(&destination, "project.rookpro")))
+    dir.remove_all(&root).unwrap()
+}
+
+fn cycle_source(path: &[u8], child: &[u8]) {
+    var out: [u8; >..] = []
+    out.extend("(kicad_sch(version 20260101)(uuid \"00000000-0000-0000-0000-000000000001\")(lib_symbols)")
+    out.extend("(sheet(uuid \"00000000-0000-0000-0000-000000000002\")(property \"Sheetname\" \"Child\")(property \"Sheetfile\" \"")
+    out.extend(child)
+    out.extend("\")))")
+    file.write_all(path, &out).unwrap()
+}
+
+#[test]
+fn kicad_project_refuses_recursive_and_external_sheets() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-", &mut root).unwrap()
+    let base = import_path(&root, "design")
+    dir.create(&base).unwrap()
+    let source = import_path(&base, "main.kicad_sch")
+    let outside = import_path(&root, "other.kicad_sch")
+    let result = import_path(&root, "output")
+    var r = kp.empty()
+    cycle_source(&source, "${KIPRJMOD}/main.kicad_sch")
+    assert(!kp.convert(&mut r, &source, &result))
+    assert(str.contains(&r.report.message, "Recursive") && !file.exists(&result))
+    cycle_source(&source, "../other.kicad_sch")
+    cycle_source(&outside, "design/main.kicad_sch")
+    assert(!kp.convert(&mut r, &source, &result))
+    assert(str.contains(&r.report.message, "outside") && !file.exists(&result))
+    assert(file.is_file(&outside) && file.is_file(&source))
+    dir.remove_all(&root).unwrap()
+}

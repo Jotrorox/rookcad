@@ -3,14 +3,36 @@ use editor.Editor
 use project
 use circuit as c
 use interchange as ix
+use interchange.projects as kp
 use win
 use str
 use fmt
 
-fn import_gui(e: &mut Editor, path: &[u8]) {
+fn import_book(e: &mut Editor, recovery: &mut project.Recovery, path: &[u8]) {
+    var folder: [u8; 2048] = undefined
+    let n = win.save_file_dialog("Create a new project directory", "Imported project", &mut folder)
+    if n == 0 { return }
+    var result = kp.empty()
+    if !kp.convert(&mut result, path, &folder[0..n]) {
+        ed.note(e, &result.report.message)
+        return
+    }
+    if result.errors != 0 || result.report.warnings != 0 {
+        var buf: [u8; 512] = undefined
+        let m = fmt.write(&mut buf, "{} project errors and {} import warnings. {}\n\nThe project was saved. Open it for review?", result.errors, result.report.warnings, &result.report.message).unwrap()
+        if !win.confirm("Project imported", &buf[0..m], "Open", "Keep current sheet") { return }
+    }
+    let _ = open_project(e, recovery, &result.manifest)
+}
+
+fn import_gui(e: &mut Editor, recovery: &mut project.Recovery, path: &[u8]) {
     var sheet = c.empty()
     var r = ix.report()
     if !ix.read(&mut sheet, path, &mut r) {
+        if str.contains(&r.message, "--import-kicad-project") {
+            import_book(e, recovery, path)
+            return
+        }
         ed.note(e, &r.message)
         return
     }
@@ -119,10 +141,11 @@ fn apply_review(e: &mut Editor, reverse: bool) {
 }
 
 fn exchange_drop(e: &mut Editor, r: &mut project.Recovery, path: &[u8]) -> bool {
-    if !str.ends_with(path, ".kicad_sch") && !str.ends_with(path, ".kicad_pcb") { return false }
+    if !str.ends_with(path, ".kicad_sch") && !str.ends_with(path, ".kicad_pcb") && !str.ends_with(path, ".kicad_pro") { return false }
     project.flush(r, e)
     if str.ends_with(path, ".kicad_pcb") { review_gui(e, path) }
-    else { import_gui(e, path) }
+    else if str.ends_with(path, ".kicad_pro") { import_book(e, r, path) }
+    else { import_gui(e, r, path) }
     true
 }
 
@@ -139,8 +162,11 @@ fn exchange_gui(e: &mut Editor, r: &mut project.Recovery, code: u8) {
     }
     ed.cancel(e)
     var path: [u8; 2048] = undefined
-    if code == ed.IMPORT_KICAD || code == ed.REVIEW_PCB {
+    if code == ed.IMPORT_KICAD || code == ed.REVIEW_PCB || code == ed.IMPORT_PROJECT {
         let n = win.open_file_dialog(ed.exchange_title(code), &mut path)
-        if n > 0 { let _ = exchange_drop(e, r, &path[0..n]) }
+        if n == 0 { return }
+        if code == ed.IMPORT_PROJECT { import_book(e, r, &path[0..n]) }
+        else if code == ed.REVIEW_PCB { review_gui(e, &path[0..n]) }
+        else { import_gui(e, r, &path[0..n]) }
     }
 }

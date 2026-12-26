@@ -14,9 +14,9 @@ pub struct Link {
 }
 pub struct Mapping { pub old: [u8; ..32], pub new_ref: [u8; ..32] }
 pub struct Structure {
-    pub children: [Child; >..<], pub links: [Link; >..<], pub refs: [Mapping; >..<],
+    pub children: [Child; >..<], pub links: [Link; >..<], pub refs: [Mapping; >..<], pub fingerprint: u64,
 }
-pub fn structure() -> Structure { Structure { children: [], links: [], refs: [] } }
+pub fn structure() -> Structure { Structure { children: [], links: [], refs: [], fingerprint: 0 } }
 
 // Each instance can annotate the same symbol differently. Keep that mapping
 // in the project manifest so reused sheets still have one editable source.
@@ -30,6 +30,10 @@ fn instances(info: &mut Structure, t: &sx.Tree, k: usize, p: &c.Part, context: &
         while path != sx.NONE {
             if str.eq(sx.head(t, path), "path") && str.eq_ignore_case(sx.arg(t, path, 1), context) {
                 let name = attribute(t, path, "reference")
+                let unit = attribute(t, path, "unit")
+                if unit.len() != 0 && str.parse_u32(unit).unwrap_or(0) != p.unit as u32 {
+                    return fail(r, "A reused symbol changes unit between instances", &old)
+                }
                 if name.len() == 0 || name.len() > 32 || (selected.len() != 0 && !str.eq(name, &selected)) {
                     return fail(r, "Ambiguous sheet instance annotation", &old)
                 }
@@ -47,8 +51,8 @@ fn instances(info: &mut Structure, t: &sx.Tree, k: usize, p: &c.Part, context: &
 }
 
 fn read_child(info: &mut Structure, t: &sx.Tree, k: usize, g: &mut Geometry, r: &mut Report) -> bool {
-    let name = value(t, k, "Sheetname")
-    let file = value(t, k, "Sheetfile")
+    let name = if property(t, k, "Sheetname") != sx.NONE { value(t, k, "Sheetname") } else { value(t, k, "Sheet name") }
+    let file = if property(t, k, "Sheetfile") != sx.NONE { value(t, k, "Sheetfile") } else { value(t, k, "Sheet file") }
     let id = item_id(t, k)
     if name.len() == 0 || name.len() > 256 || file.len() == 0 || file.len() > 2048 || !uuid_ok(id) ||
         !one_line(name) || !one_line(file) || !info.children.try_reserve(1) {
@@ -222,6 +226,12 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
             r.ignored += 1
         }
     }
+    for x in &info.links {
+        if let Some(i) = map.find(&g.opens, x.at) {
+            g.opens[i].val += 1
+            warn(r, "Sheet entry has a no-connect marker retained only in the source", &x.local)
+        }
+    }
     if !normalize(s, &mut g, r) || !link_children(s, info, r) { return false }
     if !c.valid(s) { return fail(r, "Invalid native topology, overlapping wires or unsupported symbol data", "") }
     r.wires += s.wires.len()
@@ -235,8 +245,17 @@ fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[
     info.refs.clear()
     var source = document()
     if !read_doc(&mut source, path, "kicad_sch", r) { return false }
+    if children { info.fingerprint = bytes(1, &source.data) }
     var sheet = c.empty()
-    if !parse_sheet(&mut sheet, &source.tree, info, context, children, r) { return false }
+    var root: [u8; ..37] = []
+    let uuid = item_id(&source.tree, sx.ROOT)
+    if children && context.len() == 0 && uuid_ok(uuid) {
+        root.extend("/")
+        root.extend(uuid)
+    }
+    if root.len() == 0 {
+        if !parse_sheet(&mut sheet, &source.tree, info, context, children, r) { return false }
+    } else if !parse_sheet(&mut sheet, &source.tree, info, &root, children, r) { return false }
     c.copy(dest, &sheet)
     true
 }

@@ -1,0 +1,179 @@
+use hierarchy as h
+use interchange as ix
+use circuit as c
+use project
+use os.file
+use os.path
+use os.dir
+use str
+use str.utf8
+use fmt
+
+pub struct Imported {
+    pub manifest: h.Path, pub report: ix.Report, pub files: usize,
+    pub errors: usize, pub warnings: usize,
+}
+pub fn empty() -> Imported { Imported { manifest: [], report: ix.report(), files: 0, errors: 0, warnings: 0 } }
+
+fn fail(result: &mut Imported, message: &[u8]) -> bool {
+    result.report.message.clear()
+    result.report.message.extend(&message[0..utf8.valid_up_to(&message[0..message.len().min(256)])])
+    false
+}
+
+fn existing(file_name: &[u8]) -> Option<h.Path> {
+    var resolved: [u8; >..] = []
+    if file_name.len() > 4095 || path.canonicalize(&mut resolved, file_name).is_err() || resolved.len() > 2048 { return None }
+    var name: h.Path = []
+    name.extend(&resolved)
+    Some(name)
+}
+
+fn root_file(name: &[u8]) -> Option<h.Path> {
+    if str.eq_ignore_case(path.ext(name), "kicad_sch") { return existing(name) }
+    if !str.eq_ignore_case(path.ext(name), "kicad_pro") || !file.is_file(name) || name.len() > 2048 { return None }
+    var sheet: h.Path = []
+    sheet.extend(&name[0..name.len() - 3])
+    sheet.extend("sch")
+    existing(&sheet)
+}
+
+fn child_file(root: &[u8], parent: &[u8], name: &[u8]) -> Option<h.Path> {
+    if !str.eq_ignore_case(path.ext(name), "kicad_sch") { return None }
+    var joined: [u8; >..] = []
+    if str.starts_with(name, "${KIPRJMOD}/") {
+        path.join(&mut joined, root, &name[12..name.len()])
+    } else { path.join(&mut joined, path.dirname(parent), name) }
+    let canonical = match existing(&joined) { Some(p) => p, None => return None }
+    var rel: [u8; >..] = []
+    if !path.relative_to(&mut rel, &canonical, root) || str.starts_with(&rel, "../") ||
+        str.starts_with(&rel, "..\\") || str.eq(&rel, "..") || path.is_abs(&rel) { return None }
+    Some(canonical)
+}
+
+fn destination(folder: &[u8], index: usize) -> h.Path {
+    var out: h.Path = []
+    out.extend(folder)
+    if index == 0 { out.extend("/project.rookpro") }
+    else {
+        var buf: [u8; 64] = undefined
+        let n = fmt.write(&mut buf, "/sheet-{}.rooksch", index).unwrap()
+        out.extend(&buf[0..n])
+    }
+    out
+}
+
+// A KiCad instance path is the root sheet UUID followed by a sheet-symbol
+// UUID per level. Keep path metadata per instance, geometry per source file.
+struct Instance {
+    source: h.Path, drawing: usize, parent: usize,
+    context: [u8; ..4864], fingerprint: u64,
+}
+
+fn enqueue(result: &mut Imported, p: &mut h.Project, queue: &mut [Instance; >..], folder: &[u8],
+    parent: usize, info: &ix.Structure, item: &ix.Child) -> bool {
+    if queue.len() >= h.MAX_SHEETS || !queue.try_reserve(1) { return fail(result, "Too many KiCad sheet instances") }
+    let root = path.dirname(&queue[0].source)
+    let name = match child_file(root, &queue[parent].source, &item.file) {
+        Some(name) => name,
+        None => return fail(result, "Missing child schematic or file outside the source project folder"),
+    }
+    var ancestor = parent
+    while ancestor != h.NONE {
+        if str.eq(&name, &queue[ancestor].source) { return fail(result, "Recursive sheet reference in KiCad project") }
+        ancestor = queue[ancestor].parent
+    }
+    var id = p.sheets[parent].id
+    if id.len() + 1 + item.name.len() > 256 || str.find(&item.name, b'/').is_some() {
+        return fail(result, "Invalid or oversized sheet instance name")
+    }
+    id.extend("/")
+    id.extend(&item.name)
+    var context = queue[parent].context
+    if context.len() + 37 > 4864 { return fail(result, "Sheet hierarchy exceeds maximum depth") }
+    context.extend("/")
+    context.extend(&item.uuid)
+    let index = queue.len()
+    var drawing = index
+    for i in 0..index {
+        if str.eq(&name, &queue[i].source) {
+            drawing = i
+            break
+        }
+    }
+    let dest = destination(folder, drawing + 1)
+    if !h.add_sheet(p, &id, &dest, 0) { return fail(result, &p.error) }
+    for i in item.first..item.first + item.count {
+        let v = &info.links[i]
+        if !h.connect(p, index, &v.local, &v.parent, &v.direction) { return fail(result, &p.error) }
+    }
+    queue.push(Instance { source: name, drawing: drawing, parent: parent, context: context, fingerprint: 0 })
+    true
+}
+
+fn build(result: &mut Imported, root: h.Path, folder: &[u8], created: &mut [h.Path; >..]) -> bool {
+    var p = h.empty()
+    var queue: [Instance; >..] = []
+    let first = destination(folder, 1)
+    if !h.add_sheet(&mut p, "root", &first, 0) { return fail(result, &p.error) }
+    queue.push(Instance { source: root, drawing: 0, parent: h.NONE, context: [], fingerprint: 0 })
+    var s = c.empty()
+    var info = ix.structure()
+    var i: usize = 0
+    while i < queue.len() {
+        let item = queue[i]
+        if !ix.read_instance(&mut s, &item.source, &mut info, &item.context, &mut result.report) { return false }
+        if i == 0 {
+            queue[0].context.extend("/")
+            queue[0].context.extend(&s.kiid)
+        }
+        queue[i].fingerprint = info.fingerprint
+        if item.drawing == i {
+            let name = p.sheets[i].file
+            if !created.try_reserve(1) || !project.write_new(&s, &name) { return fail(result, "Could not create native sheet copy") }
+            created.push(name)
+        } else if queue[item.drawing].fingerprint != info.fingerprint {
+            return fail(result, "A reused source file changed during import")
+        }
+        for v in &info.refs {
+            if !h.set_ref(&mut p, i, &v.old, &v.new_ref) { return fail(result, &p.error) }
+        }
+        for child in &info.children {
+            if !enqueue(result, &mut p, &mut queue, folder, i, &info, &child) { return false }
+        }
+        i += 1
+    }
+    if !h.compile(&mut p) { return fail(result, &p.error) }
+    if p.links.len() < p.ports.len() { return fail(result, "Unresolved sheet ports. Check parent pins and child hierarchical labels.") }
+    result.errors = p.errors
+    result.warnings = p.warnings
+    let manifest = destination(folder, 0)
+    if !h.write(&p, &manifest) { return fail(result, "Could not create native project manifest") }
+    result.files = created.len()
+    result.manifest = manifest
+    true
+}
+
+pub fn convert(result: &mut Imported, source: &[u8], destination_dir: &[u8]) -> bool {
+    result = empty()
+    let root = match root_file(source) {
+        Some(v) => v,
+        None => return fail(result, "Expected a KiCad schematic or a project with a sibling root schematic"),
+    }
+    if destination_dir.len() > 2020 || dir.create(destination_dir).is_err() { return fail(result, "Choose an unused project directory") }
+    var created: [h.Path; >..] = []
+    let folder = match existing(destination_dir) {
+        Some(v) => v,
+        None => {
+            let _ = dir.remove(destination_dir)
+            return fail(result, "Could not resolve output directory")
+        }
+    }
+    if folder.len() <= 2020 && build(result, root, &folder, &mut created) { return true }
+    // Never remove an existing project or recursively erase a directory.
+    // Only undo files created exclusively by this conversion.
+    for name in &created { let _ = file.remove(&name) }
+    let _ = dir.remove(&folder)
+    if folder.len() > 2020 { return fail(result, "Output path is too long") }
+    false
+}
