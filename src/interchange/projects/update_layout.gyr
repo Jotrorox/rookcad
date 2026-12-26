@@ -1,0 +1,222 @@
+use hierarchy as h
+use interchange as ix
+use os.path
+use str
+use fmt
+use collections.map
+
+// Source order is a breadth-first walk. Native manifests may have been
+// reordered, so keep the two indices distinct throughout an update.
+struct Page {
+    edited: usize, first: usize, next: usize, version: usize, output: h.Path,
+    start: usize, end: usize,
+}
+
+fn equivalent_aliases(a: &h.Project, b: &h.Project) -> bool {
+    if a.aliases.len() != b.aliases.len() || a.globals.len() != b.globals.len() { return false }
+    var keys: [map.Slot<&[u8], usize>; >..] = []
+    for i in 0..a.aliases.len() { let _ = map.insert(&mut keys, &a.aliases[i].name, i) }
+    for alias in &b.aliases {
+        let i = match map.get(&keys, &alias.name) { Some(i) => i, None => return false }
+        if !str.eq(&a.aliases[i].members, &alias.members) { return false }
+    }
+    for i in 0..a.globals.len() { if !str.eq(&a.globals[i], &b.globals[i]) { return false } }
+    true
+}
+
+fn equivalent_ports(a: &h.Project, b: &h.Project, pages: &[Page]) -> bool {
+    if a.ports.len() != b.ports.len() { return false }
+    var heads: [usize; >..] = []
+    var next: [usize; >..] = []
+    for _i in 0..pages.len() { heads.push(h.NONE) }
+    for i in 0..b.ports.len() {
+        let sheet = b.ports[i].sheet
+        next.push(heads[sheet])
+        heads[sheet] = i
+    }
+    var k = a.ports.len()
+    while k > 0 {
+        k -= 1
+        let v = &a.ports[k]
+        let index = pages[v.sheet].edited
+        let i = heads[index]
+        if i == h.NONE { return false }
+        let w = &b.ports[i]
+        if v.direction != w.direction || v.allow_unused != w.allow_unused || v.bus_group != w.bus_group ||
+            !str.eq_ignore_case(&v.kiid, &w.kiid) || !str.eq(&v.bus_pin, &w.bus_pin) ||
+            !str.eq(&v.local, &w.local) || !str.eq(&v.parent, &w.parent) { return false }
+        heads[index] = next[i]
+    }
+    true
+}
+
+fn align_pages(result: &mut Imported, original: &h.Project, p: &h.Project, pages: &mut [Page; >..], check_revision: bool) -> bool {
+    if p.sheets.len() != original.sheets.len() || !equivalent_aliases(original, p) {
+        return fail(result, "Sheet structure or bus declarations changed. Export a fresh project.")
+    }
+    var indices: [map.Slot<&[u8], usize>; >..] = []
+    for i in 0..p.sheets.len() { let _ = map.insert(&mut indices, &p.sheets[i].id, i) }
+    // A loaded manifest stores each instance's overrides consecutively.
+    var ranges: [map.Slot<usize, (usize, usize)>; >..] = []
+    for i in 0..p.overrides.len() {
+        let sheet = p.overrides[i].sheet
+        let (start, end) = map.get(&ranges, sheet).unwrap_or((i, i))
+        if end != i { return fail(result, "Unexpected override order in edited project") }
+        let _ = map.insert(&mut ranges, sheet, (start, i + 1))
+    }
+    for i in 0..original.sheets.len() {
+        let source = &original.sheets[i]
+        let j = map.get(&indices, &source.id).unwrap_or(h.NONE)
+        if j == h.NONE || !str.eq_ignore_case(&source.kiid, &p.sheets[j].kiid) {
+            return fail(result, "Source project has different sheet names or identities. Export a fresh project.")
+        }
+        if check_revision {
+            if let Some(revision) = p.sheets[j].source_revision {
+                if source.source_revision.is_none() || source.source_revision.unwrap() != revision {
+                    let msg = fmt.text(n = 640, "KiCad sheet {} changed since import. Reimport or select the original files.", &source.id)
+                    return fail(result, fmt.bytes(&msg))
+                }
+            } else {
+                ix.warning(&mut result.report, ix.ADVISORY, 0, "Older manifest has no source revision. Check the original.", &source.id, &source.kiid)
+            }
+        }
+        let (start, end) = map.get(&ranges, j).unwrap_or((0, 0))
+        pages.push(Page { edited: j, first: h.NONE, next: h.NONE, version: i, output: [], start: start, end: end })
+    }
+    if !equivalent_ports(original, p, pages) {
+        return fail(result, "Sheet port bindings changed. Export a fresh project.")
+    }
+    true
+}
+
+// Different references share a KiCad drawing. Distinct component values,
+// fields and assembly flags need a separate file. A differing child filename
+// can in turn require a separate copy of the parent. Resolve leaves first.
+fn same_page(p: &h.Project, pages: &[Page], a: usize, b: usize) -> bool {
+    let v = &pages[a]
+    let w = &pages[b]
+    if !str.eq(&p.sheets[v.edited].file, &p.sheets[w.edited].file) || v.end - v.start != w.end - w.start { return false }
+    for i in 0..v.end - v.start {
+        let x = &p.overrides[v.start + i]
+        let y = &p.overrides[w.start + i]
+        if x.remove != y.remove || x.custom != y.custom || !str.eq(&x.reference, &y.reference) ||
+            !str.eq(&x.field, &y.field) || !str.eq(&x.value, &y.value) { return false }
+    }
+    var i = v.first
+    var j = w.first
+    while i != h.NONE && j != h.NONE {
+        if pages[i].version != pages[j].version { return false }
+        i = pages[i].next
+        j = pages[j].next
+    }
+    i == j
+}
+
+fn page_versions(p: &h.Project, queue: &[Instance], pages: &mut [Page; >..]) {
+    var k = pages.len()
+    while k > 0 {
+        k -= 1
+        let parent = queue[k].parent
+        if parent != h.NONE {
+            pages[k].next = pages[parent].first
+            pages[parent].first = k
+        }
+        for j in k + 1..pages.len() {
+            if queue[j].drawing == queue[k].drawing && same_page(p, pages, k, j) {
+                pages[k].version = pages[j].version
+                break
+            }
+        }
+    }
+    var owners: [map.Slot<usize, usize>; >..] = []
+    for i in 0..pages.len() {
+        let key = pages[i].version
+        if let Some(first) = map.get(&owners, key) { pages[i].version = first } else {
+            let _ = map.insert(&mut owners, key, i)
+            pages[i].version = i
+        }
+    }
+}
+
+fn inside_root(rel: &[u8]) -> bool {
+    rel.len() > 0 && !path.is_abs(rel) && !str.eq(rel, "..") && !str.eq(rel, ".") &&
+        !str.starts_with(rel, "../") && !str.starts_with(rel, "..\\")
+}
+
+fn output_paths(result: &mut Imported, queue: &[Instance], pages: &mut [Page; >..], folder: &[u8]) -> bool {
+    let base = path.dirname(&queue[0].source)
+    for i in 0..pages.len() {
+        if queue[i].drawing != i { continue }
+        var rel: [u8; >..] = []
+        if !path.relative_to(&mut rel, &queue[i].source, base) || !inside_root(&rel) ||
+            folder.len() + 1 + rel.len() > 2048 { return fail(result, "Invalid destination path for KiCad drawing") }
+        pages[i].output.extend(folder)
+        pages[i].output.extend("/")
+        pages[i].output.extend(&rel)
+    }
+    var serial: usize = 0
+    for i in 0..pages.len() {
+        let primary = queue[i].drawing
+        if primary == i { continue }
+        let owner = pages[i].version
+        if owner != i {
+            pages[i].output = pages[owner].output
+            continue
+        }
+        let source = pages[primary].output
+        let stem = path.stem(&source)
+        let parent = path.dirname(&source)
+        loop {
+            serial += 1
+            if serial > 2 * h.MAX_SHEETS { return fail(result, "No available filename for sheet override") }
+            let suffix = fmt.text(n = 64, ".rookcad-{}.kicad_sch", serial)
+            let tail = fmt.bytes(&suffix)
+            var key: h.Path = []
+            key.extend(stem)
+            if stem.len() + tail.len() > 255 {
+                key.clear()
+                key.extend("channel")
+            }
+            if parent.len() + 1 + key.len() + tail.len() > 2048 { return fail(result, "Output path is too long") }
+            var name: h.Path = []
+            name.extend(parent)
+            name.extend("/")
+            name.extend(&key)
+            name.extend(tail)
+            var used = false
+            for v in pages { if str.eq_ignore_case(&v.output, &name) { used = true
+                break } }
+            if !used {
+                pages[i].output = name
+                break
+            }
+        }
+    }
+    true
+}
+
+// Preserve relative spellings, including KIPRJMOD, when they continue to
+// point at exactly the selected output. Never make a copy refer back to an
+// original through an absolute path, an alias or a split channel.
+fn remap_children(page: &mut ix.PageUpdate, source: &h.Project, queue: &[Instance], pages: &[Page], i: usize) -> bool {
+    let parent = path.dirname(&pages[i].output)
+    let root = path.dirname(&pages[0].output)
+    var child = pages[i].first
+    while child != h.NONE {
+        let name = &queue[child].spelling
+        var joined: [u8; >..] = []
+        if str.starts_with(name, "${KIPRJMOD}/") { path.join(&mut joined, root, &name[12..name.len()]) } else { path.join(&mut joined, parent, name) }
+        var clean: [u8; >..] = []
+        if joined.len() < path.CLEAN_MAX && !path.is_abs(name) { path.clean(&mut clean, &joined) }
+        if !str.eq(&clean, &pages[child].output) {
+            var rel: [u8; >..] = []
+            if !path.relative_to(&mut rel, &pages[child].output, parent) || path.is_abs(&rel) ||
+                rel.len() == 0 || rel.len() > 2048 { return false }
+            var file = ix.ChildFile { uuid: source.sheets[child].kiid, name: [] }
+            file.name.extend(&rel)
+            page.files.push(file)
+        }
+        child = pages[child].next
+    }
+    true
+}

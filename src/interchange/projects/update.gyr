@@ -1,0 +1,216 @@
+use hierarchy as h
+use circuit as c
+use interchange as ix
+use handoff
+use storage.documents
+use os.path
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+use collections.map
+
+// Only remove files we created exclusively. Subdirectories are removed
+// from the leaves upwards and only if empty.
+struct Written { base: h.Path, files: [h.Path; >..], folders: [h.Path; >..] }
+fn written() -> Written { Written { base: [], files: [], folders: [] } }
+fn discard(v: &Written) {
+    for name in &v.files { let _ = file.remove(&name) }
+    var i = v.folders.len()
+    while i > 0 {
+        i -= 1
+        let _ = dir.remove(&v.folders[i])
+    }
+    if v.base.len() > 0 { let _ = dir.remove(&v.base) }
+}
+
+fn prepare_parent(v: &mut Written, name: &[u8]) -> bool {
+    if name.len() <= v.base.len() || !str.starts_with(name, &v.base) { return false }
+    for i in v.base.len() + 1..name.len() {
+        if name[i] != 47 && name[i] != 92 { continue }
+        let folder = &name[0..i]
+        var created = false
+        for item in &v.folders { if str.eq(&item, folder) { created = true
+            break } }
+        if created {
+            if file.is_link(folder) || !file.is_dir(folder) { return false }
+            continue
+        }
+        if !v.folders.try_reserve(1) || dir.create(folder).is_err() { return false }
+        var owned: h.Path = []
+        owned.extend(folder)
+        v.folders.push(owned)
+    }
+    true
+}
+
+fn read_book(result: &mut Imported, root: h.Path, p: &mut h.Project, queue: &mut [Instance; >..], files: &mut Written) -> bool {
+    var name: [u8; >..] = []
+    if temp.create_dir("rook-project-source-", &mut name).is_err() { return fail(result, "Cannot stage KiCad sheets for comparison") }
+    if name.len() > 2020 {
+        let _ = dir.remove(&name)
+        return fail(result, "Temporary path is too long")
+    }
+    files.base.extend(&name)
+    walk_tree(result, root, &files.base, &mut files.files, p, queue)
+}
+
+fn settings_copy(result: &mut Imported, original: &[u8], next: &[u8], book: &mut Written) -> bool {
+    let source = sibling(original, ".kicad_pro")
+    if !file.is_file(&source) || file.is_link(&source) { return true }
+    let output = sibling(next, ".kicad_pro")
+    var data: [u8; >..] = []
+    if !book.files.try_reserve(1) || !documents.read_bytes(&mut data, &source, 16 * 1024 * 1024) ||
+        !documents.create_new(&output, &data) { return fail(result, "Could not preserve the original KiCad project settings") }
+    book.files.push(output)
+    true
+}
+
+struct Annotations {
+    first: [usize; >..], next: [usize; >..], originals: [map.Slot<(usize, u64), usize>; >..],
+}
+
+fn annotation_index(source: &h.Project, p: &h.Project, rows: &mut Annotations) {
+    for i in 0..source.components.len() {
+        let x = &source.components[i]
+        let _ = map.insert(&mut rows.originals, (x.sheet, c.kiid_key(&x.kiid)), i)
+    }
+    for _i in 0..p.sheets.len() { rows.first.push(h.NONE) }
+    for i in 0..p.components.len() {
+        let j = p.components[i].sheet
+        rows.next.push(rows.first[j])
+        rows.first[j] = i
+    }
+}
+
+fn references(source: &h.Project, p: &h.Project, queue: &[Instance], pages: &[Page], rows: &Annotations,
+    i: usize, page: &mut ix.PageUpdate) {
+    page.project.extend(path.stem(&queue[0].source))
+    page.fingerprint = queue[i].fingerprint
+    page.root = i == 0
+    for j in i..pages.len() {
+        if pages[j].version != i { continue }
+        let path_index = page.paths.len()
+        page.paths.push(queue[j].context)
+        var k = rows.first[pages[j].edited]
+        while k != h.NONE {
+            let item = &p.components[k]
+            let id = c.kiid_key(&h.placed_kiid(p, item))
+            let old = map.get(&rows.originals, (j, id)).unwrap_or(h.NONE)
+            if old == h.NONE || !str.eq(&source.components[old].reference, &item.reference) {
+                page.references.push(ix.PageReference { uid: item.uid, occurrence: path_index,
+                    reference: item.reference, unit: item.unit, added: old == h.NONE })
+            }
+            k = rows.next[k]
+        }
+    }
+}
+
+fn write_pages(result: &mut Imported, source: &mut h.Project, p: &mut h.Project,
+    queue: &[Instance], pages: &[Page], book: &mut Written) -> bool {
+    var rows = Annotations { first: [], next: [], originals: [] }
+    annotation_index(source, p, &mut rows)
+    var before = c.empty()
+    var after = c.empty()
+    for i in 0..pages.len() {
+        if pages[i].version != i { continue }
+        let dest = &pages[i].output
+        if !book.files.try_reserve(1) || !prepare_parent(book, dest) { return fail(result, "Cannot create KiCad sheet directory") }
+        if !h.checked_instance(source, i, &mut before) { return fail(result, &source.error) }
+        if !h.checked_instance(p, pages[i].edited, &mut after) { return fail(result, &p.error) }
+        var page = ix.page_update()
+        references(source, p, queue, pages, &rows, i, &mut page)
+        if !remap_children(&mut page, source, queue, pages, i) { return fail(result, "Invalid child path in updated project") }
+        result.report.sheets = i
+        if !ix.update_page(&mut after, &before, &page, &source.aliases, &queue[i].source, dest, &mut result.report) {
+            let message = fmt.text(n = 640, "{}  {}", &source.sheets[i].id, &result.report.message)
+            return fail(result, fmt.bytes(&message))
+        }
+        book.files.push(pages[i].output)
+    }
+    result.report.sheets = pages.len()
+    result.files = book.files.len()
+    true
+}
+
+fn reopen(result: &mut Imported, p: &h.Project, root: h.Path) -> bool {
+    var files = written()
+    var actual = h.empty()
+    var verified = empty()
+    var queue: [Instance; >..] = []
+    let ok = read_book(&mut verified, root, &mut actual, &mut queue, &mut files)
+    discard(&files)
+    if !ok { return fail(result, &verified.report.message) }
+    verify_book(result, p, &actual)
+}
+
+fn finish_update(result: &mut Imported, p: &mut h.Project, root: h.Path, output: h.Path, book: &mut Written) -> bool {
+    if !settings_copy(result, &root, &output, book) || !reopen(result, p, output) { return false }
+    if !h.current_project(p) { return fail(result, "Native project changed during update") }
+    var modules = handoff.copies()
+    for part in &p.components { if !part.exclude_board { handoff.reference(&mut modules, &part.footprint) } }
+    let saved = handoff.copy_local(&mut modules, &root, &book.base)
+    if !saved {
+        ix.warning(&mut result.report, ix.ADVISORY, 0, "Cannot copy local footprints. Check the original footprint table.", "", "")
+    }
+    if result.report.warnings > 0 {
+        var notices = book.base
+        notices.extend("/update-report.json")
+        if !book.files.try_reserve(1) || !ix.write_report(&result.report, &notices) {
+            if saved { handoff.discard_copies(&modules, &book.base) }
+            return fail(result, "Could not create update report")
+        }
+        book.files.push(notices)
+    }
+    result.errors = p.errors
+    result.warnings = p.warnings
+    result.manifest = output
+    true
+}
+
+fn update_tree(result: &mut Imported, root: h.Path, p: &mut h.Project, book: &mut Written, scratch: &mut Written) -> bool {
+    var original = h.empty()
+    var queue: [Instance; >..] = []
+    var imported = empty()
+    if !read_book(&mut imported, root, &mut original, &mut queue, scratch) { return fail(result, &imported.report.message) }
+    var pages: [Page; >..] = []
+    if !align_pages(result, &original, p, &mut pages, true) { return false }
+    page_versions(p, &queue, &mut pages)
+    if !output_paths(result, &queue, &mut pages, &book.base) ||
+        !write_pages(result, &mut original, p, &queue, &pages, book) { return false }
+    finish_update(result, p, root, pages[0].output, book)
+}
+
+// Never modify the originals. Read both projects independently and verify
+// the updated hierarchy using the same importer a later open would use.
+pub fn update(result: &mut Imported, edited: &[u8], source: &[u8], destination_dir: &[u8]) -> bool {
+    result.manifest.clear()
+    result.errors = 0
+    result.warnings = 0
+    result.files = 0
+    ix.reset_report(&mut result.report)
+    let root = match root_file(source) {
+        Some(v) => v, None => return fail(result, "Expected a KiCad project or root schematic"),
+    }
+    var p = h.empty()
+    if !h.load(&mut p, edited) || !h.compile(&mut p) { return fail(result, &p.error) }
+    if destination_dir.len() > 2020 || dir.create(destination_dir).is_err() { return fail(result, "Choose an unused project directory") }
+    var book = written()
+    book.base = match existing(destination_dir) {
+        Some(name) => name,
+        None => {
+            let _ = dir.remove(destination_dir)
+            return fail(result, "Cannot resolve output directory")
+        }
+    }
+    var scratch = written()
+    let ok = book.base.len() <= 2020 && update_tree(result, root, &mut p, &mut book, &mut scratch)
+    discard(&scratch)
+    if !ok {
+        discard(&book)
+        result.files = 0
+        if book.base.len() > 2020 { return fail(result, "Output path is too long") }
+    }
+    ok
+}

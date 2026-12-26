@@ -1,0 +1,205 @@
+use hierarchy as h
+use circuit as c
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn update_source(result: &mut kp.Imported, edited: &[u8], source: &[u8], folder: &[u8]) {
+    let ok = kp.update(result, edited, source, folder)
+    if !ok { fmt.println("Update failed. {}", &result.report.message) }
+    assert(ok)
+}
+
+#[test]
+fn unchanged_shared_project_keeps_all_source_bytes_and_checks_stale_inputs() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-book-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_pro")
+    let target = import_path(&root, "copy")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    let manifest = r.manifest
+    update_source(&mut r, &manifest, &main, &target)
+    assert(r.files == 2 && r.report.sheets == 3 && r.report.warnings == 0)
+    assert(str.ends_with(&r.manifest, "/main.kicad_sch"))
+    verify_library_copy(&target)
+    for rel in ["main.kicad_pro", "main.kicad_sch", "channel.kicad_sch"] {
+        assert(identical_files(&import_path(&root, rel), &import_path(&target, rel)))
+    }
+    assert(!kp.update(&mut r, &manifest, &main, &target))
+    assert(identical_files(&main, &import_path(&target, "main.kicad_pro")))
+    let other = import_path(&root, "stale")
+    swap_bus_text(&import_path(&root, "channel.kicad_sch"), "(unit 1)", "(unit 1 )")
+    assert(!kp.update(&mut r, &manifest, &main, &other))
+    assert(str.contains(&r.report.message, "changed since import") && !file.exists(&other))
+    dir.remove_all(&root).unwrap()
+}
+
+use os.process
+
+fn inspect_copy(folder: &[u8], first: &[u8], second: &[u8], value: &[u8]) {
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) { return }
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, folder)
+    process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "result.xml", "main.kicad_sch"])
+    var output: [u8; >..] = []
+    var err: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut output, &mut err).unwrap()
+    if result.code != 0 { fmt.println("KiCad netlist failed {} {}", &output, &err) }
+    assert(result.code == 0)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&import_path(folder, "result.xml"), &mut data).unwrap()
+    let a = fmt.text(n = 96, "<comp ref=\"{}\">", first)
+    let b = fmt.text(n = 96, "<comp ref=\"{}\">", second)
+    let val = fmt.text(n = 128, "<value>{}</value>", value)
+    assert(str.contains(&data, fmt.bytes(&a)) && str.contains(&data, fmt.bytes(&b)))
+    let start = str.find_str(&data, fmt.bytes(&b)).unwrap()
+    let n = str.find_str(&data[start..data.len()], "</comp>").unwrap()
+    assert(str.contains(&data[start..start + n], fmt.bytes(&val)))
+}
+
+#[test]
+fn shared_reference_edits_keep_one_file_and_per_channel_parameters_split_only_the_edited_page() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-channels-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_sch")
+    let target = import_path(&root, "refs")
+    let values = import_path(&root, "values")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    assert(h.set_ref(&mut p, 1, "R1", "R21") && h.set_ref(&mut p, 2, "R1", "R35"))
+    let edited = import_path(&root, "annotated.rookpro")
+    assert(h.write(&p, &edited))
+    update_source(&mut r, &edited, &main, &target)
+    assert(r.files == 2 && r.report.sheets == 3 && r.report.warnings == 0)
+    assert(identical_files(&main, &r.manifest))
+    inspect_copy(&target, "R21", "R35", "10k")
+    assert(h.set_field(&mut p, 2, "R1", "Value", "22k") && h.set_field(&mut p, 2, "R1", "DNP", "true"))
+    assert(h.set_field(&mut p, 2, "R1", "Supplier", "Vendor B"))
+    let variant = import_path(&root, "variant.rookpro")
+    assert(h.write(&p, &variant))
+    update_source(&mut r, &variant, &main, &values)
+    assert(r.files == 3 && r.report.sheets == 3)
+    let fork = import_path(&values, "channel.rookcad-1.kicad_sch")
+    assert(file.is_file(&fork))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&fork, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "(property \"Supplier\" \"Vendor B\"") && str.contains(&bytes, "(dnp yes)"))
+    inspect_copy(&values, "R21", "R35", "22k")
+    var read = kp.empty()
+    assert(kp.convert(&mut read, &r.manifest, &import_path(&root, "again")))
+    var q = h.empty()
+    assert(h.load(&mut q, &read.manifest) && h.compile(&mut q))
+    assert(!str.eq(&q.sheets[1].file, &q.sheets[2].file))
+    assert(h.find_net(&q, "R35.1").unwrap() == h.find_net(&q, "SENSOR_B").unwrap())
+    assert(h.find_net(&q, "R21.1").unwrap() == h.find_net(&q, "SENSOR_A").unwrap())
+    assert(h.find_net(&q, "R21.2").unwrap() == h.find_net(&q, "R35.2").unwrap())
+    var s = c.empty()
+    assert(h.checked_instance(&mut q, 2, &mut s))
+    var suppliers: usize = 0
+    for v in &s.parts {
+        if c.physical(v.kind) {
+            assert(v.dnp && str.eq(&v.value, "22k") && str.eq(c.find_field(&s, v, "Supplier").unwrap(), "Vendor B"))
+            suppliers += 1
+        }
+    }
+    assert(suppliers == 1)
+    dir.remove_all(&root).unwrap()
+}
+
+use project
+
+#[test]
+fn shared_project_updates_annotate_new_parts_and_move_complete_blocks() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-insert-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_sch")
+    let target = import_path(&root, "inserted")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest))
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    move_left_block(&mut s)
+    assert(project.write(&s, &p.sheets[0].file))
+    assert(project.load(&mut s, &p.sheets[1].file))
+    var part = c.part(c.RES, 7, c.pt(30, 25))
+    part.value.clear()
+    part.value.extend("4k7")
+    assert(c.place(&mut s, part) && project.write(&s, &p.sheets[1].file))
+    assert(h.set_ref(&mut p, 2, "R7", "R8"))
+    let variant = import_path(&root, "added.rookpro")
+    assert(h.write(&p, &variant))
+    update_source(&mut r, &variant, &main, &target)
+    assert(r.files == 2 && r.report.sheets == 3)
+    inspect_copy(&target, "R7", "R8", "4k7")
+    var read = kp.empty()
+    assert(kp.convert(&mut read, &r.manifest, &import_path(&root, "again")))
+    var q = h.empty()
+    assert(h.load(&mut q, &read.manifest) && h.compile(&mut q) && q.components.len() == 5)
+    assert(h.find_net(&q, "R1.1").unwrap() == h.find_net(&q, "SENSOR_A").unwrap())
+    assert(h.find_net(&q, "R2.1").unwrap() == h.find_net(&q, "SENSOR_B").unwrap())
+    assert(h.find_net(&q, "R7.1").unwrap() != h.find_net(&q, "R8.1").unwrap())
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn nested_variants_keep_relative_directories_and_split_ancestors_only_when_needed() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-update-deep-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_sch")
+    let channel = import_path(&root, "channel.kicad_sch")
+    let nested = import_path(&root, "deep")
+    dir.create(&nested).unwrap()
+    let leaf = import_path(&nested, "filter.kicad_sch")
+    var data: [u8; >..] = []
+    let _ = file.read_to(&channel, &mut data).unwrap()
+    file.write_all(&leaf, &data).unwrap()
+    swap_bus_text(&leaf, "8000-000000000002", "8000-000000000099")
+    swap_bus_text(&leaf, "8000-000000000040", "8000-000000000091")
+    swap_bus_text(&leaf, "8000-000000000010\" (reference \"R1\"", "8000-000000000010/10000000-0000-4000-8000-000000000090\" (reference \"R31\"")
+    swap_bus_text(&leaf, "8000-000000000020\" (reference \"R2\"", "8000-000000000020/10000000-0000-4000-8000-000000000090\" (reference \"R32\"")
+    swap_bus_text(&channel, "(paper \"A4\")", "(paper \"A4\")(sheet (at 20 20)(size 20 20)(uuid \"10000000-0000-4000-8000-000000000090\")(property \"Sheetname\" \"Filter\")(property \"Sheetfile\" \"${KIPRJMOD}/deep/filter.kicad_sch\"))")
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &main, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest) && h.compile(&mut p) && p.sheets.len() == 5)
+    let baseline = import_path(&root, "unchanged")
+    let original = r.manifest
+    update_source(&mut r, &original, &main, &baseline)
+    assert(r.files == 3 && identical_files(&leaf, &import_path(&baseline, "deep/filter.kicad_sch")))
+    assert(identical_files(&channel, &import_path(&baseline, "channel.kicad_sch")))
+    let right = h.sheet_id(&p, "root/Right/Filter").unwrap()
+    assert(h.set_field(&mut p, right, "R31", "Value", "5k6"))
+    let variant = import_path(&root, "variant.rookpro")
+    assert(h.write(&p, &variant))
+    let copy = import_path(&root, "copy")
+    update_source(&mut r, &variant, &main, &copy)
+    assert(r.files == 5)
+    assert(identical_files(&leaf, &import_path(&copy, "deep/filter.kicad_sch")))
+    assert(identical_files(&channel, &import_path(&copy, "channel.kicad_sch")))
+    assert(file.is_file(&import_path(&copy, "channel.rookcad-1.kicad_sch")))
+    assert(file.is_file(&import_path(&copy, "deep/filter.rookcad-2.kicad_sch")))
+    var opened = kp.empty()
+    assert(kp.convert(&mut opened, &r.manifest, &import_path(&root, "reopen")))
+    var check = h.empty()
+    assert(h.load(&mut check, &opened.manifest) && h.compile(&mut check))
+    var found = false
+    for v in &check.components {
+        if str.eq(&v.reference, "R32") { assert(str.eq(&v.value, "5k6"))
+            found = true } else if str.eq(&v.reference, "R31") { assert(str.eq(&v.value, "10k")) }
+    }
+    assert(found)
+    dir.remove_all(&root).unwrap()
+}

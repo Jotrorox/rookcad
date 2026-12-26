@@ -1,0 +1,137 @@
+use hierarchy as h
+use circuit as c
+use drawing as dr
+use interchange as ix
+use str
+use collections.map
+use collections.intern
+
+// Never equate two designs by net numbers or counts alone. Reordered pages,
+// normalized conductors and fresh symbol IDs can change encounter order.
+// Require a bijection covering every pin, wire and named contact.
+struct NetworkMap { forward: [usize; >..], reverse: [usize; >..] }
+
+fn bind_net(m: &mut NetworkMap, a: usize, b: usize) -> bool {
+    if a >= m.forward.len() || b >= m.reverse.len() { return false }
+    if m.forward[a] != h.NONE { return m.forward[a] == b }
+    if m.reverse[b] != h.NONE { return false }
+    m.forward[a] = b
+    m.reverse[b] = a
+    true
+}
+
+fn same_component(a: &h.Project, x: &h.Component, b: &h.Project, y: &h.Component) -> bool {
+    if x.unit != y.unit || x.units != y.units || x.dnp != y.dnp || x.exclude_bom != y.exclude_bom ||
+        x.exclude_board != y.exclude_board || x.exclude_sim != y.exclude_sim || x.area_rules != y.area_rules ||
+        !c.same(x.at, y.at) || x.end_pin - x.first_pin != y.end_pin - y.first_pin ||
+        !str.eq(&x.reference, &y.reference) || !str.eq(&x.value, &y.value) ||
+        !str.eq(&x.footprint, &y.footprint) || !str.eq(&x.mpn, &y.mpn) ||
+        !str.eq_ignore_case(&h.placed_kiid(a, x), &y.kiid) { return false }
+    let (a0, a1) = dr.class_span(&a.component_classes, x.package)
+    let (b0, b1) = dr.class_span(&b.component_classes, y.package)
+    if a1 - a0 != b1 - b0 { return false }
+    for i in 0..a1 - a0 {
+        if !str.eq(&a.component_classes[a0 + i].name, &b.component_classes[b0 + i].name) { return false }
+    }
+    true
+}
+
+fn same_pin_nets(a: &h.Project, b: &h.Project, pages: &[Page], nets: &mut NetworkMap) -> bool {
+    if a.components.len() != b.components.len() || a.pins.len() != b.pins.len() { return false }
+    var index: [map.Slot<(usize, u64), usize>; >..] = []
+    for i in 0..a.components.len() {
+        let v = &a.components[i]
+        let key = c.kiid_key(&h.placed_kiid(a, v))
+        if map.insert(&mut index, (v.sheet, key), i).is_some() { return false }
+    }
+    for i in 0..b.components.len() {
+        let item = &b.components[i]
+        let k = match map.get(&index, (pages[item.sheet].edited, item.uid)) { Some(k) => k, None => return false }
+        let prior = &a.components[k]
+        if !same_component(a, prior, b, item) { return false }
+        for j in 0..item.end_pin - item.first_pin {
+            let x = &a.pins[prior.first_pin + j]
+            let y = &b.pins[item.first_pin + j]
+            if !str.eq(&x.number, &y.number) || x.role != y.role || x.nc != y.nc ||
+                !c.same(x.at, y.at) || !bind_net(nets, x.net, y.net) { return false }
+        }
+    }
+    true
+}
+
+struct Segment { sheet: usize, a: c.Point, b: c.Point }
+fn segment(sheet: usize, w: c.Wire) -> Segment {
+    if w.a.x < w.b.x || (w.a.x == w.b.x && w.a.y < w.b.y) {
+        Segment { sheet: sheet, a: w.a, b: w.b }
+    } else { Segment { sheet: sheet, a: w.b, b: w.a } }
+}
+
+fn same_conductors(a: &h.Project, b: &h.Project, pages: &[Page], nets: &mut NetworkMap) -> bool {
+    if a.wires.len() != b.wires.len() { return false }
+    var index: [map.Slot<Segment, usize>; >..] = []
+    for v in &a.wires {
+        if map.insert(&mut index, segment(v.sheet, v.wire), v.net).is_some() { return false }
+    }
+    for v in &b.wires {
+        let key = segment(pages[v.sheet].edited, v.wire)
+        let prior = match map.get(&index, key) { Some(k) => k, None => return false }
+        if !bind_net(nets, prior, v.net) { return false }
+    }
+    true
+}
+
+struct SignalKey {
+    sheet: usize, name: u32, kind: u8, shape: u8, global: bool, port: bool, implicit: bool, virtual: bool,
+}
+fn signal_key(sheet: usize, id: u32, item: &h.Label) -> SignalKey {
+    SignalKey { sheet: sheet, name: id, kind: item.source, shape: item.shape,
+        global: item.global, port: item.port, implicit: item.implicit, virtual: item.virtual }
+}
+
+fn same_signals(a: &h.Project, b: &h.Project, pages: &[Page], nets: &mut NetworkMap) -> bool {
+    if a.labels.len() != b.labels.len() { return false }
+    var index: [map.Slot<SignalKey, usize>; >..] = []
+    var next: [usize; >..] = []
+    var names = intern.new()
+    for i in 0..a.labels.len() {
+        let item = &a.labels[i]
+        let id = intern.intern(&mut names, &item.name)
+        next.push(map.insert(&mut index, signal_key(item.sheet, id, item), i).unwrap_or(h.NONE))
+    }
+    for j in 0..b.labels.len() {
+        let item = &b.labels[j]
+        let id = match intern.lookup(&names, &item.name) { Some(k) => k, None => return false }
+        let key = signal_key(pages[item.sheet].edited, id, item)
+        let k = map.get(&index, key).unwrap_or(h.NONE)
+        if k == h.NONE || !bind_net(nets, a.labels[k].net, item.net) { return false }
+        let _ = map.insert(&mut index, key, next[k])
+    }
+    true
+}
+
+fn verify_book(result: &mut Imported, expected: &h.Project, reopened: &h.Project) -> bool {
+    var pages: [Page; >..] = []
+    if !align_pages(result, reopened, expected, &mut pages, false) { return false }
+    if expected.nets.len() != reopened.nets.len() || expected.links.len() != reopened.links.len() {
+        return fail(result, "Reopening changed the number of nets or sheet links")
+    }
+    var nets = NetworkMap { forward: [], reverse: [] }
+    for _i in 0..expected.nets.len() {
+        nets.forward.push(h.NONE)
+        nets.reverse.push(h.NONE)
+    }
+    if !same_pin_nets(expected, reopened, &pages, &mut nets) { return fail(result, "Reopening changed a symbol, a reference or pin connectivity") }
+    if !same_conductors(expected, reopened, &pages, &mut nets) { return fail(result, "Reopening changed wire connectivity") }
+    if !same_signals(expected, reopened, &pages, &mut nets) { return fail(result, "Reopening changed a label or its electrical scope") }
+    var different = false
+    for i in 0..nets.forward.len() {
+        let j = nets.forward[i]
+        if j == h.NONE || expected.nets[i].global != reopened.nets[j].global ||
+            expected.nets[i].pins != reopened.nets[j].pins { return fail(result, "Reopening changed a net or its scope") }
+        if !str.eq(&h.class_names(expected, i), &h.class_names(reopened, j)) { different = true }
+    }
+    if different {
+        ix.warning(&mut result.report, ix.ADVISORY, 0, "Net class assignments differ. The copy keeps the original KiCad settings.", "", "")
+    }
+    true
+}
