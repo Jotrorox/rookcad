@@ -7,12 +7,11 @@ use collections.vec
 // KiCad can leave a label on the interior of a wire. Native sheets store
 // exactly connected endpoints. Split spans at real anchors only, never just
 // because two lines happen to cross.
-struct Anchor { at: c.Point, junction: bool, split: bool, feeder: bool }
+struct Anchor { at: c.Point, junction: bool, split: usize, feeder: bool }
 struct Geometry {
-    segments: [map.Slot<BusSpan, usize>; >..],
     anchors: [Anchor; >..<], opens: [map.Slot<c.Point, usize>; >..], keep_feeders: bool,
 }
-fn geometry() -> Geometry { Geometry { segments: [], anchors: [], opens: [], keep_feeders: false } }
+fn geometry() -> Geometry { Geometry { anchors: [], opens: [], keep_feeders: false } }
 
 fn retain_feeder(g: &mut Geometry) -> bool {
     g.keep_feeders = true
@@ -21,7 +20,7 @@ fn retain_feeder(g: &mut Geometry) -> bool {
 
 fn anchor(g: &mut Geometry, at: c.Point, junction: bool) -> bool {
     if !g.anchors.try_reserve(1) { return false }
-    g.anchors.push(Anchor { at: at, junction: junction, split: false, feeder: false })
+    g.anchors.push(Anchor { at: at, junction: junction, split: sx.NONE, feeder: false })
     true
 }
 
@@ -48,11 +47,14 @@ fn first_cut(anchors: &[Anchor], start: c.Point, v: bool) -> usize {
 fn cut_wire(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], i: usize,
     k: usize, a: c.Point, extra: u64, r: &mut Report) -> bool {
     if g.anchors[k].feeder { return retain_feeder(g) }
-    if g.anchors[k].split && !g.anchors[k].junction {
+    // Collinear overlays reach the same split without crossing. A
+    // different direction still needs an explicit junction at the cut.
+    let previous = g.anchors[k].split
+    if previous != sx.NONE && !g.anchors[k].junction && c.side_of(a, g.anchors[k].at, s.wires[previous].a) != 0 {
         return fail(r, "Ambiguous wire crossing. Add a junction in KiCad first.", "")
     }
     if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) { return fail(r, "Too many wire segments", "") }
-    g.anchors[k].split = true
+    g.anchors[k].split = s.wires.len()
     let uid = (s.wires[i].uid +% extra *% 0xD6E8FEB86659FD93).max(1)
     s.wires.push(c.Wire { uid: uid, a: a, b: g.anchors[k].at })
     sources.push(sources[i])
@@ -131,23 +133,42 @@ fn import_wire(s: &mut c.Sheet, t: &sx.Tree, node: usize, g: &mut Geometry, info
     let a = match origin(t, first) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
     let b = match origin(t, second) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
     if c.same(a, b) { return fail(r, "Wire has identical endpoints", uuid) }
-    // Coincident wire records on a legacy drawing describe one
-    // conductor. Keep the redundant records addressable for source
-    // updates without adding degrees, junctions or parallel edges.
-    let key = bus_span(a, b, FEEDER)
-    if let Some(i) = map.get(&g.segments, key) {
-        if info.duplicates.len() >= c.WIRES || !info.duplicates.try_reserve(1) { return fail(r, "Too many repeated wires", uuid) }
-        info.duplicates.push(DuplicateWire { original: info.wire_source[i], copy: node, reversed: !c.same(s.wires[i].a, a) })
-        warn(r, "Coincident wires use one editable conductor", uuid)
-        r.simplified += 1
-        return true
-    }
-    let _ = map.insert(&mut g.segments, key, s.wires.len())
     info.wire_source.push(node)
     if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) || !anchor(g, a, false) || !anchor(g, b, false) {
         return fail(r, "Too many wires or anchors", "")
     }
     s.wires.push(c.Wire { uid: local_id(uuid), a: a, b: b })
+    true
+}
+
+// After splitting at every real contact, both complete and partial
+// overlaps consist of identical intervals. Keep one electrical edge and
+// remember every source fragment for differential updates.
+fn compact_spans(s: &mut c.Sheet, info: &mut Structure, r: &mut Report) -> bool {
+    var spans: [map.Slot<BusSpan, usize>; >..] = []
+    var keep: usize = 0
+    for i in 0..s.wires.len() {
+        let w = s.wires[i]
+        let key = bus_span(w.a, w.b, FEEDER)
+        if let Some(first) = map.get(&spans, key) {
+            if !info.duplicates.try_reserve(1) { return fail(r, "Too many repeated wires", "") }
+            info.duplicates.push(DuplicateWire { index: first, node: info.wire_source[i], uid: w.uid,
+                reversed: !c.same(s.wires[first].a, w.a) })
+            warn(r, "Coincident wires use one editable conductor", "")
+            r.simplified += 1
+        } else {
+            let _ = map.insert(&mut spans, key, keep)
+            if i != keep {
+                s.wires[keep] = w
+                info.wire_source[keep] = info.wire_source[i]
+            }
+            keep += 1
+        }
+    }
+    while s.wires.len() > keep {
+        let _ = s.wires.pop()
+        let _ = info.wire_source.pop()
+    }
     true
 }
 
@@ -166,7 +187,7 @@ fn import_marker(t: &sx.Tree, node: usize, g: &mut Geometry, junction: bool, r: 
 
 fn normalize(s: &mut c.Sheet, g: &mut Geometry, sources: &mut [usize; >..], buses: &BusImport, r: &mut Report) -> bool {
     for f in &buses.feeders {
-        g.anchors.push(Anchor { at: f.start, junction: false, split: false, feeder: true })
+        g.anchors.push(Anchor { at: f.start, junction: false, split: sx.NONE, feeder: true })
     }
     var choices: [c.PinChoice; >..<] = []
     for i in 0..s.parts.len() {

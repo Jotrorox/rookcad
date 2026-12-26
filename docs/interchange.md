@@ -298,9 +298,11 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   retain the marker UUID across moves. An unattached marker with a UUID
   appears in electrical checks. A mark with neither an anchor nor a UUID
   stops the import.
-- Two exact copies of a wire are one editable conductor. The importer
-  reports this simplification. Source updates move or delete both records,
-  preserving each UUID and stroke when moved. Coincident graphical bus
+- Overlapping parts of collinear wires are a single editable conductor.
+  The importer reports this simplification. A source update preserves
+  the original records if unchanged. When a shared section moves or
+  is removed, it updates every overlapping record. A genuine crossing
+  with ambiguous contacts still requires an explicit junction. Coincident graphical bus
   entries remain separate. Empty net class markers stay in the source.
 - Net labels and sheet pins resolve printable KiCad escapes such as
   `GPIO{slash}AD0` to the same electrical name as `GPIO/AD0`. Updating

@@ -30,6 +30,21 @@ fn new_wire(edits: &mut Patches, source: &Document, s: &c.Sheet, wire: c.Wire, s
     add_item(edits, &source.tree, &data)
 }
 
+fn update_wire_piece(edits: &mut Patches, source: &Document, s: &c.Sheet, node: usize,
+    id: u64, current: Option<usize>, reversed: bool) {
+    let t = &source.tree
+    let actual = id == local_id(item_id(t, node))
+    if let Some(j) = current {
+        let span = s.wires[j]
+        let w = c.Wire { uid: id, a: if reversed { span.b } else { span.a }, b: if reversed { span.a } else { span.b } }
+        if actual {
+            let first = sx.child(t, sx.child(t, node, "pts"), "xy")
+            move_xy(edits, t, first, w.a)
+            move_xy(edits, t, sx.next(t, first), w.b)
+        } else { new_wire(edits, source, s, w, sx.child(t, node, "stroke")) }
+    } else if actual { change(edits, t, node, "") }
+}
+
 fn patch_wires(edits: &mut Patches, source: &Document, old: &c.Sheet, s: &c.Sheet, info: &Structure,
     moved: bool) -> bool {
     let t = &source.tree
@@ -55,29 +70,20 @@ fn patch_wires(edits: &mut Patches, source: &Document, old: &c.Sheet, s: &c.Shee
         let node = info.wire_source[i]
         if old.wires[i].uid != local_id(item_id(t, node)) { let _ = map.insert(&mut changed, node, true) }
     }
+    for pair in &info.duplicates {
+        if pair.uid != local_id(item_id(t, pair.node)) || map.contains(&changed, info.wire_source[pair.index]) {
+            let _ = map.insert(&mut changed, pair.node, true)
+        }
+    }
     for i in 0..old.wires.len() {
         let node = info.wire_source[i]
         if !map.contains(&changed, node) { continue }
         let id = old.wires[i].uid
-        let actual = id == local_id(item_id(t, node))
-        if let Some(j) = map.get(&current, id) {
-            let w = s.wires[j]
-            if actual {
-                let first = sx.child(t, sx.child(t, node, "pts"), "xy")
-                move_xy(edits, t, first, w.a)
-                move_xy(edits, t, sx.next(t, first), w.b)
-            } else { new_wire(edits, source, s, w, sx.child(t, node, "stroke")) }
-        } else if actual { change(edits, t, node, "") }
+        update_wire_piece(edits, source, s, node, id, map.get(&current, id), false)
     }
     for pair in &info.duplicates {
-        if !map.contains(&changed, pair.original) { continue }
-        let id = local_id(item_id(t, pair.original))
-        if let Some(j) = map.get(&current, id) {
-            let w = s.wires[j]
-            let first = sx.child(t, sx.child(t, pair.copy, "pts"), "xy")
-            move_xy(edits, t, first, if pair.reversed { w.b } else { w.a })
-            move_xy(edits, t, sx.next(t, first), if pair.reversed { w.a } else { w.b })
-        } else { change(edits, t, pair.copy, "") }
+        if !map.contains(&changed, pair.node) { continue }
+        update_wire_piece(edits, source, s, pair.node, pair.uid, map.get(&current, old.wires[pair.index].uid), pair.reversed)
     }
     for w in &s.wires { if !map.contains(&previous, w.uid) { new_wire(edits, source, s, w, sx.NONE) } }
     true
