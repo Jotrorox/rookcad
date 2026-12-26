@@ -1,0 +1,85 @@
+use drawing as dr
+use circuit as c
+use sexpr as sx
+use str
+
+fn yes_or_token(t: &sx.Tree, node: usize, key: &[u8]) -> bool {
+    str.eq(attribute(t, node, key), "yes") || flag_node(t, node, key) != sx.NONE
+}
+
+fn read_type(t: &sx.Tree, k: usize, item: &mut dr.Spec, angle: u8, size: c.Point) -> bool {
+    let effects = sx.child(t, k, "effects")
+    let font = sx.child(t, effects, "font")
+    let f = &mut item.typeface
+    let alignment = sx.child(t, effects, "justify")
+    var i = sx.nth(t, alignment, 1)
+    var exact = true
+    while i != sx.NONE {
+        let v = sx.text(t, i)
+        if str.eq(v, "left") { f.horizontal = dr.START } else if str.eq(v, "right") { f.horizontal = dr.END } else if str.eq(v, "top") { f.vertical = dr.START } else if str.eq(v, "bottom") { f.vertical = dr.END } else { exact = false }
+        i = sx.next(t, i)
+    }
+    dr.orient(f, angle, false)
+    f.bold = yes_or_token(t, font, "bold")
+    f.italic = yes_or_token(t, font, "italic")
+    f.exclude_sim = yes_or_token(t, k, "exclude_from_sim")
+    let face = attribute(t, font, "face")
+    if face.len() <= 128 && one_line(face) { f.face.extend(face) } else if face.len() > 0 { exact = false }
+    if size.x != size.y { f.width = size.x }
+    f.thickness = sx.nm(t, sx.child(t, font, "thickness"), 1).unwrap_or(0)
+    if let Some(color) = art_color(t, font) {
+        if item.kind == dr.TEXT { item.style.color = color } else if color != item.style.color { f.ink = Some(color) }
+    }
+    let margins = sx.child(t, k, "margins")
+    if margins != sx.NONE && item.kind == dr.BOX {
+        var inset: [i64; 4] = [0; 4]
+        for j in 0..4 {
+            let n = sx.nm(t, margins, j + 1).unwrap_or(-1)
+            if n < 0 || n > c.LIMIT { return false }
+            inset[j] = n
+        }
+        f.margins = Some(inset)
+    }
+    exact
+}
+
+// Keep the original single-line note tool interoperable. Multiline or
+// formatted annotations are always one editable drawing, with one UUID.
+fn legacy_note(t: &sx.Tree, k: usize, v: &dr.Spec) -> bool {
+    if v.kind != dr.TEXT || sx.child(t, k, "exclude_from_sim") != sx.NONE ||
+        v.text.len() > 192 || !one_line(&v.text) || v.style.size != 1270000 ||
+        sx.child(t, sx.child(t, sx.child(t, k, "effects"), "font"), "color") != sx.NONE { return false }
+    let alignment = sx.child(t, sx.child(t, k, "effects"), "justify")
+    if !str.eq(sx.arg(t, alignment, 1), "left") || sx.nth(t, alignment, 2) != sx.NONE { return false }
+    var normal = v.typeface
+    normal.horizontal = dr.CENTER
+    dr.same_type(&normal, &dr.TYPE)
+}
+
+// Preserve hyperlinks, extensions and unknown effects when a font or
+// justification changes. Editable options may also be turned off.
+fn type_option(edits: &mut Patches, t: &sx.Tree, old: usize, doc: &Document, item: usize, key: &[u8]) {
+    let prior = sx.child(t, old, key)
+    if sx.child(&doc.tree, item, key) != sx.NONE { art_copy(edits, t, old, doc, item, key) } else if prior != sx.NONE { change(edits, t, prior, "") }
+}
+
+fn type_patch(edits: &mut Patches, t: &sx.Tree, k: usize, doc: &Document, item: usize) {
+    type_option(edits, t, k, doc, item, "margins")
+    type_option(edits, t, k, doc, item, "exclude_from_sim")
+    let old = sx.child(t, k, "effects")
+    let effects = sx.child(&doc.tree, item, "effects")
+    if old == sx.NONE { art_copy(edits, t, k, doc, item, "effects")
+        return }
+    type_option(edits, t, old, doc, effects, "justify")
+    let font = sx.child(t, old, "font")
+    if font == sx.NONE { art_copy(edits, t, old, doc, effects, "font")
+        return }
+    let next = sx.child(&doc.tree, effects, "font")
+    for key in ["size", "face", "thickness", "bold", "italic", "color"] {
+        type_option(edits, t, font, doc, next, key)
+    }
+    for key in ["bold", "italic"] {
+        let token = flag_node(t, font, key)
+        if token != sx.NONE { change(edits, t, token, "") }
+    }
+}

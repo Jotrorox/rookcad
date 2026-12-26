@@ -1,0 +1,97 @@
+use circuit as c
+use drawing as dr
+use interchange as ix
+use os.temp
+use os.dir
+use str
+use handoff
+
+#[test]
+fn interchange_typography_updates_preserve_other_properties_and_source() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-type-", &mut root).unwrap()
+    let src = exchange_file(&root, "input.kicad_sch")
+    let copy = exchange_file(&root, "untouched.kicad_sch")
+    let dst = exchange_file(&root, "edited.kicad_sch")
+    let fresh = exchange_file(&root, "fresh.kicad_sch")
+    var data: [u8; >..] = []
+    data.extend("(text \"Notes\\n.quoted\" (exclude_from_sim yes) (at 0 0 90)(effects(font(face \"Draft Sans\")(size 1 1.5)(thickness 0.21) bold (vendor custom))(justify left bottom)(href \"https://example.org\"))(uuid \"a9510000-0000-0000-0000-000000000001\"))")
+    data.extend("(text_box \"Legend\"(at 55 27 0)(size -20 10)(margins 1 2 3 4)(stroke(width 0.2)(type dash)(color 1 2 3 1))(effects(font(size 1.27 1.27)(italic yes)(color 4 5 6 1))(justify right top))(uuid \"a9510000-0000-0000-0000-000000000002\"))")
+    exchange_write(&src, &data)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.warnings == 0)
+    assert(s.parts.len() == 2 && s.parts[0].turn == 3)
+    assert(ix.update(&s, &src, &copy, &mut r))
+    var a: [u8; 8192] = undefined
+    var b: [u8; 8192] = undefined
+    let n = exchange_data(&src, &mut a)
+    let k = exchange_data(&copy, &mut b)
+    assert(str.eq(&a[0..n], &b[0..k]))
+    var text = dr.read(&s, &s.parts[0]).unwrap()
+    var box = dr.read(&s, &s.parts[1]).unwrap()
+    let f = text.typeface
+    assert(f.horizontal == dr.START && f.vertical == dr.END && f.bold && !f.italic && f.exclude_sim)
+    assert(f.width == 1000000 && f.thickness == 210000 && str.eq(&f.face, "Draft Sans"))
+    assert(box.style.color == 0x010203 && box.typeface.ink == Some(0x040506) && box.typeface.italic)
+    assert(box.typeface.margins.unwrap()[3] == 4000000 && box.typeface.horizontal == dr.END)
+    text.typeface.horizontal = dr.CENTER
+    text.typeface.vertical = dr.CENTER
+    text.typeface.bold = false
+    text.typeface.italic = true
+    text.typeface.exclude_sim = false
+    text.typeface.face.clear()
+    text.typeface.thickness = 0
+    text.typeface.width = 0
+    text.style.size = 1350000
+    text.style.color = 0x329164
+    box.typeface.italic = false
+    box.typeface.bold = true
+    box.typeface.margins = Some([500000; 4])
+    box.style.color = 0x405060
+    box.typeface.ink = Some(0x010203)
+    assert(dr.replace(&mut s, 0, &text))
+    assert(dr.replace(&mut s, 1, &box))
+    s.parts[1].turn = 1
+    assert(ix.update(&s, &src, &dst, &mut r))
+    let sz = exchange_data(&dst, &mut b)
+    assert(str.contains(&b[0..sz], "(vendor custom)") && str.contains(&b[0..sz], "(href \"https://example.org\")"))
+    assert(!str.contains(&b[0..sz], "(thickness ") && !str.contains(&b[0..sz], "(face "))
+    assert(ix.read(&mut s, &dst, &mut r) && r.warnings == 0)
+    assert(dr.same_type(&dr.read(&s, &s.parts[0]).unwrap().typeface, &text.typeface))
+    dr.orient(&mut box.typeface, 1, false)
+    dr.orient(&mut box.typeface, s.parts[1].turn, s.parts[1].mirror)
+    let updated = dr.read(&s, &s.parts[1]).unwrap()
+    assert(dr.same_type(&updated.typeface, &box.typeface))
+    assert(updated.style.color == 0x405060 && updated.typeface.ink == Some(0x010203))
+    assert(handoff.export_file(&s, &fresh, false))
+    assert(ix.read(&mut s, &fresh, &mut r) && r.warnings == 0 && s.parts.len() == 2)
+    assert(dr.same_type(&dr.read(&s, &s.parts[1]).unwrap().typeface, &box.typeface))
+    let size = exchange_data(&src, &mut b)
+    assert(str.eq(&a[0..n], &b[0..size]))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn interchange_long_text_fallback_keeps_style_on_separately_edited_rows() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-long-note-", &mut root).unwrap()
+    let src = exchange_file(&root, "input.kicad_sch")
+    let dst = exchange_file(&root, "output.kicad_sch")
+    var data: [u8; >..] = []
+    data.extend("(text \"")
+    for _i in 0..280 { data.push(b'a') }
+    data.extend("\" (at 12 15 0)(effects(font(size 2 2))(justify left bottom))(uuid \"a9510000-0000-0000-0000-000000000003\"))")
+    exchange_write(&src, &data)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && s.parts.len() == 2 && r.simplified == 1)
+    assert(s.parts[0].kind == c.NOTE && s.parts[1].kind == c.NOTE)
+    s.parts[1].value.clear()
+    s.parts[1].value.extend("Edited second line")
+    assert(ix.update(&s, &src, &dst, &mut r))
+    assert(ix.read(&mut s, &dst, &mut r) && s.parts.len() == 2)
+    let second = dr.read(&s, &s.parts[1]).unwrap()
+    assert(str.eq(&second.text, "Edited second line") && second.style.size == 2000000 && second.typeface.vertical == dr.END)
+    dir.remove_all(&root).unwrap()
+}

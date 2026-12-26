@@ -43,9 +43,7 @@ fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Op
     if area || (str.eq(tag, "polyline") && sx.nth(t, sx.child(t, k, "pts"), 3) != sx.NONE) {
         return import_contour(s, t, k, area, r)
     }
-    let kind = if str.eq(tag, "polyline") { dr.LINE } else if str.eq(tag, "rectangle") { dr.RECT }
-        else if str.eq(tag, "circle") { dr.CIRCLE } else if str.eq(tag, "arc") { dr.ARC }
-        else if str.eq(tag, "text_box") { dr.BOX } else { dr.TEXT }
+    let kind = if str.eq(tag, "polyline") { dr.LINE } else if str.eq(tag, "rectangle") { dr.RECT } else if str.eq(tag, "circle") { dr.CIRCLE } else if str.eq(tag, "arc") { dr.ARC } else if str.eq(tag, "text_box") { dr.BOX } else { dr.TEXT }
     var spec = dr.spec(kind)
     var simplified = false
     var angle: u8 = 0
@@ -58,8 +56,7 @@ fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Op
         if sx.nth(t, points, 3) != sx.NONE || !str.eq(sx.head(t, start), "xy") || !str.eq(sx.head(t, end), "xy") {
             return None
         }
-    } else if kind == dr.CIRCLE { start = sx.child(t, k, "center") }
-    else if kind == dr.TEXT || kind == dr.BOX { start = sx.child(t, k, "at") }
+    } else if kind == dr.CIRCLE { start = sx.child(t, k, "center") } else if kind == dr.TEXT || kind == dr.BOX { start = sx.child(t, k, "at") }
     let at = match origin(t, start) { Some(p) => p, None => return None }
     if kind != dr.TEXT {
         let stroke = sx.child(t, k, "stroke")
@@ -83,18 +80,11 @@ fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Op
         let font = sx.child(t, effects, "font")
         let size = art_size(t, font)
         if value.len() > 2048 || size.y < 10000 { return None }
-        if sx.child(t, effects, "justify") != sx.NONE {
-            if kind == dr.TEXT { return None }
-            simplified = true
-        }
-        let color = art_color(t, font).unwrap_or(spec.style.color)
-        if (kind == dr.BOX && color != spec.style.color) || size.x != size.y ||
-            str.eq(attribute(t, font, "bold"), "yes") || str.eq(attribute(t, font, "italic"), "yes") ||
-            sx.child(t, font, "face") != sx.NONE { simplified = true }
         spec.text.extend(value)
         spec.style.size = size.y
-        if kind == dr.TEXT { spec.style.color = color }
         angle = match turn(t, k) { Some(n) => n, None => return None }
+        if !read_type(t, k, &mut spec, angle, size) { simplified = true }
+        if legacy_note(t, k, &spec) { return None }
         if kind == dr.BOX {
             let extent = art_size(t, k)
             if !c.inside(extent) { return None }
@@ -147,7 +137,10 @@ fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
     if v.kind == dr.TEXT || v.kind == dr.BOX {
         let entry = c.entry(s, p)
         if entry.texts == 0 { return None }
-        v.style.size = s.library.texts[entry.text].size
+        dr.orient(&mut v.typeface, p.turn, p.mirror)
+        // The serialized style always specifies an actual color and width.
+        if v.typeface.ink == Some(v.style.color) { v.typeface.ink = None }
+        if v.typeface.width == v.style.size { v.typeface.width = 0 }
         angle = p.turn
         if v.kind == dr.BOX {
             at = c.nm(at.x + v.delta.x.min(0), at.y + v.delta.y.min(0))
@@ -159,7 +152,7 @@ fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
 }
 
 struct DrawingChange {
-    node: usize, geometry: bool, text: bool, width: bool, pattern: bool, color: bool, size: bool, fill: bool,
+    node: usize, geometry: bool, text: bool, width: bool, pattern: bool, color: bool, size: bool, fill: bool, typography: bool,
 }
 fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
     let f = &a.data.style
@@ -168,13 +161,14 @@ fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
     let pen = a.data.kind != dr.TEXT && !flag
     let text = a.data.kind == dr.TEXT || a.data.kind == dr.BOX || flag
     DrawingChange { node: node, geometry: a.data.kind != b.data.kind || !c.same(a.at, b.at) || a.rotation != b.rotation ||
-        !c.same(a.data.delta, b.data.delta) || !c.same(a.data.mid, b.data.mid),
+            !c.same(a.data.delta, b.data.delta) || !c.same(a.data.mid, b.data.mid),
         text: text && !str.eq(&a.data.text, &b.data.text), width: pen && f.width != g.width,
         pattern: pen && f.pattern != g.pattern, color: f.color != g.color,
+        typography: text && !dr.same_type(&a.data.typeface, &b.data.typeface),
         size: text && f.size != g.size, fill: a.data.hidden != b.data.hidden || f.fill != g.fill || (f.fill && f.color != g.color) }
 }
 fn changed_art(v: DrawingChange) -> bool {
-    v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill
+    v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill || v.typography
 }
 fn same_art(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
     if b.kind != c.ART { return false }
@@ -227,14 +221,15 @@ fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Doc
     if d.color || d.pattern || d.width {
         let old = sx.child(t, k, "stroke")
         let pen = sx.child(tree, item, "stroke")
-        if old == sx.NONE { art_copy(edits, t, k, generated, item, "stroke") }
-        else {
+        if old == sx.NONE { art_copy(edits, t, k, generated, item, "stroke") } else {
             if d.width { art_copy(edits, t, old, generated, pen, "width") }
             if d.pattern { art_copy(edits, t, old, generated, pen, "type") }
             if d.color { art_copy(edits, t, old, generated, pen, "color") }
         }
     }
-    if d.size || d.color {
+    if d.typography {
+        type_patch(edits, t, k, generated, item)
+    } else if d.size || d.color {
         let old = sx.child(t, sx.child(t, k, "effects"), "font")
         let font = sx.child(tree, sx.child(tree, item, "effects"), "font")
         if d.size { art_copy(edits, t, old, generated, font, "size") }
