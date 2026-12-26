@@ -8,9 +8,10 @@ use os.sys
 use editor as ed
 use editor.Editor
 use win
+use str
 
 const BYTES: usize = 128 * 1024 * 1024
-// Shared node limit for the full document, including embedded symbols and properties.
+// Per-parse node limit. Dense property lists are parsed one part at a time.
 const NODES: usize = 16000000
 static var modified: DiskState = MISSING
 
@@ -40,26 +41,91 @@ fn read_sheet(tmp: &mut Load, path: &[u8]) -> bool {
     parse_sheet(tmp)
 }
 
-fn parse_sheet(tmp: &mut Load) -> bool {
-    let data = &tmp.data
-    // Parser scratch belongs to this invocation, including on the worker.
-    // Typical native files need about one tape entry per six bytes.
-    let tape = &mut tmp.tape
-    var count = (data.len() / 6 + 512).min(NODES)
+fn parse_json(data: &[u8], tape: &mut [json.Node; >..<], initial: usize) -> Option<json.Value> {
+    var count = initial.min(NODES).max(tape.len())
     loop {
-        if !tape.try_reserve(count - tape.len()) { return false }
+        if !tape.try_reserve(count - tape.len()) { return None }
         while tape.len() < count { tape.push(json.NODE) }
         match json.parse(data, tape) {
-            Ok(v) => return decode(v, &mut tmp.sheet),
+            Ok(v) => return Some(v),
             Err(err) => match err.fault {
                 json.Fault.Full => {
-                    if count == NODES { return false }
+                    if count == NODES { return None }
                     count = (count * 2).min(NODES)
                 }
-                _ => return false,
+                _ => return None,
             }
         }
     }
+}
+
+fn skip_space(data: &[u8], start: usize) -> usize {
+    var i = start
+    while i < data.len() && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) { i += 1 }
+    i
+}
+
+// Keep the outer document and every individual part validatable by the
+// standard JSON parser. This scan only locates separators, skipping nested
+// arrays, objects and quoted strings. Empty slices from stray commas fail
+// normal row parsing. Never decode a prefix of a broken document.
+fn part_ranges(data: &[u8], rows: &mut [(usize, usize); >..]) -> bool {
+    var depth: usize = 0
+    var start: usize = 0
+    var i: usize = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == b'"' {
+            let first = i
+            i += 1
+            while i < data.len() && data[i] != b'"' {
+                if data[i] == b'\\' { i += 1 }
+                i += 1
+            }
+            if i >= data.len() { return false }
+            if depth == 1 && start == 0 && str.eq(&data[first + 1..i], "parts") {
+                let colon = skip_space(data, i + 1)
+                if colon < data.len() && data[colon] == b':' {
+                    let open = skip_space(data, colon + 1)
+                    if open >= data.len() || data[open] != b'[' { return false }
+                    start = open + 1
+                    depth = 2
+                    i = open
+                }
+            }
+        } else if b == b'[' || b == b'{' {
+            depth += 1
+            if depth > 64 { return false }
+        } else if start != 0 && depth == 2 && (b == b',' || b == b']') {
+            if b == b']' && rows.len() == 0 && skip_space(data, start) == i { return true }
+            if rows.len() == circuit.PARTS || !rows.try_reserve(1) { return false }
+            rows.push((start, i))
+            if b == b']' { return true }
+            start = i + 1
+        } else if b == b']' || b == b'}' {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        i += 1
+    }
+    start == 0
+}
+
+fn parse_sheet(tmp: &mut Load) -> bool {
+    let data = &tmp.data
+    var rows: [(usize, usize); >..] = []
+    if data.len() > 1024 * 1024 && !part_ranges(data, &mut rows) { return false }
+    var header: [u8; >..] = []
+    if rows.len() > 0 {
+        let start = rows[0].0
+        let end = rows[rows.len() - 1].1
+        if !header.try_reserve(data.len() - (end - start)) { return false }
+        header.extend(&data[0..start])
+        header.extend(&data[end..data.len()])
+    }
+    let outer: &[u8] = if rows.len() > 0 { &header } else { data }
+    let root = match parse_json(outer, &mut tmp.tape, outer.len() / 6 + 512) { Some(v) => v, None => return false }
+    decode(root, &mut tmp.sheet, data, &rows)
 }
 
 pub fn write(s: &Sheet, path: &[u8]) -> bool {

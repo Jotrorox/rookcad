@@ -98,11 +98,18 @@ fn encode(s: &Sheet, out: &mut [u8]) -> Result<usize, Full> {
     w.finish()
 }
 
-fn decode(v: json.Value, staging: &mut Sheet) -> bool {
+fn decode(v: json.Value, staging: &mut Sheet, source: &[u8], rows: &[(usize, usize)]) -> bool {
     let ver = json.as_u8(json.get(v, "version")).unwrap_or(255)
     let parts = json.get(v, "parts")
     let wires = json.get(v, "wires")
     if ver > c.VERSION || !json.is_array(parts) || !json.is_array(wires) || json.has(v, "requires") { return false }
+    if rows.len() > 0 {
+        if json.len(parts) != 0 { return false }
+        var keys = json.iter(v)
+        var found: usize = 0
+        while let Some(entry) = keys.next() { if json.eq(json.key(entry), "parts") { found += 1 } }
+        if found != 1 { return false }
+    }
     if ver == 0 {
         staging.project = clock.realtime_ns().max(1)
     } else {
@@ -120,7 +127,12 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
     if json.has(v, "erc") && (ver < 3 || !read_policy(staging, json.get(v, "erc"))) { return false }
     var fields: [c.CustomField; >..<] = []
     var items = json.iter(parts)
-    while let Some(item) = json.next(&mut items) {
+    var tape: [json.Node; >..<] = []
+    for k in 0..rows.len().max(json.len(parts)) {
+        let item = if rows.len() == 0 { json.next(&mut items).unwrap() } else {
+            let (start, end) = rows[k]
+            match parse_json(&source[start..end], &mut tape, 2048) { Some(x) => x, None => return false }
+        }
         if staging.parts.len() >= c.PARTS { return false }
         var p: Part = undefined
         if ver == 0 {

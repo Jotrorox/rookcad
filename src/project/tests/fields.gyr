@@ -47,6 +47,44 @@ fn native_custom_properties_round_trip_in_order_without_unreachable_data() {
 }
 
 #[test]
+fn dense_property_arrays_keep_quoted_delimiters_and_reject_malformed_rows() {
+    var s = c.empty()
+    var restored = c.empty()
+    var p = c.make_part(1, c.RES, 1, c.pt(0, 0))
+    var value: [u8; ..512] = []
+    for _i in 0..32 { value.extend("]}[,{\"parts\":\\µ") }
+    for i in 0..c.MAX_FIELDS {
+        let name = fmt.text(n = 64, "Data {}", i)
+        assert(c.set_field(&mut s, &mut p, fmt.bytes(&name), &value))
+    }
+    for i in 0..9 {
+        p.uid = i as u64 + 1
+        p.number = i as u32 + 1
+        p.at = c.pt(i as i32 * 15, 0)
+        assert(c.place(&mut s, p))
+    }
+    var folder: [u8; >..] = []
+    temp.create_dir("rookcad-dense-", &mut folder).unwrap()
+    let path = file_at(&folder, "parts.rooksch")
+    assert(project.write_new(&s, &path))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&path, &mut data).unwrap()
+    assert(data.len() > 1024 * 1024 && project.load(&mut restored, &path))
+    assert(restored.parts.len() == 9 && str.eq(c.field_at(&restored, &restored.parts[8], 255).value, &value))
+    let end = str.find_str(&data, "],\"wires\":").unwrap()
+    for suffix in [",", ",{}", ",null", "],\"parts\":[", ",{\"unterminated"] {
+        var corrupted: [u8; >..] = []
+        corrupted.extend(&data[0..end])
+        corrupted.extend(suffix)
+        corrupted.extend(&data[end..data.len()])
+        file.write_atomic(&path, &corrupted).unwrap()
+        assert(!project.load(&mut restored, &path))
+        assert(restored.parts.len() == 9 && c.field_count(&restored, &restored.parts[8]) == c.MAX_FIELDS)
+    }
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
 fn invalid_extended_property_lists_leave_the_loaded_sheet_untouched() {
     var source = c.empty()
     var dest = c.empty()
