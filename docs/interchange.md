@@ -264,7 +264,10 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   chosen alternate functions, orientation, pin-name spacing and no-connect
   markers. Reference and value fields keep their visibility and positions. An
   unannotated reference such as `R?` receives a number with a warning.
-  Check package assignments for unannotated multi-unit parts.
+  Check package assignments for unannotated multi-unit parts. Some older
+  projects have a separate cache ID for each gate of the same chip. The
+  importer groups those gates only when the embedded definitions match,
+  including the pins and drawings for units outside the current view.
 - Standalone schematics retain local, global and hierarchical labels, their
   orientation and the five [KiCad label and pin shapes](https://dev-docs.kicad.org/en/file-formats/sexpr-schematic/#label-and-pin-shapes).
   A project bundle emits the interface defined by each port binding and
