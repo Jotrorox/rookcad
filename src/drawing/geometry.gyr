@@ -1,0 +1,179 @@
+use symbols as sy
+use circuit as c
+use str
+use str.utf8
+use math.scalar64 as math
+
+fn point(x: i64, y: i64) -> sy.Point { sy.Point { x:x, y:y } }
+fn local(q: c.Point) -> sy.Point { point(q.x,q.y) }
+fn within(q: sy.Point) -> bool { c.inside(c.nm(q.x,q.y)) }
+
+fn stroke(out: &mut sy.Symbol, a: sy.Point, b: sy.Point, weight: i64) -> bool {
+    if !within(a) || !within(b) || out.strokes.len() >= c.MAX_STROKES || !out.strokes.try_reserve(1) { return false }
+    out.strokes.push(sy.Stroke { a:a, b:b, width:weight })
+    true
+}
+
+fn interpolate(l: sy.Stroke, t:f64) -> sy.Point {
+    point(l.a.x + ((l.b.x - l.a.x) as f64 * t).round() as i64,
+        l.a.y + ((l.b.y - l.a.y) as f64 * t).round() as i64)
+}
+
+// Continue the pattern through every chord of an arc and around corners.
+// Rendering and printing use these same fragments, including during drags.
+fn patterned(out:&mut sy.Symbol, path:&sy.Symbol, style:&Style) -> bool {
+    let line_width = width(style)
+    let base = (line_width as f64).max(90000.0)
+    let dash = base * 7.0
+    let gap = base * 3.2
+    let dot = base * 0.06
+    let lengths = [if style.pattern == DOT { dot } else { dash }, gap, dot, gap]
+    let phases: usize = if style.pattern == DASH_DOT { 4 } else { 2 }
+    var phase: usize = 0
+    var left = lengths[0]
+    for line in &path.strokes {
+        if style.pattern == SOLID {
+            if !stroke(out,line.a,line.b,line_width) { return false }
+            continue
+        }
+        let length = math.hypot_f64((line.b.x - line.a.x) as f64, (line.b.y - line.a.y) as f64)
+        var at: f64 = 0.0
+        while at < length {
+            let step = (length - at).min(left)
+            if phase % 2 == 0 {
+                let a = interpolate(line, at / length)
+                let b = interpolate(line, (at + step) / length)
+                if !stroke(out,a,b,line_width) { return false }
+            }
+            at += step
+            left -= step
+            if left < 0.00001 {
+                phase = (phase + 1) % phases
+                left = lengths[phase]
+            }
+        }
+    }
+    true
+}
+
+fn arrowhead(out: &mut sy.Symbol, end: sy.Point, weight: i64) -> bool {
+    let x = end.x as f64
+    let y = end.y as f64
+    let len = math.hypot_f64(x,y)
+    let head = (weight as f64 * 8.0).max(1800000.0).min(len * 0.45)
+    let dx = x * head / len
+    let dy = y * head / len
+    let a = point((x - dx + dy * 0.45).round() as i64, (y - dy - dx * 0.45).round() as i64)
+    let b = point((x - dx - dy * 0.45).round() as i64, (y - dy + dx * 0.45).round() as i64)
+    stroke(out, a, end, weight) && stroke(out, end, b, weight)
+}
+
+// Solid fill uses touching scanline strokes for the retained renderer. The
+// native KiCad writer can reconstruct the exact rectangle or circle instead.
+fn fill(out: &mut sy.Symbol, v: &Spec) -> bool {
+    let circle = v.kind == CIRCLE
+    let radius = math.hypot_f64(v.delta.x as f64,v.delta.y as f64)
+    let h = if circle { 2.0 * radius } else { v.delta.y.abs() as f64 }
+    let top = if circle { -radius } else { v.delta.y.min(0) as f64 }
+    let thickness = (width(&v.style) as f64).max(100000.0).max(h / 1024.0).min(2550000.0)
+    let n = (h / thickness).ceil().max(1.0) as usize
+    if n > 8192 { return false }
+    let step = h / n as f64
+    for i in 0..n {
+        let y = top + (i as f64 + 0.5) * step
+        let half = (radius * radius - y * y).max(0.0).sqrt()
+        let x = if circle { -half } else { v.delta.x.min(0) as f64 }
+        let u = if circle { half } else { v.delta.x.max(0) as f64 }
+        let a = point((x + step * 0.5).min((x + u) * 0.5).round() as i64, y.round() as i64)
+        let b = point((u - step * 0.5).max((x + u) * 0.5).round() as i64, y.round() as i64)
+        if !stroke(out,a,b,step.ceil().max(1.0) as i64) { return false }
+    }
+    true
+}
+
+fn span(line: &[u8]) -> f64 {
+    var count: f64 = 0.0
+    var chars = utf8.chars(line)
+    while let Some(cp) = utf8.next(&mut chars) {
+        count += if cp >= 0x2E80 || cp == 87 || cp == 77 { 1.0 } else { 0.65 }
+    }
+    count
+}
+
+fn text_line(out: &mut sy.Symbol, value: &[u8], x: i64, y: i64, size: i64) -> bool {
+    if value.len() > 256 || !c.inside(c.nm(x,y)) || !out.texts.try_reserve(1) { return false }
+    var t = sy.Text { at:point(x,y), size:size, angle:0, value:[] }
+    t.value.extend(value)
+    out.texts.push(t)
+    true
+}
+
+fn lettering(out: &mut sy.Symbol, v: &Spec) -> bool {
+    let box = v.kind == BOX
+    var lines = str.split(&v.text,10)
+    var widest: f64 = 0.0
+    var rows: usize = 0
+    while let Some(row) = str.next(&mut lines) {
+        widest = widest.max(span(row))
+        rows += 1
+    }
+    var size = v.style.size as f64
+    let extent = rows as f64 * 1.28
+    if box {
+        size = size.min(v.delta.x.abs() as f64 / (widest + 1.6)).min(v.delta.y.abs() as f64 / (extent + 0.9))
+        if size < 10000.0 { return false }
+    }
+    let center = if box { c.nm(v.delta.x / 2, v.delta.y / 2) } else { c.nm(0,0) }
+    var next = str.split(&v.text,10)
+    var dy = (1.0 - rows as f64) * size * 0.64
+    while let Some(row) = str.next(&mut next) {
+        if !text_line(out, row, center.x, center.y + dy.round() as i64, size.round() as i64) { return false }
+        dy += size * 1.28
+    }
+    // Invisible anchors include the text extents in the shared spatial
+    // index without drawing a border around an unboxed note.
+    if !box {
+        let x = (widest * size * 0.5).ceil() as i64
+        let y = (extent * size * 0.5).ceil() as i64
+        return text_line(out,"",-x,-y,v.style.size) && text_line(out,"",x,y,v.style.size)
+    }
+    true
+}
+
+pub fn geometry(out:&mut sy.Symbol, v:&Spec) -> bool {
+    if !valid(v) || v.kind == BITMAP { return false }
+    out.strokes.clear()
+    out.texts.clear()
+    out.body_strokes = 0
+    if v.kind == TEXT { return lettering(out,v) }
+    let mode = match v.kind {
+        RECT | BOX => sy.DRAW_RECT,
+        CIRCLE => sy.DRAW_CIRCLE,
+        ARC => sy.DRAW_ARC,
+        _ => sy.DRAW_LINE,
+    }
+    let weight = width(&v.style)
+    var path = sy.empty()
+    let end = local(v.delta)
+    if !sy.draw_shape(&mut path, mode, point(0,0), end, local(v.mid), weight) { return false }
+    if v.style.fill && !fill(out,v) { return false }
+    if !patterned(out,&path,&v.style) { return false }
+    if v.kind == ARROW && !arrowhead(out,end,weight) { return false }
+    if v.kind == BOX && !lettering(out,v) { return false }
+    out.body_strokes = out.strokes.len()
+    true
+}
+
+fn scale_bitmap(out:&mut sy.Symbol, s:&c.Sheet, p:&c.Part, old:&Spec, v:&Spec) -> bool {
+    let ratio_x = v.delta.x as f64 / old.delta.x as f64
+    let ratio_y = v.delta.y as f64 / old.delta.y as f64
+    let e = c.entry(s,p)
+    for i in e.stroke..e.stroke + e.strokes {
+        let l = s.library.strokes[i]
+        let a = point((l.a.x as f64 * ratio_x).round() as i64, (l.a.y as f64 * ratio_y).round() as i64)
+        let b = point((l.b.x as f64 * ratio_x).round() as i64, (l.b.y as f64 * ratio_y).round() as i64)
+        let n = (l.width as f64 * ratio_y).round().max(1.0)
+        if n > 2550000.0 || !stroke(out, a, b, n as i64) { return false }
+    }
+    true
+}
