@@ -86,6 +86,10 @@ ROOKCAD_TEST_BIN="$PWD/rookcad" .gyr/compiler/build/gyr test --locked --until 18
 ./rookcad --smoke
 ```
 
+To [compare the imported pin connections](docs/interchange.md#compare-imported-connectivity)
+against KiCad's XML export, run `python3 tools/check-kicad.py examples/exchange`
+with `kicad-cli` on your path.
+
 The GPU checks need a graphics session. See [performance tests](docs/performance.md)
 for larger sheets and timing runs. The [original specification](docs/schematic-editor.md)
 records the first release goals.

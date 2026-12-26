@@ -337,6 +337,41 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   Run electrical checks, inspect board changes and rerun KiCad DRC after
   synchronization.
 
+## Compare imported connectivity
+
+With Python 3 and `kicad-cli` available, compare a root schematic, a
+project file or a directory of KiCad projects. The second example uses
+the example library shared between the two supplied projects.
+
+```sh
+python3 tools/check-kicad.py /path/to/kicad/demos --keep build/import-check
+ROOKCAD_FOOTPRINT_PATH="$PWD/examples/exchange/fp-lib-table" \
+    python3 tools/check-kicad.py examples/exchange --round-trip
+```
+
+The checker runs KiCad's netlist export on temporary copies so KiCad
+can write local preferences without changing the source project. It
+compares each set of connected reference and pad-number pairs against
+`--project-report`. Stack duplicates count once on their common net.
+A missing pad, an extra pad, a split net or an accidental join fails
+the command. Anonymous net spelling, net numbers and ordering can differ.
+The optional `--keep` directory must be new. It contains KiCad XML,
+the native projects, diagnostic snapshots, command logs and a JSON summary.
+Supply `--rookcad PATH` and `--kicad-cli PATH` to choose binaries.
+
+The default mode prints the native electrical check counts even for
+projects with findings. `--round-trip` also requires the production
+handoff to succeed and asks KiCad to read the new bundle. This checks
+electrical connectivity. Review artwork, warnings, footprint choices,
+constraints and library mappings separately.
+
+The [KiCad 10.0.0 demo tree](https://gitlab.com/kicad/code/kicad/-/tree/10.0.0/demos)
+was checked with KiCad CLI 10.0.9. All 35 projects with a matching root
+schematic imported with identical physical pin grouping, covering 18,777
+pins on 5,360 nets across 153 sheet instances. The microwave example is
+board-only. The two supplied exchange projects also passed the reverse
+comparison. The demo files are external and are not needed to build RookCAD.
+
 ## Independent check with KiCad
 
 The corrected divider PCB and the original schematic should agree. Give
