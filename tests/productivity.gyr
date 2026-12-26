@@ -1,0 +1,122 @@
+use circuit as c
+use editor as ed
+use str
+
+#[test]
+fn replace_text_scope_and_validation() {
+    var s = c.empty()
+    c.demo(&mut s)
+    assert(ed.replace_text(&mut s, ed.VALUE, "10uf", "4.7µF", true, false).unwrap() == 2)
+    assert(str.eq(&s.parts[1].value, "4.7µF") && str.eq(&s.parts[3].value, "4.7µF"))
+    assert(ed.replace_text(&mut s, ed.REF, "C2", "C1", true, true).is_none())
+    assert(s.parts[3].number == 2)
+    assert(ed.replace_text(&mut s, ed.TEXT_LABELS, "GND", "", true, true).is_none())
+    assert(str.eq(&s.parts[6].value, "GND"))
+    assert(ed.replace_text(&mut s, ed.TEXT_LABELS, "+5", "V", false, false).unwrap() == 1)
+    assert(str.eq(&s.parts[7].value, "VV"))
+    assert(ed.replace_text(&mut s, ed.TEXT_ALL, "R1", "", true, true).unwrap() == 0)
+    assert(s.parts[4].number == 1)
+    assert(ed.replace_text(&mut s, ed.REF, "R1", "R22", true, true).unwrap() == 1)
+    assert(s.parts[4].number == 22)
+    assert(ed.replace_text(&mut s, ed.VALUE, "µF", "nF", false, true).unwrap() == 2)
+    assert(str.eq(&s.parts[1].value, "4.7nF"))
+    assert(ed.replace_text(&mut s, ed.VALUE, "4", "4\n", false, true).is_none())
+    assert(ed.replace_text(&mut s, ed.VALUE, "", "2", false, true).is_none())
+}
+
+#[test]
+fn spreadsheet_paste_is_atomic_and_undoable() {
+    var e = ed.init()
+    ed.start(&mut e)
+    let ids: [usize; 2] = [1, 3]
+    assert(ed.paste_table(&mut e, &ids, 0, "", "C4\t47µF\r\nC5\t220µF\r\n", false).unwrap() == 2)
+    assert(e.current == 1 && ed.patch_size(&e) == 2 && e.sheet.parts[1].number == 4 && e.sheet.parts[3].number == 5)
+    assert(str.eq(&e.sheet.parts[1].value, "47µF") && str.eq(&e.sheet.parts[3].value, "220µF"))
+    assert(ed.paste_table(&mut e, &ids, 0, "", "C20\nC20", false).is_none())
+    assert(ed.paste_table(&mut e, &ids, 4, "", "1\nmaybe", false).is_none())
+    assert(ed.paste_table(&mut e, &ids, 1, "", "a\nb\nc", false).is_none())
+    assert(ed.paste_table(&mut e, &ids, 7, "MPN", "Bad", true).is_none())
+    assert(!e.sheet.parts[1].dnp && e.sheet.parts[1].number == 4 && e.current == 1)
+    assert(ed.paste_table(&mut e, &ids, 4, "Tolerance", "Yes\t0\t0\t5%", true).unwrap() == 2)
+    assert(e.sheet.parts[1].dnp && e.sheet.parts[3].dnp && !e.sheet.parts[1].exclude_bom)
+    assert(str.eq(&e.sheet.parts[3].fields[0].value, "5%"))
+    assert(ed.paste_table(&mut e, &ids, 7, "Tolerance", "", true).unwrap() == 2)
+    assert(e.sheet.parts[1].fields.len() == 0 && e.sheet.parts[3].fields.len() == 0)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[1].fields.len() == 1)
+    ed.undo(&mut e, false)
+    assert(!e.sheet.parts[1].dnp && e.sheet.parts[1].fields.len() == 0)
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e) && e.sheet.parts[1].number == 1)
+}
+
+#[test]
+fn annotation_reserves_locked_and_unselected_parts() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, c.pt(5, 5))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 7, c.pt(10, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 9, c.pt(0, 10))))
+    e.sheet.parts[0].locked = true
+    ed.reset(&mut e)
+    assert(ed.annotate_parts(&mut e, 1, false, false).unwrap() == 2)
+    assert(e.sheet.parts[0].number == 1 && e.sheet.parts[1].number == 2 && e.sheet.parts[2].number == 3)
+    assert(ed.patch_size(&e) == 2)
+    assert(ed.annotate_parts(&mut e, 999999, false, false).is_none() && e.current == 1)
+    assert(ed.annotate_parts(&mut e, 1, true, false).unwrap() == 2)
+    assert(e.sheet.parts[1].number == 3 && e.sheet.parts[2].number == 2)
+    e.selected = 2
+    assert(ed.annotate_parts(&mut e, 3, true, true).unwrap() == 1)
+    assert(e.sheet.parts[1].number == 3 && e.sheet.parts[2].number == 4)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[2].number == 2)
+}
+
+#[test]
+fn batch_operations_preserve_multi_unit_references() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..3 {
+        var p = c.part(c.IC, if i < 2 { 10 } else { 23 }, c.pt(20 * i as i32, 0))
+        if i < 2 {
+            p.package = 9
+            p.units = 2
+            p.unit = i as u16 + 1
+        }
+        assert(c.place(&mut e.sheet, p))
+    }
+    ed.reset(&mut e)
+    e.selected = 1
+    assert(ed.annotate_parts(&mut e, 23, false, true).unwrap() == 2)
+    assert(e.sheet.parts[0].number == 24 && e.sheet.parts[1].number == 24)
+    let ids: [usize; 2] = [1, 2]
+    assert(ed.paste_table(&mut e, &ids, 0, "", "U23", false).is_none())
+    assert(ed.paste_table(&mut e, &ids, 0, "", "U41\tLM358", false).unwrap() == 2)
+    assert(e.sheet.parts[0].number == 41 && e.sheet.parts[1].number == 41 && e.sheet.parts[2].number == 23)
+    assert(str.eq(&e.sheet.parts[0].value, "LM358") && str.eq(&e.sheet.parts[1].value, "LM358"))
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[0].number == 24 && e.sheet.parts[1].number == 24)
+}
+
+#[test]
+fn numbering_distinguishes_multi_letter_prefixes_and_rejects_long_changes() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..3 {
+        var p = c.part(c.RES, 7 + i as u32, c.pt(i as i32 * 10, 0))
+        p.refbase.extend(if i == 1 { "RN" } else { "RT" })
+        assert(c.place(&mut e.sheet, p))
+    }
+    ed.reset(&mut e)
+    assert(ed.annotate_parts(&mut e, 10, false, false).unwrap() == 3)
+    assert(e.sheet.parts[0].number == 10 && e.sheet.parts[1].number == 10 && e.sheet.parts[2].number == 11)
+    assert(ed.replace_text(&mut e.sheet, ed.REF, "RT10", "RT40", true, true).unwrap() == 1)
+    assert(e.sheet.parts[0].number == 40)
+    assert(ed.replace_text(&mut e.sheet, ed.REF, "RT40", "RT11", true, true).is_none())
+    var too_long: [u8; 193] = [65; 193]
+    assert(ed.replace_text(&mut e.sheet, ed.VALUE, "1k", &too_long, true, true).is_none())
+    assert(str.eq(&e.sheet.parts[0].value, "1k"))
+}

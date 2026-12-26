@@ -1,0 +1,204 @@
+use circuit as c
+use collections.map
+use fmt
+use str
+use str.utf8
+
+// The same operations back the table, the search panel and multi-sheet jobs.
+// Resolve every proposed edit before publishing any part of the batch.
+pub const TEXT_ALL: u8 = 1
+pub const TEXT_LABELS: u8 = 2
+pub const TEXT_NOTES: u8 = 3
+pub const TEXT_CUSTOM: u8 = 4
+pub const TABLE_DNP: u8 = 5
+pub const TABLE_EXCLUDE: u8 = 6
+pub const TABLE_FIELD: u8 = 7
+pub const TABLE_NO_BOARD: u8 = 8
+pub const TEXT_FIELDS: [u8; 8] = [TEXT_ALL, REF, VALUE, TEXT_LABELS, TEXT_NOTES, FOOTPRINT, MPN, TEXT_CUSTOM]
+pub const TABLE_COLUMNS: [u8; 8] = [REF, VALUE, FOOTPRINT, MPN, TABLE_DNP, TABLE_EXCLUDE, TABLE_NO_BOARD, TABLE_FIELD]
+
+pub fn column_title(code: u8) -> &[u8] {
+    match code {
+        REF => "Reference",
+        VALUE => "Value",
+        FOOTPRINT => "Footprint",
+        MPN => "MPN",
+        TEXT_LABELS => "Net labels",
+        TEXT_NOTES => "Notes",
+        TEXT_CUSTOM => "Field values",
+        TABLE_DNP => "DNP",
+        TABLE_EXCLUDE => "No BOM",
+        TABLE_NO_BOARD => "No PCB",
+        TABLE_FIELD => "Custom",
+        _ => "All text",
+    }
+}
+
+pub type Cell = [u8; ..384]
+
+fn printable_input(text: &[u8]) -> bool {
+    for ch in text { if ch < 32 || ch == 127 { return false } }
+    utf8.valid(text)
+}
+
+fn set_cell<n: usize>(out: &mut [u8; ..n], bytes: &[u8]) -> bool {
+    if bytes.len() > n { return false }
+    var tmp: [u8; ..n] = []
+    tmp.extend(bytes)
+    out = tmp
+    true
+}
+
+fn reference_text(p: &c.Part) -> Cell {
+    var buf: [u8; 96] = undefined
+    var out: Cell = []
+    let n = fmt.write(&mut buf, "{}{}", c.ref_prefix(p), p.number).unwrap_or(0)
+    out.extend(&buf[0..n])
+    out
+}
+
+fn find_text(text: &[u8], query: &[u8], exact: bool, sensitive: bool) -> Option<usize> {
+    if query.len() > text.len() || (exact && query.len() != text.len()) { return None }
+    if sensitive { return str.find_str(text, query) }
+    for i in 0..text.len() - query.len() + 1 {
+        if str.eq_ignore_case(&text[i..i + query.len()], query) { return Some(i) }
+    }
+    None
+}
+
+fn replace_bytes<n: usize>(out: &mut [u8; ..n], q: &[u8], sub: &[u8], exact: bool, sensitive: bool) -> bool {
+    var tmp: [u8; ..n] = []
+    var pos: usize = 0
+    while let Some(i) = find_text(&out[pos..out.len()], q, exact, sensitive) {
+        if tmp.len() + i + sub.len() > n { return false }
+        tmp.extend(&out[pos..pos + i])
+        tmp.extend(sub)
+        pos += i + q.len()
+    }
+    if pos == 0 { return true }
+    if tmp.len() + out.len() - pos > n { return false }
+    tmp.extend(&out[pos..out.len()])
+    out = tmp
+    true
+}
+
+fn value_field(p: &c.Part) -> u8 {
+    if c.physical(p.kind) { VALUE } else if c.named(p.kind) { TEXT_LABELS } else { TEXT_NOTES }
+}
+
+fn first_match(p: &c.Part, field: u8, query: &[u8], exact: bool, sensitive: bool) -> u8 {
+    let phys = c.physical(p.kind)
+    if phys && (field == REF || field == TEXT_ALL) &&
+        find_text(&reference_text(p), query, exact, sensitive).is_some() { return REF }
+    let kind = value_field(p)
+    if (field == TEXT_ALL || field == kind) && find_text(&p.value, query, exact, sensitive).is_some() { return kind }
+    if !phys { return 0 }
+    if (field == TEXT_ALL || field == FOOTPRINT) && find_text(&p.footprint, query, exact, sensitive).is_some() { return FOOTPRINT }
+    if (field == TEXT_ALL || field == MPN) && find_text(&p.mpn, query, exact, sensitive).is_some() { return MPN }
+    if field == TEXT_ALL || field == TEXT_CUSTOM {
+        for f in &p.fields { if find_text(&f.value, query, exact, sensitive).is_some() { return TEXT_CUSTOM } }
+    }
+    0
+}
+
+fn set_ref(p: &mut c.Part, text: &[u8]) -> bool {
+    let prefix = c.ref_prefix(p)
+    let offset = if str.starts_with(text, prefix) { prefix.len() } else { 0 }
+    let digits = &text[offset..text.len()]
+    for ch in digits { if ch < b'0' || ch > b'9' { return false } }
+    let n = str.parse_u32(digits).unwrap_or(0)
+    if n == 0 || n > 999999 { return false }
+    p.number = n
+    true
+}
+
+fn replace_part(p: &mut c.Part, field: u8, q: &[u8], sub: &[u8], exact: bool, sensitive: bool) -> bool {
+    if field == REF {
+        if !c.physical(p.kind) { return true }
+        var label = reference_text(p)
+        return replace_bytes(&mut label, q, sub, exact, sensitive) && set_ref(p, &label)
+    }
+    if field == value_field(p) || field == TEXT_ALL {
+        if !replace_bytes(&mut p.value, q, sub, exact, sensitive) || (c.named(p.kind) && p.value.len() == 0) { return false }
+    }
+    if !c.physical(p.kind) { return true }
+    if (field == FOOTPRINT || field == TEXT_ALL) && !replace_bytes(&mut p.footprint, q, sub, exact, sensitive) { return false }
+    if (field == MPN || field == TEXT_ALL) && !replace_bytes(&mut p.mpn, q, sub, exact, sensitive) { return false }
+    if field == TEXT_CUSTOM || field == TEXT_ALL {
+        for i in 0..p.fields.len() {
+            if !replace_bytes(&mut p.fields[i].value, q, sub, exact, sensitive) { return false }
+        }
+    }
+    true
+}
+
+// Pack an exact prefix index and the numeric suffix. Distinct multi-letter
+// prefixes that start with the same letter must never compete for numbers.
+fn ref_series(series: &mut [map.Slot<&[u8], bool>; >..], p: &c.Part) -> usize {
+    let prefix = c.ref_prefix(p)
+    if let Some(i) = map.find(series, prefix) { return i }
+    let _ = map.insert(series, prefix, true)
+    map.find(series, prefix).unwrap()
+}
+
+fn package_key(p: &c.Part) -> (bool, u64) {
+    if p.package != 0 { (true, p.package) } else { (false, p.uid) }
+}
+
+// Ignore unrelated pre-existing ERC faults. A changed reference can never
+// conflict with a different package, or split units of a single package.
+fn valid_numbers(s: &c.Sheet, proposed: &[u32]) -> bool {
+    var series: [map.Slot<&[u8], bool>; >..] = []
+    var used: [map.Slot<(usize, u32), usize>; >..] = []
+    var numbers: [map.Slot<u64, u32>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        if p.package != 0 {
+            if let Some(n) = map.insert(&mut numbers, p.package, proposed[i]) {
+                if n != proposed[i] { return false }
+            }
+        }
+        let series_id = ref_series(&mut series, p)
+        if let Some(other) = map.insert(&mut used, (series_id, proposed[i]), i) {
+            let prev = &s.parts[other]
+            if !c.same_package(p, prev) && (proposed[i] != p.number || proposed[other] != prev.number) { return false }
+        }
+    }
+    true
+}
+
+fn replace_matching(s: &mut c.Sheet, field: u8, find: &[u8], replacement: &[u8], exact: bool, sensitive: bool,
+    only: usize, changed: &mut [usize; >..]) -> bool {
+    if find.len() == 0 || !printable_input(find) || !printable_input(replacement) { return false }
+    if only != c.NONE && only >= s.parts.len() { return false }
+    var proposed: [u32; >..] = []
+    for i in 0..s.parts.len() {
+        let old = &s.parts[i]
+        if field == REF { proposed.push(old.number) }
+        if only != c.NONE && i != only && !c.same_package(old, &s.parts[only]) { continue }
+        if first_match(old, field, find, exact, sensitive) == 0 { continue }
+        var next = s.parts[i]
+        if !replace_part(&mut next, field, find, replacement, exact, sensitive) { return false }
+        if !same_part(old, &next) {
+            changed.push(i)
+            if field == REF { proposed[i] = next.number }
+        }
+    }
+    if field == REF && !valid_numbers(s, &proposed) { return false }
+    for i in &changed {
+        assert(replace_part(&mut s.parts[i], field, find, replacement, exact, sensitive))
+    }
+    true
+}
+
+// A text search across every field includes the reference, but changing a
+// designator requires explicitly choosing REF so a value edit cannot alter it.
+pub fn replace_text(s: &mut c.Sheet, field: u8, find: &[u8], replacement: &[u8], exact: bool, case_sensitive: bool) -> Option<usize> {
+    var query: Cell = []
+    var sub: Cell = []
+    if !set_cell(&mut query, find) || !set_cell(&mut sub, replacement) { return None }
+    var changed: [usize; >..] = []
+    if !replace_matching(s, field, &query, &sub, exact, case_sensitive, c.NONE, &mut changed) { return None }
+    Some(changed.len())
+}

@@ -1,0 +1,227 @@
+use circuit as c
+use collections.map
+use collections.vec
+use str
+use fmt
+
+pub struct WorkRow {
+    pub id: usize,
+    pub field: u8,
+    pub proposed: u32,
+    pub pin: usize,
+    pub label: usize,
+    pub net: u32,
+}
+
+const EMPTY_ROW: WorkRow = WorkRow { id: c.NONE, field: 0, proposed: 0, pin: c.NONE, label: c.NONE, net: 0 }
+
+// A spreadsheet row owns one package. All of its units share the edit,
+// including units hidden by the current filter or outside the marquee.
+pub fn table_text(p: &c.Part, column: u8, name: &[u8]) -> Cell {
+    var text: Cell = []
+    match column {
+        REF => return reference_text(p),
+        VALUE => text.extend(&p.value),
+        FOOTPRINT => text.extend(&p.footprint),
+        MPN => text.extend(&p.mpn),
+        TABLE_DNP => text.extend(if p.dnp { "Yes" } else { "No" }),
+        TABLE_EXCLUDE => text.extend(if p.exclude_bom { "Yes" } else { "No" }),
+        TABLE_NO_BOARD => text.extend(if p.exclude_board { "Yes" } else { "No" }),
+        TABLE_FIELD => {
+            for item in &p.fields {
+                if str.eq_ignore_case(&item.name, name) {
+                    text.extend(&item.value)
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    text
+}
+
+fn table_flag(bytes: &[u8]) -> Option<bool> {
+    let v = str.trim(bytes)
+    if str.eq(v, "1") || str.eq_ignore_case(v, "true") || str.eq_ignore_case(v, "yes") { return Some(true) }
+    if str.eq(v, "0") || str.eq_ignore_case(v, "false") || str.eq_ignore_case(v, "no") { return Some(false) }
+    None
+}
+
+fn set_named_field(p: &mut c.Part, name: &[u8], text: &[u8]) -> bool {
+    if name.len() == 0 || !printable_input(name) { return false }
+    var field = c.Field { name: [], value: [] }
+    if !set_cell(&mut field.name, name) || !set_cell(&mut field.value, text) { return false }
+    for i in 0..p.fields.len() {
+        if str.eq_ignore_case(&p.fields[i].name, name) {
+            if text.len() == 0 {
+                for j in i + 1..p.fields.len() { p.fields[j - 1] = p.fields[j] }
+                let _ = p.fields.pop()
+            } else { p.fields[i].value = field.value }
+            return true
+        }
+    }
+    if text.len() == 0 { return true }
+    p.fields.push(field).is_some() && c.valid_fields(p)
+}
+
+fn set_table_value(p: &mut c.Part, column: u8, name: &[u8], text: &[u8]) -> bool {
+    if !printable_input(text) { return false }
+    match column {
+        REF => set_ref(p, str.trim(text)),
+        VALUE => set_cell(&mut p.value, text),
+        FOOTPRINT => set_cell(&mut p.footprint, text),
+        MPN => set_cell(&mut p.mpn, text),
+        TABLE_FIELD => set_named_field(p, name, text),
+        TABLE_DNP | TABLE_EXCLUDE | TABLE_NO_BOARD => {
+            let yes = match table_flag(text) { Some(y) => y, None => return false }
+            if column == TABLE_DNP { p.dnp = yes }
+            if column == TABLE_EXCLUDE { p.exclude_bom = yes }
+            if column == TABLE_NO_BOARD { p.exclude_board = yes }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn table_line(p: &mut c.Part, start: usize, name: &[u8], line: &[u8]) -> bool {
+    var a: usize = 0
+    var col = start
+    for i in 0..line.len() + 1 {
+        if i < line.len() && line[i] != b'\t' { continue }
+        if col >= TABLE_COLUMNS.len() || !set_table_value(p, TABLE_COLUMNS[col], name, &line[a..i]) { return false }
+        col += 1
+        a = i + 1
+    }
+    true
+}
+
+struct LineRange { start: usize, end: usize }
+
+// Rows are in display order. A paste starts at the active cell. A fill
+// repeats one input row down the filtered table. CRLF and LF are accepted.
+pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text: &[u8], fill: bool) -> Option<usize> {
+    if ids.len() == 0 || col >= TABLE_COLUMNS.len() { return None }
+    var lines: [LineRange; >..] = []
+    var start: usize = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] != b'\n' { continue }
+        if i == text.len() && i == start && i > 0 { break }
+        let end = if i > start && text[i - 1] == b'\r' { i - 1 } else { i }
+        if lines.len() == ids.len() || (fill && lines.len() != 0) { return None }
+        lines.push(LineRange { start: start, end: end })
+        start = i + 1
+    }
+    var selected_rows: [map.Slot<(bool, u64), LineRange>; >..] = []
+    for i in 0..if fill { ids.len() } else { lines.len() } {
+        if ids[i] >= e.sheet.parts.len() { return None }
+        let p = &e.sheet.parts[ids[i]]
+        if !c.physical(p.kind) || map.insert(&mut selected_rows, package_key(p), lines[if fill { 0 } else { i }]).is_some() { return None }
+    }
+
+    var changed: [usize; >..] = []
+    var edits: [c.Part; >..] = []
+    var numbers: [u32; >..] = []
+    for i in 0..e.sheet.parts.len() {
+        let p = &e.sheet.parts[i]
+        if col == 0 { numbers.push(p.number) }
+        let k = match map.find(&selected_rows, package_key(p)) { Some(k) => k, None => continue }
+        let line = selected_rows[k].val
+        var next = e.sheet.parts[i]
+        if !table_line(&mut next, col, name, &text[line.start..line.end]) { return None }
+        if same_part(p, &next) { continue }
+        if col == 0 { numbers[i] = next.number }
+        if !edits.try_reserve(1) { return None }
+        changed.push(i)
+        edits.push(next)
+    }
+    if col == 0 && !valid_numbers(&e.sheet, &numbers) { return None }
+    if changed.len() > 0 {
+        for j in 0..changed.len() { e.sheet.parts[changed[j]] = edits[j] }
+        publish_records(e, &changed, &[])
+    }
+    Some(changed.len())
+}
+
+fn row_before(s: &c.Sheet, a: WorkRow, b: WorkRow) -> bool {
+    let x = &s.parts[a.id]
+    let y = &s.parts[b.id]
+    let px = c.ref_prefix(x)
+    let py = c.ref_prefix(y)
+    if !str.eq(px, py) { return str.less(px, py) }
+    if x.number != y.number { return x.number < y.number }
+    if x.unit != y.unit { return x.unit < y.unit }
+    x.uid < y.uid
+}
+
+fn position_before(s: &c.Sheet, a: usize, b: usize, vertical: bool) -> bool {
+    let x = s.parts[a].at
+    let y = s.parts[b].at
+    if vertical && x.x != y.x { return x.x < y.x }
+    if x.y != y.y { return x.y < y.y }
+    if x.x != y.x { return x.x < y.x }
+    s.parts[a].uid < s.parts[b].uid
+}
+
+struct Package {
+    first: usize, included: bool, locked: bool, series: usize, number: u32,
+}
+
+// Group first, then order packages by the top/left unit. Unselected and
+// locked packages reserve their numbers, including a locked sibling unit.
+fn annotation_plan(e: &Editor, first: u32, vertical: bool, selection_only: bool, rows: &mut [WorkRow; >..<]) -> bool {
+    if first == 0 || first > 999999 { return false }
+    let s = &e.sheet
+    var series: [map.Slot<&[u8], bool>; >..] = []
+    var packages: [map.Slot<(bool, u64), Package>; >..] = []
+    var used: [map.Slot<(usize, u32), bool>; >..] = []
+    var next: [u32; >..] = []
+    var order: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        let k = ref_series(&mut series, p)
+        if k == next.len() { next.push(first) }
+        let package = map.entry(&mut packages, package_key(p), Package { first: i, included: false, locked: false, series: k, number: p.number })
+        if p.locked { package.locked = true }
+        if !selection_only || selected(e, i) { package.included = true }
+        if position_before(s, i, package.first, vertical) { package.first = i }
+    }
+    for i in 0..map.len(&packages) {
+        let item = &packages[i].val
+        if !item.included || item.locked { let _ = map.insert(&mut used, (item.series, item.number), true) }
+        else { order.push(i) }
+    }
+    vec.sort(&mut order, fn(a: usize, b: usize) -> bool {
+        position_before(s, packages[a].val.first, packages[b].val.first, vertical)
+    })
+    for i in &order {
+        let item = &mut packages[i].val
+        let k = item.series
+        while map.contains(&used, (k, next[k])) { next[k] += 1 }
+        if next[k] > 999999 { return false }
+        item.number = next[k]
+        next[k] += 1
+    }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        let item = &packages[map.find(&packages, package_key(p)).unwrap()].val
+        if item.number != p.number && item.included && !item.locked {
+            rows.push(WorkRow { id: i, proposed: item.number, ..EMPTY_ROW })
+        }
+    }
+    vec.sort(rows, fn(a: WorkRow, b: WorkRow) -> bool { position_before(s, a.id, b.id, vertical) })
+    true
+}
+
+pub fn annotate_parts(e: &mut Editor, first: u32, vertical: bool, selection_only: bool) -> Option<usize> {
+    var rows: [WorkRow; >..<] = []
+    if !annotation_plan(e, first, vertical, selection_only, &mut rows) { return None }
+    var ids: [usize; >..] = []
+    for row in &rows {
+        e.sheet.parts[row.id].number = row.proposed
+        ids.push(row.id)
+    }
+    if rows.len() > 0 { publish_records(e, &ids, &[]) }
+    Some(rows.len())
+}
