@@ -8,6 +8,7 @@ pub const MAX_FIELD_NAME: usize = 64
 pub const MAX_FIELD_VALUE: usize = 512
 pub struct Field { pub name: [u8; ..24], pub value: [u8; ..64] }
 pub struct CustomField { pub name: [u8; ..64], pub value: [u8; ..512] }
+pub struct FieldChange { pub field: CustomField, pub remove: bool }
 pub struct FieldRef { pub start: u32, pub name: u16, pub value: u16 }
 pub struct FieldView { pub name: &[u8], pub value: &[u8], source: u32 }
 
@@ -86,22 +87,33 @@ pub fn valid_fields(p: &Part) -> bool {
 // once per component instead of comparing every pair while loading and
 // validating. Store one-based indices and confirm collisions by spelling.
 const FIELD_SLOTS: usize = 2 * MAX_FIELDS
-fn valid_items(items: &[FieldView]) -> bool {
-    var slots: [u16; FIELD_SLOTS] = [0; FIELD_SLOTS]
+type FieldIndex = [u16; FIELD_SLOTS]
+fn field_slot(slots: &FieldIndex, items: &[FieldView], name: &[u8]) -> usize {
+    var hash: usize = 2166136261
+    for ch in name { hash = (hash ^ str.lower(ch) as usize) *% 16777619 }
+    var slot = hash & (FIELD_SLOTS - 1)
+    while slots[slot] != 0 {
+        let j = slots[slot] as usize - 1
+        if str.eq_ignore_case(name, items[j].name) { break }
+        slot = (slot + 1) & (FIELD_SLOTS - 1)
+    }
+    slot
+}
+
+fn index_fields(slots: &mut FieldIndex, items: &[FieldView]) -> bool {
     for i in 0..items.len() {
         let f = items[i]
         if !valid_field(f.name, f.value) { return false }
-        var hash: usize = 2166136261
-        for ch in f.name { hash = (hash ^ str.lower(ch) as usize) *% 16777619 }
-        var slot = hash & (FIELD_SLOTS - 1)
-        while slots[slot] != 0 {
-            let j = slots[slot] as usize - 1
-            if str.eq_ignore_case(f.name, items[j].name) { return false }
-            slot = (slot + 1) & (FIELD_SLOTS - 1)
-        }
+        let slot = field_slot(slots, items, f.name)
+        if slots[slot] != 0 { return false }
         slots[slot] = (i + 1) as u16
     }
     true
+}
+
+fn valid_items(items: &[FieldView]) -> bool {
+    var slots: FieldIndex = [0; FIELD_SLOTS]
+    index_fields(&mut slots, items)
 }
 
 pub fn valid_instance_fields(s: &Sheet, p: &Part) -> bool {
@@ -172,6 +184,39 @@ pub fn load_fields(s: &mut Sheet, p: &mut Part, fields: &[CustomField]) -> bool 
     valid_items(&views) && pack_fields(s, p, &views)
 }
 
+// Apply a batch in one new descriptor range per part. Preserve the order
+// and backing bytes of unchanged properties. Deletions make room for new
+// properties even if an addition appears first in a full list.
+pub fn change_fields(s: &mut Sheet, p: &mut Part, changes: &[FieldChange]) -> bool {
+    if changes.len() > MAX_FIELDS || field_count(s, p) > MAX_FIELDS || !physical(p.kind) { return false }
+    var edits: [FieldView; ..MAX_FIELDS] = []
+    for k in 0..changes.len() {
+        let f = &changes[k].field
+        if changes[k].remove && f.value.len() != 0 { return false }
+        edits.push(plain_field(&f.name, &f.value)).unwrap()
+    }
+    var slots: FieldIndex = [0; FIELD_SLOTS]
+    if !index_fields(&mut slots, &edits) { return false }
+    var matched: [bool; MAX_FIELDS] = [false; MAX_FIELDS]
+    var views: [FieldView; ..MAX_FIELDS] = []
+    for i in 0..field_count(s, p) {
+        let old = field_at(s, p, i)
+        let found = slots[field_slot(&slots, &edits, old.name)]
+        if found == 0 { views.push(old).unwrap(); continue }
+        let k = found as usize - 1
+        matched[k] = true
+        if changes[k].remove { continue }
+        let edit = edits[k]
+        let same = str.eq(old.name, edit.name) && str.eq(old.value, edit.value)
+        views.push(if same { old } else { edit }).unwrap()
+    }
+    for k in 0..changes.len() {
+        if matched[k] { continue }
+        if changes[k].remove || views.push(edits[k]).is_none() { return false }
+    }
+    pack_fields(s, p, &views)
+}
+
 fn copy_properties(dst: &mut Sheet, src: &Sheet, p: &mut Part) -> bool {
     if p.field_extra == 0 { return true }
     if !valid_instance_fields(src, p) { return false }
@@ -185,11 +230,9 @@ fn copy_properties(dst: &mut Sheet, src: &Sheet, p: &mut Part) -> bool {
 
 // The detached form supports table validation, imports and transactions.
 // Validate every edit first. A no-op succeeds and reuses the old handle.
-pub fn set_field_at(s: &mut Sheet, p: &mut Part, index: usize, name: &[u8], value: &[u8]) -> bool {
+fn replace_field(s: &mut Sheet, p: &mut Part, index: usize, name: &[u8], value: &[u8]) -> bool {
     let n = field_count(s, p)
     if index > n || index >= MAX_FIELDS || n > MAX_FIELDS || !physical(p.kind) || !valid_field(name, value) { return false }
-    let k = field_index(s, p, name)
-    if k != NONE && k != index { return false }
     if index < n {
         let prior = field_at(s, p, index)
         if str.eq(prior.name, name) && str.eq(prior.value, value) { return true }
@@ -202,9 +245,15 @@ pub fn set_field_at(s: &mut Sheet, p: &mut Part, index: usize, name: &[u8], valu
     pack_fields(s, p, &views)
 }
 
+pub fn set_field_at(s: &mut Sheet, p: &mut Part, index: usize, name: &[u8], value: &[u8]) -> bool {
+    let k = field_index(s, p, name)
+    if k != NONE && k != index { return false }
+    replace_field(s, p, index, name, value)
+}
+
 pub fn set_field(s: &mut Sheet, p: &mut Part, name: &[u8], value: &[u8]) -> bool {
     let k = field_index(s, p, name)
-    set_field_at(s, p, if k == NONE { field_count(s, p) } else { k }, name, value)
+    replace_field(s, p, if k == NONE { field_count(s, p) } else { k }, name, value)
 }
 
 pub fn assign_field(s: &mut Sheet, index: usize, name: &[u8], value: &[u8]) -> bool {

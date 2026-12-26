@@ -55,28 +55,20 @@ fn selected(sel: &Selector, s: &c.Sheet, p: &c.Part) -> bool {
     true
 }
 
-fn patch_fields(s: &mut c.Sheet, p: &mut c.Part, fields: json.Value) -> bool {
+fn read_field_changes(changes: &mut [c.FieldChange; >..], fields: json.Value) -> bool {
     if !json.is_object(fields) || json.len(fields) == 0 || json.len(fields) > c.MAX_FIELDS { return false }
-    var seen: [[u8; ..64]; >..] = []
     var it = json.iter(fields)
     while let Some(v) = it.next() {
         let key = match json.decode<[u8; ..64]>(json.key(v)) { Ok(k) => k, Err(_) => return false }
         if !required(&key) || str.eq_ignore_case(&key, "ManagedID") || str.eq_ignore_case(&key, "ManagedRevision") { return false }
-        for name in &seen { if str.eq_ignore_case(&key, &name) { return false } }
-        seen.push(key)
-        if json.is_null(v) && !c.remove_field(s, p, &key) { return false }
-    }
-    // Remove old fields before appending replacements at the capacity limit.
-    var n: usize = 0
-    var items = json.iter(fields)
-    while let Some(value) = items.next() {
-        if !json.is_null(value) {
-            let text = match json.decode<[u8; ..512]>(value) { Ok(t) => t, Err(_) => return false }
-            if !c.set_field(s, p, &seen[n], &text) { return false }
+        var field = c.CustomField { name: key, value: [] }
+        let remove = json.is_null(v)
+        if !remove {
+            field.value = match json.decode<[u8; ..512]>(v) { Ok(t) => t, Err(_) => return false }
         }
-        n += 1
+        changes.push(c.FieldChange { field: field, remove: remove })
     }
-    c.valid_instance_fields(s, p)
+    true
 }
 
 struct Patch {
@@ -86,11 +78,9 @@ struct Patch {
     unlink: Option<bool>,
 }
 
-fn patch(s: &mut c.Sheet, p: &mut c.Part, data: json.Value) -> bool {
-    if !strict(data, "value number mpn footprint dnp exclude_bom exclude_board fields unlink") { return false }
+fn patch(s: &mut c.Sheet, p: &mut c.Part, change: &Patch, only_value: bool, fields: &[c.FieldChange]) -> bool {
     if p.kind == c.ART || p.kind == c.POWER_FLAG { return false }
-    if !c.physical(p.kind) && (!json.has(data, "value") || json.len(data) != 1) { return false }
-    let change = match json.decode<Patch>(data) { Ok(x) => x, Err(_) => return false }
+    if !c.physical(p.kind) && !only_value { return false }
     if let Some(unlink) = change.unlink {
         if !unlink || !c.remove_field(s, p, "ManagedID") || !c.remove_field(s, p, "ManagedRevision") { return false }
     }
@@ -112,7 +102,7 @@ fn patch(s: &mut c.Sheet, p: &mut c.Part, data: json.Value) -> bool {
     if let Some(b) = change.dnp { p.dnp = b }
     if let Some(b) = change.exclude_bom { p.exclude_bom = b }
     if let Some(b) = change.exclude_board { p.exclude_board = b }
-    if json.has(data, "fields") && !patch_fields(s, p, json.get(data, "fields")) { return false }
+    if fields.len() > 0 && !c.change_fields(s, p, fields) { return false }
     !bound || str.eq(&maker, field(s, p, "Manufacturer"))
 }
 
@@ -239,6 +229,16 @@ fn step(s: &mut c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
             if !assign_id(s, i, db, &id, rev) { return stopped(row, "Check approval, package, value and available fields") }
         }
     } else {
+        let data = json.get(v, "set")
+        if !strict(data, "value number mpn footprint dnp exclude_bom exclude_board fields unlink") {
+            return stopped(row, "Unknown, missing or duplicate property")
+        }
+        let change = match json.decode<Patch>(data) { Ok(x) => x, Err(_) => return stopped(row, "Invalid property value") }
+        let only_value = change.value.is_some() && json.len(data) == 1
+        var fields: [c.FieldChange; >..] = []
+        if json.has(data, "fields") && !read_field_changes(&mut fields, json.get(data, "fields")) {
+            return stopped(row, "Invalid custom field edit")
+        }
         if !map.is_empty(&packages) {
             for i in 0..s.parts.len() {
                 if map.get(&packages, s.parts[i].package).is_some() { hits.push(i) }
@@ -246,7 +246,7 @@ fn step(s: &mut c.Sheet, db: &Catalog, v: json.Value, row: usize) -> Outcome {
         }
         for i in &hits {
             var changed = s.parts[i]
-            if changed.locked || !patch(s, &mut changed, json.get(v, "set")) {
+            if changed.locked || !patch(s, &mut changed, &change, only_value, &fields) {
                 return stopped(row, "Locked selection or invalid property edit")
             }
             s.parts[i] = changed
