@@ -1,0 +1,47 @@
+use circuit as c
+
+// A bounded proof for the editor. Linework and caption positions come from
+// exactly the same geometry used to create the full-resolution drawing.
+pub struct PreviewStroke { pub x: f32, pub y: f32, pub u: f32, pub v: f32, pub width: f32, pub color: u32 }
+pub struct PreviewText { pub x: f32, pub y: f32, pub size: f32, pub text: [u8; ..64], pub color: u32 }
+pub struct Preview {
+    pub width: f32, pub height: f32, pub large: bool, pub valid: bool,
+    pub strokes: [PreviewStroke; ..2048], pub text: [PreviewText; ..192],
+}
+pub const NO_PREVIEW: Preview = Preview { width: 0.0, height: 0.0, large: false, valid: false, strokes: [], text: [] }
+
+pub fn preview(out: &mut Preview, s: &c.Sheet, t: &Ticket) -> bool {
+    out.strokes.clear()
+    out.text.clear()
+    out.valid = false
+    let (w,h) = dimensions(&t.page)
+    out.width = w as f32
+    out.height = h as f32
+    // Keep an interactive edit on a connector backplane or a large board
+    // independent of graph compilation. Full publishing runs on the worker.
+    out.large = s.parts.len() > 512 || s.wires.len() > 1600 || s.library.strokes.len() > 4096 ||
+        c.total_pins(s) > 1024
+    if out.large { return true }
+    var opt = settings()
+    if !resolve_ticket(&mut opt, t) { return false }
+    var selected = c.empty()
+    var d = document()
+    if !effective_sheet(&mut selected, s, &opt) || !append(&mut d, &selected, &opt, "") { return false }
+    if d.lines.len() > 2048 {
+        out.large = true
+        return true
+    }
+    for l in &d.lines {
+        out.strokes.push(PreviewStroke { x:l.x as f32, y:l.y as f32, u:l.u as f32, v:l.v as f32,
+            width:l.width as f32, color:l.color }).unwrap()
+    }
+    for item in &d.captions {
+        let v = bytes(&d, item.text)
+        if item.vertical || v.len() > 64 || item.size < 2.0 { continue }
+        var mark = PreviewText { x:item.x as f32, y:item.y as f32, size:item.size as f32, text:[], color:item.color }
+        mark.text.extend(v)
+        if out.text.push(mark).is_none() { break }
+    }
+    out.valid = true
+    true
+}
