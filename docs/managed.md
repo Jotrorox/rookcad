@@ -243,9 +243,10 @@ reference, MPN, author or text. The comparison offers **Before**,
 
 The comparator requires two versions of the same native sheet. It matches
 permanent object IDs so reference changes and moves remain edits. It treats
-reordered objects and reversed wire endpoints as equivalent. It compares
-placed symbol graphics, terminal data, instance fields, flags, package
-membership and grid settings. A separate connectivity comparison matches
+reordered objects, reordered custom fields and reversed wire endpoints as
+equivalent. It compares placed symbol graphics and metadata, terminal names,
+roles, alternate functions, no-connect marks, instance fields, flags,
+package membership and grid settings. A separate connectivity comparison matches
 physical terminals by object ID and pin number, so changes in net membership
 or net labels can flag parts that did not move. A deleted and newly drawn
 object has a different identity and appears as a removal and an addition.
