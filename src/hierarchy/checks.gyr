@@ -33,7 +33,7 @@ struct Drive {
 }
 
 fn report_net(p: &mut Project, sheet: usize, uid: u64, at: c.Point, net: usize,
-    exempt: u32, code: u8, level: u8) {
+    exempt: u32, code: u8, level: u8, pin: &[u8]) {
     if level <= c.IGNORE || (exempt & (1 << code)) != 0 { return }
     let text = match code {
         c.DRIVERS => "Multiple output drivers on ",
@@ -42,14 +42,14 @@ fn report_net(p: &mut Project, sheet: usize, uid: u64, at: c.Point, net: usize,
         c.INPUT_FLOATING => "No signal driver on ",
         _ => "No power source for ",
     }
-    note(p, sheet, uid, at, level == c.ERROR, text, &p.nets[net].name)
+    diagnostic(p, sheet, uid, at, level == c.ERROR, code, pin, 0, text, &p.nets[net].name)
 }
 
 // Match the circuit worker's one most-severe pair per incoming terminal.
 // In a multi-page net, the source drawing of that terminal owns the policy
 // and its waiver. Power flags participate at their actual drawing position.
 fn pair_check(p: &mut Project, d: &mut Drive, sheet: usize, uid: u64, at: c.Point, net: usize,
-    exempt: u32, role: u8) {
+    exempt: u32, role: u8, pin: &[u8]) {
     var code: u8 = 0
     var level = c.IGNORE
     var other: u8 = 0
@@ -68,7 +68,7 @@ fn pair_check(p: &mut Project, d: &mut Drive, sheet: usize, uid: u64, at: c.Poin
     }
     d.roles |= 1 << role
     if c.drives_input(role) { d.input_source = true }
-    if code != 0 { report_net(p, sheet, uid, at, net, exempt, code, level) }
+    if code != 0 { report_net(p, sheet, uid, at, net, exempt, code, level, pin) }
 }
 
 fn validate_nets(p: &mut Project) {
@@ -83,7 +83,7 @@ fn validate_nets(p: &mut Project) {
             let f = &p.flags[flag]
             if f.open { drive[f.net].opens += 1 } else {
                 drive[f.net].power_flag = true
-                pair_check(p, &mut drive[f.net], f.sheet, f.uid, f.at, f.net, f.exempt, c.SOURCE)
+                pair_check(p, &mut drive[f.net], f.sheet, f.uid, f.at, f.net, f.exempt, c.SOURCE, "")
             }
             flag += 1
         }
@@ -95,7 +95,7 @@ fn validate_nets(p: &mut Project) {
         d.first = i
         if v.role == c.SUPPLY && !v.nc { d.power_net = true }
         if v.nc || v.role == c.UNCONNECTED { d.marked = true }
-        pair_check(p, d, owner.sheet, owner.uid, v.at, v.net, v.exempt, v.role)
+        pair_check(p, d, owner.sheet, owner.uid, v.at, v.net, v.exempt, v.role, &v.number)
     }
     // A label or wire stub in the parent can terminate a child pin.
     // Wait until all sheet instances have been joined to validate it.
@@ -105,7 +105,7 @@ fn validate_nets(p: &mut Project) {
         let n = &p.nets[f.net]
         if d.opens > 1 || n.pins > 1 || d.power_flag {
             if !f.reported { report_net(p, f.sheet, f.uid, f.at, f.net, f.exempt, c.NC_USED,
-                c.severity(&p.sheets[f.sheet].policy, c.NC_USED)) }
+                c.severity(&p.sheets[f.sheet].policy, c.NC_USED), "") }
         } else if n.pins == 1 && !f.reported { p.pins[n.first_pin].nc = true }
     }
     for i in 0..p.labels.len() {
@@ -142,7 +142,7 @@ fn validate_nets(p: &mut Project) {
             let v = &p.labels[d.rail]
             let level = c.severity(&p.sheets[v.sheet].policy, c.UNPOWERED)
             if supply == NONE || c.severity(&p.sheets[p.components[p.pins[supply].component].sheet].policy, c.UNPOWERED) < level {
-                report_net(p, v.sheet, v.uid, v.at, v.net, v.exempt, c.UNPOWERED, level)
+                report_net(p, v.sheet, v.uid, v.at, v.net, v.exempt, c.UNPOWERED, level, "")
                 supply = NONE
             }
         }
@@ -151,7 +151,7 @@ fn validate_nets(p: &mut Project) {
             let v = &p.pins[i]
             let code = if i == d.unpowered { c.UNPOWERED } else { c.INPUT_FLOATING }
             let owner = &p.components[v.component]
-            report_net(p, owner.sheet, owner.uid, v.at, v.net, v.exempt, code, c.severity(&p.sheets[owner.sheet].policy, code))
+            report_net(p, owner.sheet, owner.uid, v.at, v.net, v.exempt, code, c.severity(&p.sheets[owner.sheet].policy, code), &v.number)
         }
     }
     for link in &p.links {
