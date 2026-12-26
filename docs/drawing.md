@@ -20,6 +20,7 @@ in Commands. The pointer shows a preview and measurements in millimetres.
 | Text | Center of the text. Enter adds a line. Ctrl+Enter or Cmd+Enter starts placement. |
 | Text box | Two corners. The text scales down as needed to fit the box. |
 | Bitmap | Upper-left corner of the traced image. |
+| Net class flag | Attach the stem to a signal. A project can use that signal's [net class](hierarchy.md#place-a-net-class-flag) for the PCB handoff. |
 
 Press **Tab** while drawing to adjust the pen. **Backspace** retracts a
 point. **Esc** or right-click cancels a placement. Turn on **Repeat

@@ -11,6 +11,7 @@ pub const GRAPHIC_BOX: u8 = 136
 pub const GRAPHIC_BITMAP: u8 = 137
 pub const GRAPHIC_EDIT: u8 = 138
 pub const DRAWING: u8 = 139
+pub const GRAPHIC_FLAG: u8 = 253
 pub const SKETCH: u8 = 4
 
 pub fn drawing_title(k: u8) -> &[u8] {
@@ -23,6 +24,7 @@ pub fn drawing_title(k: u8) -> &[u8] {
         GRAPHIC_NOTE => "Add multiline text",
         GRAPHIC_BOX => "Draw text box",
         GRAPHIC_BITMAP => "Import bitmap as drawing",
+        GRAPHIC_FLAG => "Place net class flag",
         GRAPHIC_EDIT => "Edit drawing properties",
         DRAWING => "Drawing tools",
         _ => "",
@@ -77,12 +79,19 @@ pub fn graphic_error(a: &mut Artwork, message: &[u8]) -> bool {
 }
 
 pub fn graphic_choose(a: &mut Artwork, kind: u8) {
-    if kind < dr.LINE || kind > dr.BITMAP || a.index != c.NONE { return }
+    if kind < dr.LINE || kind > dr.FLAG_BOX || a.index != c.NONE { return }
+    if dr.flag_kind(kind) {
+        if !dr.flag_kind(a.item.kind) { a.item = dr.directive(kind, "Signal") }
+        a.fixed = true
+        a.stage = 0
+        graphic_focus(a, ART_TEXT)
+        return
+    }
     let previous = a.item
     a.item = dr.spec(kind)
-    a.item.style = if previous.kind == dr.BITMAP { a.pen } else { previous.style }
+    a.item.style = if previous.kind == dr.BITMAP || dr.flag_kind(previous.kind) { a.pen } else { previous.style }
     if kind != dr.RECT && kind != dr.CIRCLE { a.item.style.fill = false }
-    if kind == dr.TEXT || kind == dr.BOX { a.item.text = previous.text }
+    if (kind == dr.TEXT || kind == dr.BOX) && !dr.flag_kind(previous.kind) { a.item.text = previous.text }
     a.item.delta = match kind {
         dr.TEXT | dr.BITMAP => c.pt(0, 0), dr.CIRCLE => c.pt(6, 0),
         dr.ARC => c.pt(16, 0), dr.BOX => c.pt(24, 10), _ => c.pt(16, 8),
@@ -140,7 +149,7 @@ pub fn edit_graphic(e: &mut Editor) -> bool {
     a.selecting = false
     a.stage = 0
     a.message.clear()
-    if spec.kind == dr.TEXT || spec.kind == dr.BOX { graphic_focus(a, ART_TEXT) }
+    if spec.kind == dr.TEXT || spec.kind == dr.BOX || dr.flag_kind(spec.kind) { graphic_focus(a, ART_TEXT) }
     e.menu = DRAWING
     true
 }
@@ -169,9 +178,9 @@ pub fn graphic_command(e: &mut Editor, code: u8) {
     a.uid = 0
     a.path.clear()
     a.bitmap = dr.raster()
-    let kind = if code >= GRAPHIC_LINE && code <= GRAPHIC_BITMAP { code - GRAPHIC_LINE + 1 } else { dr.LINE }
+    let kind = if code == GRAPHIC_FLAG { dr.FLAG_DOT } else if code >= GRAPHIC_LINE && code <= GRAPHIC_BITMAP { code - GRAPHIC_LINE + 1 } else { dr.LINE }
     graphic_choose(a, kind)
-    if code == DRAWING || kind == dr.TEXT || kind == dr.BOX || kind == dr.BITMAP { e.menu = DRAWING } else {
+    if code == DRAWING || code == GRAPHIC_FLAG || kind == dr.TEXT || kind == dr.BOX || kind == dr.BITMAP { e.menu = DRAWING } else {
         clear_group(e)
         e.selected = c.NONE
         e.tool = SKETCH
@@ -186,6 +195,7 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
     let spec = a.item
     if spec.kind == dr.BITMAP && i == c.NONE && a.path.len() == 0 { return graphic_error(a, "Choose an image to trace first.") }
     if !dr.valid(&spec) {
+        if dr.flag_kind(spec.kind) { return graphic_error(a, "Enter a class name of up to 192 bytes and a positive stem length.") }
         return graphic_error(a, if spec.kind == dr.TEXT || spec.kind == dr.BOX { "Check the text and dimensions. Each row allows 256 bytes." } else if spec.kind == dr.ARC { "The three arc points must form a curve." } else { "Check the dimensions and ink width." })
     }
     if i != c.NONE {
@@ -197,7 +207,7 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
         note(e, "Drawing updated")
         return true
     }
-    if spec.kind != dr.BITMAP { a.pen = spec.style }
+    if spec.kind != dr.BITMAP && !dr.flag_kind(spec.kind) { a.pen = spec.style }
     if !a.fixed {
         e.menu = 0
         clear_group(e)
@@ -221,7 +231,7 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
     e.tool = PLACE
     e.ghost = part
     e.ghost.at = snap(e)
-    note(e, "Click to place    R  Rotate    Esc  Cancel")
+    note(e, if dr.flag_kind(spec.kind) { "Place on a wire, pin or bus    R  Rotate    Esc  Cancel" } else { "Click to place    R  Rotate    Esc  Cancel" })
     true
 }
 

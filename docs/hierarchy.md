@@ -287,6 +287,28 @@ keeps patterns so newly named nets can match them later.
 | `diff_pair_via_gap_nm` | Gap between vias in a differential pair |
 | `impedance_ohms`, `max_length_nm` | Design targets for board layout |
 
+### Place a net class flag
+
+1. Open **Nets → Actions → Assign net class** in the project navigator.
+   Set a class name, width and clearance. Leave the target empty to define
+   dimensions without permanently assigning any signal.
+2. Run **Place net class flag** from Commands. Enter the same class name,
+   pick a shape and choose **Place on sheet**. Place its stem on a wire,
+   label, pin or an imported bus. Rotate the flag with **R**.
+3. Save the sheet and run **Project electrical checks**. Moving the flag
+   to another wire transfers the assignment. An unconnected flag, a
+   crossing with two possible nets or an unknown name produces a
+   diagnostic. A flag never joins crossing wires.
+
+A flag on a bus applies to the labelled members on that sheet. Each
+instance of a shared sheet resolves its own nets. A hidden name still
+applies its class. To change it, select the flag and open **Edit drawing
+properties**. The project keeps the graphical assignment in the drawing
+so that deleting the flag releases its target. A matching pattern can
+then take effect.
+
+### Differential pairs
+
 The optional top-level `pairs` array accepts objects like
 `{"name":"USB","positive":"root:D+","negative":"root:D-","gap_nm":160000,"skew_nm":500000}`.
 Pair members must resolve to different nets. A net can belong to one pair.

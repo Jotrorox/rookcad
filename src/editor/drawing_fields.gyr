@@ -11,9 +11,9 @@ pub fn graphic_field(a: &Artwork, code: u8) -> bool {
     match code {
         ART_COLOR => true,
         ART_WIDTH => kind != dr.TEXT,
-        ART_SIZE | ART_TEXT => kind == dr.TEXT || kind == dr.BOX,
-        ART_X | ART_Y => kind != dr.BITMAP && kind != dr.TEXT,
-        ART_MID_X | ART_MID_Y => kind == dr.ARC,
+        ART_SIZE | ART_TEXT => kind == dr.TEXT || kind == dr.BOX || dr.flag_kind(kind),
+        ART_X | ART_Y => kind != dr.BITMAP && kind != dr.TEXT && (code == ART_Y || !dr.flag_kind(kind)),
+        ART_MID_X | ART_MID_Y => kind == dr.ARC || dr.flag_kind(kind),
         ART_THRESHOLD => kind == dr.BITMAP && a.index == c.NONE,
         _ => false,
     }
@@ -33,7 +33,7 @@ pub fn graphic_value(a: &Artwork, code: u8) -> dr.Content {
     } else {
         let nm = match code {
             ART_WIDTH => v.style.width, ART_SIZE => v.style.size,
-            ART_X => v.delta.x, ART_Y => v.delta.y,
+            ART_X => v.delta.x, ART_Y => if dr.flag_kind(v.kind) { -v.delta.y } else { v.delta.y },
             ART_MID_X => v.mid.x, ART_MID_Y => v.mid.y,
             _ => return out,
         }
@@ -106,6 +106,10 @@ pub fn graphic_replace(a: &mut Artwork, bytes: &[u8], erase: bool, forward: bool
     let caret = next.len()
     next.extend(&a.field[end..a.field.len()])
     if a.focus == ART_TEXT {
+        if dr.flag_kind(a.item.kind) && (next.len() > 192 || str.find(&next, 10).is_some()) {
+            let _ = graphic_error(a, "The class name must fit on one line within 192 UTF-8 bytes.")
+            return
+        }
         var count: usize = 0
         var rows: usize = 1
         for b in &next {
@@ -134,7 +138,10 @@ pub fn graphic_commit(a: &mut Artwork) -> bool {
     if a.marked.len() != 0 { return false }
     let bytes = str.trim(&a.field)
     let v = &mut a.item
-    if code == ART_TEXT { v.text = a.field } else if code == ART_COLOR {
+    if code == ART_TEXT && dr.flag_kind(v.kind) {
+        v.text.clear()
+        v.text.extend(bytes)
+    } else if code == ART_TEXT { v.text = a.field } else if code == ART_COLOR {
         let start: usize = if bytes.len() == 7 && bytes[0] == 35 { 1 } else { 0 }
         let color = str.parse_hex(&bytes[start..bytes.len()]).unwrap_or(0xFFFFFFF)
         if bytes.len() - start != 6 || color > 0xFFFFFF { return graphic_error(a, "Use six RGB digits, for example #599bc4.") }
@@ -167,7 +174,12 @@ pub fn graphic_commit(a: &mut Artwork) -> bool {
                 if n < 10000 || n > 20000000 { return graphic_error(a, "Letter height must be between 0.01 and 20 mm.") }
                 v.style.size = n
             }
-            ART_X => { v.delta.x = n }, ART_Y => { v.delta.y = n }
+            ART_X => { v.delta.x = n }, ART_Y => {
+                if dr.flag_kind(v.kind) {
+                    if n < 10000 { return graphic_error(a, "The stem must measure at least 0.01 mm.") }
+                    v.delta.y = -n
+                } else { v.delta.y = n }
+            }
             ART_MID_X => { v.mid.x = n }, ART_MID_Y => { v.mid.y = n }
             _ => return false,
         }
@@ -199,7 +211,11 @@ pub fn graphic_control(e: &mut Editor, code: u8, back: bool) {
     if code == a.focus && code != 0 { a.mark = a.caret
         return }
     if !graphic_commit(a) { return }
-    if code >= GRAPHIC_LINE && code <= GRAPHIC_BITMAP { graphic_choose(a, code - GRAPHIC_LINE + 1) } else if graphic_field(a, code) { graphic_focus(a, code) } else if code == ART_PATTERN {
+    if code == GRAPHIC_FLAG { graphic_choose(a, dr.FLAG_DOT) }
+    else if dr.flag_kind(a.item.kind) && code == ART_PATTERN {
+        a.item.kind = dr.FLAG_DOT + ((a.item.kind - dr.FLAG_DOT + if back { 3 } else { 1 }) % 4)
+    } else if dr.flag_kind(a.item.kind) && code == ART_FILL { a.item.hidden = !a.item.hidden }
+    else if code >= GRAPHIC_LINE && code <= GRAPHIC_BITMAP { graphic_choose(a, code - GRAPHIC_LINE + 1) } else if graphic_field(a, code) { graphic_focus(a, code) } else if code == ART_PATTERN {
         a.item.style.pattern = (a.item.style.pattern + if back { 3 } else { 1 }) % 4
     } else if code == ART_FILL { a.item.style.fill = !a.item.style.fill } else if code == ART_INVERT { a.invert = !a.invert } else if code == ART_FIXED { a.fixed = !a.fixed } else if code >= ART_SWATCH && code < ART_SWATCH + 8 { a.item.style.color = ART_COLORS[(code - ART_SWATCH) as usize] }
 }
