@@ -21,7 +21,7 @@ struct Page {
 }
 struct Book {
     root: usize, project: u64,
-    pages: [Page; >..], next_link: [usize; >..],
+    pages: [Page; >..], next_link: [usize; >..], order: [usize; >..],
 }
 
 #[format]
@@ -46,7 +46,7 @@ fn identifier(project: u64, obj: u64, tag: u32) -> Uuid {
     id
 }
 
-fn new_book() -> Book { Book { root: NONE, project: 0, pages: [], next_link: [] } }
+fn new_book() -> Book { Book { root: NONE, project: 0, pages: [], next_link: [], order: [] } }
 
 fn layout(p: &Project, b: &mut Book) -> bool {
     var tops: usize = 0
@@ -87,6 +87,19 @@ fn layout(p: &Project, b: &mut Book) -> bool {
         let up = if parent == NONE { b.root } else { parent }
         b.pages[i].sibling = b.pages[up].first_child
         b.pages[up].first_child = i
+    }
+    // Manifest order sets page numbers, but a sheet symbol determines
+    // whether its child needs aggregate bus ports or scalar labels.
+    // Always recover the parent before rendering any of its children.
+    b.order.push(b.root)
+    for k in 0..count {
+        if k >= b.order.len() { return false }
+        var child = b.pages[b.order[k]].first_child
+        while child != NONE {
+            if b.order.len() >= count { return false }
+            b.order.push(child)
+            child = b.pages[child].sibling
+        }
     }
     for _i in 0..p.links.len() { b.next_link.push(NONE) }
     for j in 0..p.links.len() {
@@ -534,7 +547,7 @@ fn file_at(base: &[u8], name: &[u8]) -> Path {
 
 fn discard_bundle(path_name: &[u8], b: &Book, files: &handoff.Copies, pages: usize, listing: bool, review: bool, rules: bool) {
     if review {
-        for i in 0..pages { let _ = file.remove(&file_at(path_name, &b.pages[i].file)) }
+        for i in 0..pages { let _ = file.remove(&file_at(path_name, &b.pages[b.order[i]].file)) }
         for name in ["RookCAD.kicad_sym", "sym-lib-table"] { let _ = file.remove(&file_at(path_name, name)) }
         if rules { let _ = file.remove(&file_at(path_name, "RookCAD.kicad_pro")) }
         if listing { let _ = file.remove(&file_at(path_name, "RookCAD.net.json")) }
@@ -542,7 +555,8 @@ fn discard_bundle(path_name: &[u8], b: &Book, files: &handoff.Copies, pages: usi
         return
     }
     handoff.discard_copies(files, path_name)
-    for i in 0..pages {
+    for k in 0..pages {
+        let i = b.order[k]
         if i != b.root { let _ = file.remove(&file_at(path_name, &b.pages[i].file)) }
     }
     let originals: [&[u8]; 5] = ["RookCAD.kicad_sch", "RookCAD.kicad_sym", "sym-lib-table", "RookCAD.kicad_pro", "BOM.csv"]
@@ -580,9 +594,10 @@ fn export_sheets(p: &mut Project, path_name: &[u8], review: bool) -> bool {
     }
     var symbols = handoff.package_index()
     handoff.index_packages(&flat, &mut symbols)
-    for i in 0..book.pages.len() {
+    for k in 0..book.order.len() {
+        let i = book.order[k]
         if !render_page(p, &mut book, i, &file_at(path_name, &book.pages[i].file), &flat, &symbols, review) {
-            discard_bundle(path_name, &book, &files, i, false, review, false)
+            discard_bundle(path_name, &book, &files, k, false, review, false)
             if p.error.len() == 0 { return fail(p, "Cannot write KiCad page") }
             return false
         }
