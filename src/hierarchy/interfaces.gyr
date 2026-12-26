@@ -4,7 +4,6 @@ use str
 use fmt
 use project
 use collections.map
-use collections.intern
 
 const BUS_COLOR: u32 = 0x78BAFF
 const BOX_COLOR: u32 = 0x6CE1BD
@@ -73,44 +72,73 @@ fn decode_marker(v: &c.Part) -> Option<Marker> {
     Some(m)
 }
 
+// A name multiset cannot distinguish swapping two breakout terminals.
+// Compare every expected endpoint in the marker's transformed coordinates.
+fn terminal_positions(s: &c.Sheet, marker: &c.Part, m: &Marker, list: &[Contact], first: usize,
+    next: &[usize]) -> bool {
+    if m.direct {
+        var arms: [Arm; >..] = []
+        return imported_geometry(s, marker, list, first, next, &mut arms).is_some()
+    }
+    let pitch = match group_pitch(s, marker, m, list.len()) { Some(k) => k, None => return false }
+    var positions: [map.Slot<c.Point, usize>; >..] = []
+    var i = first
+    var scope: u8 = 0
+    var count: usize = 0
+    while i != NONE {
+        let v = &s.parts[i]
+        if c.named(v.kind) {
+            if scope != 0 && scope != v.kind { return false }
+            if v.kind != c.LABEL && (m.sheet || (v.kind != c.GLOBAL_LABEL && v.kind != c.PORT)) { return false }
+            scope = v.kind
+            if map.insert(&mut positions, v.at, i).is_some() { return false }
+            count += 1
+        }
+        i = next[i]
+    }
+    if count != list.len() { return false }
+    let sides: [i32; 2] = [1, -1]
+    var expected = ed.hierarchy()
+    for sign in sides {
+        expected.plan.clear()
+        if m.sheet { sheet_geometry(&mut expected, m, [], list, sign, pitch) }
+        else { bus_geometry(&mut expected, m, [], list, sign, pitch, scope) }
+        var matched: usize = 0
+        for item in &expected.plan {
+            if item.kind != ed.H_CONTACT { continue }
+            let at = group_point(marker, item.a, m.sheet)
+            let id = match map.get(&positions, at) { Some(k) => k, None => break }
+            if !str.eq(&s.parts[id].value, &item.text) { break }
+            matched += 1
+        }
+        if matched == count { return true }
+    }
+    false
+}
+
 fn check_interfaces(p: &mut Project, sheet: usize, s: &c.Sheet) {
     var markers: [usize; >..] = []
     for i in 0..s.parts.len() {
         if decode_marker(&s.parts[i]).is_some() { markers.push(i) }
     }
     if markers.len() == 0 { return }
-    // A project may reuse the same drawing under different parents. Resolve
-    // the relative child key independently for each occurrence and compare
-    // the current ordered bindings with the placed group's actual labels.
-    var pool = intern.new()
-    var counts: [map.Slot<(u64, u32), usize>; >..] = []
-    var sizes: [map.Slot<u64, usize>; >..] = []
-    for item in &s.parts {
-        if !c.named(item.kind) || item.group == 0 { continue }
-        let key = (item.group, intern.intern(&mut pool, &item.value))
-        let count = map.get(&counts, key).unwrap_or(0)
-        let size = map.get(&sizes, item.group).unwrap_or(0)
-        let _ = map.insert(&mut counts, key, count + 1)
-        let _ = map.insert(&mut sizes, item.group, size + 1)
+    // A project may reuse a drawing under different parents. Resolve the
+    // relative child independently for every occurrence of the drawing.
+    var heads: [map.Slot<u64, usize>; >..] = []
+    var next: [usize; >..] = []
+    for i in 0..s.parts.len() {
+        let group = s.parts[i].group
+        next.push(if group == 0 { NONE } else { map.insert(&mut heads, group, i).unwrap_or(NONE) })
     }
     var list: [Contact; >..<] = []
     for i in &markers {
         let v = &s.parts[i]
         let m = decode_marker(v).unwrap()
-        var ok = v.group != 0 && contacts(p, &m, sheet, &mut list) && member_stamp(&list) == m.signature &&
-            list.len() == map.get(&sizes, v.group).unwrap_or(0)
-        if ok {
-            for entry in &list {
-                let key = (v.group, intern.intern(&mut pool, &entry.signal))
-                let count = map.get(&counts, key).unwrap_or(0)
-                if count == 0 { ok = false
-                    break }
-                let _ = map.insert(&mut counts, key, count - 1)
-            }
-        }
+        let ok = v.group != 0 && contacts(p, &m, sheet, &mut list) && member_stamp(&list) == m.signature &&
+            terminal_positions(s, v, &m, &list, map.get(&heads, v.group).unwrap(), &next)
         if !ok {
             note(p, sheet, v.uid, v.at, true,
-                if m.sheet { "Sheet pins changed. Recreate block " } else { "Members changed. Recreate bus " }, &m.key)
+                if m.sheet { "Sheet pins changed. Update block " } else { "Members changed. Update bus " }, &m.key)
         }
     }
 }

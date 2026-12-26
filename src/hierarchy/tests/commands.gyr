@@ -1,0 +1,88 @@
+use os.env
+use os.process
+use os.temp
+use os.file
+use os.dir
+use str
+use fmt
+use hierarchy as h
+use circuit as c
+use project
+
+fn command_file(root: &[u8], name: &[u8]) -> h.Path {
+    var p: h.Path = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+fn check_project_command(binary: &[u8], arguments: &[&[u8]], expected: i32, contains: &[u8]) {
+    var cmd = process.command(binary)
+    for arg in arguments { process.arg(&mut cmd, arg) }
+    var out: [u8; >..] = []
+    var err: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut out, &mut err).unwrap()
+    if result.code != expected || (contains.len() > 0 && !str.contains(&out, contains)) {
+        fmt.println("{} returned {}. Output {} {}", arguments[0], result.code, &out, &err)
+        assert(false)
+    }
+}
+
+// Exercise the installed application dispatch with paths containing spaces.
+// In module-only tests the binary is optional, as in the handoff CLI suite.
+#[test]
+fn hierarchy_command_line_channel_workflow() {
+    var envbuf: [u8; 2048] = undefined
+    let size = env.get("ROOKCAD_TEST_BIN", &mut envbuf).unwrap_or(0)
+    if size == 0 { return }
+    let bin = &envbuf[0..size]
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-project-", &mut folder).unwrap()
+    let design = command_file(&folder, "Project A.rookpro")
+    let listing = command_file(&folder, "project nets.json")
+    let board = command_file(&folder, "KiCad project")
+    let combined = command_file(&folder, "flat.rooksch")
+    let revised = command_file(&folder, "revised")
+    let reference = command_file(&folder, "annotated.rookpro")
+    let blank = command_file(&folder, "notes.rooksch")
+    let child: &[u8] = "examples/hierarchy/filter.rooksch"
+    check_project_command(bin, &["--project-init", &design, "examples/hierarchy/headers.rooksch"], 0, "Created")
+    check_project_command(bin, &["--project-add", &design, "root/left", child, "100"], 0, "")
+    check_project_command(bin, &["--project-check", &design], 1, "Unbound hierarchical port")
+    check_project_command(bin, &["--project-connect", &design, "root/left", "INPUT", "IN1", "in"], 0, "")
+    check_project_command(bin, &["--project-connect", &design, "root/left", "OUTPUT", "OUT1", "out"], 0, "")
+    check_project_command(bin, &["--project-duplicate", &design, "root/left", "root/right", "100"], 0, "")
+    check_project_command(bin, &["--project-offset", &design, "root/right", "200"], 0, "")
+    check_project_command(bin, &["--project-disconnect", &design, "root/right", "INPUT"], 0, "")
+    check_project_command(bin, &["--project-connect", &design, "root/right", "INPUT", "IN2", "in"], 0, "")
+    check_project_command(bin, &["--project-connect", &design, "root/right", "OUTPUT", "OUT2", "out"], 0, "")
+    check_project_command(bin, &["--project-global", &design, "GND"], 0, "")
+    check_project_command(bin, &["--project-alias", &design, "INPUTS", "IN[1..2]"], 0, "")
+    check_project_command(bin, &["--project-class", &design, "Audio", "root:@INPUTS", "250000", "200000"], 0, "")
+    check_project_command(bin, &["--project-pair", &design, "Input", "root:IN1", "root:IN2", "150000"], 0, "")
+    check_project_command(bin, &["--project-field", &design, "root/right", "R1", "Value", "220k"], 0, "")
+    check_project_command(bin, &["--project-ref", &design, "root/right", "R1", "R999"], 0, "")
+    check_project_command(bin, &["--project-blank", &design, "notes", &blank], 0, "")
+    check_project_command(bin, &["--project-check", &design], 0, "0 errors, 0 warnings")
+    check_project_command(bin, &["--project-probe", &design, "IN2"], 0, "R999.1")
+    check_project_command(bin, &["--project-probe", &design, "INPUT"], 1, "")
+    check_project_command(bin, &["--project-add", &design, "root/bad", child, "not-a-number"], 2, "")
+    check_project_command(bin, &["--project-netlist", &design, &listing], 0, "Created")
+    check_project_command(bin, &["--project-netlist", &design, &listing], 1, "")
+    var data: [u8; >..] = []
+    let _ = file.read_to(&listing, &mut data).unwrap()
+    assert(str.contains(&data, "R999") && str.contains(&data, "220k") && str.contains(&data, "Audio"))
+    check_project_command(bin, &["--project-bundle", &design, &board], 0, "Created")
+    assert(file.is_file(&command_file(&board, "RookCAD.kicad_pro")))
+    check_project_command(bin, &["--project-flatten", &design, &combined], 0, "Created")
+    var merged = c.empty()
+    assert(project.load(&mut merged, &combined))
+    check_project_command(bin, &["--project-annotate", &design, &reference, "--reset"], 0, "Created")
+    check_project_command(bin, &["--project-check", &reference], 0, "0 errors, 0 warnings")
+    check_project_command(bin, &["--project-replace", &design, &revised, "label", "OUT1", "OUT_A"], 0, "Created")
+    let updated = command_file(&revised, "Project.rookpro")
+    check_project_command(bin, &["--project-check", &updated], 0, "0 errors, 0 warnings")
+    check_project_command(bin, &["--project-probe", &updated, "OUT_A"], 0, "J3.1")
+    dir.remove_all(&folder).unwrap()
+}

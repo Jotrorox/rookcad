@@ -1,0 +1,90 @@
+use hierarchy as h
+use circuit as c
+use str
+use project
+
+#[test]
+fn hierarchy_rejects_reordered_and_displaced_anchors() {
+    var p = h.empty()
+    var s = c.empty()
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro"))
+    assert(project.load(&mut s, &p.sheets[0].file))
+    assert(h.compile_active(&mut p, 0, &s) && p.errors == 0)
+    var bus: u64 = 0
+    for v in &s.parts {
+        if v.kind == c.ART && str.starts_with(&v.value, "RookCAD:bus:") { bus = v.group }
+    }
+    assert(bus != 0)
+    var first = c.NONE
+    var second = c.NONE
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if v.group != bus || !c.named(v.kind) { continue }
+        if first == c.NONE { first = i } else { second = i
+            break }
+    }
+    assert(first != c.NONE && second != c.NONE)
+    let name = s.parts[first].value
+    s.parts[first].value = s.parts[second].value
+    s.parts[second].value = name
+    assert(h.compile_active(&mut p, 0, &s) && p.errors == 1 && str.contains(&p.issues[0].message, "Members changed"))
+    s.parts[second].value = s.parts[first].value
+    s.parts[first].value = name
+    s.parts[second].at.x += c.GRID
+    assert(h.compile_active(&mut p, 0, &s) && p.errors == 1 && str.contains(&p.issues[0].message, "Members changed"))
+    s.parts[second].at.x -= c.GRID
+    assert(h.compile_active(&mut p, 0, &s) && p.errors == 0)
+    assert(!h.compile_active(&mut p, h.NONE, &s) && !p.compiled && h.find_net(&p, "headers:IN1").is_none())
+}
+
+use editor as ed
+use os.temp
+use os.dir
+use os.file
+
+#[test]
+fn hierarchy_alias_edits_can_be_applied_to_an_existing_group() {
+    var p = h.empty()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-alias-", &mut folder).unwrap()
+    var name: h.Path = []
+    name.extend(&folder)
+    name.extend("/project.rookpro")
+    assert(h.load(&mut p, "examples/hierarchy/blocks.rookpro") && h.write(&p, &name) && h.load(&mut p, &name))
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    assert(project.load(&mut e.sheet, &p.sheets[0].file))
+    ed.reset(&mut e)
+    e.path = p.sheets[0].file
+    e.hierarchy.manifest = p.manifest
+    e.hierarchy.active = p.sheets[0].id
+    assert(h.refresh_view(&mut e, false) && e.hierarchy.errors == 0)
+    assert(h.start_form(&mut e, ed.H_ALIAS, ""))
+    ed.hierarchy_text(&mut e, "IO")
+    ed.hierarchy_input(&mut e, 1)
+    ed.hierarchy_text(&mut e, "{OUT[1..2] IN[1..2]}")
+    assert(h.submit_form(&mut e) && e.hierarchy.tab == ed.ISSUES_TAB && e.hierarchy.errors == 1)
+    var marker: usize = 0
+    while marker < e.sheet.parts.len() && !str.starts_with(&e.sheet.parts[marker].value, "RookCAD:bus:") { marker += 1 }
+    assert(h.edit_interface(&mut e, marker))
+    assert(h.submit_form(&mut e) && h.refresh_view(&mut e, false) && e.hierarchy.errors == 0)
+    assert(h.load(&mut p, &name) && h.compile_active(&mut p, 0, &e.sheet))
+    assert(p.errors == 0 && p.nets.len() == 5)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn hierarchy_flatten_rejects_an_externally_replaced_manifest() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-before-", &mut folder).unwrap()
+    var p = h.empty()
+    var name: h.Path = []
+    name.extend(&folder)
+    name.extend("/project.rookpro")
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro") && h.write(&p, &name) && h.load(&mut p, &name))
+    assert(h.compile(&mut p) && h.current_project(&p))
+    file.write_all(&name, "{}").unwrap()
+    var dest = c.empty()
+    assert(!h.flatten(&mut p, &mut dest) && dest.parts.len() == 0 && str.contains(&p.error, "Project changed"))
+    dir.remove_all(&folder).unwrap()
+}
