@@ -139,3 +139,27 @@ Use `erc` for zero electrical errors, `clean` for zero warnings and errors,
 or `approved` to check all fitted BOM entries against the supplied catalog.
 Unknown keys, duplicate keys, invalid references, edits to locked parts and
 inconsistent packages fail the transaction.
+
+## Discuss a sheet
+
+```sh
+./rookcad --annotate --demo - examples/managed/note.json discussion.json
+./rookcad --annotate --demo discussion.json examples/managed/resolve.json resolved.json
+```
+
+A [review](../examples/managed/review.json) is a versioned JSON sidecar,
+so discussion can evolve independently of the design. Supply `-` to begin
+a new one. Each command appends one event and writes a new file.
+Every [event](../examples/managed/note.json) needs `action`, `author` and
+`text`. An RFC 3339 `at` timestamp is optional for a new event and defaults
+to the current UTC time. Imported histories require timestamps.
+
+* `open` needs the decimal string `object` ID of a symbol, text object,
+  label or wire in the current sheet. Include a string `pin` to anchor the
+  comment to a numbered terminal. The anchor must be unambiguous.
+* `reply` and `resolve` take a numeric `thread`. Threads are numbered from
+  1 in the order they were opened. Use `reopen` to resume a resolved thread.
+
+Anchors follow object IDs and pin numbers through movement and reannotation.
+Removing a target leaves its discussion visible as an orphan. Opening a
+review checks the sheet project ID and its KiCad UUID if supplied.

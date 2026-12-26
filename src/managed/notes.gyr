@@ -1,0 +1,253 @@
+use circuit as c
+use collections.map
+use encoding.json
+use str
+use str.utf8
+use fmt
+use os.clock
+use storage
+use time
+
+// The file is an append-only event stream, so resolving a note never
+// destroys its discussion. Positions and dense sheet slots are a cache,
+// recomputed from permanent IDs whenever the sheet changes.
+pub struct Event {
+    pub action: [u8; ..8], pub thread: u32,
+    pub object: [u8; ..20], pub pin: [u8; ..64],
+    pub author: [u8; ..96], pub text: [u8; ..2048], pub at: [u8; ..40],
+}
+const EVENT: Event = Event { action: [], thread: 0, object: [], pin: [], author: [], text: [], at: [] }
+
+pub struct Topic {
+    pub first: usize, pub last: usize, pub count: usize, pub resolved: bool,
+    pub object: u64, pub slot: usize, pub at: c.Point,
+}
+pub struct Review {
+    pub project: u64, pub kiid: [u8; ..36],
+    pub topics: [Topic; >..<], pub events: [Event; >..<], pub next: [usize; >..<],
+}
+
+pub fn notes() -> Review { Review { project: 0, kiid: [], topics: [], events: [], next: [] } }
+
+pub fn clear_notes(r: &mut Review, s: &c.Sheet) {
+    r.project = s.project
+    r.kiid = s.kiid
+    r.events.clear()
+    r.next.clear()
+    r.topics.clear()
+}
+
+fn compatible_project(r: &Review, s: &c.Sheet) -> bool {
+    r.project == s.project && (r.kiid.len() == 0 || str.eq(&r.kiid, &s.kiid))
+}
+
+fn anchor(t: &mut Topic, s: &c.Sheet, slot: usize, pin: &[u8]) {
+    t.slot = c.NONE
+    if slot < s.parts.len() {
+        let p = &s.parts[slot]
+        if pin.len() == 0 {
+            t.at = p.at
+            t.slot = slot
+        } else {
+            for j in 0..c.count(p) {
+                if !str.eq(c.terminal_number(s, p, j), pin) { continue }
+                let q = c.pin_at(s, p, j)
+                if t.slot != c.NONE && !c.same(t.at, q) {
+                    t.slot = c.NONE
+                    return
+                }
+                t.at = q
+                t.slot = slot
+            }
+        }
+    } else if slot >= c.PARTS && slot - c.PARTS < s.wires.len() && pin.len() == 0 {
+        let w = &s.wires[slot - c.PARTS]
+        t.at = c.nm((w.a.x + w.b.x) / 2, (w.a.y + w.b.y) / 2)
+        t.slot = slot
+    }
+}
+
+fn object_index(s: &c.Sheet, objects: &mut [map.Slot<u64, usize>; >..]) {
+    for i in 0..s.parts.len() { let _ = map.insert(objects, s.parts[i].uid, i) }
+    for i in 0..s.wires.len() { let _ = map.insert(objects, s.wires[i].uid, c.PARTS + i) }
+}
+
+pub fn refresh_notes(r: &mut Review, s: &c.Sheet) -> bool {
+    if !compatible_project(r, s) { return false }
+    var objects: [map.Slot<u64, usize>; >..] = []
+    object_index(s, &mut objects)
+    for i in 0..r.topics.len() {
+        let t = &mut r.topics[i]
+        anchor(t, s, map.get(&objects, t.object).unwrap_or(c.NONE), &r.events[t.first].pin)
+    }
+    true
+}
+
+fn valid_message(text: &[u8]) -> bool {
+    if str.trim(text).len() == 0 || !utf8.valid(text) { return false }
+    for ch in text {
+        if (ch < 32 && ch != 9 && ch != 10 && ch != 13) || ch == 127 { return false }
+    }
+    true
+}
+
+fn now() -> [u8; ..40] {
+    var buf: [u8; 40] = undefined
+    let dt = clock.wall()
+    let size = fmt.write(&mut buf, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second).unwrap_or(0)
+    var out: [u8; ..40] = []
+    out.extend(&buf[0..size])
+    out
+}
+
+fn add_event(r: &mut Review, s: &c.Sheet, event: Event, live: bool) -> bool {
+    if r.project != 0 && !compatible_project(r, s) { return false }
+    if r.events.len() >= 20000 || !required(&event.author) || !valid_message(&event.text) ||
+        !clean(&event.pin) || time.parse_rfc3339(&event.at).is_err() ||
+        !r.events.try_reserve(1) || !r.next.try_reserve(1) { return false }
+    let pos = r.events.len()
+    var e = event
+    if str.eq(&e.action, "open") {
+        let id = str.parse_u64(&e.object).unwrap_or(0)
+        if id == 0 || (e.thread != 0 && e.thread as usize != r.topics.len() + 1) { return false }
+        var topic = Topic { first: pos, last: pos, count: 1, resolved: false, object: id, slot: c.NONE, at: c.nm(0, 0) }
+        if live {
+            var slot = c.NONE
+            for i in 0..s.parts.len() {
+                if s.parts[i].uid == id {
+                    slot = i
+                    break
+                }
+            }
+            if slot == c.NONE {
+                for j in 0..s.wires.len() {
+                    if s.wires[j].uid == id {
+                        slot = c.PARTS + j
+                        break
+                    }
+                }
+            }
+            anchor(&mut topic, s, slot, &e.pin)
+            if topic.slot == c.NONE { return false }
+        }
+        r.topics.push(topic)
+        e.thread = r.topics.len() as u32
+    } else {
+        if e.thread == 0 || e.thread as usize > r.topics.len() || e.object.len() > 0 || e.pin.len() > 0 ||
+            !one_of(&e.action, "reply resolve reopen") { return false }
+        let topic = &mut r.topics[e.thread as usize - 1]
+        if topic.resolved != str.eq(&e.action, "reopen") { return false }
+        topic.resolved = str.eq(&e.action, "resolve")
+        r.next[topic.last] = pos
+        topic.last = pos
+        topic.count += 1
+    }
+    r.project = s.project
+    r.kiid = s.kiid
+    r.events.push(e)
+    r.next.push(c.NONE)
+    true
+}
+
+pub fn record(r: &mut Review, s: &c.Sheet, object: u64, pin: &[u8], thread: u32,
+    action: &[u8], author: &[u8], text: &[u8]) -> bool {
+    if text.len() > 2048 { return false }
+    var e = EVENT
+    e.at = now()
+    e.thread = thread
+    if !copy_text(&mut e.action, action) || !copy_text(&mut e.author, author) || !copy_text(&mut e.pin, pin) { return false }
+    e.text.extend(text)
+    if object != 0 {
+        var buf: [u8; 20] = undefined
+        let n = fmt.write(&mut buf, "{}", object).unwrap()
+        e.object.extend(&buf[0..n])
+    }
+    add_event(r, s, e, true)
+}
+
+// Save a single interactive edit. Failure to create the requested version
+// also rolls back the in-memory discussion and its linked-list cache.
+pub fn write_event(r: &mut Review, s: &c.Sheet, object: u64, pin: &[u8], thread: u32,
+    action: &[u8], author: &[u8], text: &[u8], path: &[u8]) -> bool {
+    let n = r.topics.len()
+    let project = r.project
+    let kiid = r.kiid
+    let idx = thread as usize
+    let prior = if idx > 0 && idx <= n { Some(r.topics[idx - 1]) } else { None }
+    if !record(r, s, object, pin, thread, action, author, text) { return false }
+    if save_notes(r, path) { return true }
+    let _ = r.events.pop()
+    let _ = r.next.pop()
+    r.project = project
+    r.kiid = kiid
+    if r.topics.len() > n {
+        let _ = r.topics.pop()
+    } else if let Some(t) = prior {
+        r.topics[idx - 1] = t
+        r.next[t.last] = c.NONE
+    }
+    false
+}
+
+fn parse_event(v: json.Value, live: bool) -> Option<Event> {
+    if !strict(v, "action thread object pin author text at") { return None }
+    var e = EVENT
+    if json.update(v, &mut e).is_err() { return None }
+    if live && !json.has(v, "at") { e.at = now() }
+    Some(e)
+}
+
+pub fn read_notes(r: &mut Review, s: &c.Sheet, path: &[u8]) -> bool {
+    var d = document()
+    let v = match read_json(&mut d, path) { Some(v) => v, None => return false }
+    let entries = json.get(v, "events")
+    if !strict(v, "version project kiid events") || json.as_u8(json.get(v, "version")).unwrap_or(0) != 1 ||
+        uid(json.get(v, "project")) != s.project || !json.is_array(entries) || json.len(entries) > 20000 { return false }
+    var tmp = notes()
+    tmp.project = s.project
+    if json.has(v, "kiid") {
+        tmp.kiid = match json.decode<[u8; ..36]>(json.get(v, "kiid")) { Ok(k) => k, Err(_) => return false }
+    }
+    if !compatible_project(&tmp, s) { return false }
+    var it = json.iter(entries)
+    while let Some(value) = it.next() {
+        let event = match parse_event(value, false) { Some(e) => e, None => return false }
+        if !add_event(&mut tmp, s, event, false) { return false }
+    }
+    if !refresh_notes(&mut tmp, s) || !r.events.try_reserve(tmp.events.len()) ||
+        !r.next.try_reserve(tmp.next.len()) || !r.topics.try_reserve(tmp.topics.len()) { return false }
+    clear_notes(r, s)
+    for e in &tmp.events { r.events.push(e) }
+    for i in &tmp.next { r.next.push(i) }
+    for t in &tmp.topics { r.topics.push(t) }
+    true
+}
+
+pub fn save_notes(r: &Review, path: &[u8]) -> bool {
+    if r.project == 0 { return false }
+    var id: [u8; 20] = undefined
+    let n = fmt.write(&mut id, "{}", r.project).unwrap()
+    var out: [u8; >..] = []
+    var size = 128 + r.events.len() * 256
+    loop {
+        if size > MAX_INPUT || !storage.grow(&mut out, size) { return false }
+        var w = json.writer(&mut out)
+        w.begin_object().key("version").uint(1).key("project").str(&id[0..n]).key("kiid").str(&r.kiid)
+        w.key("events").begin_array()
+        for e in &r.events { json.encode(&mut w, &e) }
+        match w.finish() {
+            Ok(len) => return create(path, &out[0..len]),
+            Err(full) => { size = full.needed }
+        }
+    }
+}
+
+pub fn annotate(s: &c.Sheet, prior: &[u8], event: &[u8], dest: &[u8]) -> bool {
+    var r = notes()
+    if !str.eq(prior, "-") && !read_notes(&mut r, s, prior) { return false }
+    var d = document()
+    let v = match read_json(&mut d, event) { Some(v) => v, None => return false }
+    let e = match parse_event(v, true) { Some(e) => e, None => return false }
+    add_event(&mut r, s, e, true) && save_notes(&r, dest)
+}
