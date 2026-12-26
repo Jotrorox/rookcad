@@ -416,9 +416,9 @@ the example library shared between the two supplied projects.
 
 ```sh
 python3 tools/check-kicad.py /path/to/kicad/demos --review-copy \
-    --names --classes --reimport --keep build/import-check
+    --names --classes --attributes --reimport --keep build/import-check
 ROOKCAD_FOOTPRINT_PATH="$PWD/examples/exchange/fp-lib-table" \
-    python3 tools/check-kicad.py examples/exchange --round-trip --names --classes --reimport
+    python3 tools/check-kicad.py examples/exchange --round-trip --names --classes --attributes --reimport
 ```
 
 The checker runs KiCad's netlist export on temporary copies so KiCad
@@ -435,11 +435,17 @@ the command. Net numbers and ordering can differ.
   pins. It also checks the set of component classes on every classified
   package. Every gate must have the complete set, even when the gates are
   on separate sheets. Check actual rule values separately.
+- `--attributes` compares DNP, BOM exclusion and board exclusion against
+  KiCad's XML, including packages without pins. KiCad omits schematic-only
+  symbols such as logo references beginning with `#` from its package list.
+  With `--reimport`, the checker also compares all units in both native
+  reports for simulation exclusion and which settings came from areas.
+  These last two details are absent from KiCad's XML.
 - `--reimport` reads the exported project into a second native directory
   and compares the new report with the original KiCad XML. Combine it with
   `--review-copy` or `--round-trip`.
 - `python3 -B tools/test_check_kicad.py` tests the comparator with
-  deliberately changed pin sets, names, class priorities and package assignments.
+  deliberately changed pin sets, names, class priorities, units and assembly flags.
 
 The optional `--keep` directory must be new. It contains KiCad XML,
 the native projects, diagnostic snapshots, command logs and a JSON summary.

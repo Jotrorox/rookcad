@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare pin connectivity, net names and classes using independent KiCad XML exports."""
+"""Compare connectivity, names, classes and assembly settings using independent KiCad XML exports."""
 
 import argparse
-from collections import namedtuple
+from collections import Counter, namedtuple
 import contextlib
 import json
 from pathlib import Path
@@ -13,7 +13,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 
-Network = namedtuple("Network", "pins attributes component_classes")
+Network = namedtuple("Network", "pins attributes component_classes assembly")
+ASSEMBLY = {"dnp": "dnp", "exclude_bom": "exclude_from_bom", "exclude_board": "exclude_from_board"}
 
 
 def schematics(source):
@@ -30,7 +31,7 @@ def schematics(source):
             yield root
 
 
-def partition(groups, component_classes=()):
+def partition(groups, component_classes=(), assembly=()):
     """Keep attributes separate so renames can never mask connectivity errors."""
     pins = {}
     attributes = {}
@@ -51,7 +52,10 @@ def partition(groups, component_classes=()):
     by_ref = {}
     for ref, names in component_classes:
         by_ref.setdefault(ref, set()).add(tuple(sorted(set(names))))
-    return Network(pins, attributes, {ref: values for ref, values in by_ref.items() if values != {()}})
+    flags = {}
+    for ref, names in assembly:
+        flags.setdefault(ref, set()).add(tuple(sorted(names)))
+    return Network(pins, attributes, {ref: values for ref, values in by_ref.items() if values != {()}}, flags)
 
 
 def kicad_nodes(path):
@@ -68,7 +72,14 @@ def kicad_nodes(path):
         (part.attrib["ref"], (v.text for v in part.findall("./component_classes/class") if v.text))
         for part in doc.findall("./components/comp")
     )
-    return partition(groups, classes)
+    # KiCad emits the effective flags as presence-only properties. Keep
+    # unflagged components too, including packages without electrical pins.
+    assembly = (
+        (part.attrib["ref"], {v.get("name") for v in part.findall("property")
+                              if v.get("name") in ASSEMBLY.values() and "value" not in v.attrib})
+        for part in doc.findall("./components/comp")
+    )
+    return partition(groups, classes, assembly)
 
 
 def native_nodes(report):
@@ -81,7 +92,27 @@ def native_nodes(report):
         for net in report["nets"]
     )
     classes = ((part["reference"], part.get("component_classes", [])) for part in report.get("components", []))
-    return partition(groups, classes)
+    assembly = (
+        (part["reference"], [prop for key, prop in ASSEMBLY.items() if part.get(key)])
+        for part in report.get("components", [])
+    )
+    return partition(groups, classes, assembly)
+
+
+def compare_units(before, after):
+    """KiCad XML omits simulation settings and the provenance of each flag."""
+    def units(report):
+        return Counter(
+            (part["reference"], part["unit"], tuple(key for key in (*ASSEMBLY, "exclude_sim") if part.get(key)),
+             part.get("area_rules", 0))
+            for part in report["components"]
+        )
+
+    expected, actual = units(before), units(after)
+    if expected != actual:
+        lost = sorted((expected - actual).items())[:3]
+        added = sorted((actual - expected).items())[:3]
+        raise ValueError(f"Reimported component units or attributes differ. Lost {lost}, added {added}")
 
 
 def describe(group):
@@ -126,6 +157,17 @@ def compare(expected, actual, stage, args, native=False):
             if wanted != got:
                 raise ValueError(f"{stage} component classes differ on {ref}. "
                                  f"Expected {sorted(wanted)!r}, got {sorted(got)!r}")
+    if args.attributes:
+        for ref in sorted(expected.assembly.keys() | actual.assembly.keys()):
+            wanted, got = expected.assembly.get(ref), actual.assembly.get(ref)
+            # Pseudo-components such as #SYM logos are absent from KiCad
+            # XML. Limit the exception to hidden, non-manufactured artwork.
+            if (native and wanted is None and ref.startswith("#") and
+                    all({"exclude_from_board", "exclude_from_bom"}.issubset(v) for v in got)):
+                continue
+            if wanted != got:
+                raise ValueError(f"{stage} assembly attributes differ on {ref}. "
+                                 f"Expected {sorted(wanted or [])!r}, got {sorted(got or [])!r}")
     return len(seen)
 
 
@@ -189,10 +231,14 @@ def check_one(sch, folder, args):
             run(args.rookcad, "--project-report", reopened / "project.rookpro", second)
             snapshot = json.loads(second.read_text(encoding="utf-8"))
             compare(expected, native_nodes(snapshot), "Reimported schematic", args, native=True)
+            if args.attributes:
+                compare_units(report, snapshot)
     return {
         "sheets": len(report["sheets"]), "pins": len(expected.pins), "nets": nets,
         "named": sum(bool(name) for name, _ in imported.attributes.values()),
         "classified_packages": len(expected.component_classes),
+        "packages": len(expected.assembly), "units": len(report.get("components", [])),
+        "checked_attributes": args.attributes,
         "checked_names": args.names, "checked_classes": args.classes,
         "checked_export": args.round_trip or args.review_copy, "checked_reimport": args.reimport,
         "errors": report["errors"], "warnings": report["warnings"],
@@ -210,6 +256,7 @@ def main():
     checks.add_argument("--round-trip", action="store_true", help="Also require a checked KiCad bundle and compare its pins")
     parser.add_argument("--names", action="store_true", help="Check all named nets and KiCad's generated names on export")
     parser.add_argument("--classes", action="store_true", help="Compare ordered net classes and component class assignments per package")
+    parser.add_argument("--attributes", action="store_true", help="Compare package DNP, BOM and board flags. With --reimport, check each unit's simulation and area settings too")
     parser.add_argument("--reimport", action="store_true", help="Import the exported project into a second native directory and check it again")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for each command")
     args = parser.parse_args()
@@ -256,6 +303,12 @@ def main():
     if args.classes:
         classified = sum(row.get("classified_packages", 0) for row in results)
         suffix += f", {classified} classified packages"
+    if args.attributes:
+        packages = sum(row.get("packages", 0) for row in results)
+        suffix += f", {packages} package attributes checked"
+        if args.reimport:
+            units = sum(row.get("units", 0) for row in results)
+            suffix += f", {units} units reopened"
     print(f"{len(files) - failures}/{len(files)} projects match, {pins} pins on {nets} nets{suffix}")
     return int(failures != 0)
 

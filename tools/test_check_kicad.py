@@ -10,7 +10,7 @@ import unittest
 spec = importlib.util.spec_from_file_location("check_kicad", Path(__file__).with_name("check-kicad.py"))
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
-flags = Namespace(names=True, classes=True)
+flags = Namespace(names=True, classes=True, attributes=True)
 
 
 class TestNetlists(unittest.TestCase):
@@ -38,7 +38,7 @@ class TestNetlists(unittest.TestCase):
             check.compare(self.network, renamed, "import", flags)
         with self.assertRaisesRegex(ValueError, "classes"):
             check.compare(self.network, reordered, "export", flags)
-        loose = Namespace(names=False, classes=False)
+        loose = Namespace(names=False, classes=False, attributes=False)
         self.assertEqual(check.compare(self.network, renamed, "import", loose), 1)
         self.assertEqual(check.compare(self.network, reordered, "export", loose), 1)
 
@@ -66,7 +66,39 @@ class TestNetlists(unittest.TestCase):
             got = check.native_nodes(dict(data, components=incomplete))
             with self.assertRaisesRegex(ValueError, "component classes differ"):
                 check.compare(source, got, "import", flags)
-            self.assertEqual(check.compare(source, got, "import", Namespace(names=False, classes=False)), 0)
+            self.assertEqual(check.compare(source, got, "import", Namespace(names=False, classes=False, attributes=False)), 0)
+
+    def test_assembly_flags_include_unconnected_parts_and_all_gates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            xml = Path(folder) / "nets.xml"
+            xml.write_text('<export><components><comp ref="J1"><property name="dnp"/>'
+                           '<property name="exclude_from_board"/><property name="exclude_from_bom"/>'
+                           '</comp><comp ref="R1"><property name="dnp" value="custom"/>'
+                           '</comp></components><nets/></export>', encoding="utf-8")
+            source = check.kicad_nodes(xml)
+        gate = {"reference": "J1", "dnp": True, "exclude_bom": True, "exclude_board": True}
+        part = {"reference": "R1"}
+        logo = {"reference": "#SYM1", "exclude_bom": True, "exclude_board": True}
+
+        def verify(parts):
+            report = {"report": "project-check", "nets": [], "components": parts}
+            return check.compare(source, check.native_nodes(report), "import", flags, native=True)
+
+        self.assertEqual(verify([part, gate, gate, logo]), 0)
+        for incomplete in ([gate], [gate, part, dict(logo, exclude_board=False)],
+                           [gate, part, dict(gate, dnp=False)], [part, dict(gate, exclude_bom=False)],
+                           [gate, part, {"reference": "X1"}]):
+            with self.assertRaisesRegex(ValueError, "assembly attributes differ"):
+                verify(incomplete)
+
+    def test_reimport_checks_specific_gates_simulation_and_area_origin(self):
+        a = {"reference": "U1", "unit": 1, "exclude_sim": True, "area_rules": 8}
+        b = dict(a, unit=2)
+        report = {"components": [a, b]}
+        check.compare_units(report, {"components": [b, a]})
+        for altered in ([a], [b, b], [a, dict(b, area_rules=0)], [b, dict(a, exclude_sim=False)]):
+            with self.assertRaisesRegex(ValueError, "units or attributes differ"):
+                check.compare_units(report, {"components": altered})
 
     def test_anonymous_names_are_checked_after_export(self):
         native = check.partition([(self.pads, None, "Default")])
