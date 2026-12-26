@@ -129,6 +129,13 @@ A new board requires every footprint and every conflict to be resolved.
 The KiCad 10 draft uses a two-layer, 1.6 mm board setup. Define the outline,
 place the components and route the board in KiCad before manufacturing.
 
+On a new board, unlabeled connections receive KiCad-style names based on
+pin functions and pad numbers. Isolated pins get individual `unconnected-`
+nets. During review, existing names for unlabeled connections stay in
+place when the pin groups agree. To try this on a larger design, follow
+the [STM32F405 example](../examples/controller/README.md) with the KiCad
+footprint libraries installed.
+
 The [footprint search paths](footprints.md#library-search-paths) also apply
 here. Board updates consult the PCB directory and its `fp-lib-table`.
 Creation consults the schematic directory. When moving a native copy,

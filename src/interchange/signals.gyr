@@ -134,6 +134,52 @@ fn signal_pads(p: &mut Plan, s: &c.Sheet, pins: &[map.Slot<PinKey, usize>; >..],
     true
 }
 
+// KiCad prefers a unique pin function over a generic pad number. Repeated
+// functions on one package and isolated pins need a pad suffix. Intern
+// pin names so the two passes stay linear even on large multi-unit parts.
+fn generated_names(p: &mut Plan, s: &c.Sheet) {
+    var functions: [map.Slot<&[u8], usize>; >..] = []
+    var counts: [map.Slot<(usize, usize), usize>; >..] = []
+    for pin in &p.pins {
+        let text = c.terminal_name(s, &s.parts[pin.part], pin.number)
+        if text.len() == 0 { continue }
+        let id = map.len(&functions)
+        let key: usize = map.entry(&mut functions, text, id)
+        map.entry(&mut counts, (p.packages[pin.part].lead, key), 0) += 1
+    }
+    for pin in &p.pins {
+        let g = &mut p.groups[pin.group]
+        if g.labeled { continue }
+        let pack = p.packages[p.packages[pin.part].lead]
+        // Keep intentionally unassigned pads on an existing board intact.
+        let isolated = g.pins == 1
+        if isolated && (pack.match_id != sx.NONE || pack.missing) { continue }
+        let v = &s.parts[pin.part]
+        let function = c.terminal_name(s, v, pin.number)
+        let number = number_of(s, pin)
+        let named = function.len() != 0 && !str.eq(function, number)
+        let unique = named && map.get(&counts, (pack.lead, map.get(&functions, function).unwrap())).unwrap() == 1
+        let rank: u8 = if unique { 2 } else { 1 }
+        if rank < g.priority { continue }
+        var name: [u8; ..256] = []
+        name.extend(if isolated { "unconnected-(" } else { "Net-(" })
+        name.extend(&ref_name(v))
+        if named {
+            name.push(b'-').unwrap()
+            name.extend(function)
+        }
+        if !unique || isolated {
+            name.extend("-Pad")
+            name.extend(number)
+        }
+        name.push(b')').unwrap()
+        if rank > g.priority || str.less(&name, &g.name) {
+            g.priority = rank
+            g.name = name
+        }
+    }
+}
+
 fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
     var names: [map.Slot<&[u8], usize>; >..] = []
     for i in 1..p.board.nets.len() {
@@ -141,6 +187,7 @@ fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
         if name.len() > 256 || !one_line(name) { return fail(&mut p.report, "Invalid or oversized board net name", name) }
         let _ = map.insert(&mut names, name, i)
     }
+    generated_names(p, s)
     for i in 0..p.groups.len() {
         var v = p.groups[i]
         let existing = net_text(&p.board, v.old)
@@ -154,19 +201,16 @@ fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
             }
         } else if v.old != 0 && !divided && !v.split {
             // Generated net names belong to the PCB if the partition agrees.
+            v.name.clear()
             v.name.extend(existing)
-        } else if v.pins > 1 {
+        } else if v.name.len() != 0 && map.contains(&names, &v.name) {
             let pin = p.pins[v.first]
             let part = &s.parts[pin.part]
             var name: [u8; 112] = undefined
-            let n = fmt.write(&mut name, "Net-({}-Pad{})", &ref_name(part), number_of(s, pin)).unwrap()
+            let n = fmt.write(&mut name, "Net-(Rook-{}-{})", part.uid, pin.number).unwrap()
+            v.name.clear()
             v.name.extend(&name[0..n])
-            if map.contains(&names, &v.name) {
-                v.name.clear()
-                let m = fmt.write(&mut name, "Net-(Rook-{}-{})", part.uid, pin.number).unwrap()
-                v.name.extend(&name[0..m])
-                if map.contains(&names, &v.name) { v.conflict = true }
-            }
+            if map.contains(&names, &v.name) { v.conflict = true }
         }
         p.groups[i] = v
     }
