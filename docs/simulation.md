@@ -132,6 +132,9 @@ local browser or use the CSV files directly. The AC CSV stores real and
 imaginary components, magnitude and phase in degrees for each probe.
 Transient samples may be unevenly spaced and may differ between cases.
 If the solver fails, inspect the numbered log and deck left in the folder.
+An analysis can complete with a solver warning. The status line and the
+HTML report flag these runs. A singular matrix often means a floating node.
+Check for a DC return path and review the log before using those values.
 
 ## Setup format
 

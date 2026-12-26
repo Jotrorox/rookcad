@@ -454,3 +454,34 @@ fn simulation_variant_exports_follow_the_selected_population() {
     assert(ed.sim_state().variant.len() == 0)
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn simulation_reverse_sweep_escapes_titles_and_surfaces_solver_warnings() {
+    if !sim.available() { return }
+    var s = c.empty()
+    assert(project.load(&mut s, "examples/simulation/rc.rooksch"))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sim-reverse-", &mut root).unwrap()
+    let cfg = temp_path(&root, "setup.json")
+    file.write_all(&cfg, "{\"version\":1,\"title\":\"</script><script>window.injected=true</script>\",\"analysis\":\"dc J1 3.3 -3.3 -0.1\",\"probes\":[\"V(IN)\",\"I(J1)\"]}").unwrap()
+    assert(sim.run(&s, &cfg, &temp_path(&root, "reverse")).ok)
+    var html: [u8; >..] = []
+    let _ = file.read_to(&temp_path(&root, "reverse/index.html"), &mut html).unwrap()
+    assert(str.contains(&html, "\\u003c/script>\\u003cscript>window.injected"))
+    assert(!str.contains(&html, "<script>window.injected"))
+    // The current source has no DC return path through the capacitor.
+    // Different ngspice versions either fail or warn and try a fallback.
+    file.write_all(&cfg, "{\"version\":1,\"parts\":{\"J1\":{\"device\":\"skip\"}},\"sources\":[{\"name\":\"Iin\",\"positive\":\"GND\",\"negative\":\"IN\",\"value\":\"1m\"}],\"analysis\":\"dc Iin 3m -3m -1m\"}").unwrap()
+    let status = sim.run(&s, &cfg, &temp_path(&root, "floating"))
+    if status.ok {
+        var log: [u8; >..] = []
+        let _ = file.read_to(&temp_path(&root, "floating/run-1.log"), &mut log).unwrap()
+        if str.contains(&log, "singular matrix") {
+            assert(str.contains(&status.message, "Singular matrix"))
+            var report: [u8; >..] = []
+            let _ = file.read_to(&temp_path(&root, "floating/index.html"), &mut report).unwrap()
+            assert(str.contains(&report, "\"warning\":2"))
+        }
+    }
+    dir.remove_all(&root).unwrap()
+}

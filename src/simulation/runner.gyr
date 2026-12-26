@@ -2,6 +2,7 @@
 // fixed argv. No setup or schematic text is evaluated as a command.
 use circuit as c
 use fmt
+use str
 use mem
 use os.clock
 use os.env
@@ -103,13 +104,37 @@ fn execute(bin: &[u8], cwd: &[u8], log: &[u8], deadline: u64, interactive: bool)
     Err(fail("ngspice could not complete the analysis. Review the simulation log."))
 }
 
+// A zero exit code may still mean ngspice recovered from a singular
+// matrix by changing its convergence strategy. Preserve that warning
+// alongside the measurements, even when valid raw data was produced.
+fn log_warning(log_path: &[u8]) -> Result<u8, Status> {
+    var data: [u8; >..] = []
+    if !read_limited(log_path, &mut data, MAX_LOG_BYTES) { return Err(fail("Could not read the ngspice log within 2 MiB.")) }
+    var lines = str.lines(&data)
+    var level: u8 = 0
+    while let Some(row) = lines.next() {
+        let line = str.trim(row)
+        if str.starts_with(line, "Error:") || str.starts_with(line, "Fatal error:") || str.contains(line, "simulation(s) aborted") {
+            return Err(fail("ngspice reported an analysis error. Review the simulation log."))
+        }
+        if str.contains(line, "singular matrix") { level = 2 } else if str.starts_with(line, "Warning:") { level = level.max(1) }
+    }
+    Ok(level)
+}
+
 fn trial(p: &Plan, bin: &[u8], folder: &[u8], cwd: &[u8], index: usize, report: &mut [u8; >..], budget: usize, deadline: u64, runs: &mut RunList, samples: &mut mem.Buffer<Reading>, interactive: bool) -> Result<usize, Status> {
     var body: [u8; >..] = []
     write_deck(p, &mut body, index)
     if !create(&trial_path(folder, index, "cir"), &body) || !create(&at(cwd, "input.cir"), &body) {
         return Err(fail("Could not save the simulation deck."))
     }
-    execute(bin, cwd, &trial_path(folder, index, "log"), deadline, interactive)?
+    let log = trial_path(folder, index, "log")
+    execute(bin, cwd, &log, deadline, interactive)?
+    let warning = log_warning(&log)?
+    if warning > runs.warning {
+        runs.warning = warning
+        runs.first = index
+    }
     var raw: [u8; >..] = []
     if !read_limited(&at(cwd, "signals.raw"), &mut raw, MAX_RAW_BYTES) {
         return Err(fail("No readable simulation data within 128 MiB. Check the log."))
@@ -117,7 +142,7 @@ fn trial(p: &Plan, bin: &[u8], folder: &[u8], cwd: &[u8], index: usize, report: 
     var signals = wave()
     read_raw(p, &raw, &mut signals, budget)?
     if !write_csv(p, &signals, &trial_path(folder, index, "csv")) { return Err(fail("Could not save the measured data.")) }
-    write_case(p, &signals, index, report)
+    write_case(p, &signals, index, warning, report)
     if interactive { append_records(p, &signals, runs, samples)? }
     Ok(signals.y.len())
 }
@@ -168,6 +193,14 @@ fn perform(p: &Plan, data: &[u8], folder: &[u8], bin: &[u8], runs: &mut RunList,
     viewer_end(&mut report)
     if !create(&at(folder, "index.html"), &report) { return fail("Could not write the waveform viewer.") }
     var result = OK
-    result.message.extend("Simulation complete. Open index.html in the results directory.")
+    if runs.warning > 0 {
+        var message: [u8; 160] = undefined
+        let n = if runs.warning == 2 {
+            fmt.write(&mut message, "Warning in run-{}.log. Singular matrix. Check DC return paths and ground.", runs.first + 1).unwrap()
+        } else {
+            fmt.write(&mut message, "Warning in run-{}.log. Review solver warnings before using these values.", runs.first + 1).unwrap()
+        }
+        result.message.extend(&message[0..n])
+    } else { result.message.extend("Simulation complete. Open index.html in the results directory.") }
     result
 }
