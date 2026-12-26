@@ -294,7 +294,8 @@ original `.kicad_pro` or root `.kicad_sch`, then name an unused directory.
 
 Try a per-channel value change in the [two-channel example](../examples/exchange/channels).
 The right channel's drawing reference is `R1`. Its original project reference
-is `R2`. These commands change the native manifest and produce a KiCad copy.
+is `R2`. The example below also gives both sensor nets a shared class and
+a differential pair gap to demonstrate how the settings travel with the copy.
 
 ```sh
 work=$(mktemp -d)
@@ -303,39 +304,52 @@ original=examples/exchange/channels/main.kicad_pro
 design="$work/native/project.rookpro"
 ./rookcad --project-field "$design" root/Right R1 Value 22k
 ./rookcad --project-ref "$design" root/Right R1 R35
+./rookcad --project-class "$design" Sensor 'pattern /SENSOR_?' 180000 150000
+./rookcad --project-pair "$design" Inputs root:SENSOR_A root:SENSOR_B 170000
 ./rookcad --update-kicad-project "$design" "$original" "$work/updated"
 ./rookcad --import-kicad-project "$work/updated/main.kicad_pro" "$work/reopened"
 ./rookcad --project-probe "$work/reopened/project.rookpro" R35.1
 ```
 
 Open `updated/main.kicad_sch` in KiCad. The left resistor remains R1 at
-10k. R35 is 22k and its first pin connects to J1.2 on SENSOR_B. To check
-the board against these changes, use the edited native project for the ECO.
+10k. R35 is 22k and its first pin connects to J1.2 on SENSOR_B. The probe
+shows the Sensor class with a 180000 nm width and 150000 nm clearance, plus
+a 170000 nm gap for the Inputs pair. To check the board against these
+changes, use the edited native project for the ECO.
 
 - A reference edit changes the annotation on its instance path. The file
   stays shared. A channel-specific value, custom field, footprint or
   assembly override needs its own file. The updater writes a sibling such
   as `channel.rookcad-1.kicad_sch` and redirects the affected parent.
   Nested channels also split any shared parent that needs a different link.
-- The copy keeps the folder layout, untouched KiCad records and settings
-  file. Portable child paths retain their original spelling. Absolute or
+- The copy keeps the folder layout and untouched KiCad records. Portable
+  child paths retain their original spelling. Absolute or
   redirected links are made relative to the copied drawing. An intact
   imported sheet rectangle can move with its title, pins and wiring.
-- The manifest keeps a `kicad_revision` for each imported drawing. If
-  a source has changed since import, select the exact original or import
-  the new revision. Older manifests without this field produce a warning.
-  A failed update removes only files and folders it created.
+- The manifest keeps a `kicad_revision` for each imported drawing and
+  `kicad_settings_revision` and `kicad_netlist_revision` for the project.
+  If a source has changed since import, select the original files or import
+  the new revision. Older manifests can check only the revisions they
+  recorded. Missing drawing revisions produce a warning. A failed update
+  removes only files and folders it created.
 - RookCAD reopens the saved drawings and compares pin identities, net
   membership, labels, wire geometry, component values and assembly flags.
   It can update a project with existing electrical findings. Run
   `--project-check` before release. Read `update-report.json` when present.
-- The copy covers the schematics, original project settings and available
-  referenced local footprints. When the original includes a matching
-  RookCAD companion netlist, the updater writes a new diagnostic snapshot
-  with the edited members and checks differential pair polarity, gap, skew,
-  impedance and length targets on reimport.
-  Board layout, unrelated files and external
-  libraries remain with the source. Use a fresh project export for changed
+- With no rule edits the project settings file stays byte-for-byte identical.
+  A rule edit merges changes into `.kicad_pro`, keeping unrelated settings.
+  KiCad applies the root sheet's grid and electrical policy project-wide.
+  Native exclusions stay in RookCAD. Review differences in the update report.
+- Changes to class dimensions, priorities, assignments and patterns preserve
+  unmatched board nets. An update stops if a removed class still has a
+  board-only assignment. Reopening checks class membership and effective
+  dimensions, including explicit zero values.
+- The updater writes a new `.net.json` companion for differential pairs,
+  impedance or maximum length targets, or when the source had a matching
+  companion. Reopening checks pair polarity, gap, skew and these targets.
+  Keep the companion with the project when working in both programs.
+- The copy includes available referenced local footprints. Board layout,
+  unrelated files and external libraries remain with the source. Use a fresh project export for changed
   sheet structure, port definitions, bus groups, or library geometry.
   Use `--update-kicad` for a standalone sheet.
 
