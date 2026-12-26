@@ -1,0 +1,92 @@
+use editor as ed
+use circuit as c
+use circuit.{pt, same}
+use win.Key
+
+fn wire_editor(e: &mut ed.Editor) {
+    ed.start(e)
+    ed.resize(e, 1280.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    ed.reset(e)
+    e.zoom = 16.0
+    ed.focus(e, pt(0, 0))
+}
+
+#[test]
+fn mixed_wire_angles_retract_undo_and_fit_the_selected_preference() {
+    var e = ed.init()
+    wire_editor(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    click_at(&mut e, 0, 0)
+    press_key(&mut e, Key.Space, false, true)
+    assert(e.route_mode == c.FORTY_FIVE && !e.vertical)
+    click_at(&mut e, 8, 4)
+    assert(e.sheet.wires.len() == 2 && same(e.sheet.wires[0].b, pt(4, 0)))
+    press_key(&mut e, Key.Space, false, true)
+    click_at(&mut e, 10, 10)
+    assert(e.route_mode == c.STRAIGHT && e.bends.len() == 2 && e.sheet.wires.len() == 3)
+    press_key(&mut e, Key.Backspace, false, false)
+    assert(e.bends.len() == 1 && e.sheet.wires.len() == 2 && c.diagonal(e.sheet.wires[1]))
+    click_at(&mut e, 13, 11)
+    press_key(&mut e, Key.Return, false, false)
+    assert(e.current == 1 && e.sheet.wires.len() == 3 && c.valid(&e.sheet))
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 0)
+    ed.undo(&mut e, true)
+    assert(c.diagonal(e.sheet.wires[2]) && same(e.sheet.wires[2].b, pt(13, 11)))
+    var data: [u8; 8192] = undefined
+    let size = ed.preferences_data(&e, &mut data).unwrap()
+    ed.action(&mut e, ed.ROUTE_MODE)
+    assert(e.route_mode == c.ORTHOGONAL)
+    assert(ed.apply_preferences(&mut e, &data[0..size]) && e.route_mode == c.STRAIGHT)
+    assert(!ed.apply_preferences(&mut e, "{\"version\":2,\"bindings\":[],\"filter\":0,\"route\":3}"))
+    assert(e.route_mode == c.STRAIGHT)
+    assert(ed.apply_preferences(&mut e, "{\"version\":2,\"bindings\":[],\"filter\":0}"))
+    assert(e.route_mode == c.ORTHOGONAL)
+}
+
+#[test]
+fn diagonal_selection_snap_and_junctions_follow_the_line_across_cells() {
+    var e = ed.init()
+    wire_editor(&mut e)
+    assert(c.append(&mut e.sheet, pt(-8, -8), pt(8, 8)))
+    assert(c.append(&mut e.sheet, pt(-10, 5), pt(10, -5)))
+    ed.reset(&mut e)
+    cursor_at(&mut e, -6, -1)
+    assert(ed.pick(&e) == c.NONE && ed.smart_snap(&e).kind == ed.SNAP_GRID)
+    cursor_at(&mut e, -6, 3)
+    assert(ed.pick(&e) == c.PARTS + 1)
+    let target = ed.smart_snap(&e)
+    assert(target.kind == ed.SNAP_WIRE && same(target.at, pt(-6, 3)))
+    ed.action(&mut e, ed.DOT)
+    cursor_at(&mut e, 0, 0)
+    assert(ed.smart_snap(&e).kind == ed.SNAP_JUNCTION && same(ed.smart_snap(&e).at, pt(0, 0)))
+    click_at(&mut e, 0, 0)
+    assert(e.sheet.wires.len() == 4 && c.valid(&e.sheet))
+    click_at(&mut e, 0, 0)
+    assert(e.sheet.wires.len() == 2 && c.valid(&e.sheet))
+}
+
+#[test]
+fn free_angle_bend_edits_keep_fixed_endpoints_and_diagonal_jogs_are_removable() {
+    var e = ed.init()
+    wire_editor(&mut e)
+    assert(c.append(&mut e.sheet, pt(-6, -3), pt(6, 3)))
+    ed.reset(&mut e)
+    e.selected = c.PARTS
+    ed.action(&mut e, ed.ADD_JOG)
+    assert(e.sheet.wires.len() == 5 && c.valid(&e.sheet))
+    e.selected = c.PARTS
+    ed.action(&mut e, ed.REMOVE_JOG)
+    assert(e.sheet.wires.len() == 1 && c.valid(&e.sheet))
+    assert(c.on(e.sheet.wires[0], pt(-6, -3)) && c.on(e.sheet.wires[0], pt(6, 3)))
+    assert(c.append(&mut e.sheet, pt(6, 3), pt(8, -5)))
+    ed.reset(&mut e)
+    cursor_at(&mut e, 6, 3)
+    ed.press(&mut e, 1, false)
+    cursor_at(&mut e, 4, 6)
+    ed.release(&mut e)
+    assert(e.current == 1 && c.valid(&e.sheet))
+    assert(c.on(e.sheet.wires[0], pt(-6, -3)) && c.on(e.sheet.wires[1], pt(8, -5)))
+    assert(c.on(e.sheet.wires[0], pt(4, 6)) && c.on(e.sheet.wires[1], pt(4, 6)))
+}

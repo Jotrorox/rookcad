@@ -17,7 +17,7 @@ fn neighbor(s: &c.Sheet, i: usize, q: Point) -> usize {
         if i == j { continue }
         let w = s.wires[j]
         if !same(w.a, q) && !same(w.b, q) { continue }
-        if next != NONE || (line.a.x == line.b.x) == (w.a.x == w.b.x) { return FIXED }
+        if next != NONE || c.side_of(line.a, line.b, other_end(w, q)) == 0 { return FIXED }
         next = j
     }
     for j in 0..s.parts.len() {
@@ -45,7 +45,12 @@ fn wire_handle(e: &Editor) -> u8 {
 }
 
 fn perpendicular(q: Point, wire: Wire) -> Point {
-    if wire.a.x == wire.b.x { c.nm(q.x, 0) } else { c.nm(0, q.y) }
+    if wire.a.x == wire.b.x { return c.nm(q.x, 0) }
+    if wire.a.y == wire.b.y { return c.nm(0, q.y) }
+    let x = (wire.b.x - wire.a.x) as f64
+    let y = (wire.b.y - wire.a.y) as f64
+    let f = (q.y as f64 * x - q.x as f64 * y) / (x * x + y * y)
+    c.nm((-y * f).round() as i64, (x * f).round() as i64)
 }
 
 // Ignore the along-track part of a drag so it cannot produce a no-op
@@ -88,6 +93,12 @@ fn drag_wire(e: &mut Editor) -> bool {
     let a_next = neighbor(&e.base, i, a)
     let b_next = neighbor(&e.base, i, b)
     let bend = e.work.handle != SEGMENT
+    if bend && (c.diagonal(source) || a_next < FIXED && c.diagonal(e.base.wires[a_next])) {
+        // With an angled leg, the two far endpoints stay put. Slide
+        // just the shared vertex, or the open end if it has no neighbor.
+        let at = shift(a, d)
+        return replace_span(&mut e.sheet, i, a, at, b) && slide_end(&mut e.sheet, a, at, a_next) && c.valid(&e.sheet)
+    }
     let a1 = shift(a, if bend { d } else { perpendicular(d, source) })
     let b1 = shift(b, perpendicular(d, source))
     if !replace_span(&mut e.sheet, i, a, a1, b1) { return false }
@@ -113,19 +124,28 @@ fn offset_wire(e: &mut Editor, reverse: bool) -> bool {
     }
     let i = id - PARTS
     let w = e.sheet.wires[i]
-    let horizontal = w.a.y == w.b.y
-    let distance = if horizontal { w.b.x - w.a.x } else { w.b.y - w.a.y }
+    let dx = w.b.x - w.a.x
+    let dy = w.b.y - w.a.y
+    let horizontal = dx.abs() >= dy.abs()
+    let distance = if horizontal { dx } else { dy }
     let step = e.sheet.grid
     let third = distance / (3 * step) * step
     if third == 0 {
         note(e, "A jog needs three grid steps. Use a smaller grid.")
         return false
     }
-    let along = if horizontal { c.nm(third, 0) } else { c.nm(0, third) }
+    let ratio = if horizontal { dy as f64 / dx as f64 } else { dx as f64 / dy as f64 }
+    let rise = (third as f64 * ratio).round() as i64
+    let along = if horizontal { c.nm(third, rise) } else { c.nm(rise, third) }
     let offset = if reverse { -2 * step } else { 2 * step }
-    let jog = if horizontal { c.nm(0, offset) } else { c.nm(offset, 0) }
-    let left = shift(w.a, along)
-    let right = c.nm(w.b.x - along.x, w.b.y - along.y)
+    let drift = (-offset as f64 * ratio).round() as i64
+    let jog = if horizontal { c.nm(drift, offset) } else { c.nm(offset, drift) }
+    let left = c.closest_anchor(w, shift(w.a, along))
+    let right = c.nm(w.b.x - (left.x - w.a.x), w.b.y - (left.y - w.a.y))
+    if same(left, w.a) || same(left, right) || !c.interior(w, left) {
+        note(e, "A jog needs two exact points inside the wire.")
+        return false
+    }
     let a = shift(left, jog)
     let b = shift(right, jog)
     e.sheet.wires[i].a = a
@@ -137,7 +157,7 @@ fn offset_wire(e: &mut Editor, reverse: bool) -> bool {
     e.verifying || e.current != before
 }
 
-// Replace an isolated right-angle corner with the other orthogonal path
+// Reflect a bend through the midpoint for the other two-leg path
 // between the same endpoints. Pins, branches and collinear splits are fixed.
 fn flip_wire_bend(e: &mut Editor, i: usize) -> bool {
     let wire = e.base.wires[i]
@@ -148,7 +168,7 @@ fn flip_wire_bend(e: &mut Editor, i: usize) -> bool {
         if j >= FIXED { continue }
         let a = other_end(wire, q)
         let b = other_end(e.base.wires[j], q)
-        let moved = c.elbow(a, b, q.x != a.x)
+        let moved = c.nm(a.x + b.x - q.x, a.y + b.y - q.y)
         return replace_span(&mut e.sheet, i, q, moved, a) &&
             replace_span(&mut e.sheet, j, q, moved, b) && c.valid(&e.sheet)
     }
@@ -162,7 +182,8 @@ fn remove_wire_jog(e: &mut Editor, i: usize) -> bool {
     if left >= FIXED || right >= FIXED || left == right { return false }
     let a = other_end(e.base.wires[left], wire.a)
     let b = other_end(e.base.wires[right], wire.b)
-    if (a.x == b.x) == (a.y == b.y) || !replace_span(&mut e.sheet, i, wire.a, a, b) { return false }
+    if c.side_of(c.nm(0, 0), c.nm(wire.b.x - wire.a.x, wire.b.y - wire.a.y),
+        c.nm(b.x - a.x, b.y - a.y)) != 0 || !replace_span(&mut e.sheet, i, wire.a, a, b) { return false }
     c.erase(&mut e.sheet, PARTS + left.max(right))
     c.erase(&mut e.sheet, PARTS + left.min(right))
     c.valid(&e.sheet)
@@ -177,7 +198,7 @@ fn reshape_wire(e: &mut Editor, code: u8) {
     let ok = if code == FLIP_BEND { flip_wire_bend(e, id - PARTS) } else { remove_wire_jog(e, id - PARTS) }
     if !ok {
         rollback(e)
-        note(e, if code == FLIP_BEND { "Select a segment beside a movable right-angle bend." }
+        note(e, if code == FLIP_BEND { "Select a segment beside a movable bend." }
             else { "Select the middle of a jog with two unbranched sides." })
         return
     }

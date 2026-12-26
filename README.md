@@ -32,7 +32,8 @@ For a compatible existing Gyr checkout, supply its path to the script and
 skip the clone and checkout steps.
 
 Press **Cmd+K** on macOS or **Ctrl+K** elsewhere to search commands.
-**A** opens the symbol sidebar, **W** starts a wire, **I** lists electrical
+**A** opens the symbol sidebar, **W** starts a wire and **Shift+Space**
+switches between 90°, 45° and free-angle wiring. **I** lists electrical
 checks and **Home** fits the sheet. Use **Project navigator** for sheets,
 nets, components and project checks.
 

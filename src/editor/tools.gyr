@@ -16,6 +16,7 @@ pub const REMOVE: u8 = 19
 pub const VALUE: u8 = 20
 pub const PICK: u8 = 21
 pub const DRAW: u8 = 22
+pub const ROUTE_MODE: u8 = 254
 pub const DOT: u8 = 23
 pub const AS: u8 = 24
 
@@ -49,7 +50,7 @@ fn pin_at(e: &Editor) -> Option<(usize, usize)> {
 fn replay(e: &mut Editor) {
     c.copy(&mut e.sheet, &e.base)
     for v in &e.bends {
-        if !c.route(&mut e.sheet, v.a, v.b, v.vertical) {
+        if !c.route_style(&mut e.sheet, v.a, v.b, v.vertical, v.mode) {
             cancel(e)
             return
         }
@@ -64,9 +65,8 @@ fn simple_wire(e: &Editor) -> bool {
     let b = e.bends[0]
     let line = e.sheet.wires[e.base.wires.len()]
     if !((same(b.a, line.a) && same(b.b, line.b)) || (same(b.a, line.b) && same(b.b, line.a))) { return false }
-    let v = line.a.x == line.b.x
     for w in &e.base.wires {
-        if (w.a.x == w.b.x) != v { continue }
+        if c.side_of(line.a, line.b, w.a) != 0 || c.side_of(line.a, line.b, w.b) != 0 { continue }
         if same(w.a, line.a) || same(w.b, line.a) || same(w.a, line.b) || same(w.b, line.b) { return false }
     }
     true
@@ -140,12 +140,12 @@ fn wire(e: &mut Editor, v: Snap, clicks: u8) {
             return
         }
     }
-    if e.bends.len() == 256 || !c.route(&mut e.sheet, a, at, e.vertical) {
+    if e.bends.len() == 256 || !c.route_style(&mut e.sheet, a, at, e.vertical, e.route_mode) {
         replay(e)
         note(e, "Ambiguous crossing or sheet limit. Use J to join.")
         return
     }
-    e.bends.push(Bend { a: a, b: at, vertical: e.vertical }).unwrap()
+    e.bends.push(Bend { a: a, b: at, vertical: e.vertical, mode: e.route_mode }).unwrap()
     e.start = Some(at)
     if end { finish_wire(e) } else { publish_draft(e, false) }
 }
@@ -258,8 +258,22 @@ pub fn release(e: &mut Editor) {
     e.valid = true
 }
 
+fn cycle_route(e: &mut Editor) {
+    e.route_mode = (e.route_mode + 1) % 3
+    e.note.clear()
+    if e.tool != WIRE {
+        note(e, match e.route_mode {
+            c.FORTY_FIVE => "Wiring at 45 degrees",
+            c.STRAIGHT => "Wiring at any angle",
+            _ => "Wiring at 90 degrees",
+        })
+    }
+}
+
 pub fn action(e: &mut Editor, requested: u8) {
     let code = resolve_repeat(e, requested)
+    if code == ROUTE_MODE { cycle_route(e)
+        return }
     if code == VALUE && edit_graphic(e) { return }
     if (code >= GRAPHIC_LINE && code <= DRAWING) || code == GRAPHIC_FLAG { graphic_command(e, code)
         return }
@@ -374,7 +388,7 @@ pub fn key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
             clear_group(e)
             e.selected = NONE
         }
-        Key.Space => { e.vertical = !e.vertical }
+        Key.Space => if mods.shift && e.tool == WIRE { cycle_route(e) } else { e.vertical = !e.vertical },
         Key.Tab => if e.tool == SKETCH { sketch_settings(e) } else if e.tool == SELECT && !e.dragging { cycle(e) },
         Key.Return | Key.PadEnter => if e.tool == WIRE { finish_wire(e) },
         Key.Home => return FIT, Key.Minus => return MINUS, Key.Equal => return PLUS,

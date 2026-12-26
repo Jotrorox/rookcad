@@ -19,7 +19,7 @@ display sync enabled and sleeps between events when no work is pending.
 | Properties | Select a part to edit reference, value, footprint and manufacturer part number. Double-click or E edits its value. Click or drag in the text to select. Tab and Shift + Tab commit and move between fields. Enter commits. Escape cancels. |
 | Custom fields | Select a physical component and choose **Fields**. Use **+ Add field** for a new property and **−** to remove one. Choose **Back** to return to the standard properties. |
 | Grid | Click **Grid** in the status bar or find **Change snap grid** to cycle spacing. Existing geometry stays in place. Undo restores the previous spacing. |
-| Wire | W over a pin starts a wire. Otherwise click the start. Click for corners, Space flips the elbow, Backspace retracts. Finish on a target, double-click or press Enter. Escape cancels the draft. A route is one undo step. |
+| Wire | W over a pin starts a wire. Otherwise click the start. Shift+Space cycles 90°, 45° and free angles. Click for corners, Space flips the bend, Backspace retracts the last section. Finish on a target, double-click or press Enter. Escape cancels the draft. A route is one undo step. |
 | Connect | J toggles a junction at a crossing. Insulated crossings stay separate. A pin or wire end on one conductor splits it. Q toggles a no-connect on a pin. |
 | Annotate | L places a net label. T places a non-electrical text note. Edit a power symbol's value to name its net. Names are case-sensitive. |
 | Inspect | H over a pin or wire highlights its net. Orange dots mark open ends. I or the bottom check count opens electrical checks. Click an issue to center its target. |
@@ -30,7 +30,7 @@ For wiring and electrical labels, the closest eligible pin within six logical
 screen pixels takes priority. Next come wire endpoints, junctions and the
 nearest point on a wire, in that order. The grid is the fallback. The status
 bar identifies the target. J also finds the exact intersection of two
-unjoined wires.
+unjoined wires. At a free angle the nearest possible contact must still fall exactly on the wire at nanometre resolution. A crossing between representable coordinates cannot be joined until you move an endpoint or insert a bend.
 
 A worker updates connectivity and rechecks affected nets. **Nets pending**
 hides old markers, highlights and check results until the latest revision
