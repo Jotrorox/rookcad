@@ -28,11 +28,11 @@ pub fn exchange_title(k: u8) -> &[u8] {
 pub struct Exchange {
     pub path: [u8; ..2048], pub revision: u64, pub fingerprint: u64,
     pub conflicts: usize, pub changes: usize, pub selected: usize,
-    pub placements: bool, pub reverse: bool,
+    pub placements: bool, pub reverse: bool, pub rows: [ReviewRow; >..<],
 }
 pub fn exchange() -> Exchange {
     Exchange { path: [], revision: 0, fingerprint: 0, conflicts: 0, changes: 0,
-        selected: 0, placements: false, reverse: false }
+        selected: 0, placements: false, reverse: false, rows: [] }
 }
 pub struct ReviewRow {
     pub key: [u8; ..32], pub field: [u8; ..48], pub pad: [u8; ..32],
@@ -40,16 +40,25 @@ pub struct ReviewRow {
     pub forward: bool, pub back: bool, pub selected: bool, pub part: usize,
 }
 pub const REVIEW_ROWS: usize = 10
-static var review: [ReviewRow; ..c.PARTS * 2] = []
 static var filtered: [usize; ..c.PARTS * 2] = []
 static var last_query: [u8; ..48] = []
 static var last_tab: bool = false
 static var fresh: bool = false
 
-pub fn begin_review(e: &mut Editor, path: &[u8], fingerprint: u64, conflicts: usize, changes: usize) {
-    review.clear()
+pub fn reset_exchange(e: &mut Editor) {
     fresh = false
-    e.exchange = exchange()
+    e.exchange.rows.clear()
+    e.exchange.path.clear()
+    e.exchange.revision = 0
+    e.exchange.fingerprint = 0
+    e.exchange.changes = 0
+    e.exchange.selected = 0
+    e.exchange.conflicts = 0
+    e.exchange.placements = false
+    e.exchange.reverse = false
+}
+pub fn begin_review(e: &mut Editor, path: &[u8], fingerprint: u64, conflicts: usize, changes: usize) {
+    reset_exchange(e)
     e.exchange.path.extend(path)
     e.exchange.revision = e.revision
     e.exchange.fingerprint = fingerprint
@@ -61,15 +70,15 @@ pub fn begin_review(e: &mut Editor, path: &[u8], fingerprint: u64, conflicts: us
     e.query.clear()
 }
 pub fn review_push(e: &mut Editor, row: ReviewRow) -> bool {
-    if review.push(row).is_none() {
+    if e.exchange.rows.len() >= c.PARTS * 2 || !e.exchange.rows.try_reserve(1) {
         note(e, "Too many rows for the review window. Use --eco for the full listing.")
         e.menu = 0
         return false
     }
+    e.exchange.rows.push(row)
     if row.selected { e.exchange.selected += 1 }
     true
 }
-pub fn review_selected(index: usize) -> bool { index < review.len() && review[index].selected }
 
 pub fn exchange_rows(e: &Editor) -> usize {
     if fresh && last_tab == e.exchange.placements && str.eq(&last_query, &e.query) { return filtered.len() }
@@ -78,9 +87,9 @@ pub fn exchange_rows(e: &Editor) -> usize {
     last_query = e.query
     fresh = true
     let a = if last_tab { e.exchange.changes } else { 0 }
-    let b = if last_tab { review.len() } else { e.exchange.changes }
+    let b = if last_tab { e.exchange.rows.len() } else { e.exchange.changes }
     for i in a..b {
-        let v = &review[i]
+        let v = &e.exchange.rows[i]
         if e.query.len() == 0 || matches(&v.key, &e.query) || matches(&v.board, &e.query) ||
             matches(&v.schematic, &e.query) || matches(&v.field, &e.query) || matches(&v.pad, &e.query) {
             filtered.push(i).unwrap()
@@ -89,26 +98,32 @@ pub fn exchange_rows(e: &Editor) -> usize {
     filtered.len()
 }
 
-pub fn exchange_row(index: usize) -> ReviewRow { review[filtered[index]] }
+pub fn exchange_row(e: &Editor, index: usize) -> ReviewRow { e.exchange.rows[filtered[index]] }
 pub fn exchange_toggle(e: &mut Editor, index: usize) {
     if index >= exchange_rows(e) { return }
     e.row = index
-    let v = &mut review[filtered[index]]
+    let v = &mut e.exchange.rows[filtered[index]]
     let ok = if e.exchange.reverse { v.back } else { v.forward }
     if !ok { return }
     v.selected = !v.selected
     if v.selected { e.exchange.selected += 1 } else { e.exchange.selected -= 1 }
 }
 
+pub fn review_all(e: &mut Editor) {
+    let enable = e.exchange.selected == 0
+    e.exchange.selected = 0
+    for i in 0..e.exchange.changes {
+        let v = &mut e.exchange.rows[i]
+        v.selected = enable && ((e.exchange.reverse && v.back) || (!e.exchange.reverse && v.forward))
+        if v.selected { e.exchange.selected += 1 }
+    }
+}
+
 pub fn exchange_direction(e: &mut Editor, reverse: bool) {
     e.exchange.reverse = reverse
     e.exchange.placements = false
     e.exchange.selected = 0
-    for i in 0..e.exchange.changes {
-        let v = &mut review[i]
-        v.selected = if reverse { v.back } else { v.forward }
-        if v.selected { e.exchange.selected += 1 }
-    }
+    review_all(e)
     e.row = 0
 }
 
@@ -140,4 +155,12 @@ pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
         _ => {}
     }
     0
+}
+
+
+pub fn review_applied(e: &mut Editor) {
+    e.menu = 0
+    commit(e, true)
+    reset_exchange(e)
+    note(e, "Applied PCB changes to the sheet. Use Undo to revert this review.")
 }
