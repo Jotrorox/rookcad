@@ -133,3 +133,41 @@ fn interchange_restore_hidden_catalog_identity() {
     assert(str.eq(&c.entry(&s, &s.parts[0]).meta.id, "Chipmaker:ADC01"))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn padded_supplier_fields_are_available_to_bom_without_rewriting_the_source() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fields-", &mut root).unwrap()
+    let source = exchange_file(&root, "input.kicad_sch")
+    let fresh = exchange_file(&root, "copy.kicad_sch")
+    let changed = exchange_file(&root, "edited.kicad_sch")
+    var original: [u8; >..] = []
+    exchange_symbol(&mut original)
+    var doc: [u8; >..] = []
+    let target = "(property \"Grade\""
+    var offset: usize = 0
+    while offset < original.len() && !str.starts_with(&original[offset..original.len()], target) { offset += 1 }
+    assert(offset < original.len())
+    doc.extend(&original[0..offset])
+    doc.extend("(property \"Supplier\" \"\tABC-12\")(property \"Datasheet Notes\" \"\\n   Clean  text   \\n\")")
+    doc.extend("(property \"Internal\" \"a\\nb\")(property \"Untrimmed\" \" a \")")
+    doc.extend(&original[offset..original.len()])
+    file.write_all(&source, &doc).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    assert(r.ignored == 1 && r.simplified == 2 && r.items.len() == 3)
+    assert(r.items[0].instance == 1 && str.eq(&r.items[0].uuid, &s.parts[0].kiid))
+    assert(str.eq(c.find_field(&s, &s.parts[0], "Supplier").unwrap(), "ABC-12"))
+    assert(str.eq(c.find_field(&s, &s.parts[0], "Datasheet Notes").unwrap(), "Clean  text"))
+    assert(str.eq(c.find_field(&s, &s.parts[0], "Untrimmed").unwrap(), " a "))
+    assert(ix.update(&s, &source, &fresh, &mut r))
+    var bytes: [u8; 8192] = undefined
+    let size = exchange_data(&fresh, &mut bytes)
+    assert(str.eq(&doc, &bytes[0..size]))
+    assert(c.assign_field(&mut s, 0, "Supplier", "ABC-23"))
+    assert(ix.update(&s, &source, &changed, &mut r))
+    assert(ix.read(&mut s, &changed, &mut r) && r.ignored == 1 && r.simplified == 1)
+    assert(str.eq(c.find_field(&s, &s.parts[0], "Supplier").unwrap(), "ABC-23"))
+    dir.remove_all(&root).unwrap()
+}

@@ -305,7 +305,10 @@ electrical rule checks.
   gives local labels their normal per-sheet scope. Project global names
   still apply to all occurrences explicitly declared in the manifest.
 - A component can carry up to 256 single-line custom properties with names
-  up to 64 UTF-8 bytes and values up to 512 bytes. Oversized or unsupported
+  up to 64 UTF-8 bytes and values up to 512 bytes. A value padded with tabs
+  or newlines is trimmed if it then fits a single line. This appears in the
+  import report. A source update leaves the original whitespace intact
+  until that field changes. Oversized or unsupported
   fields are reported and stay in the original source.
 - Straight wires at any angle split at pins, endpoints, labels and explicit
   junctions. A point must fall exactly on a segment at nanometre resolution.
