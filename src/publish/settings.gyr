@@ -27,7 +27,7 @@ const DEFAULT: Page = Page {
     group_by: ["Value", "Footprint", "MPN"], sort_by: "References", descending: false,
     include_dnp: false, separator: ",",
 }
-struct Binding { key: Key, text: [u8; ..256] }
+struct Binding { key: Key, text: [u8; ..512] }
 struct Variant { name: Key, start: usize, end: usize }
 struct Values {
     value: Option<[u8; ..192]>, footprint: Option<[u8; ..256]>, mpn: Option<[u8; ..96]>,
@@ -129,7 +129,7 @@ fn bindings(out: &mut [Binding; >..<], obj: json.Value) -> bool {
     var it = json.iter(obj)
     while let Some(item) = json.next(&mut it) {
         let key = match json.decode<Key>(json.key(item)) { Ok(v) => v, Err(_) => return false }
-        let text = match json.decode<[u8; ..256]>(item) { Ok(v) => v, Err(_) => return false }
+        let text = match json.decode<[u8; ..512]>(item) { Ok(v) => v, Err(_) => return false }
         if !key_ok(&key) || !text_ok(&text) { return false }
         for i in start..out.len() { if str.eq_ignore_case(&out[i].key, &key) { return false } }
         if !out.try_reserve(1) { return false }
@@ -225,7 +225,7 @@ fn assign<n: usize>(dest: &mut [u8; ..n], text: &[u8]) -> bool {
     true
 }
 
-fn apply(p: &mut c.Part, change: &Override, fields: &[Binding]) -> bool {
+fn apply(s: &mut c.Sheet, p: &mut c.Part, change: &Override, fields: &[Binding]) -> bool {
     let v = &change.values
     if let Some(t) = v.value { if !assign(&mut p.value, &t) { return false } }
     if let Some(t) = v.mpn { if !assign(&mut p.mpn, &t) { return false } }
@@ -234,13 +234,9 @@ fn apply(p: &mut c.Part, change: &Override, fields: &[Binding]) -> bool {
     if let Some(t) = v.exclude_bom { p.exclude_bom = t }
     for i in change.start..change.end {
         let f = &fields[i]
-        var item = c.Field { name: [], value: [] }
-        if !assign(&mut item.name, &f.key) || !assign(&mut item.value, &f.text) { return false }
-        var j: usize = 0
-        while j < p.fields.len() && !str.eq_ignore_case(&p.fields[j].name, &item.name) { j += 1 }
-        if j < p.fields.len() { p.fields[j] = item } else if p.fields.push(item).is_none() { return false }
+        if !c.set_field(s,p,&f.key,&f.text) { return false }
     }
-    c.valid_fields(p)
+    c.valid_instance_fields(s,p)
 }
 
 fn designator(p: &c.Part) -> Key {
@@ -295,10 +291,12 @@ fn resolve_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings, pop: &mut Popul
         let _ = map.insert(&mut changes, &r[0..r.len()], i)
         hits.push(c.NONE)
     }
-    var edits: [usize; >..] = []
+    // Field overrides may need storage in the sheet's shared property
+    // arena. Stage both records and field values before publishing either.
+    var staged = c.empty()
+    c.copy(&mut staged,s)
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
-        var edit: usize = 0
         if c.physical(p.kind) {
             let ref = designator(p)
             if let Some(j) = map.get(&changes, &ref[0..ref.len()]) {
@@ -306,11 +304,10 @@ fn resolve_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings, pop: &mut Popul
                 if prior != c.NONE && !c.same_package(&s.parts[prior], p) { return false }
                 hits[j - v.start] = i
                 var check = s.parts[i]
-                if !apply(&mut check, &opt.changes[j], &opt.fields) { return false }
-                edit = j + 1
+                if !apply(&mut staged,&mut check, &opt.changes[j], &opt.fields) { return false }
+                staged.parts[i] = check
             }
         }
-        edits.push(edit)
     }
     if pop.seen.len() == 0 {
         if !pop.seen.try_reserve(hits.len()) { return false }
@@ -322,12 +319,6 @@ fn resolve_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings, pop: &mut Popul
         } else if pop.seen[i] { return false }
     }
     for i in 0..hits.len() { if hits[i] != c.NONE { pop.seen[i] = true } }
-    c.copy(out, s)
-    for i in 0..edits.len() {
-        if edits[i] == 0 { continue }
-        var p = out.parts[i]
-        if !apply(&mut p, &opt.changes[edits[i] - 1], &opt.fields) { return false }
-        out.parts[i] = p
-    }
+    c.copy(out, &staged)
     true
 }

@@ -25,8 +25,8 @@ fn release_variants_are_strict_and_do_not_mutate_source() {
     assert(publish.effective_sheet(&mut out, &s, &opt))
     assert(!s.parts[5].dnp && out.parts[5].dnp)
     assert(str.eq(&out.parts[4].mpn, "Alt") && str.eq(&out.parts[4].value, "10k"))
-    assert(str.eq(&out.parts[4].fields[0].value, "ACME"))
-    assert(str.eq(&s.parts[4].value, "1k") && s.parts[4].fields.len() == 0)
+    assert(str.eq(c.find_field(&out,&out.parts[4],"Manufacturer").unwrap(), "ACME"))
+    assert(str.eq(&s.parts[4].value, "1k") && c.field_count(&s,&s.parts[4]) == 0)
     assert(publish.select_variant(&mut opt, "Removed"))
     assert(!publish.effective_sheet(&mut out, &s, &opt))
     assert(out.parts[5].dnp)
@@ -48,9 +48,7 @@ fn parts_list_groups_by_requested_properties_and_separates_population() {
         p.exclude_bom = i == 4
         p.mpn.extend("A,\"B\"")
         let tol = if i == 10 { "1%" } else { "5%" }
-        var f = c.Field { name: "Tolerance", value: [] }
-        f.value.extend(tol)
-        p.fields.push(f).unwrap()
+        assert(c.set_field(&mut s,&mut p,"Tolerance",tol))
         s.parts.push(p)
     }
     var buf: [u8; 2048] = undefined
@@ -239,7 +237,7 @@ fn check_xref(pdf: &[u8]) {
 fn vector_pdf_handles_mixed_page_sizes_and_searchable_links() {
     var s = c.empty()
     c.demo(&mut s)
-    s.parts[4].fields.push(c.Field { name:"Datasheet", value:"https://example.test/a(20)" }).unwrap()
+    assert(c.assign_field(&mut s,4,"Datasheet","https://example.test/a(20)"))
     for i in 0..2 {
         var item = c.part(c.LABEL, 1 + i as u32, c.pt(44, 2 * i as i32))
         item.value.clear()
@@ -504,4 +502,42 @@ fn project_release_links_each_svg_and_groups_all_channels() {
         }
     }
     dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn variant_fields_include_shared_property_storage_and_preserve_failed_outputs() {
+    var s = c.empty()
+    c.demo(&mut s)
+    for i in 0..c.MAX_FIELDS - 1 {
+        let key = fmt.text(n = 32,"Property {}",i)
+        assert(c.assign_field(&mut s,4,fmt.bytes(&key),"source"))
+    }
+    let long_key = "Purchasing lead time and approved vendor designation"
+    let bytes: [u8;512] = [65;512]
+    var document: [u8;2048] = undefined
+    let n = fmt.write(&mut document,"{{\"columns\":[\"References\",\"{}\"],\"variants\":{{\"Alt\":{{\"R1\":{{\"fields\":{{\"{}\":\"{}\",\"Property 254\":\"alternate\"}}}}}}}}}}",long_key,long_key,&bytes).unwrap()
+    var opt = publish.settings()
+    assert(publish.parse_settings(&mut opt,&document[0..n]))
+    assert(publish.select_variant(&mut opt,"Alt"))
+    var out = c.empty()
+    assert(publish.effective_sheet(&mut out,&s,&opt))
+    assert(c.field_count(&out,&out.parts[4]) == c.MAX_FIELDS)
+    assert(str.eq(c.find_field(&out,&out.parts[4],"Property 254").unwrap(),"alternate"))
+    assert(str.eq(c.find_field(&s,&s.parts[4],"Property 254").unwrap(),"source"))
+    assert(c.find_field(&s,&s.parts[4],long_key).is_none())
+    var csv: [u8; 4096] = undefined
+    var w = fmt.writer(&mut csv)
+    publish.table(&mut w,&out,&opt.page,"Alt")
+    assert(str.contains(&csv[0..fmt.written(&w)],&bytes))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-fields-",&mut root).unwrap()
+    let path = printed_path(&root,"netlist.json")
+    assert(publish.export(&out,&path,publish.NETLIST))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&path,&mut data).unwrap()
+    assert(str.contains(&data,&bytes) && str.contains(&data,long_key))
+    dir.remove_all(&root).unwrap()
+    assert(c.assign_field(&mut s,4,"Occupied","already full"))
+    assert(!publish.effective_sheet(&mut out,&s,&opt))
+    assert(str.eq(c.find_field(&out,&out.parts[4],long_key).unwrap(),&bytes))
 }

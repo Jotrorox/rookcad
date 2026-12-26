@@ -145,4 +145,6 @@ Variant keys use the final reference after project numbering. RookCAD
 applies a change to every unit of the same package. Overrides support
 `value`, `footprint`, `mpn`, `dnp`, `exclude_bom` and `fields`. The last is
 a map of custom field names to text, for example a substitute
-`Manufacturer`. Keep settings files within 16 MiB and 1024 variants.
+`Manufacturer`. Each part can store 256 fields with names up to 64 bytes
+and values up to 512 bytes. Keep settings files within 16 MiB and 1024
+variants.
