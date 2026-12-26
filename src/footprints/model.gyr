@@ -1,0 +1,256 @@
+use collections.vec
+use math.scalar64 as math
+use os.file
+use sexpr as sx
+use storage
+use str
+use str.utf8
+
+pub const SMD: u8 = 1
+pub const THROUGH: u8 = 2
+pub const CONNECT: u8 = 3
+pub const NPTH: u8 = 4
+pub const RECT: u8 = 1
+pub const CIRCLE: u8 = 2
+pub const OVAL: u8 = 3
+pub const ROUNDRECT: u8 = 4
+pub const TRAPEZOID: u8 = 5
+pub const CUSTOM: u8 = 6
+
+// Coordinates and sizes use millimetres. Positive angles follow KiCad's
+// counterclockwise convention in a view with Y increasing down the page.
+// x and y are the copper centre, including the rotated local pad offset.
+// A hole in the pad's local frame lies at (-offset_x, -offset_y).
+pub type Number = [u8; ..64]
+pub struct Pad {
+    pub number: Number, pub kind: u8, pub shape: u8, pub electrical: bool,
+    pub x: f64, pub y: f64, pub angle: f64, pub width: f64, pub height: f64,
+    pub drill_x: f64, pub drill_y: f64, pub offset_x: f64, pub offset_y: f64,
+    pub radius: f64, pub delta_x: f64, pub delta_y: f64, pub back: bool,
+}
+
+pub struct Line {
+    pub x: f64, pub y: f64, pub u: f64, pub v: f64, pub width: f64,
+    pub layer: u8, pub group: usize, pub fill: bool,
+}
+
+pub struct Model {
+    pub name: [u8; ..255], pub description: [u8; ..1024], pub tags: [u8; ..512],
+    pub model_file: [u8; ..1024], pub loaded: bool,
+    pub left: f64, pub top: f64, pub right: f64, pub bottom: f64,
+    pub pads: [Pad; >..<], pub lines: [Line; >..<],
+    // Include every physical pad in the preview, but only one entry per
+    // distinct numbered copper connection in the electrical comparison.
+    numbers: [usize; >..<],
+}
+
+pub fn model() -> Model {
+    Model { name: [], description: [], tags: [], model_file: [], loaded: false,
+        left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, pads: [], lines: [], numbers: [] }
+}
+
+fn reset(m: &mut Model) {
+    m.name.clear()
+    m.description.clear()
+    m.tags.clear()
+    m.model_file.clear()
+    m.loaded = false
+    m.pads.clear()
+    m.lines.clear()
+    m.numbers.clear()
+    m.left = 10000000000.0
+    m.right = -10000000000.0
+    m.top = 10000000000.0
+    m.bottom = -10000000000.0
+}
+
+pub fn contacts(m: &Model) -> usize { m.numbers.len() }
+pub fn contact(m: &Model, i: usize) -> &[u8] {
+    if i < contacts(m) { &m.pads[m.numbers[i]].number } else { "" }
+}
+
+pub fn find(m: &Model, number: &[u8]) -> Option<usize> {
+    var lo: usize = 0
+    var hi = contacts(m)
+    while lo < hi {
+        let mid = (hi + lo) / 2
+        let key = contact(m, mid)
+        if str.eq(key, number) { return Some(mid) }
+        if str.less(key, number) { lo = mid + 1 } else { hi = mid }
+    }
+    None
+}
+
+fn bound(m: &mut Model, x: f64, y: f64, dx: f64, dy: f64) {
+    m.left = m.left.min(x - dx)
+    m.right = m.right.max(x + dx)
+    m.top = m.top.min(y - dy)
+    m.bottom = m.bottom.max(y + dy)
+}
+
+fn clip(text: &[u8], capacity: usize) -> &[u8] {
+    let n = utf8.valid_up_to(&text[0..text.len().min(capacity)])
+    &text[0..n]
+}
+
+fn dimension(t: &sx.Tree, id: usize, arg: usize) -> Result<f64, u8> {
+    let n = sx.number(t, id, arg).ok_or(INVALID_FILE)?
+    if n.abs() > 100000.0 { Err(INVALID_FILE) } else { Ok(n) }
+}
+
+fn size(t: &sx.Tree, id: usize, arg: usize) -> Result<f64, u8> {
+    let n = dimension(t, id, arg)?
+    if n <= 0.0 { Err(INVALID_FILE) } else { Ok(n) }
+}
+
+fn read_pad(t: &sx.Tree, id: usize) -> Result<Pad, u8> {
+    let pin = sx.arg(t, id, 1)
+    if sx.list(t, sx.nth(t, id, 1)) || pin.len() > 64 { return Err(INVALID_FILE) }
+    for b in pin { if b < 32 || b == 127 { return Err(INVALID_FILE) } }
+    let ty = sx.arg(t, id, 2)
+    let kind = if str.eq(ty, "smd") { SMD } else if str.eq(ty, "thru_hole") { THROUGH }
+        else if str.eq(ty, "np_thru_hole") { NPTH } else if str.eq(ty, "connect") { CONNECT } else { return Err(INVALID_FILE) }
+    let form = sx.arg(t, id, 3)
+    let shape = if str.eq(form, "rect") { RECT } else if str.eq(form, "circle") { CIRCLE }
+        else if str.eq(form, "oval") { OVAL } else if str.eq(form, "roundrect") { ROUNDRECT }
+        else if str.eq(form, "trapezoid") { TRAPEZOID } else if str.eq(form, "custom") { CUSTOM }
+        else { return Err(INVALID_FILE) }
+    let at = sx.child(t, id, "at")
+    let wh = sx.child(t, id, "size")
+    let x = dimension(t, at, 1)?
+    let y = dimension(t, at, 2)?
+    let width = size(t, wh, 1)?
+    let height = size(t, wh, 2)?
+    let angle: f64 = if sx.nth(t, at, 3) == sx.NONE { 0.0 } else { dimension(t, at, 3)? }
+    let layers = sx.child(t, id, "layers")
+    var layer = sx.nth(t, layers, 1)
+    if layer == sx.NONE { return Err(INVALID_FILE) }
+    var copper = false
+    var back = false
+    while layer != sx.NONE {
+        let name = sx.text(t, layer)
+        if name.len() == 0 { return Err(INVALID_FILE) }
+        if str.ends_with(name, ".Cu") { copper = true }
+        if str.eq(name, "B.Cu") { back = true }
+        layer = sx.next(t, layer)
+    }
+    var p = Pad { number: [], kind: kind, shape: shape, electrical: copper && kind != NPTH && pin.len() != 0,
+        x: x, y: y, width: width, height: height, angle: angle, back: back,
+        drill_x: 0.0, drill_y: 0.0, offset_x: 0.0, offset_y: 0.0, radius: 0.0, delta_x: 0.0, delta_y: 0.0 }
+    p.number.extend(pin)
+    let drill = sx.child(t, id, "drill")
+    if drill != sx.NONE {
+        // KiCad also writes (drill (offset x y)) for an offset SMD anchor
+        // with no hole, for example on the Raspberry Pi Pico module.
+        let offset = sx.child(t, drill, "offset")
+        if offset == sx.NONE || sx.nth(t, drill, 1) != offset || kind == THROUGH || kind == NPTH {
+            let oval = str.eq(sx.arg(t, drill, 1), "oval")
+            p.drill_x = size(t, drill, if oval { 2 } else { 1 })?
+            p.drill_y = if oval { size(t, drill, 3)? } else { p.drill_x }
+        }
+        if offset != sx.NONE {
+            p.offset_x = dimension(t, offset, 1)?
+            p.offset_y = dimension(t, offset, 2)?
+            let (sin, cos) = math.sincos_f64(-p.angle * math.DEG_TO_RAD_F64)
+            p.x += p.offset_x * cos - p.offset_y * sin
+            p.y += p.offset_x * sin + p.offset_y * cos
+        }
+    } else if kind == NPTH || kind == THROUGH { return Err(INVALID_FILE) }
+    if shape == CIRCLE || shape == OVAL || (shape == CUSTOM && str.eq(sx.arg(t, sx.child(t, sx.child(t, id, "options"), "anchor"), 1), "circle")) {
+        p.radius = width.min(height) * 0.5
+    } else if shape == ROUNDRECT {
+        let ratio = sx.child(t, id, "roundrect_rratio")
+        let r: f64 = if ratio == sx.NONE { 0.25 } else { dimension(t, ratio, 1)? }
+        if r < 0.0 || r > 1.0 { return Err(INVALID_FILE) }
+        p.radius = width.min(height) * r.min(0.5)
+    } else if shape == TRAPEZOID {
+        let delta = sx.child(t, id, "rect_delta")
+        if delta != sx.NONE {
+            p.delta_x = dimension(t, delta, 1)?
+            p.delta_y = dimension(t, delta, 2)?
+        }
+    }
+    Ok(p)
+}
+
+fn add_pad(m: &mut Model, t: &sx.Tree, id: usize) -> bool {
+    let p = match read_pad(t, id) { Ok(p) => p, Err(_) => return false }
+    if !m.pads.try_reserve(1) { return false }
+    if p.electrical {
+        if !m.numbers.try_reserve(1) { return false }
+        m.numbers.push(m.pads.len())
+    }
+    m.pads.push(p)
+    let (sin, cos) = math.sincos_f64(-p.angle * math.DEG_TO_RAD_F64)
+    let w = (p.width + p.delta_y.abs()) * 0.5
+    let h = (p.height + p.delta_x.abs()) * 0.5
+    bound(m, p.x, p.y, w * cos.abs() + h * sin.abs(), h * cos.abs() + w * sin.abs())
+    if p.drill_x > 0.0 {
+        bound(m, p.x - p.offset_x * cos + p.offset_y * sin, p.y - p.offset_x * sin - p.offset_y * cos,
+            (p.drill_x * cos.abs() + p.drill_y * sin.abs()) * 0.5, (p.drill_y * cos.abs() + p.drill_x * sin.abs()) * 0.5)
+    }
+    true
+}
+
+fn parse_tree(m: &mut Model, t: &sx.Tree) -> bool {
+    let head = sx.head(t, sx.ROOT)
+    if !str.eq(head, "footprint") && !str.eq(head, "module") { return false }
+    let name = sx.arg(t, sx.ROOT, 1)
+    if !component(name) { return false }
+    m.name.extend(name)
+    m.description.extend(clip(sx.arg(t, sx.child(t, sx.ROOT, "descr"), 1), 1024))
+    m.tags.extend(clip(sx.arg(t, sx.child(t, sx.ROOT, "tags"), 1), 512))
+    m.model_file.extend(clip(sx.arg(t, sx.child(t, sx.ROOT, "model"), 1), 1024))
+    var id = sx.nth(t, sx.ROOT, 2)
+    while id != sx.NONE {
+        if str.eq(sx.head(t, id), "pad") {
+            if !add_pad(m, t, id) { return false }
+        }
+        id = sx.next(t, id)
+    }
+    if m.left > m.right {
+        m.left = -1.0
+        m.right = 1.0
+        m.top = -1.0
+        m.bottom = 1.0
+    }
+    vec.sort(&mut m.numbers, fn(a: usize, b: usize) -> bool { str.less(&m.pads[a].number, &m.pads[b].number) })
+    vec.dedup_by(&mut m.numbers, fn(a: usize, b: usize) -> bool { str.eq(&m.pads[a].number, &m.pads[b].number) })
+    m.loaded = true
+    true
+}
+
+const FILE_LIMIT: usize = 16 * 1024 * 1024
+
+// No partial model survives a failed read. A selection changed after an
+// unsuccessful load must never inherit the preceding footprint's pads.
+pub fn parse(m: &mut Model, data: &[u8]) -> bool {
+    reset(m)
+    var t = sx.tree()
+    if data.len() > FILE_LIMIT || !sx.parse(&mut t, data) || !parse_tree(m, &t) {
+        reset(m)
+        return false
+    }
+    true
+}
+
+pub fn read(m: &mut Model, name: &[u8]) -> u8 {
+    reset(m)
+    let f = match file.open(name) { Ok(f) => f, Err(_) => return READ_ERROR }
+    let length = file.size(&f).unwrap_or(0)
+    var data: [u8; >..] = []
+    let ok = length > 0 && length <= FILE_LIMIT as u64 && storage.grow(&mut data, length as usize) &&
+        file.read_exact_at(&f, &mut data, 0).is_ok() && file.size(&f).unwrap_or(0) == length
+    if file.close(f).is_err() || !ok { return READ_ERROR }
+    if parse(m, &data) { OK } else { INVALID_FILE }
+}
+
+pub fn load(m: &mut Model, r: &Roots, id: &[u8]) -> u8 {
+    var target: Path = []
+    let result = locate(&mut target, r, id)
+    if result != OK {
+        reset(m)
+        return result
+    }
+    read(m, &target)
+}
