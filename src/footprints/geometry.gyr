@@ -1,0 +1,182 @@
+use math.scalar64 as math
+use sexpr as sx
+use str
+
+pub const SILK: u8 = 1
+pub const FAB: u8 = 2
+pub const COURTYARD: u8 = 3
+pub const EDGE: u8 = 4
+pub const OTHER: u8 = 5
+pub const COPPER: u8 = 6
+pub const BACK_COPPER: u8 = 7
+pub const PASTE: u8 = 8
+
+struct XY { x: f64, y: f64 }
+struct Frame { x: f64, y: f64, cos: f64, sin: f64, layer: u8 }
+const IDENTITY: Frame = Frame { x: 0.0, y: 0.0, cos: 1.0, sin: 0.0, layer: 0 }
+
+fn layer_kind(name: &[u8]) -> u8 {
+    if str.ends_with(name, ".SilkS") { return SILK }
+    if str.ends_with(name, ".Fab") { return FAB }
+    if str.ends_with(name, ".CrtYd") { return COURTYARD }
+    if str.eq(name, "Edge.Cuts") { return EDGE }
+    if str.eq(name, "F.Cu") { return COPPER }
+    if str.eq(name, "B.Cu") { return BACK_COPPER }
+    if str.ends_with(name, ".Paste") { return PASTE }
+    OTHER
+}
+
+fn point(t: &sx.Tree, id: usize) -> Result<XY, u8> {
+    let x = dimension(t, id, 1)?
+    let y = dimension(t, id, 2)?
+    Ok(XY { x: x, y: y })
+}
+
+fn local(f: &Frame, p: XY) -> XY {
+    XY { x: f.x + f.cos * p.x - f.sin * p.y, y: f.y + f.sin * p.x + f.cos * p.y }
+}
+
+fn segment(m: &mut Model, f: &Frame, style: Line, a: XY, b: XY) -> Result<(), u8> {
+    if a.x == b.x && a.y == b.y { return Ok(()) }
+    if m.lines.len() >= 1000000 || !m.lines.try_reserve(1) { return Err(INVALID_FILE) }
+    let p = local(f, a)
+    let q = local(f, b)
+    let d = style.width * 0.5
+    bound(m, p.x, p.y, d, d)
+    bound(m, q.x, q.y, d, d)
+    m.lines.push(Line { x: p.x, y: p.y, u: q.x, v: q.y, ..style })
+    Ok(())
+}
+
+fn curve(m: &mut Model, f: &Frame, style: Line, centre: XY, a: XY, b: XY, clockwise: bool, circle: bool) -> Result<(), u8> {
+    let start = math.atan2_f64(a.y - centre.y, a.x - centre.x)
+    var sweep = math.atan2_f64(b.y - centre.y, b.x - centre.x) - start
+    if circle { sweep = math.TAU_F64 }
+    if clockwise && sweep < 0.0 { sweep += math.TAU_F64 }
+    if !clockwise && sweep > 0.0 { sweep -= math.TAU_F64 }
+    let radius = math.hypot_f64(a.x - centre.x, a.y - centre.y)
+    let n = (sweep.abs() * (radius * 50.0).sqrt()).ceil().max(8.0).min(256.0) as usize
+    var prev = a
+    for j in 1..n {
+        let (sn, cs) = math.sincos_f64(start + sweep * j as f64 / n as f64)
+        let q = XY { x: centre.x + radius * cs, y: centre.y + radius * sn }
+        segment(m, f, style, prev, q)?
+        prev = q
+    }
+    segment(m, f, style, prev, b)
+}
+
+fn arc(m: &mut Model, f: &Frame, style: Line, a: XY, mid: XY, b: XY) -> Result<(), u8> {
+    let x = mid.x - a.x
+    let y = mid.y - a.y
+    let u = b.x - a.x
+    let v = b.y - a.y
+    let d = 2.0 * (x * v - y * u)
+    if d.abs() < 0.000000000001 {
+        segment(m, f, style, a, mid)?
+        return segment(m, f, style, mid, b)
+    }
+    let r = x * x + y * y
+    let h = u * u + v * v
+    let c = XY { x: a.x + (r * v - h * y) / d, y: a.y + (h * x - r * u) / d }
+    curve(m, f, style, c, a, b, d > 0.0, false)
+}
+
+fn bezier(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    u * u * u * a + 3.0 * u * t * (u * b + t * c) + t * t * t * d
+}
+
+fn poly(m: &mut Model, f: &Frame, style: Line, t: &sx.Tree, id: usize, cubic: bool) -> Result<(), u8> {
+    var p = sx.child(t, sx.child(t, id, "pts"), "xy")
+    if p == sx.NONE { return Ok(()) }
+    let first = point(t, p)?
+    var prev = first
+    var controls: [XY; ..4] = []
+    while p != sx.NONE {
+        if str.eq(sx.head(t, p), "xy") {
+            let q = point(t, p)?
+            if cubic {
+                if controls.len() >= 4 { return Err(INVALID_FILE) }
+                controls.push(q).unwrap()
+            } else {
+                segment(m, f, style, prev, q)?
+                prev = q
+            }
+        }
+        p = sx.next(t, p)
+    }
+    if !cubic { return segment(m, f, style, prev, first) }
+    if controls.len() != 4 { return Err(INVALID_FILE) }
+    for i in 1..33 {
+        let u = i as f64 / 32.0
+        let q = XY { x: bezier(controls[0].x, controls[1].x, controls[2].x, controls[3].x, u),
+            y: bezier(controls[0].y, controls[1].y, controls[2].y, controls[3].y, u) }
+        segment(m, f, style, prev, q)?
+        prev = q
+    }
+    Ok(())
+}
+
+// The same primitive geometry serves footprint outlines and custom pads.
+// A common group ID preserves path boundaries for filled vector output.
+fn graphic(m: &mut Model, t: &sx.Tree, id: usize, frame: Frame) -> Result<(), u8> {
+    let key = sx.head(t, id)
+    if !str.starts_with(key, "fp_") && !str.starts_with(key, "gr_") { return Ok(()) }
+    let kind = &key[3..key.len()]
+    let layer = if frame.layer != 0 { frame.layer } else { layer_kind(sx.arg(t, sx.child(t, id, "layer"), 1)) }
+    let stroke = sx.child(t, id, "stroke")
+    let width_id = sx.child(t, if stroke == sx.NONE { id } else { stroke }, "width")
+    let width: f64 = if width_id == sx.NONE { 0.1 } else { dimension(t, width_id, 1)? }
+    if width < 0.0 { return Err(INVALID_FILE) }
+    let fill = sx.arg(t, sx.child(t, id, "fill"), 1)
+    let style = Line { x: 0.0, y: 0.0, u: 0.0, v: 0.0, width: width,
+        layer: layer, group: id, fill: str.eq(fill, "yes") || str.eq(fill, "solid") }
+    if str.eq(kind, "circle") {
+        let c = point(t, sx.child(t, id, "center"))?
+        let a = point(t, sx.child(t, id, "end"))?
+        return curve(m, &frame, style, c, a, a, true, true)
+    }
+    if str.eq(kind, "poly") || str.eq(kind, "curve") {
+        return poly(m, &frame, style, t, id, str.eq(kind, "curve"))
+    }
+    if str.eq(kind, "rect") || str.eq(kind, "line") || str.eq(kind, "arc") {
+        let a = point(t, sx.child(t, id, "start"))?
+        let b = point(t, sx.child(t, id, "end"))?
+        if str.eq(kind, "rect") {
+            let t1 = XY { x: b.x, y: a.y }
+            let t2 = XY { x: a.x, y: b.y }
+            segment(m, &frame, style, a, t1)?
+            segment(m, &frame, style, t1, b)?
+            segment(m, &frame, style, b, t2)?
+            return segment(m, &frame, style, t2, a)
+        }
+        if str.eq(kind, "arc") {
+            let mid = sx.child(t, id, "mid")
+            if mid == sx.NONE {
+                // In legacy modules start names the centre and end names
+                // the first point, with the sweep stored separately.
+                let angle = dimension(t, sx.child(t, id, "angle"), 1)? * math.DEG_TO_RAD_F64
+                let (sn, cs) = math.sincos_f64(angle)
+                let end = XY { x: a.x + (b.x - a.x) * cs - (b.y - a.y) * sn,
+                    y: a.y + (b.x - a.x) * sn + (b.y - a.y) * cs }
+                return curve(m, &frame, style, a, b, end, angle > 0.0, false)
+            }
+            return arc(m, &frame, style, a, point(t, mid)?, b)
+        }
+        return segment(m, &frame, style, a, b)
+    }
+    Ok(())
+}
+
+fn custom_shape(m: &mut Model, t: &sx.Tree, id: usize, p: &Pad) -> bool {
+    let (sn, cs) = math.sincos_f64(-p.angle * math.DEG_TO_RAD_F64)
+    let frame = Frame { x: p.x, y: p.y, sin: sn, cos: cs,
+        layer: if !p.electrical { PASTE } else if p.back { BACK_COPPER } else { COPPER } }
+    var k = sx.nth(t, sx.child(t, id, "primitives"), 1)
+    while k != sx.NONE {
+        if graphic(m, t, k, frame).is_err() { return false }
+        k = sx.next(t, k)
+    }
+    true
+}

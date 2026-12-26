@@ -1,0 +1,132 @@
+use fmt
+use fmt.{Writer, add_str}
+use os.file
+use os.sys
+use storage
+
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+// Library-controlled text must always stay character data, even in a
+// browser opening a preview of a locally supplied third-party footprint.
+fn xml(w: &mut Writer, text: &[u8]) {
+    var start: usize = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c != 38 && c != 60 && c != 62 && c >= 32 { continue }
+        add_str(w, &text[start..i])
+        add_str(w, if c == 38 { "&amp;" } else if c == 60 { "&lt;" } else if c == 62 { "&gt;" } else { " " })
+        start = i + 1
+    }
+    add_str(w, &text[start..text.len()])
+}
+
+fn ink(layer: u8) -> &[u8] {
+    match layer {
+        SILK => "#ecf2fa",
+        FAB => "#889eb6",
+        EDGE => "#61e1b5",
+        COURTYARD => "#617e9e",
+        COPPER => "#ebb573",
+        BACK_COPPER => "#8fb9ec",
+        PASTE => "#647284",
+        _ => "#778699",
+    }
+}
+
+fn paths(w: &mut Writer, m: &Model) {
+    var i: usize = 0
+    while i < m.lines.len() {
+        let l = m.lines[i]
+        let color = ink(l.layer)
+        emit(w, "<path stroke=\"{}\" stroke-width=\"{:.6}\" fill=\"{}\" d=\"M{:.6} {:.6}", color, l.width, if l.fill { color } else { "none" }, l.x, l.y)
+        while i < m.lines.len() && m.lines[i].group == l.group {
+            let v = m.lines[i]
+            emit(w, " L{:.6} {:.6}", v.u, v.v)
+            i += 1
+        }
+        add_str(w, if l.fill { " Z\"/>\n" } else { "\"/>\n" })
+    }
+}
+
+pub fn trapezoid(p: &Pad) -> [(f64, f64); 4] {
+    let a = p.width * 0.5
+    let b = p.height * 0.5
+    let x = p.delta_x * 0.5
+    let y = p.delta_y * 0.5
+    [(-a + y, -b + x), (a - y, -b - x), (a + y, b + x), (-a - y, b - x)]
+}
+
+fn draw_pad(w: &mut Writer, p: &Pad) {
+    let fill = ink(if !p.electrical { PASTE } else if p.back { BACK_COPPER } else { COPPER })
+    emit(w, "<g transform=\"translate({:.6} {:.6}) rotate({:.6})\"><title>", p.x, p.y, -p.angle)
+    if p.electrical {
+        add_str(w, "Pad ")
+        xml(w, &p.number)
+    } else if p.kind == NPTH { add_str(w, "Non-plated hole") } else { add_str(w, "Mechanical or mask pad") }
+    add_str(w, "</title>")
+    if p.shape == TRAPEZOID {
+        add_str(w, "<polygon points=\"")
+        for q in trapezoid(p) { emit(w, "{:.6},{:.6} ", q.0, q.1) }
+        emit(w, "\" fill=\"{}\"/>", fill)
+    } else {
+        emit(w, "<rect x=\"{:.6}\" y=\"{:.6}\" width=\"{:.6}\" height=\"{:.6}\" rx=\"{:.6}\" fill=\"{}\"/>",
+            -p.width * 0.5, -p.height * 0.5, p.width, p.height, p.radius, fill)
+    }
+    if p.drill_x > 0.0 {
+        emit(w, "<rect x=\"{:.6}\" y=\"{:.6}\" width=\"{:.6}\" height=\"{:.6}\" rx=\"{:.6}\" fill=\"#10161e\"",
+            -p.offset_x - p.drill_x * 0.5, -p.offset_y - p.drill_y * 0.5, p.drill_x, p.drill_y, p.drill_x.min(p.drill_y) * 0.5)
+        if p.kind == NPTH { emit(w, " stroke=\"#a3b6c8\" stroke-width=\"{:.6}\"", p.drill_x.min(p.drill_y) * 0.045) }
+        add_str(w, "/>")
+    }
+    add_str(w, "</g>\n")
+}
+
+fn label(w: &mut Writer, p: &Pad, scale: f64) {
+    if !p.electrical { return }
+    let hole = p.drill_x > 0.0
+    let w0 = if hole { p.drill_x } else { p.width }
+    let h0 = if hole { p.drill_y } else { p.height }
+    let size = (w0.min(h0) * 0.64).min(w0.min(h0) * 1.07 / p.number.len() as f64).min(scale * 0.041)
+    emit(w, "<text x=\"{:.6}\" y=\"{:.6}\" font-size=\"{:.6}\" fill=\"{}\">", p.x, p.y + size * 0.34, size, if hole { "#ffffff" } else { "#151b23" })
+    xml(w, &p.number)
+    add_str(w, "</text>\n")
+}
+
+fn svg(m: &Model, buffer: &mut [u8]) -> usize {
+    var w = fmt.writer(buffer)
+    let scale = (m.right - m.left).max(m.bottom - m.top).max(0.1)
+    let h = scale * 1.14
+    let x = (m.left + m.right - h) * 0.5
+    let y = (m.top + m.bottom - h) * 0.5
+    emit(&mut w, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"800\" viewBox=\"{:.6} {:.6} {:.6} {:.6}\">\n<title>", x, y, h, h)
+    xml(&mut w, &m.name)
+    add_str(&mut w, "</title><desc>")
+    xml(&mut w, &m.description)
+    emit(&mut w, "</desc>\n<rect x=\"{:.6}\" y=\"{:.6}\" width=\"{:.6}\" height=\"{:.6}\" fill=\"#161e28\"/>\n", x, y, h, h)
+    add_str(&mut w, "<g stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+    paths(&mut w, m)
+    for p in &m.pads { if !p.electrical { draw_pad(&mut w, &p) } }
+    for p in &m.pads { if p.electrical { draw_pad(&mut w, &p) } }
+    add_str(&mut w, "</g>\n<g font-family=\"monospace\" font-weight=\"bold\" text-anchor=\"middle\">\n")
+    for p in &m.pads { label(&mut w, &p, scale) }
+    add_str(&mut w, "</g>\n</svg>\n")
+    fmt.written(&w)
+}
+
+// Preview output follows the same no-overwrite contract as other exports.
+pub fn preview(m: &Model, path: &[u8]) -> bool {
+    if !m.loaded || path.len() == 0 { return false }
+    var data: [u8; >..] = []
+    let limit: usize = 64 * 1024 * 1024
+    if !storage.grow(&mut data, (1024 + m.pads.len() * 400 + m.lines.len() * 70).min(limit)) { return false }
+    let n = svg(m, &mut data)
+    if n > data.len() && (n > limit || !storage.grow(&mut data, n) || svg(m, &mut data) != n) { return false }
+    var f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, file.MODE) {
+        Ok(f) => f, Err(_) => return false,
+    }
+    let success = file.write(&mut f, &data[0..n]).is_ok() && file.sync(&f).is_ok()
+    if file.close(f).is_err() || !success { let _ = file.remove(path)
+        return false }
+    true
+}
