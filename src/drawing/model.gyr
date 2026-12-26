@@ -44,7 +44,7 @@ pub fn spec(kind: u8) -> Spec {
 pub fn name(kind: u8) -> &[u8] {
     match kind {
         LINE => "Line", ARROW => "Arrow", RECT => "Rectangle", CIRCLE => "Circle",
-        ARC => "Arc", TEXT => "Text", BOX => "Text box", BITMAP => "Bitmap", IMAGE => "Image",
+        ARC => "Arc", TEXT => "Text", BOX => "Text box", BITMAP => "Bitmap", IMAGE => "Image", TABLE => "Table",
         FLAG_DOT => "Class dot", FLAG_ROUND => "Class circle", FLAG_DIAMOND => "Class diamond", FLAG_BOX => "Class rectangle",
         RULE_AREA => "Rule area", POLYLINE => "Polyline",
         _ => "Drawing",
@@ -98,7 +98,7 @@ pub fn valid(v: &Spec) -> bool {
         RECT | BOX | RULE_AREA => v.delta.x != 0 && v.delta.y != 0,
         ARC => v.delta.x as f64 * v.mid.y as f64 != v.delta.y as f64 * v.mid.x as f64,
         TEXT => true,
-        BITMAP => v.delta.x > 0 && v.delta.y > 0,
+        TABLE | BITMAP => v.delta.x > 0 && v.delta.y > 0,
         IMAGE => valid_image(v),
         _ => false,
     }
@@ -149,6 +149,7 @@ pub fn text_range(s: &c.Sheet, p: &c.Part) -> Option<(usize, usize)> {
     let id = &entry.meta.id
     if !str.starts_with(id, ID) { return None }
     let suffix = &id[ID.len()..id.len()]
+    if table_part(p) && entry.texts >= 2 { return Some((entry.text, entry.text + entry.texts - 2)) }
     let box = str.eq(suffix, name(BOX))
     if !box && !str.eq(suffix, name(TEXT)) { return None }
     let (fills, _color) = fill_paint(&entry.meta.keywords)
@@ -162,7 +163,8 @@ pub fn text_range(s: &c.Sheet, p: &c.Part) -> Option<(usize, usize)> {
 // the first line still precedes the second in the reading direction.
 pub fn text_position(s: &c.Sheet, p: &c.Part, index: usize) -> c.Point {
     var i = index
-    if p.turn == 1 || p.turn == 2 {
+    if table_part(p) { i = cell_run(s, p, index).reverse }
+    else if p.turn == 1 || p.turn == 2 {
         if let Some((start, end)) = text_range(s, p) {
             if i >= start && i < end { i = start + (end - 1 - i) }
         }
@@ -179,7 +181,9 @@ pub fn read(s: &c.Sheet, p: &c.Part) -> Option<Spec> {
     let raw = match json.decode<Drawing>(object) { Ok(v) => v, Err(_) => return None }
     if raw.version != 1 { return None }
     var v = Spec { kind: raw.kind, delta: raw.delta, mid: raw.mid, style: raw.style, typeface: raw.typeface.unwrap_or(TYPE), text: [], hidden: false, image_scale: raw.image_scale }
-    if v.kind == IMAGE {
+    if v.kind == TABLE {
+        if !table_part(p) || entry.fields == 0 || entry.texts < 2 { return None }
+    } else if v.kind == IMAGE {
         if !embedded(p) || entry.fields == 0 || entry.texts != 2 || entry.strokes != 0 { return None }
     } else if contour_kind(v.kind) {
         if entry.texts < (if v.kind == RULE_AREA { 3 } else { 2 }) || entry.texts > MAX_VERTICES { return None }
@@ -217,7 +221,10 @@ fn instance(s: &mut c.Sheet, sym: &mut sy.Symbol, v: &Spec, uid: u64, at: c.Poin
     let id = fmt.text(n = 96, "{}{}", ID, name(v.kind))
     var part = match c.from_symbol(s, sym, fmt.bytes(&id), uid, 1, at) { Some(p) => p, None => return None }
     part.kind = c.ART
-    if v.kind == IMAGE {
+    if v.kind == TABLE {
+        part.value.clear()
+        part.value.extend(TABLE_TAG)
+    } else if v.kind == IMAGE {
         part.value.clear()
         part.value.extend(IMAGE_TAG)
     } else if v.kind == RULE_AREA {
@@ -241,7 +248,7 @@ pub fn make(s: &mut c.Sheet, v: &Spec, uid: u64, at: c.Point) -> Option<c.Part> 
 pub fn replace(s: &mut c.Sheet, i: usize, v: &Spec) -> bool {
     if i >= s.parts.len() || !valid(v) { return false }
     let original = s.parts[i]
-    if original.kind != c.ART || original.locked || class_flag(&original) != flag_kind(v.kind) { return false }
+    if original.kind != c.ART || original.locked || table_part(&original) || class_flag(&original) != flag_kind(v.kind) { return false }
     var sym = sy.empty()
     if v.kind == IMAGE {
         if !rescale_image(&mut sym, s, &original, v) { return false }

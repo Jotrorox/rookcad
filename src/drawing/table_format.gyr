@@ -1,0 +1,189 @@
+use symbols as sy
+use circuit as c
+use str
+use str.utf8
+use fmt
+use encoding.json
+
+// One immutable table definition contains its geometry, the paints used
+// while drawing and the source cells. A single cell is encoded at a time
+// to bound scratch storage even for tables containing thousands of rows.
+const TABLE_FORMAT: &[u8] = "RookCAD:Table"
+const TABLE_CELL: &[u8] = "RookCAD:Cell"
+const TABLE_MORE: &[u8] = "RookCAD:More"
+const TABLE_INK: &[u8] = "RookCAD:TableInk"
+const TABLE_TYPE: &[u8] = "RookCAD:TableType"
+
+fn grid_chunk(sym: &mut sy.Symbol, tag: &[u8], data: &[u8], pack: bool) -> bool {
+    if pack && sym.fields.len() != 0 {
+        let last = &mut sym.fields[sym.fields.len() - 1]
+        if str.eq(&last.name, tag) && last.value.len() + data.len() <= 512 {
+            last.value.extend(data)
+            return true
+        }
+    }
+    if data.len() == 0 || data.len() > 512 || sym.fields.len() == c.MAX_STROKES || !sym.fields.try_reserve(1) { return false }
+    var field = sy.Property { name: [], value: [] }
+    field.name.extend(tag)
+    field.value.extend(data)
+    sym.fields.push(field)
+    true
+}
+
+fn table_record(sym: &mut sy.Symbol, tag: &[u8], data: &[u8]) -> bool {
+    var start: usize = 0
+    while start < data.len() {
+        let n = utf8.valid_up_to(&data[start..(start + 512).min(data.len())])
+        if n == 0 || !grid_chunk(sym, if start == 0 { tag } else { TABLE_MORE }, &data[start..start + n], false) { return false }
+        start += n
+    }
+    true
+}
+
+fn keep_grid(sym: &mut sy.Symbol, g: &Grid) -> bool {
+    var bytes: [u8; 16384] = undefined
+    var w = json.writer(&mut bytes)
+    let _ = json.encode(&mut w, &g.format)
+    let n = match w.finish() { Ok(n) => n, Err(_) => return false }
+    if !table_record(sym, TABLE_FORMAT, &bytes[0..n]) { return false }
+    for cell in &g.cells {
+        var encoded = json.writer(&mut bytes)
+        let _ = json.encode(&mut encoded, &cell)
+        let size = match encoded.finish() { Ok(n) => n, Err(_) => return false }
+        if !table_record(sym, TABLE_CELL, &bytes[0..size]) { return false }
+    }
+    true
+}
+
+fn read_record(s: &c.Sheet, i: &mut usize, end: usize, tag: &[u8], bytes: &mut [u8; ..16384]) -> bool {
+    bytes.clear()
+    if i >= end || !str.eq(&s.library.fields[i].name, tag) { return false }
+    loop {
+        let data = &s.library.fields[i].value
+        if data.len() == 0 || bytes.len() + data.len() > 16384 { return false }
+        bytes.extend(data)
+        i += 1
+        if i >= end || !str.eq(&s.library.fields[i].name, TABLE_MORE) { break }
+    }
+    true
+}
+
+fn load_grid(g: &mut Grid, s: &c.Sheet, p: &c.Part) -> bool {
+    if !table_part(p) { return false }
+    let spec = match read(s, p) { Some(v) => v, None => return false }
+    if spec.kind != TABLE { return false }
+    let e = c.entry(s, p)
+    let end = e.field + e.fields
+    if end > s.library.fields.len() || e.texts < 2 { return false }
+    var pos = e.field + (e.strokes + 63) / 64 + (e.texts - 2 + 15) / 16
+    var bytes: [u8; ..16384] = []
+    var nodes: [json.Node; 640] = [json.NODE; 640]
+    if !read_record(s, &mut pos, end, TABLE_FORMAT, &mut bytes) { return false }
+    let header = match json.parse(&bytes, &mut nodes) { Ok(v) => v, Err(_) => return false }
+    g.format = match json.decode<GridFormat>(header) { Ok(v) => v, Err(_) => return false }
+    let n = g.format.widths.len()
+    let m = g.format.heights.len()
+    if !dimensions_ok(n, m) || !c.same(grid_extent(g), spec.delta) || !g.cells.try_reserve(n * m) { return false }
+    for _i in 0..n * m {
+        if !read_record(s, &mut pos, end, TABLE_CELL, &mut bytes) { return false }
+        let record = match json.parse(&bytes, &mut nodes) { Ok(v) => v, Err(_) => return false }
+        let v = match json.decode<Cell>(record) { Ok(v) => v, Err(_) => return false }
+        g.cells.push(v)
+    }
+    pos == end && valid_grid(g)
+}
+
+pub fn read_grid(out: &mut Grid, s: &c.Sheet, p: &c.Part) -> bool {
+    var g = grid()
+    load_grid(&mut g, s, p) && clone_grid(out, &g)
+}
+
+// Pack 64 stroke colors or 16 text runs per property. Positions stay
+// independent of zoom, rotation and the active palette. These records
+// are consumed directly from the symbol pool, never via JSON per frame.
+fn cache_pen(sym: &mut sy.Symbol, color: u32, background: bool, n: usize) -> bool {
+    let v = fmt.text(n = 8, "{:08x}", color | if background { 0x01000000 } else { 0 })
+    for _i in 0..n {
+        if !grid_chunk(sym, TABLE_INK, fmt.bytes(&v), true) { return false }
+    }
+    true
+}
+
+pub fn table_ink(s: &c.Sheet, p: &c.Part, offset: usize) -> (bool, u32) {
+    let e = c.entry(s, p)
+    if offset >= e.strokes || offset / 64 >= e.fields { return (false, DEFAULT.color) }
+    let record = &s.library.fields[e.field + offset / 64]
+    let i = (offset % 64) * 8
+    if i + 8 > record.value.len() || !str.eq(&record.name, TABLE_INK) { return (false, DEFAULT.color) }
+    let rgba = str.parse_hex(&record.value[i..i + 8]).unwrap_or(DEFAULT.color)
+    ((rgba & 0x01000000) != 0, rgba & 0xFFFFFF)
+}
+
+fn cache_cell(sym: &mut sy.Symbol, cell: &Cell, reverse: usize, available: i64) -> bool {
+    let face = &cell.typeface
+    let ratio: i64 = if face.width == 0 { 1000000 } else { (face.width * 1000000 + cell.size / 2) / cell.size }
+    let marks: u32 = face.horizontal as u32 | (if face.bold { 4 } else { 0 }) |
+        (if face.italic { 8 } else { 0 }) | (if cell.fill.is_some() { 16 } else { 0 })
+    let v = fmt.text(n = 32, "{:06x}{:02x}{:08x}{:08x}{:08x}", face.ink.unwrap_or(DEFAULT.color),
+        marks, ratio as u32, reverse, (available / 100) as u32)
+    grid_chunk(sym, TABLE_TYPE, fmt.bytes(&v), true)
+}
+
+pub struct CellRun { pub paint: TextPaint, pub reverse: usize, pub filled: bool, pub available: i64 }
+
+pub fn cell_turn(turn: u8, mirror: bool, vertical: bool) -> u8 {
+    if !vertical { turn } else if mirror { (turn + 1) % 4 } else { (turn + 3) % 4 }
+}
+
+pub fn cell_run(s: &c.Sheet, p: &c.Part, index: usize) -> CellRun {
+    let e = c.entry(s, p)
+    var run = CellRun { paint: text_paint(s, p), reverse: index, filled: false, available: 0 }
+    if index < e.text || index >= e.text + e.texts { return run }
+    let k = index - e.text
+    let row = (e.strokes + 63) / 64 + k / 16
+    if row >= e.fields { return run }
+    let record = &s.library.fields[e.field + row]
+    let bytes = &record.value
+    let i = (k % 16) * 32
+    if i + 32 > bytes.len() || !str.eq(&record.name, TABLE_TYPE) { return run }
+    let flags = str.parse_hex(&bytes[i + 6..i + 8]).unwrap_or(0)
+    let ratio = str.parse_hex(&bytes[i + 8..i + 16]).unwrap_or(1000000)
+    let reverse = str.parse_hex(&bytes[i + 16..i + 24]).unwrap_or(k as u32) as usize
+    run.paint.color = str.parse_hex(&bytes[i..i + 6]).unwrap_or(DEFAULT.color)
+    run.paint.horizontal = (flags & 3) as u8
+    run.paint.bold = (flags & 4) != 0
+    run.paint.italic = (flags & 8) != 0
+    run.paint.scale = ratio.max(1).min(2000000000) as f64 / 1000000.0
+    run.filled = (flags & 16) != 0
+    run.available = str.parse_hex(&bytes[i + 24..i + 32]).unwrap_or(0) as i64 * 100
+    let turn = cell_turn(p.turn, p.mirror, s.library.texts[index].angle == 90)
+    let upside = turn == 1 || turn == 2
+    if upside && reverse < e.texts { run.reverse = e.text + reverse }
+    if upside != p.mirror { run.paint.horizontal = opposite(run.paint.horizontal) }
+    run
+}
+
+fn valid_table_records(s: &c.Sheet, p: &c.Part) -> bool {
+    var g = grid()
+    if !load_grid(&mut g, s, p) { return false }
+    let e = c.entry(s, p)
+    let top = &s.library.texts[e.text + e.texts - 2]
+    let end = &s.library.texts[e.text + e.texts - 1]
+    let dimensions = grid_extent(&g)
+    if top.value.len() != 0 || top.at.x != 0 || top.at.y != 0 || end.value.len() != 0 ||
+        end.at.x != dimensions.x || end.at.y != dimensions.y { return false }
+    var start = e.field
+    for i in 0..2 {
+        let n = if i == 0 { e.strokes * 8 } else { (e.texts - 2) * 32 }
+        let name = if i == 0 { TABLE_INK } else { TABLE_TYPE }
+        for j in 0..(n + 511) / 512 {
+            let item = &s.library.fields[start + j]
+            if !str.eq(&item.name, name) || item.value.len() != (n - j * 512).min(512) { return false }
+            for k in 0..item.value.len() / 8 {
+                if str.parse_hex(&item.value[k * 8..k * 8 + 8]).is_none() { return false }
+            }
+        }
+        start += (n + 511) / 512
+    }
+    true
+}

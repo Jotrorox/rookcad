@@ -1,0 +1,66 @@
+use drawing as dr
+use circuit as c
+use symbols as sy
+
+// Publish exact cell rectangles behind the circuit. Adjacent colored
+// cells share the same fitted edge, including when a table is rotated.
+fn table_fills(d: &mut Document, s: &c.Sheet, p: &c.Part, bounds: &mut Bounds, mono: bool) -> Option<usize> {
+    let entry = c.entry(s, p)
+    var count: usize = 0
+    while count < entry.strokes {
+        let (bg, _rgb) = dr.table_ink(s, p, count)
+        if !bg { break }
+        count += 1
+    }
+    let (a, b) = c.symbol_bounds(s, p)
+    include(bounds, c.units(a.x), c.units(a.y))
+    include(bounds, c.units(b.x), c.units(b.y))
+    if count == 0 || mono { return Some(count) }
+    var g = dr.grid()
+    if !dr.read_grid(&mut g, s, p) { return None }
+    for i in 0..g.cells.len() {
+        let cell = &g.cells[i]
+        if cell.columns == 0 { continue }
+        if let Some(color) = cell.fill {
+            let at = dr.grid_origin(&g, i)
+            let size = dr.cell_extent(&g, i)
+            let top = c.local_to_world(p, sy.Point { x: at.x, y: at.y })
+            let end = c.local_to_world(p, sy.Point { x: at.x + size.x, y: at.y + size.y })
+            solid_box(d, c.units(top.x), c.units(top.y), c.units(end.x), c.units(end.y), color)
+        }
+    }
+    Some(count)
+}
+
+fn table_text(d: &mut Document, s: &c.Sheet, p: &c.Part, opt: &Settings, name: &[u8]) {
+    let (first, end) = match dr.text_range(s, p) {
+        Some(range) => range, None => { d.failed = true
+            return }
+    }
+    var buf: [u8; 8192] = undefined
+    for i in first..end {
+        let t = &s.library.texts[i]
+        if t.value.len() == 0 { continue }
+        let run = dr.cell_run(s, p, i)
+        let paint = run.paint
+        let q = c.local_to_world(p, s.library.texts[run.reverse].at)
+        let vertical = ((t.angle / 90 + p.turn as u16) % 2) != 0
+        let n = match expand(opt, name, &t.value, &mut buf) {
+            Some(n) => n, None => { d.failed = true
+                return }
+        }
+        let span = measure(&buf[0..n], 1.0, paint.bold) * paint.scale
+        var size = c.units(t.size)
+        if run.available > 0 && span > 0.0 { size = size.min(c.units(run.available) / span) }
+        let width = size * span
+        let before = dr.anchor(paint.horizontal, width)
+        let x = c.units(q.x) + if vertical { size * 0.35 } else { -before }
+        let y = c.units(q.y) + if vertical { before } else { size * 0.35 }
+        let k = caption(d, x, y, size, paint.color, paint.bold, vertical, &buf[0..n])
+        if k != END {
+            d.captions[k].width = width
+            d.captions[k].scale_x = paint.scale
+            d.captions[k].italic = paint.italic
+        }
+    }
+}

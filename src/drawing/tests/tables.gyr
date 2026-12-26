@@ -1,6 +1,9 @@
 use drawing as dr
 use circuit as c
 use str
+use project
+use os.dir
+use os.temp
 
 #[test]
 fn grid_spans_follow_row_and_column_edits_and_retain_covered_values() {
@@ -76,4 +79,72 @@ fn readable_grid_transform_keeps_nonuniform_axes_and_rectangular_merges() {
             assert(dr.same_type(&item.typeface, &g.cells[i].typeface))
         }
     }
+}
+
+#[test]
+fn retained_table_survives_reload_independent_edits_and_hidden_lines() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-table-", &mut root).unwrap()
+    let path = artwork_path(&root, "rails.rooksch")
+    var g = dr.grid()
+    assert(dr.new_grid(&mut g, 4, 11))
+    g.format.widths[1] = 33000000
+    g.format.heights[0] = 9500000
+    g.format.border.color = 0x112233
+    g.format.dividers.color = 0x44BB55
+    g.format.dividers.pattern = dr.DASH
+    g.cells[0].text.extend("Start-up\nSequence")
+    g.cells[0].fill = Some(0xBEEEF2)
+    g.cells[0].typeface.ink = Some(0x372345)
+    g.cells[0].typeface.italic = true
+    g.cells[0].kiid.extend("21212345-4567-0000-0000-000054321000")
+    g.cells[4].text.extend("3V3")
+    g.cells[5].text.extend("Enable ${CELL(1,0)}")
+    g.cells[6].text.extend("µs")
+    g.cells[6].vertical = true
+    for _i in 0..5 { g.cells[10].text.extend("Check μF on C43.\n") }
+    for i in 12..44 { g.cells[i].text.extend("${ADDR} ${TITLE}") }
+    assert(dr.merge_cells(&mut g, 0, 3))
+    var s = c.empty()
+    let p = dr.table(&mut s, c.fresh(), c.pt(0, 0), &g).unwrap()
+    assert(dr.table_part(&p) && c.count(&p) == 0 && c.place(&mut s, p))
+    let entry = c.entry(&s, &p)
+    assert(entry.strokes > 64 && entry.texts > 32)
+    assert(dr.hit(&s, &p, 8.0, 9.0))
+    let (a, b) = dr.text_range(&s, &p).unwrap()
+    assert(b == entry.text + entry.texts - 2)
+    let paint = dr.cell_run(&s, &p, a)
+    assert(paint.paint.bold && paint.paint.italic && paint.filled && paint.paint.color == 0x372345)
+    assert(paint.reverse == a && paint.paint.horizontal == dr.START)
+    var rev = p
+    rev.turn = 2
+    let flipped = dr.cell_run(&s, &rev, a)
+    assert(flipped.reverse == a + 1 && flipped.paint.horizontal == dr.END)
+    let (filled, bg) = dr.table_ink(&s, &p, 0)
+    assert(filled && bg == 0xBEEEF2)
+    let (last_fill, edge) = dr.table_ink(&s, &p, entry.strokes - 1)
+    assert(!last_fill && edge == 0x112233)
+    assert(str.eq(&s.library.texts[a + 3].value, "Enable 3V3"))
+    assert(s.library.texts[a + 4].angle == 90)
+    assert(project.write(&s, &path))
+    var loaded = c.empty()
+    assert(project.load(&mut loaded, &path))
+    var other = dr.grid()
+    assert(dr.read_grid(&mut other, &loaded, &loaded.parts[0]))
+    assert(other.cells.len() == 44 && other.cells[0].columns == 4 && other.cells[1].columns == 0)
+    assert(str.eq(&g.cells[5].text, &other.cells[5].text) && str.eq(&g.cells[10].text, &other.cells[10].text))
+    assert(other.cells[0].typeface.bold && str.eq(&g.cells[0].kiid, &other.cells[0].kiid))
+    assert(other.format.widths[1] == 33000000 && other.format.dividers.pattern == dr.DASH)
+    let old = loaded.parts[0]
+    other.cells[4].text.clear()
+    other.cells[4].text.extend("5V")
+    assert(dr.replace_grid(&mut loaded, 0, &other))
+    assert(loaded.parts[0].uid == old.uid && old.symbol != loaded.parts[0].symbol)
+    let (start, _end) = dr.text_range(&loaded, &loaded.parts[0]).unwrap()
+    assert(str.eq(&loaded.library.texts[start + 3].value, "Enable 5V"))
+    assert(dr.read_grid(&mut other, &loaded, &old) && str.eq(&other.cells[4].text, "3V3"))
+    let current = loaded.parts[0].symbol
+    other.cells[2].columns = 1
+    assert(!dr.replace_grid(&mut loaded, 0, &other) && loaded.parts[0].symbol == current)
+    dir.remove_all(&root).unwrap()
 }

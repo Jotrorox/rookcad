@@ -1,0 +1,134 @@
+use symbols as sy
+use circuit as c
+use str
+
+fn table_line(sym: &mut sy.Symbol, path: &mut sy.Symbol, a: sy.Point, b: sy.Point, pen: Pen) -> bool {
+    if a.x == b.x && a.y == b.y { return true }
+    let count = sym.strokes.len()
+    let paint = Style { width: pen.width, color: pen.color, pattern: pen.pattern, ..DEFAULT }
+    path.strokes.clear()
+    if !stroke(path, a, b, width(&paint)) || !patterned(sym, path, &paint) { return false }
+    cache_pen(sym, pen.color, false, sym.strokes.len() - count)
+}
+
+// Draw each shared boundary only once and keep dash phase continuous
+// along an uninterrupted separator. Covered positions break the line.
+fn separators(sym: &mut sy.Symbol, path: &mut sy.Symbol, g: &Grid, index: &Owners, horizontal: bool) -> bool {
+    let a = &g.format
+    let along = if horizontal { &a.widths } else { &a.heights }
+    let across = if horizontal { &a.heights } else { &a.widths }
+    let n = a.widths.len()
+    let enabled = if horizontal { a.rows } else { a.columns }
+    var off: i64 = 0
+    for i in 0..across.len() + 1 {
+        let edge = i == 0 || i == across.len()
+        let heading = !edge && i == 1 && a.header && horizontal
+        if (edge && a.outer) || (!edge && (enabled || heading)) {
+            let paint = if edge || heading { a.border } else { a.dividers }
+            var start: i64 = 0
+            var pos: i64 = 0
+            for j in 0..along.len() + 1 {
+                var skip = j == along.len()
+                if !edge && !skip {
+                    let k = if horizontal { i * n + j } else { j * n + i }
+                    let before = if horizontal { k - n } else { k - 1 }
+                    skip = index[k] == index[before]
+                }
+                if skip && start < pos {
+                    let p = if horizontal { point(start, off) } else { point(off, start) }
+                    let q = if horizontal { point(pos, off) } else { point(off, pos) }
+                    if !table_line(sym, path, p, q, paint) { return false }
+                }
+                if j < along.len() { pos += along[j] }
+                if skip { start = pos }
+            }
+        }
+        if i < across.len() { off += across[i] }
+    }
+    true
+}
+
+fn table_fill(sym: &mut sy.Symbol, origin: c.Point, size: c.Point, ink: u32) -> bool {
+    let row_count = (size.y + 149999) / 150000
+    if row_count > 8192 { return false }
+    let step = (size.y + row_count - 1) / row_count
+    let end = origin.x + size.x
+    let a = (origin.x + step / 2).min(origin.x + size.x / 2)
+    let b = (end - step / 2).max(a)
+    for k in 0..row_count as usize {
+        let y = origin.y + ((2 * k as i64 + 1) * size.y + row_count) / (2 * row_count)
+        if !stroke(sym, point(a, y), point(b, y), step) { return false }
+    }
+    cache_pen(sym, ink, true, row_count as usize)
+}
+
+fn cell_legend(sym: &mut sy.Symbol, temp: &mut sy.Symbol, g: &Grid, i: usize) -> bool {
+    let cell = &g.cells[i]
+    if cell.columns == 0 || str.trim(&cell.text).len() == 0 { return true }
+    let origin = grid_origin(g, i)
+    let rect = cell_extent(g, i)
+    var v = spec(BOX)
+    v.delta = if cell.vertical { c.nm(rect.y, rect.x) } else { rect }
+    v.typeface = cell.typeface
+    v.style.size = cell.size
+    v.text = cell_value(g, i)
+    if str.trim(&v.text).len() == 0 { return true }
+    if !valid(&v) {
+        v.text = cell.text
+        if !valid(&v) { return false }
+    }
+    temp.texts.clear()
+    temp.fields.clear()
+    if !lettering(temp, &v) { return false }
+    let first = sym.texts.len()
+    let count = temp.texts.len()
+    if first + count + 2 > c.MAX_STROKES || !sym.texts.try_reserve(count) { return false }
+    var available = v.delta.x
+    if let Some(insets) = v.typeface.margins { available -= insets[0] + insets[2] }
+    for j in 0..count {
+        var t = temp.texts[j]
+        let q = t.at
+        if cell.vertical {
+            t.at = point(origin.x + q.y, origin.y + rect.y - q.x)
+            t.angle = 90
+        } else { t.at = point(origin.x + q.x, origin.y + q.y) }
+        if !within(t.at) || !cache_cell(sym, cell, first + count - 1 - j, available) { return false }
+        sym.texts.push(t)
+    }
+    true
+}
+
+fn table_geometry(sym: &mut sy.Symbol, g: &Grid) -> bool {
+    var index: Owners = []
+    if !valid_grid(g) || !owners(&mut index, g) { return false }
+    for i in 0..g.cells.len() {
+        let v = &g.cells[i]
+        if v.columns == 0 { continue }
+        if let Some(rgb) = v.fill {
+            if !table_fill(sym, grid_origin(g, i), cell_extent(g, i), rgb) { return false }
+        }
+    }
+    var temp = sy.empty()
+    if !separators(sym, &mut temp, g, &index, true) || !separators(sym, &mut temp, g, &index, false) { return false }
+    for i in 0..g.cells.len() {
+        if !cell_legend(sym, &mut temp, g, i) { return false }
+    }
+    // Preserve full hit bounds even for an empty table with no borders.
+    let extent = grid_extent(g)
+    text_line(sym, "", 0, 0, 10000) && text_line(sym, "", extent.x, extent.y, 10000) && keep_grid(sym, g)
+}
+
+pub fn table(s: &mut c.Sheet, uid: u64, at: c.Point, g: &Grid) -> Option<c.Part> {
+    var sym = sy.empty()
+    if !table_geometry(&mut sym, g) { return None }
+    var v = spec(TABLE)
+    v.delta = grid_extent(g)
+    instance(s, &mut sym, &v, uid, at)
+}
+
+pub fn replace_grid(s: &mut c.Sheet, i: usize, g: &Grid) -> bool {
+    if i >= s.parts.len() || !table_part(&s.parts[i]) || s.parts[i].locked { return false }
+    let p = s.parts[i]
+    let next = match table(s, p.uid, p.at, g) { Some(v) => v, None => return false }
+    use_definition(s, i, next.symbol)
+}
