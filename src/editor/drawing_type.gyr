@@ -1,0 +1,117 @@
+use drawing as dr
+use circuit as c
+use str
+use fmt
+use sexpr as sx
+
+pub const ART_CONTENT: u8 = 28
+pub const ART_STYLE: u8 = 29
+pub const ART_ALIGN_H: u8 = 30
+pub const ART_ALIGN_V: u8 = 31
+pub const ART_BOLD: u8 = 32
+pub const ART_ITALIC: u8 = 33
+pub const ART_SKIP_SIM: u8 = 34
+pub const ART_FACE: u8 = 35
+pub const ART_FONT_WIDTH: u8 = 36
+pub const ART_THICKNESS: u8 = 37
+pub const ART_INK: u8 = 38
+pub const ART_MARGINS: u8 = 39
+pub const ART_FOLLOW: u8 = 40
+pub const ART_AUTO_MARGIN: u8 = 41
+
+pub fn graphic_text(a: &Artwork) -> bool { a.item.kind == dr.TEXT || a.item.kind == dr.BOX }
+
+fn type_field(a: &Artwork, code: u8) -> bool {
+    if !graphic_text(a) { return false }
+    match code {
+        ART_FACE | ART_FONT_WIDTH | ART_THICKNESS | ART_INK => true,
+        ART_MARGINS => a.item.kind == dr.BOX,
+        _ => false,
+    }
+}
+
+fn type_value(v: &dr.Spec, code: u8) -> dr.Content {
+    let f = &v.typeface
+    var out: dr.Content = []
+    var b: [u8; ..1024] = []
+    if code == ART_FACE { out.extend(&f.face) } else if code == ART_INK {
+        let color = fmt.text(n = 8, "#{:06x}", f.ink.unwrap_or(v.style.color))
+        out.extend(fmt.bytes(&color))
+    } else if code == ART_MARGINS {
+        if let Some(insets) = f.margins {
+            for n in &insets {
+                if b.len() > 0 { b.push(32).unwrap() }
+                field_metric(&mut b, n)
+            }
+        }
+    } else if code == ART_FONT_WIDTH { field_metric(&mut b, f.width) } else if code == ART_THICKNESS { field_metric(&mut b, f.thickness) }
+    out.extend(&b)
+    out
+}
+
+fn read_margins(bytes: &[u8]) -> Option<[i64; 4]> {
+    var values: [i64; 4] = [0; 4]
+    var fields = str.fields(bytes)
+    var i: usize = 0
+    while let Some(value) = fields.next() {
+        let n = sx.millimetres(value).unwrap_or(-1)
+        if i >= 4 || n < 0 || n > c.LIMIT { return None }
+        values[i] = n
+        i += 1
+    }
+    if i == 1 { return Some([values[0]; 4]) }
+    if i == 4 { Some(values) } else { None }
+}
+
+fn type_commit(a: &mut Artwork, code: u8, bytes: &[u8]) -> bool {
+    let f = &mut a.item.typeface
+    if code == ART_FACE {
+        if bytes.len() > 128 { return graphic_error(a, "Use a KiCad font name of up to 128 UTF-8 bytes.") }
+        f.face.clear()
+        f.face.extend(bytes)
+    } else if code == ART_INK {
+        let start: usize = if bytes.len() == 7 && bytes[0] == 35 { 1 } else { 0 }
+        let color = str.parse_hex(&bytes[start..bytes.len()]).unwrap_or(0xFFFFFFF)
+        if bytes.len() - start != 6 || color > 0xFFFFFF { return graphic_error(a, "Use six RGB digits, for example #599bc4.") }
+        if a.item.kind == dr.TEXT { a.item.style.color = color } else if f.ink.is_some() || a.item.style.color != color { f.ink = Some(color) }
+    } else if code == ART_MARGINS {
+        if bytes.len() == 0 { f.margins = None } else {
+            let insets = match read_margins(bytes) {
+                Some(v) => v, None => return graphic_error(a, "Enter one or four nonnegative margins in mm, separated by spaces."),
+            }
+            f.margins = Some(insets)
+        }
+    } else {
+        let n = if bytes.len() == 0 { 0 } else { sx.millimetres(bytes).unwrap_or(-1) }
+        if n < 0 || n > 20000000 { return graphic_error(a, "Use a dimension from 0 to 20 mm. Zero selects the default.") }
+        if code == ART_FONT_WIDTH { f.width = n } else { f.thickness = n }
+    }
+    true
+}
+
+pub fn graphic_emphasis(a: &mut Artwork, italic: bool) {
+    if !graphic_text(a) { return }
+    let f = &mut a.item.typeface
+    if italic { f.italic = !f.italic } else { f.bold = !f.bold }
+}
+
+fn type_control(a: &mut Artwork, code: u8, back: bool) {
+    if !graphic_text(a) { return }
+    let step: u8 = if back { 2 } else { 1 }
+    let f = &mut a.item.typeface
+    match code {
+        ART_CONTENT => {
+            a.typography = false
+            graphic_focus(a, ART_TEXT)
+            a.mark = a.caret
+        }
+        ART_STYLE => { a.typography = true }
+        ART_BOLD | ART_ITALIC => graphic_emphasis(a, code == ART_ITALIC),
+        ART_ALIGN_H => { f.horizontal = (f.horizontal + step) % 3 }
+        ART_ALIGN_V => { f.vertical = (f.vertical + step) % 3 }
+        ART_FOLLOW => { f.ink = None }
+        ART_AUTO_MARGIN => { f.margins = None }
+        ART_SKIP_SIM => { f.exclude_sim = !f.exclude_sim }
+        _ => {}
+    }
+}
