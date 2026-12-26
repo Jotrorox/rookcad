@@ -1,0 +1,78 @@
+use hierarchy as h
+use str
+
+fn class_rule(name: &[u8], width: u32) -> h.NetClass {
+    var v = h.EMPTY_CLASS
+    v.name.extend(name)
+    v.width_nm = width
+    v
+}
+
+#[test]
+fn edit_class_priority_remaps_every_subscription_with_default_last() {
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.class_order(&mut p, true))
+    assert(h.define_class(&mut p, h.NONE, class_rule("Default", 500000), 0))
+    assert(h.define_class(&mut p, h.NONE, class_rule("Middle", 350000), 2))
+    assert(h.define_assignment(&mut p, h.NONE, "Middle", "*", true))
+    assert(h.compile(&mut p) && p.errors == 0)
+    assert(h.class_priority(&p, 3) == 0 && h.class_priority(&p, 1) == 2)
+    assert(str.eq(&p.classes[3].name, "Default") && str.eq(&p.classes[1].name, "Middle"))
+    let i = h.find_net(&p, "IN1").unwrap()
+    assert(h.effective_class(&p, i).width_nm == 250000)
+    assert(h.effective_class(&p, h.find_net(&p, "GND").unwrap()).width_nm == 350000)
+    assert(!h.define_class(&mut p, 1, class_rule("Return", 180000), 1))
+    assert(!h.define_class(&mut p, 1, class_rule("Fast", 180000), 4))
+    assert(p.compiled && h.define_class(&mut p, 1, class_rule("Fast", 180000), 1))
+    assert(h.compile(&mut p) && p.errors == 0)
+    assert(h.effective_class(&p, i).width_nm == 180000 && p.assignments[2].class == 0)
+    assert(h.define_assignment(&mut p, 2, "Fast", "headers:IN1", false))
+    assert(!h.define_assignment(&mut p, h.NONE, "Fast", "headers:IN1", false))
+    assert(h.compile(&mut p) && p.errors == 0 && h.effective_class(&p, h.find_net(&p, "IN2").unwrap()).width_nm == 250000)
+    assert(h.drop_class(&mut p, 0) && h.compile(&mut p))
+    assert(p.classes.len() == 3 && p.assignments.len() == 2 && p.assignments[0].class == 0 && p.assignments[1].class == 1)
+    assert(h.drop_assignment(&mut p, 0) && h.compile(&mut p) && p.assignments.len() == 1)
+    assert(h.effective_class(&p, i).width_nm == 500000)
+    var zero = p.classes[0]
+    h.set_dimension(&mut zero, 1, 0)
+    assert(h.define_class(&mut p, 0, zero, 0))
+    assert(!h.class_order(&mut p, false) && p.priority_classes)
+}
+
+#[test]
+fn pair_edits_keep_skew_and_avoid_generated_class_collisions() {
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.set_pair(&mut p, "Inputs", "IN1", "IN2", 150000))
+    var v = p.pairs[0]
+    v.skew_nm = 320000
+    assert(h.define_pair(&mut p, 0, v))
+    assert(h.set_pair(&mut p, "Inputs", "IN2", "IN1", 175000))
+    assert(p.pairs.len() == 1 && p.pairs[0].skew_nm == 320000 && p.pairs[0].gap_nm == 175000)
+    assert(!h.set_class(&mut p, "RookPair_Inputs", "", 0, 0))
+    assert(!h.define_class(&mut p, h.NONE, class_rule("RookPair_Inputs", 150000), 1))
+    assert(h.compile(&mut p) && p.errors == 0 && p.nets[h.find_net(&p, "IN2").unwrap()].positive)
+    assert(h.drop_pair(&mut p, 0) && h.set_class(&mut p, "RookPair_Inputs", "", 0, 0))
+    assert(!h.set_pair(&mut p, "Inputs", "IN2", "IN1", 175000))
+    assert(h.compile(&mut p) && p.errors == 0 && p.pairs.len() == 0)
+}
+
+use circuit as c
+use drawing as dr
+use project
+
+#[test]
+fn class_rename_and_removal_refuse_to_orphan_drawing_flags() {
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    let flag = dr.make(&mut s, &dr.directive(dr.FLAG_DOT, "Signal"), 30007, s.wires[0].a).unwrap()
+    assert(c.place(&mut s, flag) && h.compile_active(&mut p, 0, &s))
+    assert(!h.drop_class(&mut p, 0) && !h.define_class(&mut p, 0, class_rule("Clock", 250000), 2))
+    assert(p.compiled && str.contains(&p.error, "flag") && str.eq(&p.classes[0].name, "Signal"))
+    assert(h.define_class(&mut p, 0, class_rule("Signal", 275000), 2))
+    assert(h.compile_active(&mut p, 0, &s))
+    assert(p.classes[1].width_nm == 275000 && p.assignments[0].class == 1)
+}

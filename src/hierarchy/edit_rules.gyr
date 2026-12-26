@@ -1,0 +1,160 @@
+use str
+use circuit as c
+use collections.vec
+
+// The displayed rank ignores Default, which always supplies the fallback.
+// Assignments store class indices, so a change in rank moves their indices
+// together even when the manifest starts with the fallback class.
+pub fn class_priority(p: &Project, index: usize) -> usize {
+    if index >= p.classes.len() || str.eq(&p.classes[index].name, "Default") { return 0 }
+    var n: usize = 1
+    for i in 0..index { if !str.eq(&p.classes[i].name, "Default") { n += 1 } }
+    n
+}
+
+fn released(p: &mut Project, index: usize) -> bool {
+    if !p.compiled { return fail(p, "Compile the project before renaming or removing a class") }
+    for flag in &p.directives {
+        if str.eq(&flag.name, &p.classes[index].name) {
+            return problem(p, "Update the net class flag first on ", &p.sheets[flag.sheet].id)
+        }
+    }
+    true
+}
+
+fn generated_class(name: &[u8], pair: &[u8]) -> bool {
+    str.starts_with(name, "RookPair_") && str.eq(&name[9..name.len()], pair)
+}
+
+// NONE adds a new class. Ranks start at 1. Zero places a new rule at the
+// end of the non-default classes or keeps an existing rule's position.
+pub fn define_class(p: &mut Project, index: usize, rule: NetClass, rank: usize) -> bool {
+    if index != NONE && index >= p.classes.len() { return fail(p, "Unknown class") }
+    if !valid_class(&rule) { return fail(p, "Check the class name, line style and drill diameters") }
+    if index == NONE && p.classes.len() >= MAX_SHEETS { return fail(p, "Too many net classes") }
+    if index != NONE && !str.eq(&p.classes[index].name, &rule.name) && !released(p, index) { return false }
+    if !p.priority_classes && rule.zeros != 0 { return fail(p, "Enable priority order to distinguish explicit zero from inheritance") }
+    for pair in &p.pairs {
+        if pair.gap_nm > 0 && generated_class(&rule.name, &pair.name) { return fail(p, "A differential pair already uses this class name") }
+    }
+    let count = p.classes.len() + if index == NONE { 1 } else { 0 }
+    let fallback = str.eq(&rule.name, "Default")
+    var choices = count
+    for i in 0..p.classes.len() {
+        if i == index { continue }
+        if str.eq(&p.classes[i].name, &rule.name) { return fail(p, "That net class already exists") }
+        if str.eq(&p.classes[i].name, "Default") { choices -= 1 }
+    }
+    if rank > choices && !fallback { return fail(p, "Priority must be between 1 and the number of named classes") }
+    var position = if rank == 0 { class_priority(p, index) } else { rank }
+    if position == 0 || fallback { position = choices }
+    let dest = position - 1
+    var slots: [usize; >..] = []
+    var next: [NetClass; >..] = []
+    if !next.try_reserve(count) || !slots.try_reserve(count) || !p.classes.try_reserve(count - p.classes.len()) {
+        return fail(p, "Cannot resize the class list")
+    }
+    for _i in 0..count { next.push(EMPTY_CLASS) }
+    var k: usize = 0
+    for i in 0..p.classes.len() {
+        if i == index { slots.push(dest)
+            continue }
+        if k == dest { k += 1 }
+        let standard = str.eq(&p.classes[i].name, "Default")
+        let j = if standard { count - 1 } else { k }
+        slots.push(j)
+        next[j] = p.classes[i]
+        if !standard { k += 1 }
+    }
+    next[dest] = rule
+    for i in 0..p.assignments.len() { p.assignments[i].class = slots[p.assignments[i].class] }
+    p.classes.clear()
+    for item in &next { p.classes.push(item) }
+    invalidate(p)
+    true
+}
+
+pub fn drop_class(p: &mut Project, index: usize) -> bool {
+    if index >= p.classes.len() { return fail(p, "Unknown class") }
+    if !released(p, index) { return false }
+    var end: usize = 0
+    for i in 0..p.assignments.len() {
+        var item = p.assignments[i]
+        if item.class == index { continue }
+        if item.class > index { item.class -= 1 }
+        p.assignments[end] = item
+        end += 1
+    }
+    vec.truncate(&mut p.assignments, end)
+    let _ = vec.remove(&mut p.classes, index)
+    invalidate(p)
+    true
+}
+
+pub fn define_assignment(p: &mut Project, index: usize, name: &[u8], selector_text: &[u8], pattern: bool) -> bool {
+    if index != NONE && index >= p.assignments.len() { return fail(p, "Unknown net class assignment") }
+    if !valid_selector(selector_text) { return fail(p, "Enter a labelled net, bus or pattern") }
+    var slot = NONE
+    for i in 0..p.classes.len() { if str.eq(name, &p.classes[i].name) { slot = i } }
+    if slot == NONE { return fail(p, "Choose an existing net class") }
+    for i in 0..p.assignments.len() {
+        let v = &p.assignments[i]
+        if i != index && v.class == slot && v.pattern == pattern && str.eq(&v.signal, selector_text) {
+            return fail(p, "That net class assignment already exists")
+        }
+    }
+    var item = Assignment { class: slot, pattern: pattern, signal: [] }
+    item.signal.extend(selector_text)
+    if index == NONE {
+        if p.assignments.len() >= c.PARTS || !p.assignments.try_reserve(1) { return fail(p, "Too many net class assignments") }
+        p.assignments.push(item)
+    } else { p.assignments[index] = item }
+    invalidate(p)
+    true
+}
+
+pub fn drop_assignment(p: &mut Project, index: usize) -> bool {
+    if index >= p.assignments.len() { return fail(p, "Unknown net class assignment") }
+    let _ = vec.remove(&mut p.assignments, index)
+    invalidate(p)
+    true
+}
+
+pub fn define_pair(p: &mut Project, index: usize, pair: Pair) -> bool {
+    if index != NONE && index >= p.pairs.len() { return fail(p, "Unknown differential pair") }
+    if !nonempty(&pair.name) || !valid_selector(&pair.positive) || !valid_selector(&pair.negative) ||
+        str.eq(&pair.positive, &pair.negative) { return fail(p, "Enter a pair name and two different labelled nets") }
+    if pair.gap_nm > 0 {
+        if pair.name.len() > 183 { return fail(p, "A pair name with a KiCad gap class accepts up to 183 bytes") }
+        for item in &p.classes {
+            if generated_class(&item.name, &pair.name) { return fail(p, "A net class already uses this pair's KiCad name") }
+        }
+    }
+    for i in 0..p.pairs.len() {
+        if i != index && str.eq(&p.pairs[i].name, &pair.name) { return fail(p, "That pair name already exists") }
+    }
+    if index == NONE {
+        if p.pairs.len() >= MAX_SHEETS || !p.pairs.try_reserve(1) { return fail(p, "Too many differential pairs") }
+        p.pairs.push(pair)
+    } else { p.pairs[index] = pair }
+    invalidate(p)
+    true
+}
+
+pub fn drop_pair(p: &mut Project, index: usize) -> bool {
+    if index >= p.pairs.len() { return fail(p, "Unknown differential pair") }
+    let _ = vec.remove(&mut p.pairs, index)
+    invalidate(p)
+    true
+}
+
+pub fn class_order(p: &mut Project, priority: bool) -> bool {
+    if !priority {
+        for rule in &p.classes {
+            if rule.zeros != 0 { return fail(p, "Remove explicit zero overrides before switching to direct assignments first") }
+        }
+    }
+    p.priority_classes = priority
+    invalidate(p)
+    true
+}
