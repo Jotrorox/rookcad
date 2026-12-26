@@ -1,0 +1,252 @@
+use sexpr as sx
+use circuit as c
+use str
+use collections.map
+use fmt
+
+pub struct Child {
+    pub name: [u8; ..256], pub file: [u8; ..2048], pub uuid: [u8; ..36],
+    pub first: usize, pub count: usize,
+}
+pub struct Link {
+    pub local: [u8; ..192], pub parent: [u8; ..192], pub direction: [u8; ..8],
+    at: c.Point, uid: u64,
+}
+pub struct Mapping { pub old: [u8; ..32], pub new_ref: [u8; ..32] }
+pub struct Structure {
+    pub children: [Child; >..<], pub links: [Link; >..<], pub refs: [Mapping; >..<],
+}
+pub fn structure() -> Structure { Structure { children: [], links: [], refs: [] } }
+
+// Each instance can annotate the same symbol differently. Keep that mapping
+// in the project manifest so reused sheets still have one editable source.
+fn instances(info: &mut Structure, t: &sx.Tree, k: usize, p: &c.Part, context: &[u8], r: &mut Report) -> bool {
+    if !c.physical(p.kind) || context.len() == 0 { return true }
+    let old = ref_name(p)
+    var selected: [u8; ..32] = []
+    var proj = sx.first(t, sx.child(t, k, "instances"))
+    while proj != sx.NONE {
+        var path = sx.child(t, proj, "path")
+        while path != sx.NONE {
+            if str.eq(sx.head(t, path), "path") && str.eq_ignore_case(sx.arg(t, path, 1), context) {
+                let name = attribute(t, path, "reference")
+                if name.len() == 0 || name.len() > 32 || (selected.len() != 0 && !str.eq(name, &selected)) {
+                    return fail(r, "Ambiguous sheet instance annotation", &old)
+                }
+                selected.clear()
+                selected.extend(name)
+            }
+            path = sx.next(t, path)
+        }
+        proj = sx.next(t, proj)
+    }
+    if selected.len() == 0 || str.eq(&selected, &old) { return true }
+    if !info.refs.try_reserve(1) { return fail(r, "Too many instance annotations", "") }
+    info.refs.push(Mapping { old: old, new_ref: selected })
+    true
+}
+
+fn read_child(info: &mut Structure, t: &sx.Tree, k: usize, g: &mut Geometry, r: &mut Report) -> bool {
+    let name = value(t, k, "Sheetname")
+    let file = value(t, k, "Sheetfile")
+    let id = item_id(t, k)
+    if name.len() == 0 || name.len() > 256 || file.len() == 0 || file.len() > 2048 || !uuid_ok(id) ||
+        !one_line(name) || !one_line(file) || !info.children.try_reserve(1) {
+        return fail(r, "Invalid sheet name, path or UUID", name)
+    }
+    var child = Child { name: [], file: [], uuid: [], first: info.links.len(), count: 0 }
+    child.name.extend(name)
+    child.file.extend(file)
+    child.uuid.extend(id)
+    var pin = sx.child(t, k, "pin")
+    while pin != sx.NONE {
+        let n = pin
+        pin = sx.next(t, pin)
+        if !str.eq(sx.head(t, n), "pin") { continue }
+        let port = sx.arg(t, n, 1)
+        let shape = sx.arg(t, n, 2)
+        let q = match origin(t, sx.child(t, n, "at")) {
+            Some(q) => q, None => return fail(r, "Invalid sheet entry", port),
+        }
+        if port.len() == 0 || port.len() > 192 || !one_line(port) || !uuid_ok(item_id(t, n)) ||
+            !anchor(g, q, false) || !info.links.try_reserve(1) { return fail(r, "Invalid sheet entry", port) }
+        var link = Link { local: [], parent: [], direction: [], at: q, uid: local_id(item_id(t, n)) }
+        link.local.extend(port)
+        if str.eq(shape, "input") { link.direction.extend("in") }
+        else if str.eq(shape, "output") { link.direction.extend("out") }
+        else if str.eq(shape, "bidirectional") || str.eq(shape, "tri_state") { link.direction.extend("inout") }
+        else { link.direction.extend("passive") }
+        info.links.push(link)
+        child.count += 1
+    }
+    info.children.push(child)
+    true
+}
+
+fn link_children(s: &mut c.Sheet, info: &mut Structure, r: &mut Report) -> bool {
+    if info.links.len() == 0 { return true }
+    var graph = c.graph()
+    c.update_graph(&mut graph, s)
+    var names: [map.Slot<u32, usize>; >..] = []
+    var isolated: [map.Slot<c.Point, usize>; >..] = []
+    for i in 0..info.links.len() {
+        let x = &mut info.links[i]
+        let label = c.graph_label(&mut graph, x.at)
+        if label < s.parts.len() {
+            x.parent = s.parts[label].value
+            continue
+        }
+        // Give anonymous conductors a unique, stable parent-side label.
+        // Entries already connected to one another reuse the first name.
+        let net = c.graph_net(&mut graph, x.at)
+        let previous = if net == 0 { map.get(&isolated, x.at) } else { map.get(&names, net) }
+        if let Some(k) = previous {
+            x.parent = s.parts[k].value
+            continue
+        }
+        var buf: [u8; 64] = undefined
+        let n = fmt.write(&mut buf, "SheetPin_{}", x.uid).unwrap()
+        var p = c.make_part(x.uid, c.LABEL, 1, x.at)
+        p.value.clear()
+        p.value.extend(&buf[0..n])
+        for a in &s.parts {
+            if c.named(a.kind) && str.eq(&a.value, &p.value) { return fail(r, "Sheet entry label collision", &p.value) }
+        }
+        x.parent = p.value
+        if net == 0 { let _ = map.insert(&mut isolated, x.at, s.parts.len()) }
+        else { let _ = map.insert(&mut names, net, s.parts.len()) }
+        if !add_part(s, p, r) { return false }
+        r.labels += 1
+    }
+    true
+}
+
+fn metadata(tag: &[u8]) -> bool {
+    str.eq(tag, "version") || str.eq(tag, "generator") || str.eq(tag, "generator_version") ||
+        str.eq(tag, "uuid") || str.eq(tag, "lib_symbols") || str.eq(tag, "sheet_instances") ||
+        str.eq(tag, "page") || str.eq(tag, "paper") || str.eq(tag, "title_block") ||
+        str.eq(tag, "embedded_fonts") || str.eq(tag, "lib_id")
+}
+
+fn label_kind(tag: &[u8]) -> u8 {
+    if str.eq(tag, "label") { c.LABEL } else if str.eq(tag, "global_label") { c.GLOBAL_LABEL }
+    else if str.eq(tag, "hierarchical_label") { c.PORT } else { 0 }
+}
+
+fn object_id_required(tag: &[u8]) -> bool {
+    label_kind(tag) != 0 || str.eq(tag, "symbol") || str.eq(tag, "text") ||
+        str.eq(tag, "wire") || str.eq(tag, "sheet")
+}
+
+struct UnitKey { package: u64, unit: u64 }
+
+fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8], children: bool, r: &mut Report) -> bool {
+    let uuid = item_id(t, sx.ROOT)
+    if !uuid_ok(uuid) { return fail(r, "Expected a KiCad sheet UUID", uuid) }
+    if !children && sx.child(t, sx.ROOT, "sheet") != sx.NONE {
+        return fail(r, "This schematic has child sheets. Use --import-kicad-project.", "")
+    }
+    s.kiid.extend(uuid)
+    s.project = local_id(uuid)
+    let lib = sx.child(t, sx.ROOT, "lib_symbols")
+    var definitions: [map.Slot<&[u8], usize>; >..] = []
+    var packages: [map.Slot<&[u8], usize>; >..] = []
+    var next: [map.Slot<&[u8], u32>; >..] = []
+    var n = sx.first(t, lib)
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), "symbol") {
+            let name = sx.arg(t, n, 1)
+            if name.len() == 0 || map.insert(&mut definitions, name, n).is_some() {
+                return fail(r, "Ambiguous library symbol", name)
+            }
+        }
+        n = sx.next(t, n)
+    }
+    n = sx.child(t, sx.ROOT, "symbol")
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), "symbol") {
+            let reference = value(t, n, "Reference")
+            if let Some((size, number)) = split_ref(reference) {
+                let base = &reference[0..size]
+                let prev = map.get(&next, base).unwrap_or(0)
+                if number > prev { let _ = map.insert(&mut next, base, number) }
+            }
+        }
+        n = sx.next(t, n)
+    }
+
+    var g = geometry()
+    var ids: [map.Slot<u64, bool>; >..] = []
+    let _ = map.insert(&mut ids, s.project, true)
+    var units: [map.Slot<UnitKey, bool>; >..] = []
+    var terminals: usize = 0
+    n = sx.next(t, sx.first(t, sx.ROOT))
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, k)
+        let tag = sx.head(t, k)
+        if metadata(tag) { continue }
+        if tag.len() == 0 { return fail(r, "Invalid top-level schematic item", "") }
+        if object_id_required(tag) {
+            let key = item_id(t, k)
+            if !uuid_ok(key) || map.insert(&mut ids, local_id(key), true).is_some() { return fail(r, "Missing, invalid or duplicate UUID", key) }
+        }
+        if str.eq(tag, "symbol") {
+            let key = attribute(t, k, "lib_id")
+            let name = attribute(t, k, "lib_name")
+            let def = map.get(&definitions, if name.len() > 0 { name } else { key }).unwrap_or(sx.NONE)
+            if !import_symbol(s, t, k, lib, def, &mut packages, &mut next, r) { return false }
+            let item = &s.parts[s.parts.len() - 1]
+            terminals += c.count(item)
+            if terminals > c.TOTAL_PINS { return fail(r, "Too many terminals in schematic", "") }
+            if item.package != 0 && map.insert(&mut units, UnitKey { package: item.package, unit: item.unit as u64 }, true).is_some() {
+                return fail(r, "Repeated unit in multi-unit package", &ref_name(item))
+            }
+            if !instances(info, t, k, item, context, r) { return false }
+        } else if str.eq(tag, "wire") {
+            if !import_wire(s, t, k, &mut g, r) { return false }
+        } else if label_kind(tag) != 0 {
+            if !import_label(s, t, k, label_kind(tag), r) { return false }
+        } else if str.eq(tag, "text") {
+            if !import_note(s, t, k, r) { return false }
+        } else if str.eq(tag, "junction") || str.eq(tag, "no_connect") {
+            if !import_marker(t, k, &mut g, str.eq(tag, "junction"), r) { return false }
+        } else if str.eq(tag, "sheet") {
+            if !read_child(info, t, k, &mut g, r) { return false }
+        } else if str.eq(tag, "bus") || str.eq(tag, "bus_alias") || str.eq(tag, "bus_entry") ||
+            str.eq(tag, "symbol_instances") || str.eq(tag, "netclass_flag") {
+            return fail(r, "Unsupported electrical item in KiCad source", tag)
+        } else {
+            // Non-electrical artwork is retained when updating the source.
+            warn(r, "Retained only in original KiCad source", tag)
+            r.ignored += 1
+        }
+    }
+    if !normalize(s, &mut g, r) || !link_children(s, info, r) { return false }
+    if !c.valid(s) { return fail(r, "Invalid native topology, overlapping wires or unsupported symbol data", "") }
+    r.wires += s.wires.len()
+    r.sheets += 1
+    true
+}
+
+fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[u8], children: bool, r: &mut Report) -> bool {
+    info.children.clear()
+    info.links.clear()
+    info.refs.clear()
+    var source = document()
+    if !read_doc(&mut source, path, "kicad_sch", r) { return false }
+    var sheet = c.empty()
+    if !parse_sheet(&mut sheet, &source.tree, info, context, children, r) { return false }
+    c.copy(dest, &sheet)
+    true
+}
+
+pub fn read(s: &mut c.Sheet, path: &[u8], r: &mut Report) -> bool {
+    r = report()
+    var info = structure()
+    load_sheet(s, path, &mut info, "", false, r)
+}
+
+pub fn read_instance(s: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[u8], r: &mut Report) -> bool {
+    load_sheet(s, path, info, context, true, r)
+}

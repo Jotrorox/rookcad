@@ -1,0 +1,105 @@
+use circuit as c
+use os.file
+use os.temp
+use os.dir
+use str
+use interchange as ix
+
+fn exchange_file(base: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(base)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+const EMPTY_SHEET = "(kicad_sch (version 20250114) (uuid \"00000000-0000-0000-0000-000000000001\")(lib_symbols)"
+fn exchange_write(path: &[u8], body: &[u8]) {
+    var buffer: [u8; >..] = []
+    buffer.extend(EMPTY_SHEET)
+    buffer.extend(body)
+    buffer.extend(")")
+    file.write_all(path, &buffer).unwrap()
+}
+
+#[test]
+fn interchange_crossing_join_and_rejection_are_transactional() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-schema-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_sch")
+    var r = ix.report()
+    var s = c.empty()
+    var wires: [u8; >..] = []
+    wires.extend("(wire(pts(xy 10 5)(xy 0 5))(uuid \"00000000-0000-0000-0000-000000000002\"))")
+    wires.extend("(wire(pts(xy 5 0)(xy 5 10))(uuid \"00000000-0000-0000-0000-000000000003\"))")
+    exchange_write(&path, &wires)
+    assert(ix.read(&mut s, &path, &mut r))
+    assert(s.wires.len() == 2 && s.parts.len() == 0)
+    let project = s.project
+    let original = s.wires[0]
+    wires.extend("(label \"VCC\"(at 5 5 0)(uuid \"00000000-0000-0000-0000-000000000004\"))")
+    exchange_write(&path, &wires)
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "junction"))
+    assert(s.wires.len() == 2 && s.parts.len() == 0 && s.wires[0].uid == original.uid)
+    wires.extend("(junction(at 5 5))")
+    exchange_write(&path, &wires)
+    assert(ix.read(&mut s, &path, &mut r) && s.wires.len() == 4 && s.parts.len() == 1)
+    assert(s.project == project && s.wires[0].uid == original.uid && str.eq(&s.parts[0].value, "VCC"))
+    var g = c.graph()
+    c.update_graph(&mut g, &s)
+    let net = c.graph_net(&mut g, original.a)
+    assert(net != 0 && c.graph_net(&mut g, s.wires[1].b) == net)
+    exchange_write(&path, "(wire (pts(xy 0 0)(xy 1 1))(uuid \"00000000-0000-0000-0000-000000000005\"))")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "Diagonal"))
+    assert(s.parts.len() == 1 && s.wires.len() == 4)
+    exchange_write(&path, "(sheet)")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "--import-kicad-project"))
+    exchange_write(&path, "(no_connect(at 20 1))")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "No-connect"))
+    exchange_write(&path, "(label \"A\" (at 0 0) (uuid \"bad\"))")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "UUID"))
+    dir.remove_all(&root).unwrap()
+}
+
+fn exchange_symbol(out: &mut [u8; >..]) {
+    out.extend("(kicad_sch (version 20260306) (generator \"rookcad\")(uuid \"11111111-2222-3333-4444-555555555555\")")
+    out.extend("(lib_symbols (symbol \"test:Sensor\" (property \"Reference\" \"U\")(property \"Value\" \"Sensor\")")
+    out.extend("(symbol \"Sensor_1_1\"(pin input line (at -5.08 5.08 0) (length 2.54) (name \"ADC\")(number \"A1\")(alternate \"GPIO\" bidirectional line))")
+    out.extend("(pin passive line (at -5.08 0 0) (length 2.54) (name \"IN\")(number \"A2\")))")
+    out.extend("(symbol \"Sensor_2_1\" (pin output line (at 5.08 0 180)(length 2.54)(name \"OUT\")(number \"B1\")))))")
+    out.extend("(symbol (lib_id \"test:Sensor\")(at 43.18 34.29 90)(mirror x)(unit 1)(body_style 1)")
+    out.extend("(uuid \"12345678-2222-3333-4444-555555555555\")(property \"Reference\" \"IC1\")(property \"Value\" \"AD \\\"1\\\"\")")
+    out.extend("(property \"Footprint\" \"Test:BGA\")(property \"MPN\" \"AD001\")(property \"Grade\" \"A\")(dnp yes)")
+    out.extend("(pin \"A1\" (alternate \"GPIO\"))(pin \"A2\"))")
+    out.extend("(symbol (lib_id \"test:Sensor\")(at 101.6 50.8 0)(unit 2)(uuid \"12345678-2222-3333-4444-555555555556\")")
+    out.extend("(property \"Reference\" \"IC1\")(property \"Value\" \"AD \\\"1\\\"\")(property \"Footprint\" \"Test:BGA\")(property \"MPN\" \"AD001\")(dnp yes))")
+    out.extend("(wire(pts(xy 38.1 29.21)(xy 38.1 22.86))(uuid \"12345678-2222-3333-4444-555555555557\"))")
+    out.extend("(no_connect(at 43.18 29.21))")
+    out.extend("(global_label \"VREF\" (at 38.1 25.4 90)(uuid \"12345678-2222-3333-4444-555555555558\")))")
+}
+
+#[test]
+fn interchange_units_transforms_overrides_and_pin_identity() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-schema-", &mut root).unwrap()
+    var src: [u8; >..] = []
+    exchange_symbol(&mut src)
+    let path = exchange_file(&root, "input.kicad_sch")
+    file.write_all(&path, &src).unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &path, &mut r) && r.warnings == 0 && r.symbols == 2 && r.labels == 1 && r.wires == 2)
+    assert(s.parts.len() == 3 && str.eq(&s.kiid, "11111111-2222-3333-4444-555555555555"))
+    let a = &s.parts[0]
+    let b = &s.parts[1]
+    assert(a.unit == 1 && b.unit == 2 && c.same_package(a, b) && c.count(a) == 2 && c.count(b) == 1)
+    assert(str.eq(c.ref_prefix(a), "IC") && a.number == 1 && a.dnp)
+    assert(str.eq(&a.value, "AD \"1\"") && str.eq(&a.mpn, "AD001") && str.eq(&a.fields[0].value, "A"))
+    assert(str.eq(c.terminal_name(&s, a, 0), "GPIO") && c.terminal_role(&s, a, 0) == c.BIDIR)
+    assert(c.pin_choice(&s, a, 0).alternate == 1 && str.eq(&s.library.pins[c.entry(&s, a).pin].name, "ADC"))
+    assert(str.eq(c.terminal_number(&s, a, 0), "A1") && c.terminal_marked(&s, a, 1))
+    assert(c.same(c.pin_at(&s, a, 0), c.nm(38100000 - 115 * c.GRID, 29210000 - 80 * c.GRID)))
+    assert(str.eq(&a.kiid, "12345678-2222-3333-4444-555555555555"))
+    assert(s.parts[2].kind == c.GLOBAL_LABEL && !c.terminal_marked(&s, a, 0))
+    dir.remove_all(&root).unwrap()
+}

@@ -1,0 +1,142 @@
+use sexpr as sx
+use circuit as c
+use str
+use collections.map
+use collections.vec
+
+// KiCad can leave a label on the interior of a wire. Native sheets store
+// exactly connected endpoints. Split spans at real anchors only, never just
+// because two lines happen to cross.
+struct Anchor { at: c.Point, junction: bool, split: bool }
+struct Geometry {
+    anchors: [Anchor; >..<], opens: [map.Slot<c.Point, usize>; >..],
+}
+fn geometry() -> Geometry { Geometry { anchors: [], opens: [] } }
+
+fn anchor(g: &mut Geometry, at: c.Point, junction: bool) -> bool {
+    if !g.anchors.try_reserve(1) { return false }
+    g.anchors.push(Anchor { at: at, junction: junction, split: false })
+    true
+}
+
+fn horizontal(a: c.Point, b: c.Point) -> bool {
+    if a.y == b.y { a.x < b.x } else { a.y < b.y }
+}
+fn vertical(a: c.Point, b: c.Point) -> bool {
+    if a.x == b.x { a.y < b.y } else { a.x < b.x }
+}
+fn before(a: c.Point, b: c.Point, v: bool) -> bool {
+    if v { vertical(a, b) } else { horizontal(a, b) }
+}
+
+fn first_cut(anchors: &[Anchor], start: c.Point, v: bool) -> usize {
+    var lo: usize = 0
+    var hi = anchors.len()
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2
+        if before(start, anchors[middle].at, v) { hi = middle } else { lo = middle + 1 }
+    }
+    lo
+}
+
+fn normalize_axis(s: &mut c.Sheet, g: &mut Geometry, v: bool, r: &mut Report) -> bool {
+    if v {
+        vec.sort(&mut g.anchors, fn(a: Anchor, b: Anchor) -> bool { vertical(a.at, b.at) })
+    } else {
+        vec.sort(&mut g.anchors, fn(a: Anchor, b: Anchor) -> bool { horizontal(a.at, b.at) })
+        var keep: usize = 0
+        for i in 0..g.anchors.len() {
+            if keep == 0 || !c.same(g.anchors[i].at, g.anchors[keep - 1].at) {
+                g.anchors[keep] = g.anchors[i]
+                keep += 1
+            } else if g.anchors[i].junction { g.anchors[keep - 1].junction = true }
+        }
+        while g.anchors.len() > keep { let _ = g.anchors.pop() }
+    }
+    let n = s.wires.len()
+    for i in 0..n {
+        let w = s.wires[i]
+        if (w.a.x == w.b.x) != v { continue }
+        let reverse = before(w.b, w.a, v)
+        var a = if reverse { w.b } else { w.a }
+        let end = if reverse { w.a } else { w.b }
+        var k = first_cut(&g.anchors, a, v)
+        var extra: u64 = 0
+        while k < g.anchors.len() && before(g.anchors[k].at, end, v) {
+            let at = g.anchors[k].at
+            if g.anchors[k].split && !g.anchors[k].junction {
+                return fail(r, "Ambiguous wire crossing. Add a junction in KiCad first.", "")
+            }
+            if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) { return fail(r, "Too many wire segments", "") }
+            g.anchors[k].split = true
+            extra += 1
+            let uid = (w.uid +% extra *% 0xD6E8FEB86659FD93).max(1)
+            s.wires.push(c.Wire { uid: uid, a: a, b: at })
+            a = at
+            k += 1
+        }
+        if extra != 0 { s.wires[i] = c.Wire { uid: w.uid, a: a, b: end } }
+    }
+    true
+}
+
+fn import_wire(s: &mut c.Sheet, t: &sx.Tree, node: usize, g: &mut Geometry, r: &mut Report) -> bool {
+    let uuid = item_id(t, node)
+    let pts = sx.child(t, node, "pts")
+    let first = sx.child(t, pts, "xy")
+    let second = sx.next(t, first)
+    if !str.eq(sx.head(t, second), "xy") || sx.next(t, second) != sx.NONE {
+        return fail(r, "Expected two wire endpoints", uuid)
+    }
+    let a = match origin(t, first) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
+    let b = match origin(t, second) { Some(q) => q, None => return fail(r, "Invalid wire endpoint", uuid) }
+    if c.same(a, b) { return fail(r, "Wire has identical endpoints", uuid) }
+    if a.x != b.x && a.y != b.y { return fail(r, "Diagonal wire cannot be represented without rerouting", uuid) }
+    if s.wires.len() >= c.WIRES || !s.wires.try_reserve(1) || !anchor(g, a, false) || !anchor(g, b, false) {
+        return fail(r, "Too many wires or anchors", "")
+    }
+    s.wires.push(c.Wire { uid: local_id(uuid), a: a, b: b })
+    true
+}
+
+fn import_marker(t: &sx.Tree, node: usize, g: &mut Geometry, junction: bool, r: &mut Report) -> bool {
+    let q = match origin(t, sx.child(t, node, "at")) {
+        Some(q) => q,
+        None => return fail(r, "Invalid marker position", item_id(t, node)),
+    }
+    if junction {
+        if !anchor(g, q, true) { return fail(r, "Too many junctions", "") }
+    } else if map.insert(&mut g.opens, q, 0).is_some() {
+        return fail(r, "Duplicate no-connect marker", item_id(t, node))
+    }
+    true
+}
+
+fn normalize(s: &mut c.Sheet, g: &mut Geometry, r: &mut Report) -> bool {
+    var choices: [c.PinChoice; >..<] = []
+    for i in 0..s.parts.len() {
+        choices.clear()
+        var any = false
+        for j in 0..c.count(&s.parts[i]) {
+            let q = c.pin_at(s, &s.parts[i], j)
+            if !c.inside(q) || !anchor(g, q, false) { return fail(r, "Pin or label outside the native drawing area", "") }
+            if c.physical(s.parts[i].kind) {
+                var v = c.pin_choice(s, &s.parts[i], j)
+                if let Some(k) = map.find(&g.opens, q) {
+                    any = true
+                    v.nc = true
+                    g.opens[k].val += 1
+                }
+                if v.alternate > 0 || v.nc {
+                    if !choices.try_reserve(1) { return fail(r, "Too many pin overrides", "") }
+                    choices.push(v)
+                }
+            }
+        }
+        if any && !c.set_choices(s, i, &choices) { return fail(r, "Could not mark no-connect", &ref_name(&s.parts[i])) }
+    }
+    for item in map.entries(&g.opens) {
+        if item.val == 0 { return fail(r, "No-connect marker is not on a pin", "") }
+    }
+    normalize_axis(s, g, false, r) && normalize_axis(s, g, true, r)
+}

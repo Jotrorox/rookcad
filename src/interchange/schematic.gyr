@@ -1,0 +1,293 @@
+use sexpr as sx
+use symbols as sy
+use circuit as c
+use str
+use str.utf8
+use fmt
+use collections.map
+use collections.vec
+
+// The handoff writer positions the native origin near the centre of A4.
+const ORIGIN_X: i64 = 115 * c.GRID
+const ORIGIN_Y: i64 = 80 * c.GRID
+
+fn origin(t: &sx.Tree, at: usize) -> Option<c.Point> {
+    let x = sx.nm(t, at, 1).unwrap_or(-2 * c.LIMIT)
+    let y = sx.nm(t, at, 2).unwrap_or(-2 * c.LIMIT)
+    if x < ORIGIN_X - c.LIMIT || y < ORIGIN_Y - c.LIMIT ||
+        x > ORIGIN_X + c.LIMIT || y > ORIGIN_Y + c.LIMIT { return None }
+    Some(c.nm(x - ORIGIN_X, y - ORIGIN_Y))
+}
+
+// Keep the full KiCad ID for round trips and board matching. A deterministic
+// 64-bit local key allows a sheet to be re-imported without losing identity.
+// c.valid rejects any duplicate key, including a collision.
+fn local_id(bytes: &[u8]) -> u64 {
+    var uid: u64 = 14695981039346656037
+    for b in bytes { uid = (uid ^ str.lower(b) as u64) *% 1099511628211 }
+    uid.max(1)
+}
+
+fn split_ref(s: &[u8]) -> Option<(usize, u32)> {
+    if s.len() == 0 { return None }
+    var n = s.len()
+    while n > 0 && str.is_digit(s[n - 1]) { n -= 1 }
+    // A reference such as R001 can round-trip with the leading zeroes in
+    // the prefix. R0 and R? have no positive native annotation.
+    while n + 1 < s.len() && s[n] == b'0' { n += 1 }
+    if n == 0 || !c.valid_prefix(&s[0..n]) { return None }
+    let num = str.parse_u32(&s[n..s.len()]).unwrap_or(0)
+    if num == 0 || num > 999999 { return None }
+    Some((n, num))
+}
+
+fn ref_name(p: &c.Part) -> [u8; ..32] {
+    var name: [u8; ..32] = []
+    var b: [u8; 32] = undefined
+    let size = fmt.write(&mut b, "{}{}", c.ref_prefix(p), p.number).unwrap()
+    name.extend(&b[0..size])
+    name
+}
+
+fn one_line(bytes: &[u8]) -> bool {
+    for b in bytes { if b < 32 || b == 127 { return false } }
+    true
+}
+
+fn turn(t: &sx.Tree, k: usize) -> Option<u8> {
+    let at = sx.child(t, k, "at")
+    let alpha: f64 = if sx.nth(t, at, 3) == sx.NONE { 0.0 } else { sx.number(t, at, 3).unwrap_or(-1.0) }
+    if alpha < -360.0 || alpha > 360.0 || alpha != (alpha / 90.0).round() * 90.0 { return None }
+    let n = ((alpha + 360.0) / 90.0) as u8 % 4
+    let flip = attribute(t, k, "mirror")
+    // KiCad rotates counter-clockwise, then mirrors in sheet axes. RookCAD
+    // mirrors local X first, then turns clockwise in downward-positive Y.
+    if str.eq(flip, "x") { return Some((n + 2) % 4) }
+    if str.eq(flip, "y") { return Some(n) }
+    if sx.child(t, k, "mirror") != sx.NONE { return None }
+    Some((4 - n) % 4)
+}
+
+fn add_part(s: &mut c.Sheet, p: c.Part, r: &mut Report) -> bool {
+    if s.parts.len() >= c.PARTS || !s.parts.try_reserve(1) { return fail(r, "Too many schematic objects", "") }
+    s.parts.push(p)
+    true
+}
+
+fn import_note(s: &mut c.Sheet, t: &sx.Tree, k: usize, r: &mut Report) -> bool {
+    let bytes = sx.arg(t, k, 1)
+    let uuid = item_id(t, k)
+    var at = match origin(t, sx.child(t, k, "at")) { Some(at) => at, None => return fail(r, "Invalid note position", uuid) }
+    var lines = str.lines(bytes)
+    var row: u64 = 0
+    while let Some(line) = lines.next() {
+        var rest = line
+        while rest.len() > 0 {
+            let n = utf8.valid_up_to(&rest[0..rest.len().min(192)])
+            if n == 0 || !c.inside(at) { return fail(r, "Invalid or oversized note", uuid) }
+            let uid = (local_id(uuid) +% row *% 0x9E3779B97F4A7C15).max(1)
+            var p = c.make_part(uid, c.NOTE, 1, at)
+            if row == 0 { p.kiid.extend(uuid) }
+            p.value.clear()
+            for b in &rest[0..n] { let _ = p.value.push(if b < 32 || b == 127 { 32 } else { b }) }
+            p.turn = turn(t, k).unwrap_or(0)
+            if !add_part(s, p, r) { return false }
+            row += 1
+            rest = &rest[n..rest.len()]
+            at.y += 2 * c.GRID
+        }
+        if line.len() == 0 { at.y += 2 * c.GRID }
+    }
+    if row != 1 || !one_line(bytes) || turn(t, k).is_none() {
+        warn(r, "Notes were converted to single-line text", uuid)
+        r.simplified += 1
+    }
+    true
+}
+
+fn import_label(s: &mut c.Sheet, t: &sx.Tree, k: usize, kind: u8, r: &mut Report) -> bool {
+    let name = sx.arg(t, k, 1)
+    let uuid = item_id(t, k)
+    if name.len() == 0 || name.len() > 192 || !one_line(name) { return fail(r, "Invalid label or label exceeds 192 bytes", uuid) }
+    let at = match origin(t, sx.child(t, k, "at")) { Some(q) => q, None => return fail(r, "Invalid label position", name) }
+    var p = c.make_part(local_id(uuid), kind, 1, at)
+    p.turn = match turn(t, k) { Some(n) => n, None => return fail(r, "Invalid label angle", name) }
+    p.kiid.extend(uuid)
+    p.value.clear()
+    p.value.extend(name)
+    r.labels += 1
+    add_part(s, p, r)
+}
+
+fn import_fields(p: &mut c.Part, t: &sx.Tree, item: usize, r: &mut Report) -> bool {
+    let val = value(t, item, "Value")
+    let footprint = value(t, item, "Footprint")
+    let mpn = value(t, item, "MPN")
+    if val.len() > 192 || footprint.len() > 256 || mpn.len() > 96 ||
+        !one_line(val) || !one_line(footprint) || !one_line(mpn) {
+        return fail(r, "Invalid or oversized value, footprint or MPN", value(t, item, "Reference"))
+    }
+    if property(t, item, "Value") != sx.NONE {
+        p.value.clear()
+        p.value.extend(val)
+    }
+    if property(t, item, "Footprint") != sx.NONE {
+        p.footprint.clear()
+        p.footprint.extend(footprint)
+    }
+    if property(t, item, "MPN") != sx.NONE {
+        p.mpn.clear()
+        p.mpn.extend(mpn)
+    }
+    let in_bom = attribute(t, item, "in_bom")
+    let on_board = attribute(t, item, "on_board")
+    if in_bom.len() != 0 { p.exclude_bom = str.eq(in_bom, "no") }
+    if on_board.len() != 0 { p.exclude_board = str.eq(on_board, "no") }
+    p.dnp = str.eq(attribute(t, item, "dnp"), "yes")
+    p.locked = str.eq(attribute(t, item, "locked"), "yes") || flag_node(t, item, "locked") != sx.NONE
+    var child = sx.child(t, item, "property")
+    while child != sx.NONE {
+        let k = child
+        child = sx.next(t, k)
+        if !str.eq(sx.head(t, k), "property") { continue }
+        let name = sx.arg(t, k, 1)
+        let text = sx.arg(t, k, 2)
+        if str.eq_ignore_case(name, "Reference") || str.eq_ignore_case(name, "Value") ||
+            str.eq_ignore_case(name, "Footprint") || str.eq_ignore_case(name, "MPN") { continue }
+        // Embedded definitions already expose these standard library fields.
+        if str.eq_ignore_case(name, "Description") || str.eq_ignore_case(name, "Datasheet") { continue }
+        var field = c.Field { name: [], value: [] }
+        var ok = name.len() > 0 && str.trim(name).len() == name.len() && str.find(name, b'=').is_none() &&
+            one_line(name) && one_line(text)
+        for b in name { if field.name.push(b).is_none() { ok = false
+            break } }
+        for b in text { if field.value.push(b).is_none() { ok = false
+            break } }
+        var replaced = false
+        if ok {
+            for j in 0..p.fields.len() {
+                if str.eq_ignore_case(&p.fields[j].name, name) {
+                    p.fields[j] = field
+                    replaced = true
+                    break
+                }
+            }
+        }
+        if !ok || (!replaced && p.fields.push(field).is_none()) {
+            warn(r, "Custom field retained only in original KiCad source", name)
+            r.ignored += 1
+        }
+    }
+    true
+}
+
+fn unit_number(t: &sx.Tree, k: usize, key: &[u8]) -> u16 {
+    let item = sx.child(t, k, key)
+    if item == sx.NONE { return 1 }
+    let u = str.parse_u32(sx.arg(t, item, 1)).unwrap_or(0)
+    if u > 65535 { 0 } else { u as u16 }
+}
+
+// Do not bake alternate functions into the library geometry. Instances of
+// the same part can have different functions on the same numbered pin.
+fn alternates(s: &mut c.Sheet, i: usize, model: &sy.Symbol, t: &sx.Tree, k: usize, r: &mut Report) -> bool {
+    var choices: [c.PinChoice; >..] = []
+    var child = sx.child(t, k, "pin")
+    while child != sx.NONE {
+        let pin = child
+        child = sx.next(t, child)
+        if !str.eq(sx.head(t, pin), "pin") { continue }
+        let alt = attribute(t, pin, "alternate")
+        if alt.len() == 0 { continue }
+        let number = sx.arg(t, pin, 1)
+        var found = false
+        for j in 0..model.alternates.len() {
+            let a = &model.alternates[j]
+            if str.eq(&a.name, alt) && str.eq(&model.pins[a.pin].number, number) {
+                if !choices.try_reserve(1) { return fail(r, "Too many alternate pin functions", number) }
+                choices.push(c.PinChoice { index: a.pin as u32, alternate: j as u32 + 1, nc: false })
+                found = true
+                break
+            }
+        }
+        if !found { return fail(r, "Unknown alternate pin function", alt) }
+    }
+    if choices.len() == 0 { return true }
+    vec.sort(&mut choices, fn(a: c.PinChoice, b: c.PinChoice) -> bool { a.index < b.index })
+    if !c.set_choices(s, i, &choices) { return fail(r, "Invalid alternate pin functions", value(t, k, "Reference")) }
+    true
+}
+
+fn import_symbol(s: &mut c.Sheet, t: &sx.Tree, k: usize, lib: usize, def: usize,
+    packages: &mut [map.Slot<&[u8], usize>; >..], next: &mut [map.Slot<&[u8], u32>; >..], r: &mut Report) -> bool {
+    let name = attribute(t, k, "lib_id")
+    let reference = value(t, k, "Reference")
+    let uuid = item_id(t, k)
+    let uid = local_id(uuid)
+    let at = match origin(t, sx.child(t, k, "at")) { Some(q) => q, None => return fail(r, "Invalid symbol position", reference) }
+    let angle = match turn(t, k) { Some(v) => v, None => return fail(r, "Unsupported symbol orientation", reference) }
+    let unit = unit_number(t, k, "unit")
+    let style = if sx.child(t, k, "body_style") == sx.NONE { unit_number(t, k, "convert") } else { unit_number(t, k, "body_style") }
+    var model = sy.empty()
+    if def == sx.NONE || !sy.parse_node(&mut model, t, lib, def, unit, style) {
+        return fail(r, "Missing or unsupported embedded symbol", name)
+    }
+    if model.power || str.starts_with(reference, "#PWR") || str.starts_with(reference, "#FLG") {
+        if model.pins.len() != 1 || model.pins[0].at.x != 0 || model.pins[0].at.y != 0 {
+            return fail(r, "Power symbol requires a single pin at its origin", name)
+        }
+        let val = value(t, k, "Value")
+        if val.len() == 0 || val.len() > 192 || !one_line(val) { return fail(r, "Invalid power symbol name", name) }
+        let kind = if model.pins[0].role == sy.SOURCE || str.starts_with(reference, "#FLG") { c.POWER_FLAG }
+            else if model.power && !model.global { c.LABEL } else if str.eq(val, "GND") { c.GND } else { c.POWER }
+        var p = c.make_part(uid, kind, 1, at)
+        p.kiid.extend(uuid)
+        p.turn = angle
+        p.mirror = sx.child(t, k, "mirror") != sx.NONE
+        p.value.clear()
+        p.value.extend(val)
+        r.labels += 1
+        return add_part(s, p, r)
+    }
+    var (n, number) = split_ref(reference).unwrap_or((0, 0))
+    if number == 0 {
+        if reference.len() < 2 || !str.ends_with(reference, "?") { return fail(r, "Unsupported symbol reference", reference) }
+        n = reference.len() - 1
+        let prefix = &reference[0..n]
+        if !c.valid_prefix(prefix) { return fail(r, "Unsupported symbol reference", reference) }
+        number = map.get(next, prefix).unwrap_or(0) + 1
+        if number > 999999 { return fail(r, "Annotation range exhausted", prefix) }
+        let _ = map.insert(next, prefix, number)
+        warn(r, "Assigned a number to an unannotated symbol", reference)
+    }
+    if !c.valid_prefix(&model.prefix) {
+        model.prefix.clear()
+        model.prefix.extend(&reference[0..n])
+    }
+    var p = match c.from_symbol(s, &model, name, uid, number, at) {
+        Some(p) => p,
+        None => return fail(r, "Unsupported symbol or library capacity exceeded", name),
+    }
+    p.kiid.extend(uuid)
+    p.turn = angle
+    p.mirror = sx.child(t, k, "mirror") != sx.NONE
+    p.refbase.clear()
+    p.refbase.extend(&reference[0..n])
+    if !import_fields(&mut p, t, k, r) { return false }
+    if model.units > 1 {
+        p.package = uid
+        if str.ends_with(reference, "?") {
+            warn(r, "Unannotated unit needs package assignment", reference)
+        } else if let Some(first) = map.get(packages, reference) {
+            let a = &s.parts[first]
+            if a.units != p.units || a.unit == p.unit || !str.eq(&a.footprint, &p.footprint) || !str.eq(&a.value, &p.value) ||
+                !str.eq(&c.entry(s, a).meta.id, name) || a.dnp != p.dnp || a.exclude_board != p.exclude_board {
+                return fail(r, "Inconsistent multi-unit package", reference)
+            }
+            p.package = a.package
+        } else { let _ = map.insert(packages, reference, s.parts.len()) }
+    }
+    r.symbols += 1
+    let i = s.parts.len()
+    add_part(s, p, r) && alternates(s, i, &model, t, k, r)
+}
