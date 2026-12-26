@@ -1,0 +1,56 @@
+use circuit as c
+use str
+use encoding.json
+use storage
+
+// Empty arrays have useful semantics. No explicit probes means every active
+// node's voltage and every voltage source's current.
+pub fn template(path: &[u8]) -> bool {
+    create(path, "{\n  \"version\": 1,\n  \"title\": \"Operating point\",\n  \"analysis\": \"op\",\n  \"ground\": \"GND\",\n  \"parts\": {},\n  \"models\": {},\n  \"sources\": [],\n  \"probes\": []\n}\n")
+}
+
+// Include one entry per physical package. Unmodeled ICs must be explicitly
+// assigned a model or excluded. Avoid copying values already on the sheet,
+// since an override would mask subsequent component tuning.
+pub fn setup(s: &c.Sheet, path: &[u8]) -> Status {
+    if !c.valid(s) { return fail("The schematic could not be validated.") }
+    var graph = c.graph()
+    let erc = c.analyze(&mut graph, s)
+    for i in 0..erc.errors {
+        if c.graph_issue(&graph, i).code == c.DUP_REF { return fail("Fix duplicate references before creating a simulation setup.") }
+    }
+    var data: [u8; >..] = []
+    if !storage.grow(&mut data, 2 * 1024 * 1024) { return fail("Could not allocate the setup buffer.") }
+    var w = json.pretty(&mut data, 2)
+    w.begin_object().key("version").uint(1).key("title").str("Circuit simulation").key("analysis").str("op")
+    let use_zero = lookup_net(&mut graph, s, "GND").is_none() && lookup_net(&mut graph, s, "0").is_some()
+    w.key("ground").str(if use_zero { "0" } else { "GND" })
+    w.key("parts").begin_object()
+    var needed = false
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if !c.physical(v.kind) || !c.first_unit(s, i) { continue }
+        let device = default_device(v)
+        w.key(&reference(v)).begin_object()
+        if device.len() == 0 {
+            w.key("device").str("assign")
+            needed = true
+        } else {
+            w.key("device").str(device)
+            if device.len() == 1 && str.find("DQJMXdqjmx", device[0]).is_some() {
+                let key = field(v, "Spice.Model")
+                w.key("model").str(if key.len() == 0 { "assign" } else { key })
+                needed = true
+            }
+        }
+        let pins = field(v, "Spice.Pins")
+        if pins.len() > 0 { w.key("pins").str(pins) } else if v.kind == c.LED { w.key("pins").str("2 1") }
+        w.end()
+    }
+    w.end().key("models").begin_object().end().key("sources").begin_array().end().key("probes").begin_array().end()
+    let n = match w.finish() { Ok(n) => n, Err(_) => return fail("The setup exceeds 2 MiB. Use a smaller set of part overrides.") }
+    if !create(path, &data[0..n]) { return fail("Choose a new writable file for simulation settings.") }
+    var result = OK
+    if needed { result.message.extend("Setup saved. Review device assignments and provide the named models before running.") } else { result.message.extend("Simulation setup saved. Review sources and probes before running.") }
+    result
+}

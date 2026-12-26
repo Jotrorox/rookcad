@@ -1,0 +1,163 @@
+// Schematic notation, including 4k7 and 2M2, is parsed here. Emit numbers
+// in scientific notation so the simulator never has to guess SI prefixes.
+use str
+use fmt
+
+fn unit(s: &[u8]) -> bool {
+    if s.len() == 0 { return true }
+    let units: [&[u8]; 10] = ["V", "A", "H", "F", "S", "Hz", "ohm", "ohms", "Ω", "°C"]
+    for u in units {
+        if str.eq_ignore_case(s, u) { return true }
+    }
+    false
+}
+
+fn scale(b: u8) -> Option<f64> {
+    match b {
+        b'R' | b'r' => Some(1.0),
+        b'T' | b't' => Some(1000000000000.0),
+        b'G' | b'g' => Some(1000000000.0),
+        b'M' => Some(1000000.0),
+        b'K' | b'k' => Some(1000.0),
+        b'm' => Some(0.001),
+        b'U' | b'u' => Some(0.000001),
+        b'N' | b'n' => Some(0.000000001),
+        b'P' | b'p' => Some(0.000000000001),
+        b'f' => Some(0.000000000000001),
+        _ => None,
+    }
+}
+
+pub fn number(input: &[u8]) -> Option<f64> {
+    let s = str.trim(input)
+    if s.len() == 0 || s.len() > 80 { return None }
+    var i: usize = if s[0] == 43 || s[0] == 45 { 1 } else { 0 }
+    let first = i
+    while i < s.len() && str.is_digit(s[i]) { i += 1 }
+    var whole = true
+    if i < s.len() && s[i] == 46 {
+        whole = false
+        i += 1
+        let dec = i
+        while i < s.len() && str.is_digit(s[i]) { i += 1 }
+        if i == dec && dec == first + 1 { return None }
+    }
+    if i == first { return None }
+    if i < s.len() && str.lower(s[i]) == b'e' {
+        whole = false
+        i += 1
+        if i < s.len() && (s[i] == 43 || s[i] == 45) { i += 1 }
+        let exp = i
+        while i < s.len() && str.is_digit(s[i]) { i += 1 }
+        if exp == i { return None }
+    }
+    let end = i
+    let tail = str.trim_start(&s[end..s.len()])
+    var factor: f64 = 1.0
+    var digits: [u8; ..82] = []
+    digits.extend(&s[0..end])
+    if tail.len() > 0 && !str.eq(tail, "f") && unit(tail) {
+        factor = 1.0
+    } else if tail.len() > 0 {
+        var offset: usize = 1
+        if tail.len() >= 3 && str.eq_ignore_case(&tail[0..3], "meg") {
+            factor = 1000000.0
+            offset = 3
+        } else if str.starts_with(tail, "µ") || str.starts_with(tail, "μ") {
+            factor = 0.000001
+            offset = 2
+        } else {
+            factor = match scale(tail[0]) { Some(v) => v, None => return None }
+        }
+        if offset < tail.len() && str.is_digit(tail[offset]) {
+            if !whole { return None }
+            digits.push(b'.').unwrap()
+            while offset < tail.len() && str.is_digit(tail[offset]) {
+                digits.push(tail[offset]).unwrap()
+                offset += 1
+            }
+        }
+        if !unit(str.trim_start(&tail[offset..tail.len()])) { return None }
+    }
+    let value = match str.parse_f64(&digits) { Some(v) => v, None => return None } * factor
+    if value.abs() <= 1000000000000000000.0 * 1000000000000000000.0 { Some(value) } else { None }
+}
+
+fn identifier(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 48 || !str.is_alpha(s[0]) { return false }
+    for b in s { if b != 95 && !str.is_alnum(b) { return false } }
+    true
+}
+
+fn positive(s: &[u8]) -> Option<f64> {
+    let v = match number(s) { Some(v) => v, None => return None }
+    if v > 0.0 { Some(v) } else { None }
+}
+
+fn source_tokens(text: &[u8], out: &mut [u8; >..]) -> bool {
+    // All tokens are reconstructed. Never feed source text directly to
+    // ngspice, including text from a component's own value field.
+    if text.len() == 0 || text.len() > 2048 { return false }
+    var raw: [u8; ..2048] = []
+    var paren = false
+    var done = false
+    for b in text {
+        if b < 32 || (done && b != 32) { return false }
+        if b == b'(' {
+            if paren { return false }
+            paren = true
+        } else if b == b')' {
+            if !paren { return false }
+            paren = false
+            done = true
+        }
+        raw.push(if b == 40 || b == 41 || b == 44 { b' ' } else { b }).unwrap()
+    }
+    if paren { return false }
+    var words = str.fields(&raw)
+    var dc = false
+    var ac = false
+    while let Some(k) = words.next() {
+        if !dc && !ac && (str.eq_ignore_case(k, "dc") || number(k).is_some()) {
+            let item = if str.eq_ignore_case(k, "dc") { words.next().unwrap_or("") } else { k }
+            let n = match number(item) { Some(v) => v, None => return false }
+            fmt.push(out, " DC {:e}", n)
+            dc = true
+        } else if !ac && str.eq_ignore_case(k, "ac") {
+            ac = true
+            let n = match number(words.next().unwrap_or("")) { Some(v) => v, None => return false }
+            fmt.push(out, " AC {:e}", n)
+            let rest = str.trim(words.rest())
+            var ahead = str.fields(rest)
+            if let Some(degrees) = number(ahead.next().unwrap_or("")) {
+                let _ = words.next()
+                fmt.push(out, " {:e}", degrees)
+            }
+        } else {
+            let pulse = str.eq_ignore_case(k, "pulse")
+            let sine = str.eq_ignore_case(k, "sin")
+            let pwl = str.eq_ignore_case(k, "pwl")
+            let exp = str.eq_ignore_case(k, "exp")
+            if !pulse && !sine && !pwl && !exp { return false }
+            out.push(b' ')
+            str.push_upper(out, k)
+            out.push(b'(')
+            var count: usize = 0
+            var previous: f64 = -1.0
+            while let Some(word) = words.next() {
+                let n = match number(word) { Some(v) => v, None => return false }
+                if pwl && count % 2 == 0 {
+                    if n < 0.0 || n <= previous { return false }
+                    previous = n
+                }
+                if !pwl && count >= 2 && !(sine && count == 5) && n < 0.0 { return false }
+                if count > 0 { out.push(b' ') }
+                fmt.push(out, "{:e}", n)
+                count += 1
+            }
+            out.push(b')')
+            return if pwl { count >= 4 && count % 2 == 0 } else if pulse { count == 7 } else if sine { count >= 3 && count <= 6 } else { count == 6 }
+        }
+    }
+    dc || ac
+}

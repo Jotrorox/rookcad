@@ -1,0 +1,141 @@
+use circuit as c
+use fmt
+use str
+use encoding.json
+use collections.map
+
+const AUTO: &[u8] = "{\"version\":1,\"analysis\":\"op\"}\n"
+
+fn compile_plan(p: &mut Plan, s: &c.Sheet, cfg: json.Value) -> Result<(), Status> {
+    if !options(cfg, "version title ground parts models subcircuits sources probes sweep temperature analysis") ||
+        json.as_u8(json.get(cfg, "version")).unwrap_or(0) != 1 {
+        return Err(fail("Expected version 1 simulation settings. Check for unknown or duplicate keys."))
+    }
+    if !c.valid(s) { return Err(fail("The schematic could not be validated.")) }
+    var header: [u8; 256] = undefined
+    if json.has(cfg, "title") {
+        p.title = label(json.text(json.get(cfg, "title"), &mut header).unwrap_or(""))
+        if p.title.len() == 0 { return Err(fail("Use a title of 1 to 256 bytes.")) }
+    } else { p.title = label("Circuit simulation") }
+    var graph = c.graph()
+    let erc = c.analyze(&mut graph, s)
+    for i in 0..erc.errors {
+        let v = c.graph_issue(&graph, i)
+        // Package assignment is irrelevant to a simulator. Simulation-only
+        // components may deliberately drive nets flagged by hardware ERC.
+        if v.code == c.DUP_REF || v.code == c.DUP_PIN || v.code == c.SHORT || v.code == c.UNKNOWN || v.code == c.NC_USED {
+            return Err(explain("Resolve the schematic error", c.rule(v.code)))
+        }
+    }
+    if json.has(cfg, "temperature") {
+        let t = quantity(json.get(cfg, "temperature")).unwrap_or(-300.0)
+        if t <= -273.15 || t > 1000.0 { return Err(fail("Use a temperature above absolute zero and at most 1000 °C.")) }
+        fmt.push(&mut p.definitions, ".temp {:e}\n", t)
+    }
+    read_models(p, cfg)?
+    read_subcircuits(p, cfg)?
+    read_circuit(p, &mut graph, s, cfg)?
+    read_probes(p, &mut graph, s, json.get(cfg, "probes"))?
+    sweep(p, json.get(cfg, "sweep"))?
+    analysis(p, option_text(cfg, "analysis", "op")?)?
+    if p.analysis == AC && !str.contains(&p.parameters, " AC ") {
+        return Err(fail("Set a source amplitude such as AC 1 for an AC analysis."))
+    }
+
+    // Keep an unambiguous node map for humans reading the exported deck.
+    // Label punctuation is stripped from comments, never interpreted.
+    var named: [map.Slot<u32, bool>; >..] = []
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if !c.named(part.kind) { continue }
+        let net = remap(p, c.graph_net(&mut graph, part.at))
+        if map.insert(&mut named, net, true).is_some() { continue }
+        p.definitions.extend("* ")
+        write_node(&mut p.definitions, net)
+        p.definitions.extend(" = ")
+        for ch in &part.value {
+            if str.is_alnum(ch) || str.find(" .+-_[]/", ch).is_some() { p.definitions.push(ch) } else { p.definitions.push(95) }
+        }
+        p.definitions.push(10)
+    }
+    Ok(())
+}
+
+fn load_plan(p: &mut Plan, s: &c.Sheet, data: &[u8]) -> Result<(), Status> {
+    if data.len() > 2 * 1024 * 1024 { return Err(fail("Simulation setup exceeds 2 MiB.")) }
+    var tape: [json.Node; >..] = []
+    let n = (data.len() / 2 + 8).min(300000)
+    for _i in 0..n { tape.push(json.NODE) }
+    let cfg = match json.parse(data, &mut tape) {
+        Ok(v) => v,
+        Err(e) => {
+            let (line, col) = json.line_col(data, e.at)
+            var buf: [u8; 180] = undefined
+            let count = fmt.write(&mut buf, "Setup line {}, column {}. {}", line, col, json.describe(e.fault)).unwrap()
+            return Err(fail(&buf[0..count]))
+        }
+    }
+    compile_plan(p, s, cfg)
+}
+
+fn read_setup(path: &[u8], out: &mut [u8; >..]) -> bool {
+    if str.eq(path, "--auto") { out.extend(AUTO)
+        return true }
+    read_limited(path, out, 2 * 1024 * 1024)
+}
+
+fn write_node(out: &mut [u8; >..], n: u32) {
+    if n != 0 { out.push(b'n') }
+    str.push_u32(out, n)
+}
+
+fn write_deck(p: &Plan, out: &mut [u8; >..], trial: usize) {
+    out.extend("RookCAD simulation\n")
+    out.extend(&p.definitions)
+    for i in 0..p.devices.len() {
+        let d = &p.devices[i]
+        if d.sensor {
+            fmt.push(out, "V__sense{} ", i)
+            write_node(out, p.nodes[d.first])
+            fmt.push(out, " sense{} 0\n", i)
+        }
+        out.extend(&d.spice)
+        for j in d.first..d.end {
+            out.push(32)
+            if j == d.first && d.sensor { fmt.push(out, "sense{}", i) } else { write_node(out, p.nodes[j]) }
+        }
+        let arg = &p.parameters[d.offset..d.limit]
+        if p.sweep.values.len() != 0 && i == p.sweep.index {
+            fmt.push(out, " {:e}", p.sweep.values[trial])
+            if let Some(index) = str.find_str(arg, " IC=") { out.extend(&arg[index..arg.len()]) }
+        } else { out.extend(arg) }
+        out.push(10)
+    }
+    for v in &p.vectors { fmt.push(out, ".save {}\n", &v) }
+    out.extend(&p.command)
+    out.extend(".end\n")
+}
+
+// Build a single runnable deck without invoking ngspice. Each sweep case
+// also gets its own inspectable deck when run() is used.
+pub fn deck(s: &c.Sheet, data: &[u8], out: &mut [u8; >..]) -> Status {
+    var p = plan()
+    if let Err(e) = load_plan(&mut p, s, data) { return e }
+    write_deck(&p, out, 0)
+    if p.sweep.values.len() > 1 {
+        var note = OK
+        note.message.extend("First sweep case exported. Simulate to generate every case.")
+        return note
+    }
+    OK
+}
+
+pub fn export_deck(s: &c.Sheet, setup: &[u8], path: &[u8]) -> Status {
+    var data: [u8; >..] = []
+    if !read_setup(setup, &mut data) { return fail("Choose a readable simulation setup up to 2 MiB.") }
+    var out: [u8; >..] = []
+    let state = deck(s, &data, &mut out)
+    if !state.ok { return state }
+    if !create(path, &out) { return fail("Choose a new writable file for the SPICE netlist.") }
+    state
+}

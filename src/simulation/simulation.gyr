@@ -1,0 +1,221 @@
+// Compile the committed circuit into a private simulation model. No editor
+// selection, connectivity cache, field or saved schematic is modified.
+use encoding.json
+use str
+use fmt
+use math
+use collections.map
+use os.sys
+use os.file
+use storage
+
+pub struct Status { pub ok: bool, pub message: [u8; ..256] }
+const OK: Status = Status { ok: true, message: [] }
+
+fn explain(subject: &[u8], message: &[u8]) -> Status {
+    var status = Status { ok: false, message: [] }
+    if subject.len() != 0 && subject.len() <= 80 {
+        status.message.extend(subject)
+        status.message.extend("  ")
+    }
+    for ch in message {
+        if status.message.push(ch).is_none() { break }
+    }
+    status
+}
+
+fn fail(message: &[u8]) -> Status { explain("", message) }
+
+fn read_limited(path: &[u8], out: &mut [u8; >..], limit: usize) -> bool {
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    let n = file.size(&f).unwrap_or(0)
+    let ok = n != 0 && n <= limit as u64 && storage.grow(out, n as usize) && file.read_exact_at(&f, &mut out[0..n as usize], 0).is_ok()
+    let _ = file.close(f)
+    ok
+}
+
+fn create(path: &[u8], data: &[u8]) -> bool {
+    var f = match file.open_with(path, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
+        Ok(f) => f,
+        Err(_) => return false,
+    }
+    let ok = file.write(&mut f, data).is_ok() && file.sync(&f).is_ok()
+    let closed = file.close(f).is_ok()
+    if !ok || !closed { let _ = file.remove(path) }
+    ok && closed
+}
+
+type Name = [u8; ..64]
+type Label = [u8; ..256]
+type Vector = [u8; ..84]
+const MAX_PROBES: usize = 96
+const MAX_POINTS: usize = 200000
+const MAX_VALUES: usize = 2000000
+const MAX_CASES: usize = 32
+const OP: u8 = 0
+const TRAN: u8 = 1
+const AC: u8 = 2
+const DC: u8 = 3
+
+// A device owns a slice of the node and parameter tables. Raw sheet and
+// setup bytes never become instructions, even for custom source values.
+struct Device {
+    id: Name, spice: Name, kind: u8,
+    first: usize, end: usize, offset: usize, limit: usize, sensor: bool,
+}
+struct Probe { name: Label, amps: bool, a: usize, b: usize }
+struct Sweep { id: Name, values: [f64; ..MAX_CASES], index: usize }
+struct Plan {
+    title: Label, analysis: u8, axis: Label, logarithmic: bool, ground: u32,
+    definitions: [u8; >..], parameters: [u8; >..], command: [u8; >..],
+    nodes: [u32; >..], devices: [Device; >..],
+    by_name: [map.Slot<[u8; 48], usize>; >..],
+    probes: [Probe; >..], vectors: [Vector; >..], sweep: Sweep,
+}
+fn plan() -> Plan {
+    Plan { title: [], analysis: OP, axis: [], logarithmic: false, ground: 0,
+        definitions: [], parameters: [], command: [], nodes: [], devices: [],
+        by_name: [], probes: [], vectors: [], sweep: Sweep { id: [], values: [], index: 0 } }
+}
+
+fn name(s: &[u8]) -> Name {
+    var result: Name = []
+    if s.len() <= 64 { result.extend(s) }
+    result
+}
+
+fn label(s: &[u8]) -> Label {
+    var result: Label = []
+    if s.len() <= 256 { result.extend(s) }
+    result
+}
+
+fn device_index(p: &Plan, key: &[u8]) -> Option<usize> {
+    if !identifier(key) { return None }
+    map.get(&p.by_name, index_key(key))
+}
+
+// Require known keys and plain non-escaped names. Tiny fixed vocabularies
+// keep spelling mistakes from silently selecting the wrong operating point.
+fn options(v: json.Value, keys: &[u8]) -> bool {
+    if !json.is_object(v) { return false }
+    var seen: u32 = 0
+    var items = json.iter(v)
+    while let Some(item) = json.next(&mut items) {
+        let key = json.as_str(json.key(item)).unwrap_or("")
+        var allowed = str.fields(keys)
+        var bit: u32 = 1
+        var valid = false
+        while let Some(k) = allowed.next() {
+            if str.eq(k, key) {
+                if seen & bit != 0 { return false }
+                seen |= bit
+                valid = true
+                break
+            }
+            bit <<= 1
+        }
+        if !valid { return false }
+    }
+    true
+}
+
+fn quantity(v: json.Value) -> Option<f64> {
+    if let Some(n) = json.number_text(v) { number(n) } else { number(json.as_str(v).unwrap_or("")) }
+}
+
+fn sweep(p: &mut Plan, cfg: json.Value) -> Result<(), Status> {
+    if !json.exists(cfg) { return Ok(()) }
+    let id = json.as_str(json.get(cfg, "component")).unwrap_or("")
+    let values = json.get(cfg, "values")
+    if !options(cfg, "component values") || !json.is_array(values) ||
+        json.len(values) == 0 || json.len(values) > MAX_CASES {
+        return Err(fail("Specify a sweep component and 1 to 32 values."))
+    }
+    let index = device_index(p, id).ok_or(explain(id, "Unknown sweep component."))?
+    if !str.contains("RCL", &p.devices[index].spice[0..1]) {
+        return Err(explain(id, "Parameter sweeps support R, C and L. For sources use DC analysis."))
+    }
+    p.sweep.index = index
+    p.sweep.id = name(id)
+    var it = json.iter(values)
+    while let Some(item) = json.next(&mut it) {
+        let x = quantity(item).unwrap_or(0.0)
+        if x <= 0.0 { return Err(explain(id, "Use positive sweep values.")) }
+        p.sweep.values.push(x).unwrap()
+    }
+    Ok(())
+}
+
+fn analysis(p: &mut Plan, input: &[u8]) -> Result<(), Status> {
+    let body = str.trim(input)
+    var parts = str.fields(str.strip_prefix(body, ".").unwrap_or(body))
+    let typ = parts.next().unwrap_or("")
+    var samples: f64 = 1.0
+    if str.eq_ignore_case(typ, "op") {
+        p.analysis = OP
+        p.axis = label("Operating point")
+        p.command.extend(".op\n")
+    } else if str.eq_ignore_case(typ, "tran") {
+        let msg = fail("Use tran STEP STOP [START [MAX_STEP]] [uic], for example tran 10u 5m.")
+        let step = positive(parts.next().unwrap_or("")).ok_or(msg)?
+        let stop = positive(parts.next().unwrap_or("")).ok_or(msg)?
+        var start: f64 = 0.0
+        var max_step = step
+        var arg = parts.next().unwrap_or("")
+        if arg.len() != 0 && !str.eq_ignore_case(arg, "uic") {
+            start = number(arg).ok_or(msg)?
+            if start < 0.0 || start >= stop { return Err(msg) }
+            arg = parts.next().unwrap_or("")
+            if arg.len() != 0 && !str.eq_ignore_case(arg, "uic") {
+                max_step = positive(arg).ok_or(msg)?
+                arg = parts.next().unwrap_or("")
+            }
+        }
+        if arg.len() != 0 && !str.eq_ignore_case(arg, "uic") { return Err(msg) }
+        p.analysis = TRAN
+        p.axis = label("Time (s)")
+        samples = stop / step.min(max_step)
+        fmt.push(&mut p.command, ".tran {:e} {:e} {:e} {:e}", step, stop, start, max_step)
+        if arg.len() != 0 { p.command.extend(" uic") }
+        p.command.push(10)
+    } else if str.eq_ignore_case(typ, "ac") {
+        let msg = fail("Use ac dec|oct|lin POINTS START STOP, for example ac dec 40 1 1Meg.")
+        let mode = parts.next().unwrap_or("")
+        let n = str.parse_u32(parts.next().unwrap_or("")).ok_or(msg)?
+        let start = positive(parts.next().unwrap_or("")).ok_or(msg)?
+        let stop = positive(parts.next().unwrap_or("")).ok_or(msg)?
+        if stop <= start || n == 0 || n > MAX_POINTS as u32 { return Err(msg) }
+        p.analysis = AC
+        p.axis = label("Frequency (Hz)")
+        p.logarithmic = !str.eq_ignore_case(mode, "lin")
+        samples = n as f64
+        if p.logarithmic {
+            if str.eq_ignore_case(mode, "dec") { samples *= math.log10_f64(stop / start) } else if str.eq_ignore_case(mode, "oct") { samples *= math.log2_f64(stop / start) } else { return Err(msg) }
+        }
+        p.command.extend(".ac ")
+        str.push_lower(&mut p.command, mode)
+        fmt.push(&mut p.command, " {} {:e} {:e}\n", n, start, stop)
+    } else if str.eq_ignore_case(typ, "dc") {
+        let msg = fail("Use dc SOURCE START STOP STEP, for example dc V1 0 5 0.1.")
+        let id = parts.next().unwrap_or("")
+        let i = device_index(p, id).ok_or(explain(id, "Select a voltage or current source for the DC sweep."))?
+        let d = &p.devices[i]
+        if d.kind != b'V' && d.kind != b'I' { return Err(msg) }
+        let start = number(parts.next().unwrap_or("")).ok_or(msg)?
+        let stop = number(parts.next().unwrap_or("")).ok_or(msg)?
+        let step = number(parts.next().unwrap_or("")).ok_or(msg)?
+        if step == 0.0 || (stop - start) / step <= 0.0 { return Err(msg) }
+        samples = (stop - start) / step + 1.0
+        p.analysis = DC
+        p.axis = label(&d.id)
+        p.axis.extend(if d.kind == b'V' { " (V)" } else { " (A)" })
+        fmt.push(&mut p.command, ".dc {} {:e} {:e} {:e}\n", &d.spice, start, stop, step)
+    } else { return Err(fail("Choose op, tran, ac or dc analysis.")) }
+    if parts.next().is_some() { return Err(fail("Unexpected analysis arguments.")) }
+    let count = p.probes.len() * p.sweep.values.len().max(1)
+    if samples > MAX_POINTS as f64 || samples * count as f64 > MAX_VALUES as f64 {
+        return Err(fail("Reduce the point count, probe count or number of sweep values."))
+    }
+    Ok(())
+}

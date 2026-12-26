@@ -1,0 +1,119 @@
+use simulation as sim
+
+#[test]
+fn engineering_notation() {
+    assert(sim.number("2M2").unwrap() == 2200000.0)
+    assert(sim.number("2m2").unwrap() == 0.0022)
+    assert(sim.number("4k7").unwrap() == 4700.0)
+    assert(sim.number("1MegΩ").unwrap() == 1000000.0)
+    assert(sim.number("22mA").unwrap() == 0.022)
+    assert((sim.number("10µF").unwrap() - 0.00001).abs() < 0.000000000000001)
+    assert(sim.number("1e-3").unwrap() == 0.001)
+    assert(sim.number("1e500").is_none())
+    assert(sim.number("+nan").is_none())
+    assert(sim.number("1k\n.control").is_none())
+    assert(sim.number("1m;").is_none())
+    assert(sim.number("2.2k4").is_none())
+    assert(sim.number("K").is_none())
+}
+
+use circuit as c
+use os.temp
+use os.file
+use os.dir
+use str
+use fmt
+
+fn configured(s: &mut c.Sheet) {
+    c.demo(s)
+    let extra: c.Field = c.Field { name: [], value: [] }
+    var f = extra
+    f.name.extend("Spice.Device")
+    f.value.extend("V")
+    s.parts[0].fields.push(f).unwrap()
+    f = extra
+    f.name.extend("Spice.Value")
+    f.value.extend("DC 5 AC 1 PULSE(0 5 0 1u 1u 2m 4m)")
+    s.parts[0].fields.push(f).unwrap()
+    for i in 2..s.parts.len() {
+        if c.physical(s.parts[i].kind) { s.parts[i].dnp = true }
+    }
+}
+
+fn temp_path(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn simulation_from_fields_and_saved_settings() {
+    var s = c.empty()
+    configured(&mut s)
+    var out: [u8; >..] = []
+    let cfg: [u8; ..256] = "{\"version\":1,\"analysis\":\"ac dec 20 1 1Meg\",\"probes\":[\"V(+5V)\",\"I(C1)\",\"I(J1)\"]}"
+    let state = sim.deck(&s, &cfg, &mut out)
+    if !state.ok { fmt.eprintln("{}", &state.message) }
+    assert(state.ok)
+    assert(str.contains(&out, "VJ1 n") && str.contains(&out, "DC 5e0 AC 1e0 PULSE("))
+    assert(str.contains(&out, "V__sense1 n") && str.contains(&out, ".save i(VJ1)"))
+    assert(str.contains(&out, ".ac dec 20 1e0 1e6") && !str.contains(&out, "D1 "))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sim-", &mut root).unwrap()
+    let settings = temp_path(&root, "setup.json")
+    let path = temp_path(&root, "output.cir")
+    assert(sim.setup(&s, &settings).ok)
+    assert(!sim.template(&settings))
+    assert(sim.export_deck(&s, &settings, &path).ok)
+    assert(!sim.export_deck(&s, &settings, &path).ok)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&path, &mut data).unwrap()
+    assert(str.contains(&data, ".op\n.end\n"))
+    dir.remove_all(&root).unwrap()
+}
+
+fn reject(s: &c.Sheet, config: &[u8]) {
+    var out: [u8; >..] = []
+    let status = sim.deck(s, config, &mut out)
+    if status.ok { fmt.eprintln("Unexpectedly accepted {}", config) }
+    assert(!status.ok && status.message.len() != 0 && out.len() == 0)
+}
+
+#[test]
+fn simulation_rejects_bad_assignments_and_unstructured_input() {
+    var s = c.empty()
+    configured(&mut s)
+    reject(&s, "{\"version\":1,\"analysis\":\"ac dec 30 -1 1e6\"}")
+    reject(&s, "{\"version\":1,\"analysis\":\"tran 1p 1s\"}")
+    reject(&s, "{\"version\":1,\"analysis\":\"dc J1 0 5 -1\"}")
+    reject(&s, "{\"version\":1,\"ground\":\"Missing\"}")
+    reject(&s, "{\"version\":1,\"parts\":{\"J1\":{\"pins\":\"1 4\"}}}")
+    reject(&s, "{\"version\":1,\"parts\":{\"J1\":{\"value\":\"1 .include other\"}}}")
+    reject(&s, "{\"version\":1,\"parts\":{\"J1\":{\"value\":\"1\\n.control\"}}}")
+    reject(&s, "{\"version\":1,\"parts\":{\"J2\":{\"device\":\"V\"}}}")
+    reject(&s, "{\"version\":1,\"probes\":[\"I(R99)\"]}")
+    reject(&s, "{\"version\":1,\"analysis\":\"op\",\"analysis\":\"dc V1 1 2 3\"}")
+    reject(&s, "{\"version\":1,\"models\":{\"bad\":{\"type\":\"D\",\"parameters\":{\"N\":\"bad\"}}}}")
+    reject(&s, "{\"version\":1,\"subcircuits\":{\"test\":{\"ports\":[\"x\",\"y\"],\"elements\":[\".include path\"]}}}")
+    reject(&s, "{\"version\":1,\"sources\":[{\"name\":\"VJ1\",\"positive\":\"+5V\",\"value\":\"3\"}]}")
+    reject(&s, "{\"version\":1,\"analysys\":\"op\"}")
+    reject(&s, "{\"version\":1,\"probes\":[\"V(Missing)\"]}")
+}
+
+#[test]
+fn simulation_subcircuits_differential_probes_and_sweep() {
+    var s = c.empty()
+    c.demo(&mut s)
+    let cfg: [u8; ..1024] = "{\"version\":1,\"parts\":{\"J1\":{\"device\":\"V\",\"value\":\"3.3\"},\"U1\":{\"device\":\"X\",\"pins\":\"3 1 2\",\"model\":\"Buffer\"},\"D1\":{\"model\":\"Example\"}},\"models\":{\"Example\":{\"type\":\"D\",\"parameters\":{\"N\":2,\"IS\":\"1p\"}}},\"subcircuits\":{\"Buffer\":{\"ports\":[\"in\",\"ref\",\"out\"],\"elements\":[\"E1 out ref in ref 1\"]}},\"probes\":[\"V(+5V,D1.2)\",\"I(D1)\"],\"sweep\":{\"component\":\"R1\",\"values\":[\"2k2\",\"10k\"]},\"analysis\":\"dc J1 0 5 0.1\"}"
+    var out: [u8; >..] = []
+    let status = sim.deck(&s, &cfg, &mut out)
+    if !status.ok { fmt.eprintln("{}", &status.message) }
+    assert(status.ok && status.message.len() != 0)
+    assert(str.contains(&out, ".subckt Buffer in ref out\nE1 out ref in ref 1e0\n.ends Buffer"))
+    assert(str.contains(&out, ".model Example D ") && str.contains(&out, "XU1 n"))
+    assert(str.contains(&out, "D1 sense5 0 Example"))
+    assert(str.contains(&out, "2.2e3\n") && str.contains(&out, ".dc VJ1 0e0 5e0 1e-1\n"))
+    assert(str.eq(&s.parts[4].value, "1k"))
+}

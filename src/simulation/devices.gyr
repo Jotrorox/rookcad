@@ -1,0 +1,241 @@
+use circuit as c
+use str
+use fmt
+use encoding.json
+use collections.map
+
+fn reference(p: &c.Part) -> Name {
+    var buf: [u8; 64] = undefined
+    let n = fmt.write(&mut buf, "{}{}", c.ref_prefix(p), p.number).unwrap()
+    name(&buf[0..n])
+}
+
+fn field(p: &c.Part, key: &[u8]) -> &[u8] {
+    for i in 0..p.fields.len() {
+        let f = &p.fields[i]
+        if str.eq_ignore_case(&f.name, key) { return str.trim(&f.value) }
+    }
+    ""
+}
+
+fn option_text(cfg: json.Value, key: &[u8], fallback: &[u8]) -> Result<&[u8], Status> {
+    let v = json.get(cfg, key)
+    if !json.exists(v) { return Ok(fallback) }
+    if let Some(num) = json.number_text(v) { return Ok(num) }
+    if let Some(text) = json.as_str(v) { return Ok(str.trim(text)) }
+    Err(explain(key, "Expected plain text or a number."))
+}
+
+fn pin_net(g: &mut c.Graph, s: &c.Sheet, i: usize, code: &[u8]) -> Option<u32> {
+    let own = &s.parts[i]
+    // Packaged units may be at completely different locations. Matching is
+    // by package and pin number, never by position in a symbol's pin list.
+    let first = if own.package != 0 { 0 } else { i }
+    let end = if own.package != 0 { s.parts.len() } else { i + 1 }
+    var n: u32 = 0
+    for other in first..end {
+        let q = &s.parts[other]
+        if !c.same_package(q, own) { continue }
+        for j in 0..c.count(q) {
+            if str.eq(c.terminal_number(s, q, j), code) {
+                let v = c.graph_net(g, c.pin_at(s, q, j))
+                if n != 0 && n != v { return None }
+                n = v
+            }
+        }
+    }
+    if n == 0 { None } else { Some(n) }
+}
+
+fn lookup_net(g: &mut c.Graph, s: &c.Sheet, text: &[u8]) -> Option<u32> {
+    // Match labels before interpreting a dot as a component/pin separator.
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if c.named(v.kind) && str.eq(text, &v.value) { return Some(c.graph_net(g, v.at)) }
+    }
+    if let Some((id, pin)) = str.split_once(text, b'.') {
+        for i in 0..s.parts.len() {
+            let v = &s.parts[i]
+            if c.physical(v.kind) && str.eq_ignore_case(&reference(v), id) {
+                return pin_net(g, s, i, pin)
+            }
+        }
+    }
+    None
+}
+
+fn remap(p: &Plan, n: u32) -> u32 { if n == p.ground { 0 } else { n } }
+
+fn user_net(p: &Plan, g: &mut c.Graph, s: &c.Sheet, text: &[u8]) -> Result<u32, Status> {
+    let key = str.trim(text)
+    if str.eq(key, "0") { return Ok(0) }
+    let n = lookup_net(g, s, key).ok_or(explain(key, "Unknown net label or component pin."))?
+    Ok(remap(p, n))
+}
+
+fn pin_mapping(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, cfg: json.Value) -> Result<(), Status> {
+    let part = &s.parts[i]
+    let id = reference(part)
+    let pins = json.get(cfg, "pins")
+    let start = p.nodes.len()
+    let err = explain(&id, "Check the pin numbers and order in Spice.Pins or the setup.")
+    if json.is_array(pins) {
+        if json.len(pins) > 256 { return Err(err) }
+        var entries = json.iter(pins)
+        while let Some(entry) = json.next(&mut entries) {
+            let code = json.as_str(entry).unwrap_or(json.number_text(entry).unwrap_or(""))
+            let n = pin_net(g, s, i, code).ok_or(err)?
+            p.nodes.push(remap(p, n))
+        }
+    } else {
+        let chosen = option_text(cfg, "pins", field(part, "Spice.Pins"))?
+        let order: &[u8] = if chosen.len() == 0 && part.kind == c.LED { "2 1" } else { chosen }
+        if order.len() == 0 {
+            if part.units > 1 || part.package != 0 { return Err(explain(&id, "List package pins explicitly in Spice.Pins.")) }
+            if c.count(part) > 256 { return Err(err) }
+            for j in 0..c.count(part) {
+                p.nodes.push(remap(p, c.graph_net(g, c.pin_at(s, part, j))))
+            }
+        } else {
+            var words = str.fields(order)
+            while let Some(code) = words.next() {
+                if p.nodes.len() - start >= 256 { return Err(err) }
+                let n = pin_net(g, s, i, code).ok_or(err)?
+                p.nodes.push(remap(p, n))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_device(part: &c.Part) -> &[u8] {
+    let custom = field(part, "Spice.Device")
+    if custom.len() != 0 { return custom }
+    let id = c.ref_prefix(part)
+    if id.len() == 1 && str.find("RCLVID", str.upper(id[0])).is_some() { return id }
+    if str.eq_ignore_case(id, "J") || str.eq_ignore_case(id, "TP") { return "skip" }
+    ""
+}
+
+fn index_key(s: &[u8]) -> [u8; 48] {
+    var key: [u8; 48] = [0; 48]
+    for i in 0..s.len().min(48) { key[i] = str.upper(s[i]) }
+    key
+}
+
+fn finish_device(p: &mut Plan, id: &[u8], kind: u8, first: usize, offset: usize) -> Result<(), Status> {
+    if !identifier(id) { return Err(explain(id, "Use a letter followed by letters, digits or underscores.")) }
+    var spice: Name = []
+    if str.upper(id[0]) != kind { spice.push(kind).unwrap() }
+    spice.extend(id)
+    if spice.len() > 48 || (spice.len() >= 8 && str.eq_ignore_case(&spice[0..8], "V__sense")) ||
+        device_index(p, id).is_some() || device_index(p, &spice).is_some() {
+        return Err(explain(id, "Duplicate or reserved SPICE device name."))
+    }
+    let index = p.devices.len()
+    let _ = map.insert(&mut p.by_name, index_key(id), index)
+    let _ = map.insert(&mut p.by_name, index_key(&spice), index)
+    p.devices.push(Device { id: name(id), spice: spice, kind: kind, first: first, end: p.nodes.len(),
+        offset: offset, limit: p.parameters.len(), sensor: false })
+    Ok(())
+}
+
+fn add_part(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, i: usize, setup: json.Value, cfg: json.Value) -> Result<(), Status> {
+    let part = &s.parts[i]
+    let id = reference(part)
+    if json.exists(cfg) && !options(cfg, "device value model pins enabled initial") {
+        return Err(explain(&id, "Unknown or duplicate device setting."))
+    }
+    let enabled = json.get(cfg, "enabled")
+    if json.exists(enabled) && !json.is_bool(enabled) { return Err(explain(&id, "Set enabled to true or false.")) }
+    if !json.as_bool(enabled).unwrap_or(!part.dnp) { return Ok(()) }
+    let key = option_text(cfg, "device", default_device(part))?
+    if str.eq_ignore_case(key, "skip") { return Ok(()) }
+    if key.len() != 1 { return Err(explain(&id, "Assign Spice.Device or explicitly choose skip.")) }
+    let kind = str.upper(key[0])
+    let first = p.nodes.len()
+    pin_mapping(p, g, s, i, cfg)?
+    let terminals = p.nodes.len() - first
+    if !valid_count(kind, terminals) { return Err(explain(&id, "Check the SPICE device and number of mapped pins.")) }
+    let override = field(part, "Spice.Value")
+    let value = option_text(cfg, "value", if override.len() != 0 { override } else { &part.value })?
+    let offset = p.parameters.len()
+    let initial = option_text(cfg, "initial", field(part, "Spice.IC"))?
+    if initial.len() != 0 && kind != b'C' && kind != b'L' {
+        return Err(explain(&id, "Initial conditions apply to capacitors and inductors."))
+    }
+    match kind {
+        b'R' | b'C' | b'L' | b'E' | b'G' => {
+            let n = number(value).ok_or(explain(&id, "Use a numeric Spice.Value such as 4k7 or 10u."))?
+            if n <= 0.0 && kind != b'E' && kind != b'G' {
+                return Err(explain(&id, "Use a positive R, C or L value."))
+            }
+            fmt.push(&mut p.parameters, " {:e}", n)
+            if initial.len() != 0 {
+                let init = number(initial).ok_or(explain(&id, "Use a numeric initial condition."))?
+                fmt.push(&mut p.parameters, " IC={:e}", init)
+            }
+        }
+        b'V' | b'I' => {
+            if !source_tokens(value, &mut p.parameters) { return Err(explain(&id, "Check the voltage or current source value.")) }
+        }
+        _ => {
+            let model = option_text(cfg, "model", field(part, "Spice.Model"))?
+            if !model_matches(setup, model, kind, terminals) { return Err(explain(&id, "Assign a compatible named SPICE model or subcircuit.")) }
+            p.parameters.push(32)
+            p.parameters.extend(model)
+        }
+    }
+    finish_device(p, &id, kind, first, offset)
+}
+
+fn add_sources(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, sources: json.Value) -> Result<(), Status> {
+    if !json.exists(sources) { return Ok(()) }
+    if !json.is_array(sources) || json.len(sources) > 256 { return Err(fail("Specify up to 256 additional sources.")) }
+    var items = json.iter(sources)
+    while let Some(item) = json.next(&mut items) {
+        let id = json.as_str(json.get(item, "name")).unwrap_or("")
+        if !options(item, "name positive negative value") || !identifier(id) ||
+            (str.upper(id[0]) != b'V' && str.upper(id[0]) != b'I') {
+            return Err(explain(id, "Start a source name with V or I. Specify positive, negative and value."))
+        }
+        let first = p.nodes.len()
+        let offset = p.parameters.len()
+        let a = user_net(p, g, s, option_text(item, "positive", "")?)?
+        let b = user_net(p, g, s, option_text(item, "negative", "0")?)?
+        if a == b { return Err(explain(id, "A source requires two distinct nets.")) }
+        p.nodes.push(a)
+        p.nodes.push(b)
+        if !source_tokens(option_text(item, "value", "")?, &mut p.parameters) {
+            return Err(explain(id, "Check the source waveform or numeric value."))
+        }
+        finish_device(p, id, str.upper(id[0]), first, offset)?
+    }
+    Ok(())
+}
+
+fn read_circuit(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, cfg: json.Value) -> Result<(), Status> {
+    let named = option_text(cfg, "ground", "GND")?
+    p.ground = lookup_net(g, s, named).unwrap_or(0)
+    if p.ground == 0 && !json.has(cfg, "ground") { p.ground = lookup_net(g, s, "0").unwrap_or(0) }
+    if p.ground == 0 { return Err(explain(named, "Add a ground label or specify a ground net or pin in the setup.")) }
+    let assignments = json.get(cfg, "parts")
+    if json.exists(assignments) && !json.is_object(assignments) {
+        return Err(fail("The parts object assigns settings by reference."))
+    }
+    var count: usize = 0
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if !c.physical(part.kind) || !c.first_unit(s, i) { continue }
+        let item = json.get(assignments, &reference(part))
+        if json.exists(item) { count += 1 }
+        add_part(p, g, s, i, cfg, item)?
+    }
+    if count != json.len(assignments) { return Err(fail("Unknown or duplicate component reference in parts.")) }
+    add_sources(p, g, s, json.get(cfg, "sources"))?
+    if p.devices.len() == 0 { return Err(fail("Assign SPICE devices before running a simulation.")) }
+    var grounded = false
+    for n in &p.nodes { if n == 0 { grounded = true } }
+    if !grounded { return Err(fail("No active device connects to the selected ground.")) }
+    Ok(())
+}

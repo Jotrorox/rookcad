@@ -1,0 +1,160 @@
+// A model library is declarative. Names must be identifiers, parameters
+// must be quantities, and subcircuits contain only validated primitives.
+// No .include, arbitrary expressions or interactive simulator commands.
+use encoding.json
+use str
+use fmt
+
+fn semiconductor(typ: &[u8]) -> u8 {
+    if str.eq_ignore_case(typ, "D") { return b'D' }
+    if str.eq_ignore_case(typ, "NPN") || str.eq_ignore_case(typ, "PNP") { return b'Q' }
+    if str.eq_ignore_case(typ, "NJF") || str.eq_ignore_case(typ, "PJF") { return b'J' }
+    if str.eq_ignore_case(typ, "NMOS") || str.eq_ignore_case(typ, "PMOS") { return b'M' }
+    0
+}
+
+fn valid_count(kind: u8, n: usize) -> bool {
+    match kind {
+        b'R' | b'C' | b'L' | b'D' | b'V' | b'I' => n == 2,
+        b'J' => n == 3,
+        b'Q' => n == 3 || n == 4,
+        b'M' | b'E' | b'G' => n == 4,
+        b'X' => n >= 1 && n <= 256,
+        _ => false,
+    }
+}
+
+fn model_name_ok(library: json.Value, key: &[u8], count: usize) -> bool {
+    if !identifier(key) { return false }
+    var seen: usize = 0
+    var items = json.iter(library)
+    while let Some(item) = json.next(&mut items) {
+        if seen == count { break }
+        let other = json.as_str(json.key(item)).unwrap_or("")
+        if str.eq_ignore_case(other, key) { return false }
+        seen += 1
+    }
+    true
+}
+
+fn read_models(p: &mut Plan, cfg: json.Value) -> Result<(), Status> {
+    let v = json.get(cfg, "models")
+    if !json.exists(v) { return Ok(()) }
+    if !json.is_object(v) || json.len(v) > 1024 { return Err(fail("Specify up to 1024 named models.")) }
+    var it = json.iter(v)
+    var count: usize = 0
+    while let Some(item) = json.next(&mut it) {
+        let key = json.as_str(json.key(item)).unwrap_or("")
+        let typ = json.as_str(json.get(item, "type")).unwrap_or("")
+        if !options(item, "type parameters") || !model_name_ok(v, key, count) || semiconductor(typ) == 0 {
+            return Err(explain(key, "A unique model name and a valid diode, BJT, JFET or MOSFET type are required."))
+        }
+        count += 1
+        fmt.push(&mut p.definitions, ".model {} ", key)
+        str.push_upper(&mut p.definitions, typ)
+        let params = json.get(item, "parameters")
+        if json.exists(params) {
+            if !json.is_object(params) || json.len(params) > 256 { return Err(explain(key, "Use a model parameter object.")) }
+            var entries = json.iter(params)
+            var seen: usize = 0
+            while let Some(entry) = json.next(&mut entries) {
+                let param = json.as_str(json.key(entry)).unwrap_or("")
+                if !model_name_ok(params, param, seen) { return Err(explain(key, "Check model parameter names.")) }
+                let x = quantity(entry).ok_or(explain(param, "Model parameters must be numbers."))?
+                if seen == 0 { p.definitions.extend(" (") } else { p.definitions.extend("\n+ ") }
+                fmt.push(&mut p.definitions, "{}={:e}", param, x)
+                seen += 1
+            }
+            if seen > 0 { p.definitions.push(b')') }
+        }
+        p.definitions.push(10)
+    }
+    Ok(())
+}
+
+fn model_matches(cfg: json.Value, model: &[u8], kind: u8, pins: usize) -> bool {
+    if !identifier(model) { return false }
+    if kind == b'X' {
+        let sub = json.get(json.get(cfg, "subcircuits"), model)
+        return json.len(json.get(sub, "ports")) == pins
+    }
+    let item = json.get(json.get(cfg, "models"), model)
+    let typ = json.as_str(json.get(item, "type")).unwrap_or("")
+    semiconductor(typ) == kind
+}
+
+fn subpart(dst: &mut [u8; >..], text: &[u8], cfg: json.Value) -> bool {
+    // Strings are compact to type, but only the listed primitives and
+    // individual tokens below pass through to the output.
+    var words = str.fields(text)
+    let refdes = words.next().unwrap_or("")
+    if !identifier(refdes) { return false }
+    let kind = str.upper(refdes[0])
+    let terminals: usize = match kind {
+        b'R' | b'C' | b'L' | b'D' | b'V' | b'I' => 2,
+        b'J' | b'Q' => 3,
+        b'M' | b'E' | b'G' => 4,
+        _ => return false,
+    }
+    dst.extend(refdes)
+    for _i in 0..terminals {
+        let node = words.next().unwrap_or("")
+        if !identifier(node) && str.parse_u32(node).is_none() { return false }
+        dst.push(b' ')
+        dst.extend(node)
+    }
+    let arg = words.next().unwrap_or("")
+    if words.next().is_some() { return false }
+    if kind == b'J' || kind == b'D' || kind == b'M' || kind == b'Q' {
+        if !model_matches(cfg, arg, kind, terminals) { return false }
+        dst.push(b' ')
+        dst.extend(arg)
+    } else {
+        let n = match number(arg) { Some(v) => v, None => return false }
+        if (kind == b'R' || kind == b'C' || kind == b'L') && n <= 0.0 { return false }
+        fmt.push(dst, " {:e}", n)
+    }
+    dst.push(10)
+    true
+}
+
+fn read_subcircuits(p: &mut Plan, cfg: json.Value) -> Result<(), Status> {
+    let subs = json.get(cfg, "subcircuits")
+    if !json.exists(subs) { return Ok(()) }
+    if !json.is_object(subs) || json.len(subs) > 256 { return Err(fail("Specify up to 256 named subcircuits.")) }
+    var it = json.iter(subs)
+    var count: usize = 0
+    while let Some(item) = json.next(&mut it) {
+        let key = json.as_str(json.key(item)).unwrap_or("")
+        let ports = json.get(item, "ports")
+        let elements = json.get(item, "elements")
+        if !options(item, "ports elements") || !model_name_ok(subs, key, count) ||
+            !json.is_array(ports) || !valid_count(b'X', json.len(ports)) ||
+            !json.is_array(elements) || json.len(elements) == 0 {
+            return Err(explain(key, "A subcircuit needs a unique name, a list of ports and a list of elements."))
+        }
+        count += 1
+        fmt.push(&mut p.definitions, ".subckt {}", key)
+        var seen: [Name; ..256] = []
+        var terms = json.iter(ports)
+        while let Some(pin) = json.next(&mut terms) {
+            let text = json.as_str(pin).unwrap_or("")
+            if !identifier(text) { return Err(explain(key, "Use an identifier for each port name.")) }
+            for prior in &seen {
+                if str.eq_ignore_case(&prior, text) { return Err(explain(key, "Duplicate subcircuit port.")) }
+            }
+            seen.push(name(text)).unwrap()
+            p.definitions.push(32)
+            p.definitions.extend(text)
+        }
+        p.definitions.push(10)
+        var entries = json.iter(elements)
+        while let Some(line) = json.next(&mut entries) {
+            if !subpart(&mut p.definitions, json.as_str(line).unwrap_or(""), cfg) {
+                return Err(explain(key, "Check the subcircuit elements. Only primitive devices are supported."))
+            }
+        }
+        fmt.push(&mut p.definitions, ".ends {}\n", key)
+    }
+    Ok(())
+}

@@ -1,0 +1,116 @@
+use circuit as c
+use str
+use fmt
+use encoding.json
+use collections.map
+
+fn vector(p: &mut Plan, s: &[u8]) -> usize {
+    for i in 0..p.vectors.len() {
+        if str.eq_ignore_case(&p.vectors[i], s) { return i + 1 }
+    }
+    var key: Vector = []
+    key.extend(s)
+    p.vectors.push(key)
+    p.vectors.len()
+}
+
+fn voltage(p: &mut Plan, n: u32) -> Result<usize, Status> {
+    if n == 0 { return Ok(0) }
+    var active = false
+    for v in &p.nodes { if v == n { active = true
+        break } }
+    if !active { return Err(fail("A voltage probe is outside the simulated circuit.")) }
+    var buf: [u8; 32] = undefined
+    let size = fmt.write(&mut buf, "v(n{})", n).unwrap()
+    Ok(vector(p, &buf[0..size]))
+}
+
+fn current(p: &mut Plan, id: &[u8]) -> Result<usize, Status> {
+    let i = device_index(p, str.trim(id)).ok_or(explain(id, "A current probe needs an active device."))?
+    var buf: [u8; 84] = undefined
+    var size: usize = 0
+    if p.devices[i].kind == b'V' {
+        size = fmt.write(&mut buf, "i({})", &p.devices[i].spice).unwrap()
+    } else {
+        // SPICE exposes branch current for voltage sources. Insert a zero
+        // volt ammeter at the first mapped terminal for everything else.
+        p.devices[i].sensor = true
+        size = fmt.write(&mut buf, "i(V__sense{})", i).unwrap()
+    }
+    Ok(vector(p, &buf[0..size]))
+}
+
+fn add_probe(p: &mut Plan, text: &[u8], amps: bool, a: usize, b: usize) -> Result<(), Status> {
+    if p.probes.len() >= MAX_PROBES { return Err(fail("Choose up to 96 explicit probes.")) }
+    if text.len() == 0 || text.len() > 256 || (a == 0 && b == 0) { return Err(fail("Probe an active signal with a name up to 256 bytes.")) }
+    for other in &p.probes {
+        if str.eq(text, &other.name) { return Err(explain(text, "This probe was selected twice.")) }
+    }
+    p.probes.push(Probe { name: label(text), amps: amps, a: a, b: b })
+    Ok(())
+}
+
+fn read_probe(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, arg: &[u8]) -> Result<(), Status> {
+    let probe = str.trim(arg)
+    let err = fail("Use V(OUT), V(OUT,IN), V(R1.1) or I(R1) for a probe.")
+    if probe.len() < 4 || probe[1] != 40 || probe[probe.len() - 1] != 41 { return Err(err) }
+    let body = &probe[2..probe.len() - 1]
+    match str.upper(probe[0]) {
+        b'V' => {
+            var pair = str.split(body, 44)
+            let a = user_net(p, g, s, pair.next().unwrap_or(""))?
+            let b = user_net(p, g, s, pair.next().unwrap_or("0"))?
+            if pair.next().is_some() { return Err(err) }
+            let va = voltage(p, a)?
+            let vb = voltage(p, b)?
+            add_probe(p, probe, false, va, vb)
+        }
+        b'I' => {
+            let channel = current(p, body)?
+            add_probe(p, probe, true, channel, 0)
+        }
+        _ => Err(err),
+    }
+}
+
+fn read_probes(p: &mut Plan, g: &mut c.Graph, s: &c.Sheet, list: json.Value) -> Result<(), Status> {
+    if json.exists(list) && !json.is_array(list) { return Err(fail("Specify an array of voltage and current probes.")) }
+    if json.len(list) > 0 {
+        var items = json.iter(list)
+        while let Some(item) = json.next(&mut items) {
+            var text: [u8; 256] = undefined
+            read_probe(p, g, s, json.text(item, &mut text).unwrap_or(""))?
+        }
+    } else {
+        var names: [map.Slot<u32, usize>; >..] = []
+        for i in 0..s.parts.len() {
+            let part = &s.parts[i]
+            if c.named(part.kind) {
+                let _ = map.insert(&mut names, c.graph_net(g, part.at), i)
+            }
+        }
+        var seen: [map.Slot<u32, bool>; >..] = []
+        for node in &p.nodes {
+            if node == 0 || map.insert(&mut seen, node, true).is_some() { continue }
+            var buf: [u8; 256] = undefined
+            var size: usize = 0
+            if let Some(i) = map.get(&names, node) {
+                size = fmt.write(&mut buf, "V({})", &s.parts[i].value).unwrap()
+            } else {
+                size = fmt.write(&mut buf, "V(unnamed net {})", node).unwrap()
+            }
+            let v = voltage(p, node)?
+            add_probe(p, &buf[0..size], false, v, 0)?
+        }
+        for i in 0..p.devices.len() {
+            if p.devices[i].kind != b'V' { continue }
+            let id = p.devices[i].id
+            let channel = current(p, &id)?
+            var buf: [u8; 84] = undefined
+            let size = fmt.write(&mut buf, "I({})", &id).unwrap()
+            add_probe(p, &buf[0..size], true, channel, 0)?
+        }
+    }
+    if p.probes.len() == 0 { return Err(fail("Select at least one active voltage or current probe.")) }
+    Ok(())
+}
