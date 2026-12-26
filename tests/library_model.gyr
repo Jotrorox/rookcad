@@ -2,6 +2,10 @@ use symbols as sy
 use circuit as c
 use str
 use fmt
+use project
+use os.file
+use os.temp
+use os.dir
 
 fn large_device(sym: &mut sy.Symbol) {
     sym.name.extend("Digital controller")
@@ -78,4 +82,48 @@ fn high_pin_count_routes_and_checks_every_terminal() {
     assert(c.move_part(&mut s, 0, moved, false) && c.valid(&s))
     assert(c.recheck(&mut g, &s).errors == 0)
     assert(c.graph_net(&mut g, c.pt(7, 17)) == c.graph_net(&mut g, c.pt(12, 17)))
+}
+
+fn model_path(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn portable_library_retains_active_revisions_and_sparse_pin_overrides() {
+    var sym = sy.empty()
+    large_device(&mut sym)
+    var s = c.empty()
+    assert(c.intern(&mut s.library, &sym, "Local:Unused") != 0)
+    let a = c.from_symbol(&mut s, &sym, "Local:Controller", 20, 1, c.pt(0, 0)).unwrap()
+    var b = c.from_symbol(&mut s, &sym, "Local:Controller", 19, 2, c.pt(100, 100)).unwrap()
+    b.turn = 3
+    assert(c.place(&mut s, a) && c.place(&mut s, b))
+    assert(c.set_marked(&mut s, 0, 4, true) && c.set_marked(&mut s, 0, 4, false))
+    assert(c.set_alternate(&mut s, 0, 142, 1))
+    assert(c.set_marked(&mut s, 1, 143, true))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-library-", &mut root).unwrap()
+    let path = model_path(&root, "sheet.rooksch")
+    let next = model_path(&root, "roundtrip.rooksch")
+    assert(project.write_new(&s, &path))
+    assert(!project.write_new(&s, &path))
+    var t = c.empty()
+    assert(project.load(&mut t, &path))
+    assert(t.library.entries.len() == 1 && t.library.choices.len() == 2)
+    assert(t.parts[0].uid == 19 && c.terminal_marked(&t, &t.parts[0], 143))
+    assert(t.parts[0].turn == 3 && !c.terminal_marked(&t, &t.parts[1], 143))
+    assert(str.eq(c.terminal_name(&t, &t.parts[1], 142), "SPI1_MISO"))
+    assert(project.write_new(&t, &next))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path, &mut bytes).unwrap()
+    var again: [u8; >..] = []
+    let _ = file.read_to(&next, &mut again).unwrap()
+    assert(str.eq(&bytes, &again) && !str.contains(&bytes, "Local:Unused"))
+    file.remove(&path).unwrap()
+    file.remove(&next).unwrap()
+    dir.remove(&root).unwrap()
 }

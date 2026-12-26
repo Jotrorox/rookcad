@@ -1,0 +1,118 @@
+use circuit as c
+use symbols as sy
+use encoding.json
+use encoding.json.write.Writer
+
+// Serialize only the definitions reachable from placed components. File
+// keys follow the UID-ordered placements, independent of undo and clipboard
+// history. Every symbol is self-contained, including its alternate pins.
+struct Reference { key: u32, start: u32, count: u32 }
+
+fn write_library(w: &mut Writer, s: &c.Sheet, order: &[usize], keys: &mut [u32; >..]) {
+    let a = &s.library
+    if a.entries.len() == 0 { return }
+    for _i in 0..a.entries.len() { keys.push(0) }
+    var key: u32 = 0
+    var choices: usize = 0
+    for i in order {
+        let p = &s.parts[i]
+        if p.symbol == 0 { continue }
+        choices += p.choice_count as usize
+        let j = p.symbol as usize - 1
+        if keys[j] != 0 { continue }
+        if key == 0 { w.key("library").begin_array() }
+        key += 1
+        keys[j] = key
+        let e = &a.entries[j]
+        w.begin_object().key("meta")
+        json.encode(w, &e.meta)
+        w.key("pins").begin_array()
+        for k in e.pin..e.pin + e.pins { json.encode(w, &a.pins[k]) }
+        w.end()
+        w.key("strokes").begin_array()
+        for k in e.stroke..e.stroke + e.strokes { json.encode(w, &a.strokes[k]) }
+        w.end()
+        w.key("texts").begin_array()
+        for k in e.text..e.text + e.texts { json.encode(w, &a.texts[k]) }
+        w.end()
+        w.key("alternates").begin_array()
+        for k in e.alt..e.alt + e.alts { json.encode(w, &a.alternates[k]) }
+        w.end()
+        w.key("fields").begin_array()
+        for k in e.field..e.field + e.fields { json.encode(w, &a.fields[k]) }
+        w.end()
+        w.end()
+    }
+    if key == 0 { return }
+    w.end()
+    if choices == 0 { return }
+    w.key("overrides").begin_array()
+    for i in order {
+        let p = &s.parts[i]
+        for j in 0..p.choice_count as usize { json.encode(w, &a.choices[p.choice as usize + j]) }
+    }
+    w.end()
+}
+
+fn read_component(a: &mut c.Library, v: json.Value) -> bool {
+    var sym = sy.empty()
+    let meta = match json.decode<c.Attributes>(json.get(v, "meta")) { Ok(m) => m, Err(_) => return false }
+    c.set_attributes(&mut sym, &meta)
+    let pins = json.get(v, "pins")
+    if !json.is_array(pins) || json.len(pins) > c.MAX_PINS { return false }
+    var it_pins = json.iter(pins)
+    while let Some(item) = json.next(&mut it_pins) {
+        let x = match json.decode<sy.Pin>(item) { Ok(x) => x, Err(_) => return false }
+        sym.pins.push(x)
+    }
+    let strokes = json.get(v, "strokes")
+    if !json.is_array(strokes) || json.len(strokes) > c.MAX_STROKES { return false }
+    var it_strokes = json.iter(strokes)
+    while let Some(item) = json.next(&mut it_strokes) {
+        let x = match json.decode<sy.Stroke>(item) { Ok(x) => x, Err(_) => return false }
+        sym.strokes.push(x)
+    }
+    let texts = json.get(v, "texts")
+    if !json.is_array(texts) || json.len(texts) > c.MAX_STROKES { return false }
+    var it_texts = json.iter(texts)
+    while let Some(item) = json.next(&mut it_texts) {
+        let x = match json.decode<sy.Text>(item) { Ok(x) => x, Err(_) => return false }
+        sym.texts.push(x)
+    }
+    let alternates = json.get(v, "alternates")
+    if !json.is_array(alternates) || json.len(alternates) > c.MAX_STROKES { return false }
+    var it_alternates = json.iter(alternates)
+    while let Some(item) = json.next(&mut it_alternates) {
+        let x = match json.decode<sy.Alternate>(item) { Ok(x) => x, Err(_) => return false }
+        sym.alternates.push(x)
+    }
+    let fields = json.get(v, "fields")
+    if !json.is_array(fields) || json.len(fields) > c.MAX_STROKES { return false }
+    var it_fields = json.iter(fields)
+    while let Some(item) = json.next(&mut it_fields) {
+        let x = match json.decode<sy.Property>(item) { Ok(x) => x, Err(_) => return false }
+        sym.fields.push(x)
+    }
+    let expected = a.entries.len() + 1
+    c.intern(a, &sym, &meta.id) as usize == expected
+}
+
+fn read_library(s: &mut c.Sheet, root: json.Value, ver: u8) -> bool {
+    if !json.has(root, "library") { return !json.has(root, "overrides") }
+    let entries = json.get(root, "library")
+    if ver < 3 || !json.is_array(entries) || json.len(entries) > c.PARTS { return false }
+    var it = json.iter(entries)
+    while let Some(item) = json.next(&mut it) {
+        if !read_component(&mut s.library, item) || s.library.pins.len() > c.TOTAL_PINS { return false }
+    }
+    if json.has(root, "overrides") {
+        let overrides = json.get(root, "overrides")
+        if !json.is_array(overrides) || json.len(overrides) > c.TOTAL_PINS { return false }
+        var values = json.iter(overrides)
+        while let Some(item) = json.next(&mut values) {
+            let v = match json.decode<c.PinChoice>(item) { Ok(x) => x, Err(_) => return false }
+            s.library.choices.push(v)
+        }
+    }
+    true
+}

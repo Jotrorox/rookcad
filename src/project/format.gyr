@@ -13,6 +13,7 @@ struct Properties {
     locked: bool, group: ID, dnp: bool, exclude_bom: bool, exclude_board: bool,
 }
 struct Symbol {
+    component: Option<Reference>,
     properties: Option<Properties>,
     id: ID, kind: u8, definition: Option<u16>, number: u32, at: Point, turn: u8, mirror: bool,
     value: [u8; ..192], footprint: [u8; ..256], mpn: [u8; ..96], nc: u8,
@@ -48,6 +49,9 @@ fn encode(s: &Sheet, out: &mut [u8]) -> Result<usize, Full> {
     w.begin_object().key("version").uint(c.VERSION as u64).key("project").str(&decimal(s.project)).key("grid_nm").int(s.grid)
     w.key("kiid").str(&s.kiid)
     write_definitions(&mut w, s)
+    var keys: [u32; >..] = []
+    write_library(&mut w, s, &parts, &mut keys)
+    var choice: u32 = 0
     w.key("parts").begin_array()
     for i in &parts {
         let p = &s.parts[i]
@@ -56,7 +60,12 @@ fn encode(s: &Sheet, out: &mut [u8]) -> Result<usize, Full> {
             Some(Properties { kiid: p.kiid, refbase: p.refbase, unit: p.unit, units: p.units, package: decimal(p.package),
                 locked: p.locked, group: decimal(p.group), dnp: p.dnp, exclude_bom: p.exclude_bom, exclude_board: p.exclude_board })
         } else { None }
-        let v = Symbol { properties: properties, id: decimal(p.uid), kind: p.kind, definition: Some(p.definition), number: p.number, at: p.at, turn: p.turn,
+        let ref: Option<Reference> = if p.symbol == 0 { None } else {
+            let offset = choice
+            choice += p.choice_count
+            Some(Reference { key: keys[p.symbol as usize - 1], start: offset, count: p.choice_count })
+        }
+        let v = Symbol { component: ref, properties: properties, id: decimal(p.uid), kind: p.kind, definition: Some(p.definition), number: p.number, at: p.at, turn: p.turn,
             mirror: p.mirror, value: p.value, footprint: p.footprint, mpn: p.mpn, nc: p.nc, external: p.external, table: p.table, fields: Some(p.fields) }
         json.encode(&mut w, &v)
     }
@@ -87,6 +96,7 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
         if kiid.len() > 36 { return false }
         staging.kiid.extend(kiid)
     }
+    if !read_library(staging, v, ver) { return false }
     var items = json.iter(parts)
     while let Some(item) = json.next(&mut items) {
         if staging.parts.len() >= c.PARTS { return false }
@@ -103,6 +113,14 @@ fn decode(v: json.Value, staging: &mut Sheet) -> bool {
             if !valid_point(t.at, ver) || (ver >= 2 && (t.definition.is_none() || t.fields.is_none())) { return false }
             p = Part { uid: str.parse_u64(&t.id).unwrap_or(0), kind: t.kind, definition: t.definition.unwrap_or(1), number: t.number, at: t.at, turn: t.turn,
                 mirror: t.mirror, value: t.value, footprint: t.footprint, mpn: t.mpn, nc: t.nc, external: t.external, table: t.table, fields: t.fields.unwrap_or([]), ..c.make_part_v1(0, c.NOTE, 1, t.at) }
+            if let Some(link) = t.component {
+                if ver < 3 || t.kind != c.COMPONENT || link.key == 0 || link.key as usize > staging.library.entries.len() ||
+                    link.start as usize + link.count as usize > staging.library.choices.len() { return false }
+                p.symbol = link.key
+                p.pin_count = staging.library.entries[p.symbol as usize - 1].pins as u32
+                p.choice = if link.count == 0 { 0 } else { link.start }
+                p.choice_count = link.count
+            } else if t.kind == c.COMPONENT { return false }
             if let Some(extra) = t.properties {
                 if ver < 3 { return false }
                 p.kiid = extra.kiid
