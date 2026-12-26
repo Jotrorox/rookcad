@@ -1,6 +1,33 @@
 use encoding.json.write.Writer
 use fmt
 use circuit as c
+use collections.map
+
+// The same source UID occurs in every channel. Resolve references after
+// collection so early sheet diagnostics also use project annotation.
+fn identify_issues(p: &mut Project) {
+    if p.issues.len() == 0 && p.waivers.len() == 0 { return }
+    var owners: [map.Slot<(usize, u64), usize>; >..] = []
+    for i in 0..p.components.len() {
+        let v = &p.components[i]
+        let _ = map.insert(&mut owners, (v.sheet, v.uid), i)
+    }
+    for i in 0..p.issues.len() {
+        let x = &mut p.issues[i]
+        x.component = map.get(&owners, (x.sheet, x.uid)).unwrap_or(NONE)
+    }
+    for i in 0..p.waivers.len() {
+        let v = &mut p.waivers[i]
+        v.component = map.get(&owners, (v.sheet, v.key.uid)).unwrap_or(NONE)
+    }
+}
+
+fn write_owner(w: &mut Writer, p: &Project, i: usize) {
+    if i >= p.components.len() { return }
+    let item = &p.components[i]
+    w.key("reference").str(&item.reference)
+    if item.units > 1 { w.key("unit").uint(item.unit as u64) }
+}
 
 pub type CheckTag = [u8; ..384]
 
@@ -34,6 +61,7 @@ fn diagnostics(w: &mut Writer, p: &Project) {
     for x in &p.issues {
         w.begin_object().key("severity").str(if x.error { "error" } else { "warning" })
         w.key("message").str(&x.message)
+        write_owner(w, p, x.component)
         if x.code != 0 {
             w.key("rule").str(c.rule_key(x.code)).key("target").str(&issue_tag(p, x))
             if x.pin.len() != 0 { w.key("pin").str(&x.pin) }
@@ -50,6 +78,7 @@ fn diagnostics(w: &mut Writer, p: &Project) {
     w.key("exclusions").begin_array()
     for v in &p.waivers {
         w.begin_object().key("target").str(&waiver_tag(p, v)).key("sheet").str(&p.sheets[v.sheet].id)
+        write_owner(w, p, v.component)
         w.key("rule").str(c.rule_key(v.key.code)).key("reason").str(&v.key.reason).key("present").boolean(v.present).end()
     }
     w.end()
