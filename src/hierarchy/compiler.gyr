@@ -81,12 +81,14 @@ fn label(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, node: us
     let id = match intern.try_intern(&mut g.names, text) { Ok(k) => k, Err(_) => return false }
     let i = p.labels.len()
     let key = (sheet, id)
-    if !map.contains(&g.labels, key) { let _ = map.insert(&mut g.labels, key, i) }
+    if !map.contains(&g.labels, key) || (part.kind == c.PORT && part.kiid.len() != 0 && part.label_source == 0) {
+        let _ = map.insert(&mut g.labels, key, i)
+    }
     let global = implicit || part.kind == c.GND || part.kind == c.POWER || part.kind == c.GLOBAL_LABEL ||
         map.contains(&g.declared, id)
     var name: Name = []
     name.extend(text)
-    p.labels.push(Label { sheet: sheet, uid: part.uid, at: at, name: name, global: global,
+    p.labels.push(Label { source: part.label_source, declared_bus: false, sheet: sheet, uid: part.uid, at: at, name: name, global: global,
         port: part.kind == c.PORT, shape: part.label_shape, angle: if implicit { 0 } else { (5 - part.turn as u16) % 4 * 90 },
         kiid: part.kiid, net: node, implicit: implicit, identity: uid })
     if global {
@@ -138,9 +140,11 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
     }
     var index: [map.Slot<u32, usize>; >..] = []
     var flags = false
+    var bus_names = false
     for i in 0..s.parts.len() {
         let part = &s.parts[i]
         if dr.class_flag(part) { flags = true }
+        if dr.bus_item(part) == dr.BUS_NAME { bus_names = true }
         extend_bounds(inst, part.at)
         if part.symbol != 0 {
             let (low, high) = c.symbol_bounds(s, part)
@@ -185,6 +189,7 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
         if node == NONE { return false }
         p.wires.push(WireNet { sheet: sheet, net: node, wire: w })
     }
+    if bus_names { declared_members(p, g, sheet, s) }
     if flags && !collect_directives(p, g, sheet, s, &mut graph, &index, start) { return false }
     if inst.low.x > inst.high.x {
         inst.low = c.nm(0, 0)
@@ -272,9 +277,21 @@ fn prefer(p: &Project, candidate: usize, prior: usize) -> bool {
     let a = &p.labels[candidate]
     let b = &p.labels[prior]
     if a.global != b.global { return a.global }
+    // A named supply takes precedence over a hidden pin default. Global
+    // names have no sheet path, so their order is independent of depth.
+    if a.global {
+        if a.implicit != b.implicit { return !a.implicit }
+        if !str.eq(&a.name, &b.name) { return str.less(&a.name, &b.name) }
+    }
+    let virtual_a = generated_label(a)
+    let virtual_b = generated_label(b)
+    if virtual_a != virtual_b { return !virtual_a }
     let da = p.sheets[a.sheet].depth
     let db = p.sheets[b.sheet].depth
     if da != db { return da < db }
+    let port_a = a.port && a.source != c.BUS_MEMBER && !a.declared_bus
+    let port_b = b.port && b.source != c.BUS_MEMBER && !b.declared_bus
+    if !a.global && port_a != port_b { return !port_a }
     if a.sheet == b.sheet { return str.less(&a.name, &b.name) }
     str.less(&p.sheets[a.sheet].id, &p.sheets[b.sheet].id)
 }

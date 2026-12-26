@@ -130,10 +130,14 @@ fn at(w: &mut Writer, x: i64, y: i64) {
     emit(w, "{:.6} {:.6}", x as f64 / 1000000.0, y as f64 / 1000000.0)
 }
 
-fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, angle: u16) {
-    add_str(w, if label.global { "\n (global_label " } else { "\n (label " })
+fn original_port(label: &Label) -> bool {
+    label.port && label.kiid.len() != 0 && label.source == 0 && !label.global
+}
+
+fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, angle: u16, port: bool) {
+    add_str(w, if port { "\n (hierarchical_label " } else if label.global { "\n (global_label " } else { "\n (label " })
     quoted(w, &label.name)
-    if label.global { emit(w, " (shape {})", c.tag_name(label.shape)) }
+    if label.global || port { emit(w, " (shape {})", c.tag_name(label.shape)) }
     add_str(w, " (at ")
     at(w, x, y)
     emit(w, " {}) (effects (font (size 1.27 1.27)) (justify {})) (uuid \"{}\"))",
@@ -167,7 +171,7 @@ fn lead(w: &mut Writer, p: &Project, b: &Book, index: usize, x: i64, y: i64, par
         emit(w, " 180) (effects (font (size 1.27 1.27)) (justify right)) (uuid \"{}\"))", &identifier(b.project, key, 804))
     }
     let n = if parent { link.parent } else { link.local }
-    k_label(w, &p.labels[n], endpoint * c.GRID, y * c.GRID, identifier(b.project, key, if parent { 805 } else { 806 }), if parent { 180 } else { 0 })
+    k_label(w, &p.labels[n], endpoint * c.GRID, y * c.GRID, identifier(b.project, key, if parent { 805 } else { 806 }), if parent { 180 } else { 0 }, false)
 }
 
 fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], x: i64, y: i64, width: i64,
@@ -242,6 +246,10 @@ fn interfaces(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8],
     var y: i64 = 20
     j = page.first_link
     while j != NONE {
+        if original_port(&p.labels[p.links[j].local]) {
+            j = b.next_link[j]
+            continue
+        }
         lead(w, p, b, j, x, y, false)
         right = right.max(x + reach + 6)
         bottom = bottom.max(y)
@@ -331,12 +339,15 @@ fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], 
         }
         for j in instance.first_label..instance.end_label {
             let label = &p.labels[j]
+            // A restored sheet pin is already a physical endpoint. Writing
+            // its temporary name here would rename the net in KiCad.
+            if label.source == c.SHEET_CONTACT && placed.enabled && map.contains(&placed.angles, label.uid) { continue }
             // KiCad ERC requires an attachment on a lone hidden power pin.
             // A global label preserves its named connection without a wire.
             if label.implicit && map.insert(&mut written, (label.at.x, label.at.y), true).is_some() { continue }
             let id = if !label.implicit && instance.kiid.len() != 0 && label.kiid.len() != 0 { label.kiid }
                 else { identifier(b.project, interface_key(instance, label), if label.implicit { 809 } else { 808 }) }
-            k_label(w, label, label.at.x + 115 * c.GRID, label.at.y + 80 * c.GRID, id, terminal_angle(placed, label))
+            k_label(w, label, label.at.x + 115 * c.GRID, label.at.y + 80 * c.GRID, id, terminal_angle(placed, label), original_port(label))
         }
         native_buses(w, b, instance, placed)
     }
