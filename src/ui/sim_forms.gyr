@@ -1,0 +1,213 @@
+use editor as ed
+use editor.Editor
+use simulation as sim
+use circuit as c
+use str
+use fmt
+use gfx
+
+static var sim_starts: [usize; 6] = [0; 6]
+
+fn sim_field_name(tab: u8, i: usize) -> &[u8] {
+    let a: [&[u8]; 6] = ["Analysis", "Probes", "Sweep", "Ground", "Temp. (°C)", "Title"]
+    let p: [&[u8]; 6] = ["Device", "Pin order", "Value", "Model", "Initial", "Enabled"]
+    let s: [&[u8]; 4] = ["Name", "Positive", "Negative", "Waveform"]
+    let m: [&[u8]; 3] = ["Name", "Type", "Parameters"]
+    match tab {
+        sim.ANALYSIS_TAB => a[i], sim.DEVICES_TAB => p[i], sim.SOURCES_TAB => s[i], _ => m[i],
+    }
+}
+
+fn sim_suggestion(e: &Editor, tab: u8, i: usize) -> &[u8] {
+    let a: [&[u8]; 6] = ["op", "All active node voltages and voltage source currents", "Optional     R1 470 1k 2k2", "GND or 0", "Simulator default", "Circuit simulation"]
+    let s: [&[u8]; 4] = ["Vtest or Itest", "Input label or pin, e.g. J1.1", "0", "DC 3.3 AC 1"]
+    let m: [&[u8]; 3] = ["ExampleLED", "D", "IS=1e-20 N=2 RS=8"]
+    if tab == sim.ANALYSIS_TAB { return a[i] }
+    if tab == sim.SOURCES_TAB { return s[i] }
+    if tab == sim.MODELS_TAB { return m[i] }
+    let id = ed.sim_part(ed.sim_form().index)
+    if id >= e.sheet.parts.len() { return "" }
+    let p = &e.sheet.parts[id]
+    let fallback: &[u8] = match i {
+        0 => sim.default_device(p),
+        1 => sim.field(p, "Spice.Pins"),
+        2 => sim.field(p, "Spice.Value"),
+        3 => sim.field(p, "Spice.Model"),
+        4 => sim.field(p, "Spice.IC"),
+        _ => "",
+    }
+    if fallback.len() > 0 { return fallback }
+    match i {
+        0 => "Assign device or skip",
+        1 => if p.kind == c.LED { "2 1" } else { "Symbol pin order" },
+        2 => &p.value,
+        3 => "Named model or subcircuit",
+        4 => "Optional capacitor voltage or inductor current",
+        _ => if p.dnp { "false (DNP)" } else { "true" },
+    }
+}
+
+fn sim_hint(tab: u8, i: usize) -> &[u8] {
+    if tab == sim.ANALYSIS_TAB {
+        return match i {
+            0 => "Use op, tran STEP STOP, ac dec POINTS START STOP, or dc SOURCE START STOP STEP.",
+            1 => "Select signals on the sheet or enter probes separated by spaces, e.g. V(OUT) V(OUT,IN) I(R1).",
+            2 => "Compare up to 32 R, C or L values. Start with a reference, for example R1 470 1k 2k2.",
+            3 => "Enter a net label or physical pin number such as J1.2, or select ground on the canvas.",
+            4 => "Set the circuit temperature in degrees Celsius. Leave blank to use the ngspice default.",
+            5 => "Use a short title for the report. Setup changes stay separate from the schematic.",
+            _ => "Add virtual sources in Sources, assign device models in Devices, or load a saved setup.",
+        }
+    }
+    if tab == sim.DEVICES_TAB {
+        return match i {
+            0 => "R C L   •   V I   •   D Q J M   •   E G   •   X for a subcircuit   •   skip to omit",
+            1 => "For a reversed diode, use physical pin numbers in model order, such as 2 1.",
+            2 => "Use engineering notation such as 4k7 or a source waveform like DC 5 AC 1.",
+            3 => "Assign a name from Models or a subcircuit in the setup.",
+            4 => "For a capacitor enter volts. For an inductor enter amperes.",
+            5 => "True includes this device. False excludes it. Blank follows the DNP flag.",
+            _ => "Empty fields inherit the schematic. Pin order follows the SPICE model.",
+        }
+    }
+    if tab == sim.SOURCES_TAB {
+        return match i {
+            0 => "Use V for a voltage source or I for current, followed by a unique name.",
+            1 | 2 => "Select a terminal on the sheet or enter a net label or pin, e.g. J1.1.",
+            _ => "Add DC, AC or time-domain stimulus without changing the schematic.",
+        }
+    }
+    "Define semiconductor models here, then assign each name in Devices."
+}
+
+fn sim_input(d: &mut Draw, e: &Editor, b: SimBox, tab: u8, i: usize) {
+    let field = &ed.sim_form().fields[i]
+    let state = ed.sim_edit()
+    let active = state.field == i
+    let x = b.x + 10.0
+    let y = b.y + b.h * 0.5 + 4.5
+    let a = d.scale
+    let ink = if active { MINT } else if sim_over(e, b) { BLUE } else { SIM_EDGE }
+    rect(d, b.x, b.y, b.w, b.h, 6.0, ink)
+    rect(d, b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0, 5.0, SIM_DARK)
+    gfx.push_clip(d.r, (b.x + 7.0) * a, b.y * a, (b.w - 14.0) * a, b.h * a)
+    let size: f32 = 13.0
+    let v = &field.text
+    var start: usize = 0
+    if active {
+        let fit = ((b.w - 24.0) / 8.0).max(1.0) as usize
+        if state.cursor > fit { start = state.cursor - fit }
+        while start > 0 && start < v.len() && v[start] & 0xC0 == 0x80 { start -= 1 }
+        let px = (size * a).round()
+        let cursor = x + run_width(d.mono, px, &v[start..state.cursor]) / a
+        if state.anchor != state.cursor {
+            let other = x + run_width(d.mono, px, &v[start..state.anchor.max(start)]) / a
+            rect(d, cursor.min(other), b.y + 5.0, (cursor - other).abs(), b.h - 10.0, 2.0, 0x305477)
+        }
+        rect(d, cursor, b.y + 6.0, 1.0, b.h - 12.0, 0.0, MINT)
+    }
+    sim_starts[i] = start
+    if field.readonly { text(d, x, y, 13.0, "Edit this value in the JSON file", WARM) } else if v.len() == 0 && !active { text(d, x, y, 13.0, sim_suggestion(e, tab, i), MUTED) } else { mono(d, x, y, size, &v[start..v.len()], FG, false) }
+    gfx.pop_clip(d.r)
+    sim_register(b, SIM_FIELD, i)
+}
+
+fn sim_list(d: &mut Draw, e: &Editor, b: SimBox) {
+    let f = ed.sim_form()
+    let n = ed.sim_entries()
+    let first = ed.sim_edit().first
+    rect(d, b.x + 185.0, b.y, 1.0, b.h, 0.0, EDGE)
+    var buf: [u8; 100] = undefined
+    let size = fmt.write(&mut buf, "{} entries", n).unwrap()
+    text(d, b.x + 4.0, b.y + 21.0, 13.0, &buf[0..size], MUTED)
+    if n > ed.SIM_ROWS {
+        sim_cmd(d, e, b.x + 98.0, b.y, 32.0, "−", SIM_SCROLL, 0)
+        sim_cmd(d, e, b.x + 136.0, b.y, 32.0, "+", SIM_SCROLL, 1)
+    }
+    for i in first..(first + ed.SIM_ROWS).min(n) {
+        let q = SimBox { x: b.x, y: b.y + 43.0 + (i - first) as f32 * 35.0, w: 168.0, h: 33.0 }
+        let active = f.index == i
+        if active || sim_over(e, q) { rect(d, q.x, q.y, q.w, q.h, 5.0, if active { ACTIVE } else { HOVER }) }
+        let color = if active { MINT } else { FG }
+        if f.tab == sim.DEVICES_TAB {
+            let id = ed.sim_part(i)
+            if id < e.sheet.parts.len() {
+                let p = &e.sheet.parts[id]
+                let ref = sim.reference(p)
+                sim_label(d, q.x + 10.0, q.y + 21.0, 62.0, &ref, color)
+                sim_label(d, q.x + 77.0, q.y + 21.0, 86.0, &p.value, MUTED)
+            }
+        } else { sim_label(d, q.x + 10.0, q.y + 21.0, q.w - 18.0, &f.names[i], color) }
+        sim_register(q, SIM_SELECT, i)
+    }
+    if f.tab != sim.DEVICES_TAB {
+        sim_cmd(d, e, b.x, b.y + b.h - 32.0, 168.0, if f.tab == sim.SOURCES_TAB { "+ New source" } else { "+ New model" }, SIM_ADD, 0)
+    }
+}
+
+fn sim_choices(d: &mut Draw, e: &Editor, b: SimBox, tab: u8) {
+    let count: usize = match tab { sim.DEVICES_TAB => 13, sim.MODELS_TAB => 7, _ => 4 }
+    let width: f32 = match tab { sim.ANALYSIS_TAB => 134.0, sim.DEVICES_TAB => 42.0, sim.MODELS_TAB => 74.0, _ => 113.0 }
+    let context = ed.sim_form()
+    for i in 0..count {
+        let label = ed.sim_choice(tab, i)
+        let q = SimBox { x: b.x + i as f32 * (width + 6.0), y: b.y, w: width, h: 32.0 }
+        var active = false
+        if tab == sim.ANALYSIS_TAB {
+            let commands: [&[u8]; 4] = ["op", "tran", "ac", "dc"]
+            let raw = &context.fields[0].text
+            var words = str.fields(str.strip_prefix(raw, ".").unwrap_or(raw))
+            active = str.eq_ignore_case(words.next().unwrap_or("op"), commands[i])
+        } else if tab == sim.DEVICES_TAB || tab == sim.MODELS_TAB {
+            active = str.eq_ignore_case(&context.fields[if tab == sim.DEVICES_TAB { 0 } else { 1 }].text, label)
+        }
+        if active {
+            rect(d, q.x, q.y, q.w, q.h, 5.0, ACTIVE)
+            sim_center(d, q, label, MINT)
+        } else { sim_button(d, e, q, label, false) }
+        sim_register(q, SIM_PRESET, i)
+    }
+    if tab == sim.ANALYSIS_TAB && e.example { sim_cmd(d, e, b.x + b.w - 136.0, b.y, 136.0, "Example supply", SIM_EXAMPLE, 0) }
+}
+
+fn sim_form(d: &mut Draw, e: &Editor, area: SimBox) {
+    let f = ed.sim_form()
+    let tab = f.tab
+    var b = area
+    if tab != sim.ANALYSIS_TAB {
+        sim_list(d, e, area)
+        b.x += 206.0
+        b.w -= 206.0
+    }
+    sim_choices(d, e, b, tab)
+    let step = ((b.h - 129.0) / 6.0).min(60.0)
+    let right = b.x + b.w
+    let n = sim.form_length(tab)
+    for i in 0..n {
+        let y = b.y + 48.0 + i as f32 * step
+        let q = SimBox { x: b.x + 102.0, y: y, w: b.w - 102.0, h: 34.0 }
+        text(d, b.x, y + 22.0, 14.0, sim_field_name(tab, i), if ed.sim_edit().field == i { MINT } else { MUTED })
+        var input = q
+        if tab == sim.ANALYSIS_TAB && i == 1 {
+            input.w -= 197.0
+            sim_cmd(d, e, right - 189.0, y + 1.0, 90.0, "+ Voltage", SIM_PICK, ed.PICK_VOLTS as usize)
+            sim_cmd(d, e, right - 91.0, y + 1.0, 91.0, "+ Current", SIM_PICK, ed.PICK_AMPS as usize)
+        } else if (tab == sim.ANALYSIS_TAB && i == 3) || (tab == sim.SOURCES_TAB && (i == 1 || i == 2)) {
+            input.w -= 120.0
+            let pick = if i == 3 { ed.PICK_GROUND } else if i == 1 { ed.PICK_PLUS } else { ed.PICK_MINUS }
+            sim_cmd(d, e, right - 112.0, y + 1.0, 112.0, "Pick on sheet", SIM_PICK, pick as usize)
+        }
+        sim_input(d, e, input, tab, i)
+    }
+    sim_label(d, b.x, b.y + 60.0 + n as f32 * step, b.w, sim_hint(tab, ed.sim_edit().field), MUTED)
+    let last = b.y + b.h - 32.0
+    if tab != sim.ANALYSIS_TAB && f.exists {
+        sim_cmd(d, e, b.x, last, 140.0, if tab == sim.DEVICES_TAB { "Clear override" } else { "Remove" }, SIM_REMOVE, 0)
+    }
+    if sim.dirty_form(f) {
+        sim_cmd(d, e, right - 180.0, last, 80.0, "Revert", SIM_RESET, 0)
+        sim_cmd(d, e, right - 92.0, last, 92.0, "Apply", SIM_APPLY, 0)
+    } else if tab == sim.ANALYSIS_TAB {
+        text(d, b.x, last + 21.0, 13.0, "Tab moves between settings. Enter applies the current field.", MUTED)
+    }
+}

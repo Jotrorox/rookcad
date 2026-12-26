@@ -1,0 +1,314 @@
+use editor as ed
+use editor.Editor
+use simulation as sim
+use fmt
+use str
+use gfx
+
+// Cache one envelope per screen column so a cursor move never rescans a
+// large raw file. Retain the first, last and both extremes in each column.
+struct PlotBin { x: usize, first: f64, last: f64, low: f64, high: f64 }
+struct PlotTrace { channel: usize, start: usize, end: usize, track: usize }
+struct PlotScale { low: f64, high: f64, active: bool }
+const EMPTY_SCALE: PlotScale = PlotScale { low: 0.0, high: 0.0, active: false }
+static var plot_bins: [PlotBin; ..ed.WAVE_MAX * 1025] = []
+static var plot_traces: [PlotTrace; ..ed.WAVE_MAX] = []
+static var plot_limits: [PlotScale; 2] = [EMPTY_SCALE; 2]
+static var plot_revision: u64 = 0
+static var plot_width: usize = 0
+static var plot_box: SimBox = SimBox { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+fn trace_color(channel: usize) -> u32 {
+    let colors: [u32; 8] = [MINT, BLUE, WARM, 0xEF9CAD, 0xBFA9FF, 0x80D7EC, 0xF49D72, 0xC4E58E]
+    colors[channel % 8]
+}
+
+fn measure_text(value: f64, unit: &[u8]) -> [u8; ..48] {
+    var result: [u8; ..48] = []
+    var x = value
+    var i: usize = 5
+    let prefixes: [&[u8]; 10] = ["f", "p", "n", "µ", "m", "", "k", "M", "G", "T"]
+    if !str.starts_with(unit, "dB") && !str.eq(unit, "°") {
+        while x.abs() >= 999.9995 && i < 9 { i += 1
+            x /= 1000.0 }
+        while x != 0.0 && x.abs() < 0.9999995 && i > 0 { i -= 1
+            x *= 1000.0 }
+    }
+    var buf: [u8; 48] = undefined
+    var n: usize = 0
+    if x.abs() >= 10000.0 || (x != 0.0 && x.abs() < 0.001) {
+        n = fmt.write(&mut buf, "{:.2e}", value).unwrap_or(0)
+        i = 5
+    } else {
+        n = fmt.write(&mut buf, "{:.3}", x).unwrap_or(0)
+        while n > 0 && buf[n - 1] == b'0' { n -= 1 }
+        if n > 0 && buf[n - 1] == b'.' { n -= 1 }
+    }
+    if n > 0 && n + unit.len() < 44 { result.extend(&buf[0..n]) } else { result.extend("0") }
+    result.extend(" ")
+    result.extend(prefixes[i])
+    result.extend(unit)
+    result
+}
+
+fn sim_plot_cache(width: usize) {
+    let w = ed.sim_wave()
+    if plot_revision == w.revision && plot_width == width { return }
+    plot_revision = w.revision
+    plot_width = width
+    plot_traces.clear()
+    plot_bins.clear()
+    plot_limits = [EMPTY_SCALE; 2]
+    for i in 0..sim.result_channels() {
+        if !w.visible[i] { continue }
+        let start = plot_bins.len()
+        let track: usize = if w.mode != ed.WAVE_PHASE && sim.result_current(i) { 1 } else { 0 }
+        let limits = &mut plot_limits[track]
+        for j in w.lo..w.hi + 1 {
+            let v = ed.waveform_value(i, j)
+            if !limits.active {
+                limits.low = v
+                limits.high = v
+                limits.active = true
+            } else {
+                limits.low = limits.low.min(v)
+                limits.high = limits.high.max(v)
+            }
+            let column = (ed.waveform_fraction(j) * width as f64).round() as usize
+            if plot_bins.len() > start && plot_bins[plot_bins.len() - 1].x == column {
+                let b = &mut plot_bins[plot_bins.len() - 1]
+                b.low = b.low.min(v)
+                b.high = b.high.max(v)
+                b.last = v
+            } else { plot_bins.push(PlotBin { x: column, first: v, last: v, low: v, high: v }).unwrap() }
+        }
+        plot_traces.push(PlotTrace { channel: i, start: start, end: plot_bins.len(), track: track }).unwrap()
+    }
+    for i in 0..2 {
+        let limits = &mut plot_limits[i]
+        let delta = limits.high - limits.low
+        let pad = if delta != 0.0 { delta * 0.09 } else if limits.low != 0.0 { limits.low.abs() * 0.1 } else { 1.0 }
+        limits.low -= pad
+        limits.high += pad
+    }
+}
+
+fn y_pixel(v: f64, track: usize, box: SimBox) -> f32 {
+    let axis = &plot_limits[track]
+    box.y + box.h * ((axis.high - v) / (axis.high - axis.low)) as f32
+}
+
+fn draw_track(d: &mut Draw, b: SimBox, track: usize, compact: bool) {
+    let axis = &plot_limits[track]
+    let unit = ed.waveform_unit(track == 1)
+    let divisions: usize = if compact { 2 } else { 4 }
+    rect(d, b.x, b.y, b.w, b.h, 1.0, SIM_DARK)
+    for i in 0..divisions + 1 {
+        let v = axis.low + (axis.high - axis.low) * i as f64 / divisions as f64
+        let y = y_pixel(v, track, b)
+        ln(d, b.x, y, b.x + b.w, y, 1.0, EDGE)
+        let raw = measure_text(v, unit)
+        let size = (11.0 * d.scale).round()
+        let width = run_width(d.mono, size, &raw) / d.scale
+        mono(d, b.x - width - 8.0, y + 4.0, 11.0, &raw, MUTED, false)
+    }
+    for tick in 0..6 {
+        let x = b.x + tick as f32 * b.w / 5.0
+        ln(d, x, b.y, x, b.y + b.h, 1.0, EDGE)
+    }
+    if axis.low < 0.0 && axis.high > 0.0 {
+        let y = y_pixel(0.0, track, b)
+        ln(d, b.x, y, b.x + b.w, y, 1.0, 0x51637B)
+    }
+    for series in &plot_traces {
+        if series.track != track { continue }
+        let color = trace_color(series.channel)
+        var last_x: f32 = 0.0
+        var last_y: f32 = 0.0
+        for j in series.start..series.end {
+            let column = &plot_bins[j]
+            let x = b.x + b.w * column.x as f32 / plot_width as f32
+            if j > series.start { ln(d, last_x, last_y, x, y_pixel(column.first, track, b), 1.65, color) }
+            if column.low < column.high { ln(d, x, y_pixel(column.low, track, b), x, y_pixel(column.high, track, b), 1.65, color) }
+            last_x = x
+            last_y = y_pixel(column.last, track, b)
+        }
+    }
+    let marks = ed.sim_wave().marks
+    for i in 0..2 {
+        let x = b.x + b.w * ed.waveform_fraction(marks[i]) as f32
+        ln(d, x, b.y, x, b.y + b.h, if ed.sim_wave().active == i { 1.5 } else { 1.0 }, if i == 0 { BLUE } else { WARM })
+        for series in &plot_traces {
+            if series.track != track { continue }
+            let y = y_pixel(ed.waveform_value(series.channel, marks[i]), track, b)
+            rect(d, x - 4.0, y - 4.0, 8.0, 8.0, 4.0, SIM_DARK)
+            rect(d, x - 2.8, y - 2.8, 5.6, 5.6, 3.0, trace_color(series.channel))
+        }
+    }
+}
+
+fn trace_graph(d: &mut Draw, b: SimBox) {
+    plot_box = b
+    sim_plot_cache(b.w.round().max(1.0).min(1024.0) as usize)
+    let both = plot_limits[0].active && plot_limits[1].active
+    let h = if both { (b.h - 28.0) * 0.5 } else { b.h }
+    for track in 0..2 {
+        if !plot_limits[track].active { continue }
+        let offset = if both && track == 1 { h + 28.0 } else { 0.0 }
+        draw_track(d, SimBox { x: b.x, y: b.y + offset, w: b.w, h: h }, track, both)
+    }
+    for i in 0..6 {
+        let fraction = i as f64 / 5.0
+        let x = b.x + b.w * fraction as f32
+        let tick = measure_text(ed.waveform_axis_at(fraction), ed.waveform_axis_unit())
+        mono(d, x, b.y + b.h + 22.0, 11.0, &tick, MUTED, true)
+    }
+    for i in 0..2 {
+        let x = b.x + b.w * ed.waveform_fraction(ed.sim_wave().marks[i]) as f32
+        let fill = if i == 0 { BLUE } else { WARM }
+        let mark = SimBox { x: x - 10.0, y: b.y - 28.0, w: 20.0, h: 20.0 }
+        rect(d, mark.x, mark.y, mark.w, mark.h, 4.0, fill)
+        sim_center(d, mark, if i == 0 { "A" } else { "B" }, SIM_DARK)
+        sim_register(mark, SIM_PLOT, if i == 0 { ed.WAVE_A } else { ed.WAVE_B })
+    }
+    sim_register(b, SIM_PLOT, ed.WAVE_PLOT)
+}
+
+fn sim_op(d: &mut Draw, b: SimBox) {
+    let w = ed.sim_wave()
+    var largest: [f64; 2] = [0.0; 2]
+    for i in 0..sim.result_channels() {
+        if !w.visible[i] { continue }
+        let track: usize = if sim.result_current(i) { 1 } else { 0 }
+        largest[track] = largest[track].max(ed.waveform_value(i, 0).abs())
+    }
+    var count: usize = 0
+    let h = ((b.h - 32.0) / w.count as f32).min(76.0)
+    for kind in 0..2 {
+        for i in 0..sim.result_channels() {
+            if !w.visible[i] || sim.result_current(i) != (kind == 1) { continue }
+            let y = b.y + count as f32 * h
+            let value = ed.waveform_value(i, 0)
+            let label = measure_text(value, if kind == 1 { "A" } else { "V" })
+            let color = trace_color(i)
+            sim_label(d, b.x, y + 14.0, b.w - 165.0, sim.result_label(i), color)
+            mono(d, b.x + b.w - 135.0, y + 14.0, 13.0, &label, FG, false)
+            let fill: f32 = if largest[kind] == 0.0 { 0.0 } else { b.w * (value.abs() / largest[kind]) as f32 }
+            rect(d, b.x, y + 23.0, b.w, 6.0, 3.0, SIM_DARK)
+            if fill > 0.0 { rect(d, b.x, y + 23.0, fill, 6.0, 3.0, color) }
+            count += 1
+        }
+    }
+    text(d, b.x, b.y + b.h - 10.0, 12.0, "Bars show magnitude by unit. Positive current enters the first mapped pin.", MUTED)
+}
+
+fn wave_button(d: &mut Draw, e: &Editor, x: f32, y: f32, width: f32, label: &[u8], action: usize, selected: bool) {
+    let b = SimBox { x: x, y: y, w: width, h: 30.0 }
+    if selected {
+        rect(d, x, y, width, 30.0, 5.0, ACTIVE)
+        sim_center(d, b, label, MINT)
+    } else { sim_button(d, e, b, label, false) }
+    sim_register(b, SIM_PLOT, action)
+}
+
+fn probe_values(d: &mut Draw, e: &Editor, b: SimBox, op: bool) {
+    let w = ed.sim_wave()
+    let a = w.marks[0]
+    let z = w.marks[1]
+    let count = sim.result_channels()
+    let n = (w.first + ed.WAVE_ROWS).min(count)
+    var buf: [u8; 64] = undefined
+    let length = fmt.write(&mut buf, "Probes    {} / {}", w.count, count).unwrap()
+    text(d, b.x, b.y + 19.0, 14.0, &buf[0..length], FG)
+    if count > ed.WAVE_ROWS {
+        wave_button(d, e, b.x + b.w - 66.0, b.y, 30.0, "↑", ed.WAVE_UP, false)
+        wave_button(d, e, b.x + b.w - 30.0, b.y, 30.0, "↓", ed.WAVE_DOWN, false)
+    }
+    let pitch = ((b.h - 136.0) / ed.WAVE_ROWS as f32).min(56.0)
+    for i in w.first..n {
+        let area = SimBox { x: b.x, y: b.y + 36.0 + pitch * (i - w.first) as f32, w: b.w, h: pitch - 1.0 }
+        let color = if w.visible[i] { trace_color(i) } else { MUTED }
+        if sim_over(e, area) { rect(d, area.x, area.y, area.w, area.h, 4.0, HOVER) }
+        rect(d, b.x + 3.0, area.y + 4.0, 12.0, 12.0, 3.0, color)
+        if !w.visible[i] { rect(d, b.x + 4.5, area.y + 5.5, 9.0, 9.0, 2.0, PANEL) }
+        sim_label(d, b.x + 24.0, area.y + 15.0, b.w - 26.0, sim.result_label(i), color)
+        if w.visible[i] {
+            let unit = ed.waveform_unit(sim.result_current(i))
+            let left = measure_text(ed.waveform_value(i, a), unit)
+            mono(d, b.x + 3.0, area.y + 34.0, 11.0, &left, if op { FG } else { BLUE }, false)
+            if !op {
+                let right = measure_text(ed.waveform_value(i, z), unit)
+                mono(d, b.x + 116.0, area.y + 34.0, 11.0, &right, WARM, false)
+            }
+        }
+        sim_register(area, SIM_PLOT, ed.WAVE_CHANNEL + i)
+    }
+    if op { return }
+    let bottom = b.y + b.h
+    rect(d, b.x, bottom - 94.0, b.w, 1.0, 0.0, EDGE)
+    for i in 0..2 {
+        let unit = ed.waveform_axis_unit()
+        let x = b.x + i as f32 * 116.0
+        let q = SimBox { x: x, y: bottom - 82.0, w: 106.0, h: 50.0 }
+        let color = if i == 0 { BLUE } else { WARM }
+        rect(d, q.x, q.y, q.w, q.h, 6.0, if w.active == i { color } else { SIM_EDGE })
+        rect(d, q.x + 1.0, q.y + 1.0, q.w - 2.0, q.h - 2.0, 5.0, if w.active == i { HOVER } else { PANEL })
+        text(d, x + 8.0, q.y + 17.0, 13.0, if i == 0 { "A" } else { "B" }, color)
+        mono(d, x + 8.0, q.y + 37.0, 12.0, &measure_text(ed.waveform_x(w.marks[i]), unit), FG, false)
+        sim_register(q, SIM_PLOT, if i == 0 { ed.WAVE_A } else { ed.WAVE_B })
+    }
+    text(d, b.x + 3.0, bottom - 8.0, 13.0, "B − A", MUTED)
+    mono(d, b.x + 60.0, bottom - 8.0, 12.0, &measure_text(ed.waveform_x(z) - ed.waveform_x(a), ed.waveform_axis_unit()), FG, false)
+}
+
+fn sim_plot(d: &mut Draw, e: &Editor, b: SimBox) {
+    if sim.result_cases() == 0 {
+        text(d, b.x, b.y + 22.0, 15.0, "Preparing measurements…", MUTED)
+        return
+    }
+    let state = ed.sim_wave()
+    let op = sim.result_mode() == sim.OP
+    probe_values(d, e, SimBox { x: b.x, y: b.y, w: 223.0, h: b.h }, op)
+    rect(d, b.x + 237.0, b.y, 1.0, b.h, 0.0, EDGE)
+    let x = b.x + 255.0
+    let width = b.w - 255.0
+    let right = b.x + b.w
+    let y = b.y
+    let sweep = sim.result_sweep().len() > 0
+    sim_label(d, x, y + 17.0, width - if sweep { 237.0 } else { 0.0 }, sim.result_title(), FG)
+    if sweep {
+        var buf: [u8; 128] = undefined
+        let setting = measure_text(sim.result_setting(state.run), sim.result_unit())
+        let n = fmt.write(&mut buf, "{} = {}   {}/{}", sim.result_sweep(), &setting, state.run + 1, sim.result_cases()).unwrap()
+        wave_button(d, e, right - 226.0, y, 29.0, "‹", ed.WAVE_PREV, false)
+        sim_label(d, right - 186.0, y + 20.0, 150.0, &buf[0..n], BLUE)
+        wave_button(d, e, right - 29.0, y, 29.0, "›", ed.WAVE_NEXT, false)
+    }
+    if op {
+        sim_op(d, SimBox { x: x, y: y + 50.0, w: width, h: b.h - 50.0 })
+        return
+    }
+    if sim.result_mode() == sim.AC {
+        let names: [&[u8]; 5] = ["dB", "Linear", "Phase", "Real", "Imag"]
+        for i in 0..5 { wave_button(d, e, x + i as f32 * 62.0, y + 35.0, 57.0, names[i], i, state.mode == i) }
+    } else { text(d, x, y + 55.0, 13.0, sim.result_axis(), MUTED) }
+    wave_button(d, e, right - 156.0, y + 35.0, 96.0, "Zoom A–B", ed.WAVE_ZOOM, false)
+    wave_button(d, e, right - 54.0, y + 35.0, 54.0, "Fit", ed.WAVE_FIT, false)
+    trace_graph(d, SimBox { x: x + 90.0, y: y + 106.0, w: width - 123.0, h: b.h - 166.0 })
+    text(d, x, b.y + b.h - 5.0, 12.0, "Drag a cursor to measure. Scroll to zoom. Arrows step through samples.", MUTED)
+}
+
+fn plot_fraction(e: &Editor) -> f64 { ((e.mx - plot_box.x) / plot_box.w.max(1.0)) as f64 }
+fn sim_plot_action(e: &Editor, index: usize, b: SimBox) {
+    if index == ed.WAVE_PLOT { ed.sim_wave_mark(((e.mx - b.x) / b.w) as f64, true, e.shift) } else { ed.sim_wave_action(index) }
+}
+pub fn sim_plot_drag(e: &Editor) {
+    if ed.sim_wave().dragging { ed.sim_wave_mark(plot_fraction(e), false, false) }
+}
+pub fn sim_plot_scroll(e: &Editor, down: bool) {
+    if ed.sim_form().tab != sim.PLOTS_TAB { ed.sim_scroll(down)
+        return }
+    if sim.result_mode() != sim.OP && sim_over(e, plot_box) {
+        ed.sim_wave_zoom(plot_fraction(e), !down)
+    } else { ed.sim_wave_action(if down { ed.WAVE_DOWN } else { ed.WAVE_UP }) }
+}

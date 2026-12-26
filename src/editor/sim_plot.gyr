@@ -1,0 +1,216 @@
+use simulation as sim
+use math
+use str
+use win
+use win.Key
+
+pub const WAVE_DB: usize = 0
+pub const WAVE_LINEAR: usize = 1
+pub const WAVE_PHASE: usize = 2
+pub const WAVE_REAL: usize = 3
+pub const WAVE_IMAG: usize = 4
+pub const WAVE_FIT: usize = 5
+pub const WAVE_ZOOM: usize = 6
+pub const WAVE_PREV: usize = 7
+pub const WAVE_NEXT: usize = 8
+pub const WAVE_A: usize = 9
+pub const WAVE_B: usize = 10
+pub const WAVE_UP: usize = 11
+pub const WAVE_DOWN: usize = 12
+pub const WAVE_PLOT: usize = 13
+pub const WAVE_CHANNEL: usize = 32
+pub const WAVE_ROWS: usize = 6
+pub const WAVE_MAX: usize = 8
+pub struct Wave {
+    pub run: usize, pub mode: usize, pub first: usize,
+    pub lo: usize, pub hi: usize, pub active: usize, pub marks: [usize; 2],
+    pub visible: [bool; 96], pub count: usize, pub focus: usize,
+    pub revision: u64, pub dragging: bool,
+}
+const WAVE: Wave = Wave { run: 0, mode: WAVE_LINEAR, first: 0, lo: 0, hi: 0, active: 0, marks: [0; 2],
+    visible: [false; 96], count: 0, focus: 0, revision: 0, dragging: false }
+static var scope: Wave = WAVE
+pub fn sim_wave() -> &Wave { &scope }
+
+pub fn waveform_x(i: usize) -> f64 { sim.reading(scope.run, 0, i).x }
+fn coordinate(i: usize) -> f64 {
+    let v = waveform_x(i)
+    if sim.result_log() { math.log10_f64(v) } else { v }
+}
+pub fn waveform_fraction(i: usize) -> f64 {
+    let a = coordinate(scope.lo)
+    let b = coordinate(scope.hi)
+    if a == b { 0.5 } else { ((coordinate(i) - a) / (b - a)).max(0.0).min(1.0) }
+}
+pub fn waveform_axis_at(fraction: f64) -> f64 {
+    let a = coordinate(scope.lo)
+    let b = coordinate(scope.hi)
+    let v = a + (b - a) * fraction
+    if sim.result_log() { math.exp2_f64(v * math.log2_f64(10.0)) } else { v }
+}
+pub fn waveform_value(channel: usize, i: usize) -> f64 {
+    let item = sim.reading(scope.run, channel, i)
+    if sim.result_mode() != sim.AC { return item.re }
+    match scope.mode {
+        WAVE_DB => 20.0 * math.log10_f64(math.hypot_f64(item.re, item.im).max(0.000000000000001)),
+        WAVE_PHASE => math.atan2_f64(item.im, item.re) * (180.0 / math.PI_F64),
+        WAVE_REAL => item.re, WAVE_IMAG => item.im,
+        _ => math.hypot_f64(item.re, item.im),
+    }
+}
+pub fn waveform_unit(amps: bool) -> &[u8] {
+    if scope.mode == WAVE_PHASE { return "°" }
+    if scope.mode == WAVE_DB { return if amps { "dBA" } else { "dBV" } }
+    if amps { "A" } else { "V" }
+}
+pub fn waveform_axis_unit() -> &[u8] {
+    match sim.result_mode() {
+        sim.AC => "Hz", sim.TRAN => "s",
+        sim.DC => if str.ends_with(sim.result_axis(), "(A)") { "A" } else { "V" },
+        _ => "",
+    }
+}
+
+// Adaptive transient time points and reverse DC sweeps both map to a
+// monotonically increasing screen fraction. Never assume uniform spacing.
+fn nearest_fraction(fraction: f64) -> usize {
+    var a = scope.lo
+    var b = scope.hi
+    while b - a > 1 {
+        let middle = (b + a) / 2
+        if waveform_fraction(middle) < fraction { a = middle } else { b = middle }
+    }
+    if (waveform_fraction(a) - fraction).abs() <= (waveform_fraction(b) - fraction).abs() { a } else { b }
+}
+fn wave_fit() {
+    scope.lo = 0
+    scope.hi = sim.result_length(scope.run) - 1
+    scope.marks[0] = nearest_fraction(0.3)
+    scope.marks[1] = nearest_fraction(0.7)
+    if scope.marks[0] == scope.marks[1] { scope.marks = [scope.lo, scope.hi] }
+    scope.revision +%= 1
+}
+fn wave_init() {
+    let generation = scope.revision
+    scope = WAVE
+    scope.revision = generation
+    if sim.result_cases() == 0 { return }
+    if sim.result_mode() == sim.AC { scope.mode = WAVE_DB }
+    scope.count = sim.result_channels().min(WAVE_MAX)
+    for i in 0..scope.count { scope.visible[i] = true }
+    wave_fit()
+}
+
+fn wave_range(lo: usize, hi: usize) {
+    if hi <= lo || hi >= sim.result_length(scope.run) { return }
+    scope.lo = lo
+    scope.hi = hi
+    for i in 0..2 {
+        if scope.marks[i] < lo || scope.marks[i] > hi {
+            scope.marks[i] = nearest_fraction(if i == 0 { 0.3 } else { 0.7 })
+        }
+    }
+    scope.revision +%= 1
+}
+pub fn sim_wave_zoom(fraction: f64, zoom_in: bool) {
+    if sim.result_cases() == 0 || scope.lo == scope.hi { return }
+    let start = coordinate(scope.lo)
+    let end = coordinate(scope.hi)
+    let center = start + (end - start) * fraction.max(0.0).min(1.0)
+    let factor: f64 = if zoom_in { 0.7 } else { 1.0 / 0.7 }
+    let lo = scope.lo
+    let hi = scope.hi
+    scope.lo = 0
+    scope.hi = sim.result_length(scope.run) - 1
+    let first = coordinate(scope.lo)
+    let span = coordinate(scope.hi) - first
+    if span == 0.0 { return }
+    var a = nearest_fraction((center + (start - center) * factor - first) / span)
+    var b = nearest_fraction((center + (end - center) * factor - first) / span)
+    if a == b { a = lo
+        b = hi }
+    if !zoom_in && a == lo && b == hi {
+        if a > 0 { a -= 1 }
+        b = (b + 1).min(scope.hi)
+    }
+    wave_range(a, b)
+}
+pub fn sim_wave_mark(fraction: f64, begin: bool, second: bool) {
+    if sim.result_cases() == 0 || sim.result_mode() == sim.OP { return }
+    if begin {
+        let a = (waveform_fraction(scope.marks[0]) - fraction).abs()
+        let b = (waveform_fraction(scope.marks[1]) - fraction).abs()
+        if second { scope.active = 1 } else if a.min(b) < 0.014 { scope.active = if a < b { 0 } else { 1 } }
+        scope.dragging = true
+    }
+    scope.marks[scope.active] = nearest_fraction(fraction.max(0.0).min(1.0))
+}
+pub fn sim_wave_release() { scope.dragging = false }
+
+fn wave_toggle(i: usize) {
+    if i >= sim.result_channels() { return }
+    if scope.visible[i] {
+        if scope.count <= 1 { return }
+        scope.visible[i] = false
+        scope.count -= 1
+        if scope.focus == i {
+            for j in 0..sim.result_channels() { if scope.visible[j] { scope.focus = j
+                break } }
+        }
+    } else {
+        if scope.count >= WAVE_MAX {
+            sim_notice(false, "Hide a probe to show another. The native plot fits eight visible traces.")
+            return
+        }
+        scope.visible[i] = true
+        scope.count += 1
+        scope.focus = i
+    }
+    scope.revision +%= 1
+}
+pub fn sim_wave_action(code: usize) {
+    let runs = sim.result_cases()
+    if runs == 0 { return }
+    scope.dragging = false
+    if code >= WAVE_CHANNEL { wave_toggle(code - WAVE_CHANNEL)
+        return }
+    match code {
+        WAVE_DB | WAVE_LINEAR | WAVE_PHASE | WAVE_REAL | WAVE_IMAG => {
+            if sim.result_mode() == sim.AC { scope.mode = code
+                scope.revision +%= 1 }
+        }
+        WAVE_FIT => wave_fit(),
+        WAVE_ZOOM => wave_range(scope.marks[0].min(scope.marks[1]), scope.marks[0].max(scope.marks[1])),
+        WAVE_A => { scope.active = 0 }
+        WAVE_B => { scope.active = 1 }
+        WAVE_PREV | WAVE_NEXT => {
+            scope.run = (scope.run + if code == WAVE_PREV { runs - 1 } else { 1 }) % runs
+            wave_fit()
+        }
+        WAVE_UP => { if scope.first > 0 { scope.first -= 1 } }
+        WAVE_DOWN => { if scope.first + WAVE_ROWS < sim.result_channels() { scope.first += 1 } }
+        _ => {}
+    }
+}
+pub fn sim_wave_key(k: Key, mods: win.Mods) -> bool {
+    if form.tab != sim.PLOTS_TAB || sim.result_cases() == 0 || mods.ctrl || mods.cmd { return false }
+    match k {
+        Key.A => sim_wave_action(WAVE_A),
+        Key.B => sim_wave_action(WAVE_B),
+        Key.Home => sim_wave_action(WAVE_FIT),
+        Key.Z => sim_wave_action(WAVE_ZOOM),
+        Key.LeftBracket => sim_wave_action(WAVE_PREV),
+        Key.RightBracket => sim_wave_action(WAVE_NEXT),
+        Key.Up => sim_wave_action(WAVE_UP),
+        Key.Down => sim_wave_action(WAVE_DOWN),
+        Key.Left | Key.Right => {
+            let count: usize = if mods.shift { 10 } else { 1 }
+            let at = scope.marks[scope.active]
+            scope.marks[scope.active] = if k == Key.Left { at.max(scope.lo + count) - count } else { (at + count).min(scope.hi) }
+        }
+        Key.Minus | Key.PadMinus => sim_wave_zoom(0.5, false),
+        Key.Equal | Key.PadPlus => sim_wave_zoom(0.5, true),
+        _ => return false,
+    }
+    true
+}

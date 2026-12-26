@@ -12,6 +12,9 @@ fn sim_gui(e: &mut Editor) {
 
 fn sim_action(e: &mut Editor, code: u8) {
     if code == 0 || (ed.sim_state().running && code != ed.SIM_STOP && code != ed.SIM_CLOSE && code != ed.SIM_COPY) { return }
+    if (code == ed.SIM_LOAD || code == ed.SIM_AUTO) && ed.sim_dirty() &&
+        !win.confirm("Replace simulation settings?", "The current simulation setup has unsaved changes.", "Replace", "Cancel") { return }
+    if (code == ed.SIM_SAVE || code == ed.SIM_RUN || code == ed.SIM_EXPORT) && !ed.sim_apply() { return }
     var path: [u8; 2048] = undefined
     let n = match code {
         ed.SIM_LOAD => win.open_file_dialog_in("Open simulation setup", "", "json", &mut path),
@@ -29,16 +32,31 @@ fn sim_event(e: &mut Editor, event: win.Event) -> bool {
         win.Event.MouseMove { x, y } => {
             e.mx = x / e.scale
             e.my = y / e.scale
+            ui.sim_plot_drag(e)
         }
-        win.Event.MouseDown { button, x, y, .. } => {
+        win.Event.MouseDown { button, x, y, mods, clicks } => {
+            e.shift = mods.shift
             e.mx = x / e.scale
             e.my = y / e.scale
-            if let win.Button.Left = button { sim_action(e, ui.sim_click(e)) }
+            if ed.sim_edit().picking != 0 {
+                if let win.Button.Left = button { ed.sim_pick(e) } else { ed.sim_picking(0) }
+            } else if let win.Button.Left = button {
+                sim_action(e, ui.sim_click(e))
+                if clicks > 1 && ed.sim_wave().dragging { ed.sim_wave_action(ed.WAVE_FIT) }
+            }
         }
         win.Event.KeyDown { key, mods, repeat } => {
-            if !repeat { sim_action(e, ed.sim_key(key, mods)) }
+            e.modifier = mods.cmd || mods.ctrl
+            if !ed.sim_wave_key(key, mods) && !ed.sim_field_key(key, mods) && !repeat { sim_action(e, ed.sim_key(key, mods)) }
         }
-        win.Event.MouseUp { .. } | win.Event.Scroll { .. } | win.Event.Text(_) | win.Event.Preedit { .. } | win.Event.DropFile(_) => {}
+        win.Event.MouseUp { button: win.Button.Left, .. } => { ed.sim_wave_release() }
+        win.Event.Scroll { dy, .. } => {
+            if !ed.sim_state().running && dy != 0.0 { ui.sim_plot_scroll(e, dy < 0.0) }
+        }
+        win.Event.Text(bytes) => { if !e.modifier { ed.sim_type(&bytes) } }
+        win.Event.Focus(false) => { ed.sim_wave_release()
+            return false }
+        win.Event.MouseUp { .. } | win.Event.Preedit { .. } | win.Event.DropFile(_) => {}
         _ => return false,
     }
     true
@@ -46,7 +64,7 @@ fn sim_event(e: &mut Editor, event: win.Event) -> bool {
 
 fn sim_tick(worker: &mut sim.Worker, e: &mut Editor, now: u64, deadline: &mut u64) -> bool {
     let changed = ed.sim_step(e, worker)
-    if sim.busy(worker) && (deadline == 0 || deadline > now + 25000) { deadline = now + 25000 }
+    if (sim.busy(worker) || ed.sim_state().pending) && (deadline == 0 || deadline > now + 25000) { deadline = now + 25000 }
     changed
 }
 fn sim_stop(worker: &mut sim.Worker) { sim.shutdown(worker) }

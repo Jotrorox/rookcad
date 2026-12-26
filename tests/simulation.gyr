@@ -240,18 +240,16 @@ fn simulation_worker_captures_frozen_circuit_and_cancels() {
     c.clear(&mut s)
     let status = await_simulation(&mut worker)
     assert(!sim.busy(&worker))
-    if sim.available() {
-        if !status.ok { fmt.eprintln("{}", &status.message) }
-        assert(status.ok)
-        assert(sim.result_cases() == 3 && sim.result_channels() == 3)
-        assert(sim.result_length(1) == 301 && sim.result_log())
-        assert(sim.result_setting(1) == 1000.0 && str.eq(sim.result_sweep(), "R1"))
-        assert(!sim.result_current(1) && sim.result_current(2))
-        assert(str.eq(sim.result_label(1), "V(OUT)"))
-        let data = sim.reading(1, 1, 120)
-        assert((data.x - 1000.0).abs() < 0.0001)
-        assert((data.re - 0.716957).abs() < 0.0001 && (data.im + 0.450477).abs() < 0.0001)
-    } else { assert(!status.ok && str.contains(&status.message, "ngspice")) }
+    if !status.ok { fmt.eprintln("{}", &status.message) }
+    assert(status.ok)
+    assert(sim.result_cases() == 3 && sim.result_channels() == 3)
+    assert(sim.result_length(1) == 301 && sim.result_log())
+    assert(sim.result_setting(1) == 1000.0 && str.eq(sim.result_sweep(), "R1"))
+    assert(!sim.result_current(1) && sim.result_current(2))
+    assert(str.eq(sim.result_label(1), "V(OUT)"))
+    let data = sim.reading(1, 1, 120)
+    assert((data.x - 1000.0).abs() < 0.0001)
+    assert((data.re - 0.716957).abs() < 0.0001 && (data.im + 0.450477).abs() < 0.0001)
     assert(project.load(&mut s, "examples/simulation/rc.rooksch"))
     assert(sim.launch(&mut worker, &s, &cfg, &temp_path(&root, "c")).ok)
     sim.shutdown(&mut worker)
@@ -334,4 +332,97 @@ fn simulation_forms_add_and_remove_sources_and_models() {
     sim_test_edit_field(&mut f, 2, "IS=1p .include bad")
     var bad: [u8; >..] = []
     assert(!sim.apply_form(&model, &f, false, &mut bad).ok)
+}
+
+use editor as ed
+use win
+use win.Key
+
+#[test]
+fn simulation_native_setup_fields_and_schematic_picks() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    ed.fit(&mut e)
+    let stamp = e.revision
+    ed.sim_open(&mut e)
+    ed.sim_example()
+    assert(e.menu == ed.SIMULATE && ed.sim_form().tab == sim.ANALYSIS_TAB)
+    ed.sim_set(1, "")
+    let resistor = &e.sheet.parts[4]
+    let terminal = c.pin_at(&e.sheet, resistor, 0)
+    e.mx = (e.ox + c.units(terminal.x) * e.zoom) as f32
+    e.my = (e.oy + c.units(terminal.y) * e.zoom) as f32
+    ed.sim_picking(ed.PICK_AMPS)
+    ed.sim_pick(&e)
+    assert(str.eq(&ed.sim_form().fields[1].text, "I(R1)"))
+    ed.sim_picking(ed.PICK_VOLTS)
+    ed.sim_pick(&e)
+    assert(str.starts_with(&ed.sim_form().fields[1].text, "I(R1) V("))
+    ed.sim_focus(0)
+    ed.sim_type("dc U1 0 5 0.02")
+    assert(ed.sim_field_key(Key.Backspace, win.NO_MODS))
+    ed.sim_type("1")
+    assert(ed.sim_field_key(Key.Return, win.NO_MODS))
+    assert(str.eq(&ed.sim_form().fields[0].text, "dc U1 0 5 0.01"))
+    ed.sim_select(&e, sim.DEVICES_TAB, 4)
+    assert(str.eq(&ed.sim_form().key, "R1"))
+    ed.sim_set(2, "2k2")
+    ed.sim_tab(&e, sim.ANALYSIS_TAB)
+    assert(ed.sim_dirty() && str.contains(ed.sim_data(), "2k2"))
+    var deck: [u8; >..] = []
+    assert(sim.deck(&e.sheet, ed.sim_data(), &mut deck).ok)
+    assert(str.contains(&deck, ".dc VU1") && str.contains(&deck, "2.2e3"))
+    ed.sim_command(&mut e, ed.SIM_CLOSE, "")
+    assert(e.menu == 0 && !ed.dirty(&e) && e.revision == stamp && str.eq(&resistor.value, "1k"))
+    ed.sim_open(&mut e)
+    assert(str.contains(ed.sim_data(), "2k2"))
+    ed.reset(&mut e)
+    ed.sim_open(&mut e)
+    assert(!str.contains(ed.sim_data(), "2k2") && !ed.sim_dirty())
+}
+
+#[test]
+fn simulation_native_cursor_zoom_and_case_switch() {
+    if !sim.available() { return }
+    var e = ed.init()
+    ed.start(&mut e)
+    assert(project.load(&mut e.sheet, "examples/simulation/rc.rooksch"))
+    ed.reset(&mut e)
+    ed.sim_open(&mut e)
+    ed.sim_load("examples/simulation/rc-ac.json")
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sim-scope-", &mut root).unwrap()
+    var worker = sim.worker()
+    ed.sim_command(&mut e, ed.SIM_RUN, &temp_path(&root, "results"))
+    let deadline = clock.monotonic_us() + 20000000
+    loop {
+        let _ = ed.sim_step(&mut e, &mut worker)
+        if !sim.busy(&worker) { break }
+        assert(clock.monotonic_us() < deadline)
+        clock.sleep(1.ms())
+    }
+    assert(ed.sim_state().ok && ed.sim_form().tab == sim.PLOTS_TAB)
+    assert(ed.sim_wave().count == 3 && ed.sim_wave().hi == 300)
+    assert(ed.sim_wave_key(Key.RightBracket, win.NO_MODS))
+    assert(ed.sim_wave().run == 1)
+    ed.sim_wave_mark(0.4, true, false)
+    ed.sim_wave_release()
+    assert(ed.sim_wave().marks[0] == 120)
+    assert((ed.waveform_axis_at(0.4) - 1000.0).abs() < 0.001)
+    ed.sim_wave_action(ed.WAVE_PHASE)
+    assert((ed.waveform_value(1, 120) + 32.1419).abs() < 0.001)
+    ed.sim_wave_action(ed.WAVE_ZOOM)
+    assert(ed.sim_wave().lo == 120 && ed.sim_wave().hi == 210)
+    ed.sim_wave_zoom(0.5, true)
+    assert(ed.sim_wave().lo > 120 && ed.sim_wave().hi < 210)
+    ed.sim_wave_action(ed.WAVE_FIT)
+    ed.sim_wave_action(ed.WAVE_CHANNEL)
+    assert(ed.sim_wave().lo == 0 && ed.sim_wave().hi == 300 && ed.sim_wave().count == 2)
+    assert(ed.sim_wave_key(Key.B, win.NO_MODS))
+    assert(ed.sim_wave_key(Key.Left, win.NO_MODS))
+    assert(ed.sim_wave().marks[1] == 209)
+    sim.shutdown(&mut worker)
+    sim.clear_results()
+    dir.remove_all(&root).unwrap()
 }

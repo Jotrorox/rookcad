@@ -22,6 +22,7 @@ pub struct SimWindow {
 const SIM_EMPTY: SimWindow = SimWindow { session: 0, revision: 0, running: false, pending: false, cancel: false,
     source: [], folder: [], message: [], ok: true }
 static var simulation: SimWindow = SIM_EMPTY
+static var worker_session: u64 = 0
 static var setup_bytes: [u8; ..2 * 1024 * 1024] = []
 
 pub fn sim_state() -> &SimWindow { &simulation }
@@ -39,6 +40,7 @@ pub fn sim_load(path: &[u8]) {
         return }
     setup_bytes.clear()
     setup_bytes.extend(&data)
+    sim_fresh()
     simulation.source.clear()
     if str.eq(path, "--auto") {
         simulation.source.extend("Schematic fields")
@@ -52,17 +54,24 @@ pub fn sim_load(path: &[u8]) {
 pub fn sim_open(e: &mut Editor) {
     finish_field(e)
     cancel(e)
+    sim_packages(e)
     if simulation.session != e.session || setup_bytes.len() == 0 {
         simulation = SIM_EMPTY
         simulation.session = e.session
         sim.clear_results()
         sim_load("--auto")
+    } else if form.tab == sim.DEVICES_TAB {
+        if sim_apply() { sim_tab(e, sim.ANALYSIS_TAB) }
     }
+    editing.picking = 0
+    editing.field = SIM_BLUR
     e.menu = SIMULATE
 }
 
 pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
-    if code == SIM_CLOSE { e.menu = 0
+    if code == SIM_CLOSE { editing.picking = 0
+        sim_wave_release()
+        e.menu = 0
         return }
     if code == SIM_STOP {
         simulation.cancel = true
@@ -80,6 +89,7 @@ pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
     if path.len() == 0 || path.len() > 2048 { return }
     if code == SIM_LOAD { sim_load(path)
         return }
+    if code != SIM_TEMPLATE && !sim_apply() { return }
     if code == SIM_RUN {
         simulation.folder.clear()
         simulation.folder.extend(path)
@@ -96,6 +106,11 @@ pub fn sim_command(e: &mut Editor, code: u8, path: &[u8]) {
         SIM_EXPORT => sim.save_deck(&e.sheet, &setup_bytes, path),
         _ => return,
     }
+    if status.ok && code == SIM_SAVE {
+        editing.changed = false
+        simulation.source.clear()
+        simulation.source.extend(path)
+    }
     sim_notice(status.ok, &status.message)
 }
 
@@ -104,17 +119,22 @@ fn sim_done(e: &mut Editor, status: sim.Status) {
     simulation.pending = false
     simulation.cancel = false
     sim_notice(status.ok, &status.message)
+    if status.ok {
+        editing.stale = false
+        wave_init()
+        editing.changed = false
+        sim_tab(e, sim.PLOTS_TAB)
+    } else if form.tab == sim.PLOTS_TAB && sim.result_cases() == 0 { sim_tab(e, sim.ANALYSIS_TAB) }
     if e.menu != SIMULATE { note(e, &status.message) }
 }
 
 pub fn sim_step(e: &mut Editor, worker: &mut sim.Worker) -> bool {
-    if simulation.session != e.session {
-        if sim.busy(worker) {
-            sim.stop(worker)
-            let _ = sim.poll(worker)
-        }
+    if sim.busy(worker) && worker_session != e.session {
+        sim.stop(worker)
+        if sim.poll(worker).is_some() { sim.clear_results() }
         return false
     }
+    if simulation.session != e.session { return false }
     if simulation.pending {
         simulation.pending = false
         if simulation.cancel || e.revision != simulation.revision || sim.busy(worker) {
@@ -122,6 +142,7 @@ pub fn sim_step(e: &mut Editor, worker: &mut sim.Worker) -> bool {
             sim_notice(false, "Simulation canceled. Reopen this sheet and try again.")
             return true
         }
+        worker_session = e.session
         let status = sim.launch(worker, &e.sheet, &setup_bytes, &simulation.folder)
         if !status.ok { sim_done(e, status)
             return true }

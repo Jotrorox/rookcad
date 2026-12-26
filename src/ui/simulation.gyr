@@ -1,11 +1,18 @@
 use editor as ed
 use editor.Editor
+use simulation as sim
 use gfx
+use fmt
+use str
+use win
+use os.path
 
+const SIM_DARK: u32 = 0x121921
+const SIM_EDGE: u32 = 0x414F60
 struct SimBox { x: f32, y: f32, w: f32, h: f32 }
 fn sim_box(e: &Editor) -> SimBox {
-    let w = (e.w - 24.0).max(550.0).min(850.0)
-    let h: f32 = 352.0
+    let w = (e.w - 24.0).max(876.0).min(1180.0)
+    let h = (e.h - 24.0).max(616.0).min(792.0)
     SimBox { x: (e.w - w) * 0.5, y: (e.h - h) * 0.5, w: w, h: h }
 }
 fn sim_over(e: &Editor, b: SimBox) -> bool {
@@ -17,42 +24,168 @@ fn sim_label(d: &mut Draw, x: f32, y: f32, width: f32, body: &[u8], color: u32) 
     text(d, x, y, 14.0, body, color)
     gfx.pop_clip(d.r)
 }
+fn sim_center(d: &mut Draw, b: SimBox, label: &[u8], color: u32) {
+    let width = run_width(d.face, (13.0 * d.scale).round(), label) / d.scale
+    text(d, b.x + (b.w - width) * 0.5, b.y + b.h * 0.5 + 4.5, 13.0, label, color)
+}
 fn sim_button(d: &mut Draw, e: &Editor, b: SimBox, label: &[u8], primary: bool) {
     let hot = sim_over(e, b)
     rect(d, b.x, b.y, b.w, b.h, 6.0, if primary { if hot { 0x84EFD0 } else { MINT } } else if hot { 0x404D60 } else { HOVER })
-    let width = run_width(d.face, (13.0 * d.scale).round(), label) / d.scale
-    text(d, b.x + (b.w - width) * 0.5, b.y + b.h * 0.5 + 4.5, 13.0, label, if primary { PANEL } else { FG })
+    sim_center(d, b, label, if primary { PANEL } else { FG })
 }
 
-const SIM_BUTTONS: [u8; 8] = [ed.SIM_LOAD, ed.SIM_AUTO, ed.SIM_SAVE, ed.SIM_TEMPLATE, ed.SIM_EXPORT, ed.SIM_COPY, ed.SIM_CLOSE, ed.SIM_RUN]
-fn sim_target(b: SimBox, i: usize) -> SimBox {
-    let x = if i < 5 { b.x + 20.0 + i as f32 * 105.0 } else if i == 5 { b.x + 20.0 } else { b.x + b.w - if i == 6 { 242.0 } else { 158.0 } }
-    let y = if i < 5 { b.y + 104.0 } else { b.y + b.h - 56.0 }
-    SimBox { x: x, y: y, w: if i == 7 { 138.0 } else if i == 6 { 76.0 } else { 97.0 }, h: 34.0 }
+const SIM_TAB: u8 = 1
+const SIM_FIELD: u8 = 2
+const SIM_PRESET: u8 = 3
+const SIM_PICK: u8 = 4
+const SIM_SELECT: u8 = 5
+const SIM_ADD: u8 = 6
+const SIM_APPLY: u8 = 7
+const SIM_RESET: u8 = 8
+const SIM_REMOVE: u8 = 9
+const SIM_EXAMPLE: u8 = 10
+const SIM_SCROLL: u8 = 11
+const SIM_PLOT: u8 = 12
+
+// Use each rendered control's actual bounds for input, including clipped,
+// scrolling lists. Hit regions never survive a tab change.
+struct SimHit { bounds: SimBox, code: u8, index: usize }
+static var sim_hits: [SimHit; ..256] = []
+static var sim_drawn: u8 = 255
+fn sim_register(b: SimBox, code: u8, i: usize) {
+    sim_hits.push(SimHit { bounds: b, code: code, index: i }).unwrap()
 }
-pub fn sim_click(e: &Editor) -> u8 {
-    let b = sim_box(e)
-    for i in 0..SIM_BUTTONS.len() {
-        if sim_over(e, sim_target(b, i)) {
-            if i == 7 && ed.sim_state().running { return ed.SIM_STOP }
-            return SIM_BUTTONS[i]
+fn sim_cmd(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, title: &[u8], code: u8, index: usize) {
+    let bounds = SimBox { x: x, y: y, w: w, h: 32.0 }
+    let enabled = !ed.sim_state().running || code == ed.SIM_CLOSE || code == ed.SIM_STOP || code == ed.SIM_COPY
+    if !enabled { sim_center(d, bounds, title, MUTED)
+        return }
+    sim_button(d, e, bounds, title, code == ed.SIM_RUN || code == SIM_APPLY)
+    sim_register(bounds, code, index)
+}
+pub fn sim_click(e: &mut Editor) -> u8 {
+    let tab = ed.sim_form().tab
+    if sim_drawn != tab { return 0 }
+    for hit in &sim_hits {
+        if !sim_over(e, hit.bounds) { continue }
+        if ed.sim_state().running && hit.code != ed.SIM_STOP && hit.code != ed.SIM_CLOSE && hit.code != ed.SIM_COPY { return 0 }
+        match hit.code {
+            SIM_TAB => ed.sim_tab(e, hit.index as u8),
+            SIM_FIELD => {
+                if ed.sim_edit().field == hit.index {
+                    let pos = ((e.mx - hit.bounds.x - 10.0) / 8.0).round().max(0.0) as usize
+                    ed.sim_caret(pos + sim_starts[hit.index])
+                } else { ed.sim_focus(hit.index) }
+            }
+            SIM_PRESET => ed.sim_preset(e, hit.index),
+            SIM_PICK => ed.sim_picking(hit.index as u8),
+            SIM_SELECT => ed.sim_select(e, tab, hit.index),
+            SIM_ADD => ed.sim_select(e, tab, sim.NEW_ENTRY),
+            SIM_APPLY => { let _ = ed.sim_apply() }
+            SIM_RESET => ed.sim_revert(),
+            SIM_REMOVE => ed.sim_remove(),
+            SIM_SCROLL => ed.sim_scroll(hit.index == 1),
+            SIM_EXAMPLE => {
+                if !ed.sim_dirty() || win.confirm("Load the example supply?", "The current simulation setup has unsaved changes.", "Replace", "Cancel") { ed.sim_example() }
+            }
+            SIM_PLOT => sim_plot_action(e, hit.index, hit.bounds),
+            _ => return hit.code,
         }
+        return 0
     }
+    ed.sim_focus(ed.SIM_BLUR)
     0
 }
-fn simulation_panel(d: &mut Draw, e: &Editor) {
-    let b = sim_box(e)
+
+fn sim_header(d: &mut Draw, e: &Editor, b: SimBox) {
     let s = ed.sim_state()
-    rect(d, b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0, 12.0, 0x4B596C)
-    rect(d, b.x, b.y, b.w, b.h, 11.0, PANEL)
-    text(d, b.x + 20.0, b.y + 35.0, 18.0, "SPICE simulation", MINT)
-    sim_label(d, b.x + 20.0, b.y + 76.0, b.w - 40.0, &s.source, FG)
-    let names: [&[u8]; 8] = ["Open setup", "Sheet fields", "Save setup", "Template", "SPICE deck", "Copy path", "Close", "Run simulation"]
-    for i in 0..8 {
-        if i == 5 && s.folder.len() == 0 { continue }
-        sim_button(d, e, sim_target(b, i), if i == 7 && s.running { "Stop" } else { names[i] }, i == 7)
+    let x = b.x + 20.0
+    let y = b.y + 23.0
+    ln(d, x, y + 3.0, x + 5.0, y + 3.0, 2.0, MINT)
+    ln(d, x + 5.0, y + 3.0, x + 9.0, y - 10.0, 2.0, MINT)
+    ln(d, x + 9.0, y - 10.0, x + 16.0, y + 11.0, 2.0, MINT)
+    ln(d, x + 16.0, y + 11.0, x + 20.0, y - 4.0, 2.0, MINT)
+    ln(d, x + 20.0, y - 4.0, x + 24.0, y + 3.0, 2.0, MINT)
+    ln(d, x + 24.0, y + 3.0, x + 28.0, y + 3.0, 2.0, MINT)
+    text(d, x + 39.0, y + 6.0, 18.0, "Simulation", FG)
+    if ed.sim_dirty() { text(d, x + 149.0, y + 5.0, 12.0, "Unsaved", WARM) }
+    sim_label(d, x, b.y + 51.0, b.w - 580.0, path.basename(&s.source), MUTED)
+    let r = b.x + b.w - 18.0
+    let t = b.y + 16.0
+    sim_cmd(d, e, r - 544.0, t, 82.0, "Use sheet", ed.SIM_AUTO, 0)
+    sim_cmd(d, e, r - 454.0, t, 84.0, "Template", ed.SIM_TEMPLATE, 0)
+    sim_cmd(d, e, r - 362.0, t, 91.0, "Open setup", ed.SIM_LOAD, 0)
+    sim_cmd(d, e, r - 263.0, t, 78.0, "Save as", ed.SIM_SAVE, 0)
+    sim_cmd(d, e, r - 177.0, t, 98.0, "SPICE deck", ed.SIM_EXPORT, 0)
+    sim_cmd(d, e, r - 71.0, t, 71.0, "Close", ed.SIM_CLOSE, 0)
+    rect(d, b.x, b.y + 65.0, b.w, 42.0, 0.0, BAR)
+    rect(d, b.x, b.y + 106.0, b.w, 1.0, 0.0, EDGE)
+    let tabs: [&[u8]; 5] = ["Analysis", "Devices", "Sources", "Models", "Waveforms"]
+    for i in 0..5 {
+        let q = SimBox { x: b.x + 15.0 + i as f32 * 105.0, y: b.y + 65.0, w: 104.0, h: 40.0 }
+        let current = ed.sim_form().tab == i as u8
+        let enabled = i != 4 || sim.result_cases() > 0
+        if current {
+            rect(d, q.x, q.y + 39.0, q.w, 3.0, 0.0, MINT)
+        } else if enabled && sim_over(e, q) { rect(d, q.x, q.y, q.w, q.h, 0.0, HOVER) }
+        sim_center(d, q, tabs[i], if current { MINT } else if enabled { FG } else { MUTED })
+        sim_register(q, SIM_TAB, i)
     }
-    text(d, b.x + 20.0, b.y + 179.0, 13.0, "RESULTS", MUTED)
-    sim_label(d, b.x + 20.0, b.y + 207.0, b.w - 40.0, if s.folder.len() == 0 { "Choose a new output folder when you run." } else { &s.folder }, FG)
-    sim_label(d, b.x + 20.0, b.y + 258.0, b.w - 40.0, &s.message, if s.ok { BLUE } else { WARM })
+    if sim.result_cases() > 0 && (e.revision != s.revision || ed.sim_edit().stale) {
+        text(d, r - 188.0, b.y + 90.0, 13.0, "Results from a previous setup", WARM)
+    }
+}
+
+fn sim_footer(d: &mut Draw, e: &Editor, b: SimBox) {
+    let s = ed.sim_state()
+    let y = b.y + b.h - 68.0
+    let r = b.x + b.w - 18.0
+    rect(d, b.x + 1.0, y, b.w - 2.0, 1.0, 0.0, EDGE)
+    let has_path = s.folder.len() > 0
+    let size = b.w - if has_path { 318.0 } else { 190.0 }
+    sim_label(d, b.x + 20.0, y + 27.0, size, &s.message, if s.ok { BLUE } else { WARM })
+    if has_path {
+        sim_label(d, b.x + 20.0, y + 50.0, size, &s.folder, MUTED)
+        sim_cmd(d, e, r - 260.0, y + 18.0, 111.0, "Copy path", ed.SIM_COPY, 0)
+    } else {
+        text(d, b.x + 20.0, y + 50.0, 12.0, "Each run saves the setup, netlists, logs, CSV and an interactive report in a new folder.", MUTED)
+    }
+    if s.running { sim_cmd(d, e, r - 140.0, y + 18.0, 140.0, "Stop simulation", ed.SIM_STOP, 0) } else { sim_cmd(d, e, r - 140.0, y + 18.0, 140.0, "Run simulation", ed.SIM_RUN, 0) }
+}
+
+fn sim_pick_panel(d: &mut Draw, e: &Editor, kind: u8) {
+    let txt: &[u8] = match kind {
+        ed.PICK_AMPS => "Select a component to measure current",
+        ed.PICK_GROUND => "Select the ground net",
+        ed.PICK_PLUS => "Select the positive source terminal",
+        ed.PICK_MINUS => "Select the negative source terminal",
+        _ => "Select a wire, label or terminal to measure voltage",
+    }
+    let x = e.w * 0.5 - 236.0
+    rect(d, x - 1.0, 6.0, 474.0, 42.0, 7.0, MINT)
+    rect(d, x, 7.0, 472.0, 40.0, 6.0, PANEL)
+    text(d, x + 16.0, 32.0, 14.0, txt, MINT)
+    text(d, x + 382.0, 32.0, 13.0, "Esc cancels", MUTED)
+    if ed.canvas(e) {
+        let snap = ed.smart_snap(e)
+        let px = if kind == ed.PICK_AMPS || snap.kind == ed.SNAP_GRID { e.mx } else { screen_x(e, snap.at.x) }
+        let py = if kind == ed.PICK_AMPS || snap.kind == ed.SNAP_GRID { e.my } else { screen_y(e, snap.at.y) }
+        ln(d, px - 9.0, py, px + 9.0, py, 1.5, WARM)
+        ln(d, px, py - 9.0, px, py + 9.0, 1.5, WARM)
+    }
+}
+
+fn simulation_panel(d: &mut Draw, e: &Editor) {
+    sim_hits.clear()
+    sim_drawn = ed.sim_form().tab
+    let kind = ed.sim_edit().picking
+    if kind != 0 { sim_pick_panel(d, e, kind)
+        return }
+    let b = sim_box(e)
+    rect(d, b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, 12.0, SIM_EDGE)
+    rect(d, b.x, b.y, b.w, b.h, 11.0, PANEL)
+    sim_header(d, e, b)
+    let inside = SimBox { x: b.x + 20.0, y: b.y + 122.0, w: b.w - 40.0, h: b.h - 205.0 }
+    if sim_drawn == sim.PLOTS_TAB { sim_plot(d, e, inside) } else { sim_form(d, e, inside) }
+    sim_footer(d, e, b)
 }

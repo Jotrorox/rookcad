@@ -1,0 +1,398 @@
+use simulation as sim
+use circuit as c
+use str
+use fmt
+use win
+use win.Key
+
+pub const SIM_BLUR: usize = 6
+pub const PICK_VOLTS: u8 = 1
+pub const PICK_AMPS: u8 = 2
+pub const PICK_PLUS: u8 = 3
+pub const PICK_MINUS: u8 = 4
+pub const PICK_GROUND: u8 = 5
+pub const SIM_ROWS: usize = 9
+
+pub struct SimEdit {
+    pub field: usize, pub cursor: usize, pub anchor: usize,
+    pub picking: u8, pub first: usize, pub device: usize,
+    pub changed: bool, pub stale: bool,
+}
+const SIM_EDIT: SimEdit = SimEdit { field: SIM_BLUR, cursor: 0, anchor: 0, picking: 0,
+    first: 0, device: 0, changed: false, stale: false }
+static var editing: SimEdit = SIM_EDIT
+static var form: sim.Form = sim.NO_FORM
+static var sim_package_ids: [usize; ..c.PARTS] = []
+
+pub fn sim_edit() -> &SimEdit { &editing }
+pub fn sim_form() -> &sim.Form { &form }
+pub fn sim_dirty() -> bool { editing.changed || sim.dirty_form(&form) }
+pub fn sim_entries() -> usize {
+    if form.tab == sim.DEVICES_TAB { sim_package_ids.len() } else { form.names.len() }
+}
+pub fn sim_part(index: usize) -> usize {
+    if index < sim_package_ids.len() { sim_package_ids[index] } else { c.NONE }
+}
+
+fn sim_packages(e: &Editor) {
+    sim_package_ids.clear()
+    editing.device = 0
+    for i in 0..e.sheet.parts.len() {
+        let p = &e.sheet.parts[i]
+        if !c.physical(p.kind) || !c.first_unit(&e.sheet, i) { continue }
+        if e.selected < e.sheet.parts.len() && c.same_package(p, &e.sheet.parts[e.selected]) {
+            editing.device = sim_package_ids.len()
+        }
+        sim_package_ids.push(i).unwrap()
+    }
+}
+
+fn sim_read(tab: u8, index: usize, key: &[u8]) -> bool {
+    let result = sim.inspect_form(&setup_bytes, tab, index, key, &mut form)
+    if !result.ok { sim_notice(false, &result.message)
+        return false }
+    if form.tab == sim.DEVICES_TAB { editing.device = form.index }
+    if form.index == sim.NEW_ENTRY { editing.first = 0 } else if form.index < editing.first || form.index >= editing.first + SIM_ROWS { editing.first = form.index / SIM_ROWS * SIM_ROWS }
+    editing.picking = 0
+    editing.field = SIM_BLUR
+    true
+}
+
+fn sim_fresh() {
+    let device = editing.device
+    editing = SIM_EDIT
+    editing.device = device
+    editing.stale = sim.result_cases() > 0
+    let _ = sim_read(sim.ANALYSIS_TAB, 0, "")
+}
+
+fn sim_commit(remove: bool) -> bool {
+    if !remove && !sim.dirty_form(&form) { return true }
+    var next: [u8; >..] = []
+    let result = sim.apply_form(&setup_bytes, &form, remove, &mut next)
+    if !result.ok { sim_notice(false, &result.message)
+        return false }
+    let tab = form.tab
+    let k = form.key
+    let index = if remove && tab != sim.DEVICES_TAB { 0 } else if form.index == sim.NEW_ENTRY { form.names.len() } else { form.index }
+    var staged = sim.NO_FORM
+    let check = sim.inspect_form(&next, tab, index, &k, &mut staged)
+    if !check.ok { sim_notice(false, &check.message)
+        return false }
+    setup_bytes.clear()
+    setup_bytes.extend(&next)
+    form = staged
+    editing.field = SIM_BLUR
+    editing.changed = true
+    editing.stale = sim.result_cases() > 0
+    sim_notice(true, "Setup updated. Save a copy or run to keep these settings.")
+    true
+}
+
+pub fn sim_apply() -> bool { sim_commit(false) }
+pub fn sim_remove() {
+    if !form.exists || form.tab == sim.ANALYSIS_TAB { return }
+    let _ = sim_commit(true)
+}
+pub fn sim_revert() {
+    let key = form.key
+    if sim_read(form.tab, form.index, &key) { sim_notice(true, "Reverted pending edits.") }
+}
+
+pub fn sim_select(e: &Editor, tab: u8, index: usize) {
+    if !sim_apply() { return }
+    if tab != form.tab { editing.first = 0 }
+    if tab == sim.DEVICES_TAB {
+        if index >= sim_package_ids.len() {
+            if sim_package_ids.len() == 0 { sim_notice(false, "Place a component before assigning a device.") }
+            return
+        }
+        let ref = sim.reference(&e.sheet.parts[sim_package_ids[index]])
+        let _ = sim_read(tab, index, &ref)
+    } else {
+        if tab == sim.PLOTS_TAB && sim.result_cases() == 0 { sim_notice(false, "Run a simulation to inspect its waveforms.")
+            return }
+        let _ = sim_read(tab, index, "")
+    }
+}
+pub fn sim_tab(e: &Editor, tab: u8) {
+    if tab == form.tab { return }
+    sim_select(e, tab, if tab == sim.DEVICES_TAB { editing.device } else { 0 })
+}
+pub fn sim_scroll(down: bool) {
+    let n = sim_entries()
+    if down {
+        if editing.first + SIM_ROWS < n { editing.first += 1 }
+    } else if editing.first > 0 { editing.first -= 1 }
+}
+
+pub fn sim_focus(i: usize) {
+    if i >= sim.form_length(form.tab) { editing.field = SIM_BLUR
+        return }
+    if form.fields[i].readonly {
+        sim_notice(false, "This field is too long or complex for inline editing. Edit the JSON file.")
+        editing.field = SIM_BLUR
+        return
+    }
+    editing.field = i
+    editing.cursor = form.fields[i].text.len()
+    editing.anchor = 0
+}
+
+fn sim_delete_selection() {
+    let lo = editing.cursor.min(editing.anchor)
+    let hi = editing.cursor.max(editing.anchor)
+    if lo == hi { return }
+    let f = &mut form.fields[editing.field]
+    for j in hi..f.text.len() { f.text[lo + j - hi] = f.text[j] }
+    for _i in lo..hi { let _ = f.text.pop() }
+    editing.cursor = lo
+    editing.anchor = lo
+    f.changed = true
+}
+pub fn sim_type(raw: &[u8]) {
+    if editing.field == SIM_BLUR || simulation.running || editing.picking != 0 { return }
+    let f = &mut form.fields[editing.field]
+    if f.readonly || raw.len() == 0 { return }
+    for b in raw { if b < 32 || b == 127 { return } }
+    let selected = editing.cursor.max(editing.anchor) - editing.cursor.min(editing.anchor)
+    if f.text.len() - selected + raw.len() > sim.TEXT_LIMIT { sim_notice(false, "Use up to 2048 bytes for an inline field.")
+        return }
+    sim_delete_selection()
+    let index = editing.cursor
+    var tail: [u8; ..sim.TEXT_LIMIT] = []
+    tail.extend(&f.text[index..f.text.len()])
+    while f.text.len() > index { let _ = f.text.pop() }
+    f.text.extend(raw)
+    editing.cursor = f.text.len()
+    editing.anchor = editing.cursor
+    f.text.extend(&tail)
+    f.changed = true
+}
+
+fn sim_move_caret(left: bool) {
+    let v = &form.fields[editing.field].text
+    var pos = editing.cursor
+    if left {
+        if pos > 0 { pos -= 1 }
+        while pos > 0 && v[pos] & 0xC0 == 0x80 { pos -= 1 }
+    } else {
+        if pos < v.len() { pos += 1 }
+        while pos < v.len() && v[pos] & 0xC0 == 0x80 { pos += 1 }
+    }
+    editing.cursor = pos
+}
+
+fn sim_text_key(k: Key, mods: win.Mods) {
+    if editing.field == SIM_BLUR { return }
+    let bytes = &form.fields[editing.field].text
+    let cmd = mods.cmd || mods.ctrl
+    if cmd {
+        match k {
+            Key.C | Key.X => {
+                let lo = editing.cursor.min(editing.anchor)
+                let hi = editing.cursor.max(editing.anchor)
+                if hi > lo { win.clipboard_set(&bytes[lo..hi]) }
+                if k == Key.X { sim_delete_selection() }
+                return
+            }
+            Key.V => {
+                var clip: [u8; sim.TEXT_LIMIT] = undefined
+                let n = win.clipboard_get(&mut clip)
+                sim_type(&clip[0..n])
+                return
+            }
+            Key.A => {
+                editing.cursor = bytes.len()
+                editing.anchor = 0
+                return
+            }
+            _ => {}
+        }
+    }
+    match k {
+        Key.Backspace | Key.Delete => {
+            if editing.cursor == editing.anchor { sim_move_caret(k == Key.Backspace) }
+            sim_delete_selection()
+        }
+        Key.Left | Key.Right => {
+            if cmd { editing.cursor = if k == Key.Left { 0 } else { bytes.len() } } else if !mods.shift && editing.cursor != editing.anchor {
+                editing.cursor = if k == Key.Left { editing.anchor.min(editing.cursor) } else { editing.anchor.max(editing.cursor) }
+            } else { sim_move_caret(k == Key.Left) }
+        }
+        Key.Home => { editing.cursor = 0 }
+        Key.End => { editing.cursor = bytes.len() }
+        _ => return,
+    }
+    if !mods.shift { editing.anchor = editing.cursor }
+}
+
+pub fn sim_field_key(k: Key, mods: win.Mods) -> bool {
+    if editing.picking != 0 {
+        if k == Key.Escape { editing.picking = 0 }
+        return true
+    }
+    if simulation.running { return false }
+    if k == Key.Tab {
+        let n = sim.form_length(form.tab)
+        if n == 0 { return false }
+        let step = if mods.shift { n - 1 } else { 1 }
+        sim_focus(if editing.field >= n { if mods.shift { n - 1 } else { 0 } } else { (editing.field + step) % n })
+        return true
+    }
+    if editing.field == SIM_BLUR { return false }
+    if (mods.cmd || mods.ctrl) && (k == Key.R || k == Key.S || k == Key.O) { return false }
+    if k == Key.Escape { editing.field = SIM_BLUR } else if k == Key.Return || k == Key.PadEnter { let _ = sim_apply()
+        editing.field = SIM_BLUR } else { sim_text_key(k, mods) }
+    true
+}
+
+pub fn sim_set(i: usize, value: &[u8]) {
+    if i >= sim.form_length(form.tab) || form.fields[i].readonly || value.len() > sim.TEXT_LIMIT { return }
+    let f = &mut form.fields[i]
+    f.text.clear()
+    f.text.extend(value)
+    f.changed = true
+    editing.field = SIM_BLUR
+}
+
+pub fn sim_picking(kind: u8) {
+    editing.picking = kind
+    editing.field = SIM_BLUR
+}
+fn sim_probe_name(e: &Editor, amperes: bool, buf: &mut [u8]) -> usize {
+    let s = &e.sheet
+    let snap = smart_snap(e)
+    let part = if snap.kind == SNAP_PIN { snap.id } else { pick(e) }
+    if amperes {
+        if part < s.parts.len() && c.physical(s.parts[part].kind) {
+            return fmt.write(buf, "I({})", &sim.reference(&s.parts[part])).unwrap_or(0)
+        }
+        return 0
+    }
+    let point = if snap.id >= c.PARTS && snap.id - c.PARTS < s.wires.len() { s.wires[snap.id - c.PARTS].a } else { snap.at }
+    if part < s.parts.len() && c.named(s.parts[part].kind) {
+        return fmt.write(buf, "{}", &s.parts[part].value).unwrap_or(0)
+    }
+    let named = c.net_name(s, point)
+    if named.len() > 0 { return fmt.write(buf, "{}", named).unwrap_or(0) }
+    if snap.kind == SNAP_PIN && c.physical(s.parts[snap.id].kind) {
+        let p = &s.parts[snap.id]
+        return fmt.write(buf, "{}.{}", &sim.reference(p), c.terminal_number(s, p, snap.pin)).unwrap_or(0)
+    }
+    let net = c.net(point)
+    if net == 0 || snap.kind == SNAP_GRID { return 0 }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        for j in 0..c.count(p) {
+            if c.net(c.pin_at(s, p, j)) == net {
+                return fmt.write(buf, "{}.{}", &sim.reference(p), c.terminal_number(s, p, j)).unwrap_or(0)
+            }
+        }
+    }
+    0
+}
+
+pub fn sim_pick(e: &Editor) {
+    let kind = editing.picking
+    if kind == 0 { return }
+    var buf: [u8; 256] = undefined
+    let n = if canvas(e) { sim_probe_name(e, kind == PICK_AMPS, &mut buf) } else { 0 }
+    editing.picking = 0
+    if n == 0 { sim_notice(false, "Select a component for current, or a terminal, wire or label for voltage.")
+        return }
+    let raw = &buf[0..n]
+    if kind == PICK_GROUND || kind == PICK_PLUS || kind == PICK_MINUS {
+        sim_set(if kind == PICK_GROUND { 3 } else if kind == PICK_PLUS { 1 } else { 2 }, raw)
+        return
+    }
+    var probe: [u8; 260] = undefined
+    let size = if kind == PICK_VOLTS { fmt.write(&mut probe, "V({})", raw).unwrap() } else { fmt.write(&mut probe, "{}", raw).unwrap() }
+    let item = &probe[0..size]
+    let entry = &mut form.fields[1]
+    if entry.readonly || entry.text.len() + size + 1 > sim.TEXT_LIMIT {
+        sim_notice(false, "Probe list is full. Edit the JSON setup to select more probes.")
+        return
+    }
+    if str.contains(&entry.text, item) { sim_notice(true, "Probe already selected.")
+        return }
+    if entry.text.len() > 0 { entry.text.push(32).unwrap() }
+    entry.text.extend(item)
+    entry.changed = true
+    sim_notice(true, "Probe added. Run the simulation to measure this signal.")
+}
+
+pub fn sim_choice(tab: u8, i: usize) -> &[u8] {
+    let a: [&[u8]; 4] = ["Operating point", "Transient", "AC sweep", "DC sweep"]
+    let b: [&[u8]; 13] = ["R", "C", "L", "V", "I", "D", "Q", "J", "M", "E", "G", "X", "skip"]
+    let d: [&[u8]; 4] = ["DC + AC", "Pulse", "Sine", "Piecewise"]
+    let m: [&[u8]; 7] = ["D", "NPN", "PNP", "NMOS", "PMOS", "NJF", "PJF"]
+    match tab { sim.ANALYSIS_TAB => a[i], sim.DEVICES_TAB => b[i], sim.SOURCES_TAB => d[i], _ => m[i] }
+}
+
+fn sim_dc_default(e: &Editor) {
+    var source = sim.NO_FORM
+    if !sim.inspect_form(&setup_bytes, sim.SOURCES_TAB, 0, "", &mut source).ok { return }
+    var name: [u8; ..64] = []
+    if source.names.len() > 0 { name = source.names[0] }
+    if name.len() == 0 {
+        // Use the first voltage/current device on small schematics. On a
+        // large design the source reference remains directly editable.
+        for i in 0..sim_package_ids.len().min(64) {
+            let p = &e.sheet.parts[sim_package_ids[i]]
+            let id = sim.reference(p)
+            if !sim.inspect_form(&setup_bytes, sim.DEVICES_TAB, i, &id, &mut source).ok { break }
+            let kind: &[u8] = if source.fields[0].text.len() > 0 { &source.fields[0].text } else { sim.default_device(p) }
+            if str.eq_ignore_case(kind, "V") || str.eq_ignore_case(kind, "I") { name = id
+                break }
+        }
+    }
+    var buf: [u8; 100] = undefined
+    let label: &[u8] = if name.len() > 0 { &name } else { "V1" }
+    let size = fmt.write(&mut buf, "dc {} 0 5 0.02", label).unwrap()
+    sim_set(0, &buf[0..size])
+}
+pub fn sim_preset(e: &Editor, index: usize) {
+    match form.tab {
+        sim.ANALYSIS_TAB => {
+            if index == 3 { sim_dc_default(e) } else { sim_set(0, match index { 0 => "op", 1 => "tran 1u 2m", _ => "ac dec 60 10 1Meg" }) }
+        }
+        sim.DEVICES_TAB => sim_set(0, sim_choice(form.tab, index)),
+        sim.SOURCES_TAB => {
+            if form.fields[0].text.len() == 0 { sim_set(0, "Vtest") }
+            sim_set(3, match index {
+                0 => "DC 3.3 AC 1", 1 => "PULSE(0 3.3 1u 1u 1u 500u 1m)",
+                2 => "SIN(0 1 1k)", _ => "PWL(0 0 100u 3.3 1m 3.3 2m 0)",
+            })
+        }
+        sim.MODELS_TAB => sim_set(1, sim_choice(form.tab, index)),
+        _ => {}
+    }
+}
+
+pub fn sim_caret(at: usize) {
+    if editing.field == SIM_BLUR { return }
+    let bytes = &form.fields[editing.field].text
+    var i = at.min(bytes.len())
+    while i > 0 && i < bytes.len() && bytes[i] & 0xC0 == 0x80 { i -= 1 }
+    editing.cursor = i
+    editing.anchor = i
+}
+
+pub fn sim_example() {
+    // This is the same deliberately idealized circuit as supply-op.json.
+    // It is opt-in. A regulator is never silently replaced by a voltage source.
+    setup_bytes.clear()
+    setup_bytes.extend("{\"version\":1,\"title\":\"3.3 V indicator load\",\"analysis\":\"op\",\"parts\":{")
+    setup_bytes.extend("\"J1\":{\"device\":\"V\",\"pins\":\"1 2\",\"value\":\"5\"},")
+    setup_bytes.extend("\"U1\":{\"device\":\"V\",\"pins\":\"2 1\",\"value\":\"3.3\"},")
+    setup_bytes.extend("\"D1\":{\"device\":\"D\",\"pins\":\"2 1\",\"model\":\"ExampleLED\"}},")
+    setup_bytes.extend("\"models\":{\"ExampleLED\":{\"type\":\"D\",\"parameters\":{\"IS\":\"1e-20\",\"N\":2,\"RS\":8}}},")
+    setup_bytes.extend("\"probes\":[\"V(+5V)\",\"V(+3V3)\",\"V(D1.2)\",\"I(D1)\"]}\n")
+    sim_fresh()
+    simulation.source.clear()
+    simulation.source.extend("Example supply")
+    editing.changed = true
+    sim_notice(true, "Example uses ideal voltage sources for J1 and U1, and an illustrative LED model.")
+}
