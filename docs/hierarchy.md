@@ -124,7 +124,8 @@ is highlighted. A standalone drawing becomes the root of a new project.
    such as input or output where appropriate. Check the project and review
    PCB changes before applying any updated sheet paths to an existing board.
 
-All units of a package and all members of a persistent group move together.
+All units of a package on the source drawing and all members of a
+persistent group move together. Units on other sheets keep their pages.
 Unlock them first. Select wires explicitly to control where a boundary
 falls. Wires and labels connected only to moved parts follow automatically.
 Local nets crossing the boundary get a port. Unnamed connections get unused
@@ -271,6 +272,24 @@ together. `overrides` supports `Value`, `Footprint`, `MPN`, `DNP`,
 strings such as `"true"` or `"false"`. Each part can carry up to 256 custom
 fields with names up to 64 bytes and values up to 512 bytes. The JSON
 netlist records the resolved properties for each instance.
+
+### Split packages
+
+Place different units of the same library symbol on different pages.
+Give them the same project reference, using `refs` when their drawing
+numbers differ. The library ID, total unit count, value, footprint, MPN
+and assembly flags must agree. Distinct unit numbers group together.
+Repeated units, conflicting definitions and common pads assigned to
+different nets are errors. An incomplete package is checked once across
+all sheets. A single drawing can still report omitted units when opened
+separately.
+
+Project annotation gives every unit one shared number. Locking any unit
+reserves that number. The navigator shows unit letters. Probe `J7` for
+all occurrences, `J7A` for its first unit, or `J7.2` for pad 2. A scoped
+probe such as `main/logic:J22B` uses that drawing's local reference.
+The JSON netlist keeps the source page of each unit and identifies the
+first page of its package with `package_sheet`.
 
 ## Rules and checks
 

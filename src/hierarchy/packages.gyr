@@ -1,0 +1,111 @@
+use circuit as c
+use str
+use collections.map
+use collections.intern
+
+// A package can be represented by gates in several independent files. Use
+// the annotated reference as the project key and keep the drawing's own
+// package groups intact. A colliding instance is either joined in full or
+// left separate so reannotation can recover it.
+struct Family { owner: usize, catalog: u32, filled: usize, check: usize, missing: u8 }
+
+fn compatible_units(a: &Component, b: &Component) -> bool {
+    a.units > 1 && a.units == b.units && str.eq(&a.value, &b.value) && str.eq(&a.footprint, &b.footprint) &&
+        str.eq(&a.mpn, &b.mpn) && a.dnp == b.dnp && a.exclude_bom == b.exclude_bom &&
+        a.exclude_board == b.exclude_board
+}
+
+fn unit_key(owner: usize, unit: u16) -> u64 { (owner as u64 << 16) | unit as u64 }
+
+fn compatible_group(p: &Project, g: &Network, s: &c.Sheet, a: Family, start: usize,
+    first: usize, next: &[usize]) -> bool {
+    if p.components[a.owner].units <= 1 { return false }
+    var i = first
+    while i != NONE {
+        let v = &p.components[i]
+        let part = &s.parts[v.source_index]
+        if part.symbol == 0 || !compatible_units(&p.components[a.owner], v) ||
+            intern.lookup(&g.names, &c.entry(s, part).meta.id).unwrap_or(0) != a.catalog ||
+            map.contains(&g.units, unit_key(a.owner, v.unit)) { return false }
+        i = next[i - start]
+    }
+    true
+}
+
+fn register_packages(p: &mut Project, g: &mut Network, s: &c.Sheet, sheet: usize,
+    incomplete: &[map.Slot<usize, u8>; >..]) {
+    let start = p.sheets[sheet].first
+    var locals: [map.Slot<u64, usize>; >..] = []
+    var next: [usize; >..] = []
+    for i in start..p.components.len() {
+        let v = &mut p.components[i]
+        let part = &s.parts[v.source_index]
+        next.push(NONE)
+        if part.package == 0 { continue }
+        if let Some(first) = map.get(&locals, part.package) {
+            v.package = first
+            next[i - start] = next[first - start]
+            next[first - start] = i
+        } else { let _ = map.insert(&mut locals, part.package, i) }
+    }
+    for i in start..p.components.len() {
+        let v = &p.components[i]
+        if v.package != i { continue }
+        let id = intern.intern(&mut g.names, &v.reference)
+        let part = &s.parts[v.source_index]
+        var f = Family { owner: i, catalog: 0, filled: 0, check: i, missing: c.INHERIT }
+        if part.symbol != 0 && v.units > 1 { f.catalog = intern.intern(&mut g.names, &c.entry(s, part).meta.id) }
+        if let Some(prior) = map.get(&g.refs, id) {
+            // The sheet checker owns same-drawing duplicates and their
+            // rule exclusions. Never combine unrelated repeated channels.
+            if p.components[prior.owner].sheet == sheet { continue }
+            if !compatible_group(p, g, s, prior, start, i, &next) {
+                note(p, sheet, v.uid, v.at, true, "Duplicate project reference ", &v.reference)
+                continue
+            }
+            f = prior
+        }
+        var j = i
+        while j != NONE {
+            let item = &mut p.components[j]
+            item.package = f.owner
+            if item.units > 1 && map.insert(&mut g.units, unit_key(f.owner, item.unit), true).is_none() {
+                f.filled += 1
+            }
+            let level = map.get(incomplete, item.source_index).unwrap_or(c.INHERIT)
+            if level > f.missing {
+                f.missing = level
+                f.check = j
+            }
+            j = next[j - start]
+        }
+        let _ = map.insert(&mut g.refs, id, f)
+    }
+}
+
+fn check_packages(p: &mut Project, g: &mut Network) {
+    var pads: [map.Slot<(usize, u32), usize>; >..] = []
+    for i in 0..p.components.len() {
+        let v = &p.components[i]
+        if v.units <= 1 { continue }
+        if v.package == i {
+            let id = intern.lookup(&g.names, &v.reference).unwrap()
+            let f = map.get(&g.refs, id).unwrap()
+            if f.owner == i && f.missing > c.IGNORE && f.filled < v.units as usize {
+                let item = &p.components[f.check]
+                note(p, item.sheet, item.uid, item.at, f.missing == c.ERROR, "Missing symbol unit on ", &item.reference)
+            }
+        }
+        // Common pins can be drawn in multiple units. One board pad must
+        // never be assigned to different electrical nets.
+        for j in v.first_pin..v.end_pin {
+            let pin = &p.pins[j]
+            let key = (v.package, intern.intern(&mut g.names, &pin.number))
+            if let Some(prior) = map.insert(&mut pads, key, j) {
+                if p.pins[prior].component != i && p.pins[prior].net != pin.net {
+                    note(p, v.sheet, v.uid, pin.at, true, "Package pad connected to different nets on ", &v.reference)
+                }
+            }
+        }
+    }
+}

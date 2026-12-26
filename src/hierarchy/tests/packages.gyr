@@ -1,0 +1,92 @@
+use hierarchy as h
+use circuit as c
+use symbols as sy
+use project
+use os.temp
+use os.dir
+
+fn split_connector(path: &[u8], unit: u16, number: u32, pad: &[u8], library: &[u8], locked: bool) {
+    var s = c.empty()
+    var sym = sy.empty()
+    sym.name.extend("Split")
+    sym.value.extend("Two terminals")
+    sym.prefix.extend("J")
+    sym.footprint.extend("Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical")
+    sym.units = 2
+    sym.unit = unit
+    var pin = sy.Pin { at: sy.Point { x: -3 * c.GRID, y: 0 }, number: [], name: [],
+        length: c.GRID, angle: 0, role: sy.PASSIVE, shape: 0, hidden: false }
+    pin.number.extend(pad)
+    pin.name.extend("Contact")
+    sym.pins.push(pin)
+    assert(sy.redraw_pins(&mut sym))
+    var part = c.from_symbol(&mut s, &sym, library, 315, number, c.pt(0, 0)).unwrap()
+    part.locked = locked
+    assert(c.place(&mut s, part))
+    hierarch_label(&mut s, c.LABEL, c.pin_at(&s, &part, 0), if unit == 1 { "SENSOR" } else { "RETURN" })
+    assert(c.configure(&mut s.policy, c.MISSING_UNIT, c.ERROR))
+    assert(project.write(&s, path))
+}
+
+fn make_split_project(p: &mut h.Project, folder: &[u8], locked: bool) {
+    let a = hierarch_location(folder, "A.rooksch")
+    let b = hierarch_location(folder, "B.rooksch")
+    split_connector(&a, 2, 7, "2", "Local:Split", false)
+    split_connector(&b, 1, 22, "1", "Local:Split", locked)
+    assert(h.add_sheet(p, "main", &a, 0) && h.add_sheet(p, "main/child", &b, 0))
+    assert(h.set_ref(p, 1, "J22", "J7"))
+}
+
+#[test]
+fn split_packages_annotate_and_flatten_as_one_part_across_pages() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-gate-pages-", &mut root).unwrap()
+    var p = h.empty()
+    make_split_project(&mut p, &root, false)
+    assert(h.compile(&mut p) && p.errors == 0 && p.warnings == 0)
+    assert(p.components.len() == 2 && p.components[1].package == 0 && p.components[0].units == 2)
+    assert(h.find_net(&p, "J7.1").unwrap() == h.find_net(&p, "main/child:J22.1").unwrap())
+    assert(h.find_net(&p, "J7.1").unwrap() != h.find_net(&p, "J7.2").unwrap())
+    var targets: [h.Target; >..<] = []
+    assert(h.probe(&p, "J7", &mut targets) && targets.len() == 2)
+    assert(h.probe(&p, "J7A", &mut targets) && targets.len() == 1 && targets[0].sheet == 1)
+    assert(h.probe(&p, "main:J7B", &mut targets) && targets.len() == 1 && targets[0].sheet == 0)
+    var s = c.empty()
+    assert(h.flatten(&mut p, &mut s))
+    assert(c.valid(&s) && c.same_package(&s.parts[0], &s.parts[2]))
+    assert(c.first_unit(&s, 0) && !c.first_unit(&s, 2))
+    var g = c.graph()
+    assert(c.analyze(&mut g, &s).errors == 0)
+    let fresh = hierarch_location(&root, "annotated.rookpro")
+    assert(h.annotate(&mut p, &fresh, true) && h.load(&mut p, &fresh))
+    assert(h.compile(&mut p) && p.errors == 0 && p.refs.len() == 2)
+    assert(p.components[0].number == 1 && p.components[1].number == 1)
+    assert(project.load(&mut s, &p.sheets[1].file) && s.parts[0].number == 22)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn split_packages_honor_locks_and_detect_pad_conflicts_and_unrelated_parts() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-split-conflict-", &mut root).unwrap()
+    var p = h.empty()
+    make_split_project(&mut p, &root, true)
+    let b = p.sheets[1].file
+    let fresh = hierarch_location(&root, "locked.rookpro")
+    assert(h.annotate(&mut p, &fresh, true) && h.load(&mut p, &fresh))
+    assert(h.compile(&mut p) && p.errors == 0 && p.refs.len() == 1)
+    assert(p.components[0].number == 7 && p.components[1].number == 7)
+    split_connector(&b, 1, 22, "2", "Local:Split", false)
+    assert(h.compile(&mut p) && p.errors == 1 && hierarch_mentions(&p, "Package pad connected to different nets"))
+    split_connector(&b, 2, 22, "2", "Local:Split", false)
+    assert(h.compile(&mut p) && p.errors > 0 && hierarch_mentions(&p, "Duplicate project reference"))
+    assert(p.components[1].package == 1)
+    split_connector(&b, 1, 22, "1", "Other:Device", false)
+    assert(h.compile(&mut p) && p.errors > 0 && hierarch_mentions(&p, "Duplicate project reference"))
+    split_connector(&b, 1, 22, "1", "Local:Split", false)
+    assert(h.set_field(&mut p, 1, "J22", "DNP", "true"))
+    assert(h.compile(&mut p) && p.errors > 0 && hierarch_mentions(&p, "Duplicate project reference"))
+    assert(h.set_ref(&mut p, 1, "J22", "J3"))
+    assert(h.compile(&mut p) && p.errors == 2 && hierarch_mentions(&p, "Missing symbol unit"))
+    dir.remove_all(&root).unwrap()
+}

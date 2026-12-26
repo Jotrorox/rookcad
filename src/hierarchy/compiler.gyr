@@ -16,11 +16,11 @@ struct Network {
     labels: [map.Slot<(usize, u32), usize>; >..],
     globals: [map.Slot<u32, usize>; >..],
     declared: [map.Slot<u32, bool>; >..],
-    refs: [map.Slot<u32, usize>; >..],
+    refs: [map.Slot<u32, Family>; >..], units: [map.Slot<u64, bool>; >..],
     bound: [map.Slot<usize, bool>; >..],
 }
 fn network() -> Network {
-    Network { nodes: [], names: intern.new(), labels: [], globals: [], declared: [], refs: [], bound: [] }
+    Network { nodes: [], names: intern.new(), labels: [], globals: [], declared: [], refs: [], units: [], bound: [] }
 }
 
 fn root(g: &mut Network, n: usize) -> usize {
@@ -98,16 +98,12 @@ fn label(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, node: us
     true
 }
 
-fn component(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, i: usize, local: Reference) -> bool {
+fn component(p: &mut Project, sheet: usize, s: &c.Sheet, i: usize, local: Reference) -> bool {
     let part = &s.parts[i]
     if p.components.len() >= c.PARTS || !p.components.try_reserve(1) { return false }
     let reference_name = reference(part)
-    let id = intern.intern(&mut g.names, &reference_name)
-    if let Some(other) = map.get(&g.refs, id) {
-        if other != sheet { note(p, sheet, part.uid, part.at, true, "Duplicate project reference ", &reference_name) }
-    } else { let _ = map.insert(&mut g.refs, id, sheet) }
     var x = Component { sheet: sheet, uid: part.uid, at: part.at, kiid: part.kiid, local: local, reference: reference_name,
-        source_index: i, field_count: c.field_count(s, part),
+        source_index: i, field_count: c.field_count(s, part), units: part.units, package: p.components.len(),
         number: part.number, unit: part.unit, value: part.value, footprint: part.footprint, mpn: [],
         first_pin: p.pins.len(), end_pin: p.pins.len() + c.count(part), dnp: part.dnp,
         exclude_bom: part.exclude_bom, exclude_board: part.exclude_board, locked: part.locked }
@@ -128,10 +124,15 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
     let report = c.analyze(&mut graph, s)
     check_interfaces(p, sheet, s)
     var reported: [map.Slot<usize, bool>; >..] = []
+    var incomplete: [map.Slot<usize, u8>; >..] = []
     for i in 0..report.errors + report.warnings {
         let v = c.graph_issue(&graph, i)
         // These rules must see the complete net after inter-sheet merges.
         if v.code == c.UNPOWERED || v.code == c.DRIVERS || v.code == c.INPUT_FLOATING || v.code == c.PIN_CONFLICT { continue }
+        if v.code == c.MISSING_UNIT {
+            let _ = map.insert(&mut incomplete, v.id, if i < report.errors { c.ERROR } else { c.WARNING })
+            continue
+        }
         if v.code == c.NC_USED { let _ = map.insert(&mut reported, v.id, true) }
         note(p, sheet, v.uid, v.at, i < report.errors, c.rule(v.code), "")
     }
@@ -159,7 +160,7 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
         }
         if !c.physical(part.kind) { continue }
         let owner = p.components.len()
-        if !component(p, g, sheet, s, i, local[i]) || !p.pins.try_reserve(c.count(part)) { return false }
+        if !component(p, sheet, s, i, local[i]) || !p.pins.try_reserve(c.count(part)) { return false }
         for j in 0..c.count(part) {
             let q = c.pin_at(s, part, j)
             extend_bounds(inst, q)
@@ -189,6 +190,7 @@ fn collect_sheet(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet, lo
         inst.low = c.nm(0, 0)
         inst.high = c.nm(0, 0)
     }
+    register_packages(p, g, s, sheet, &incomplete)
     inst.end = p.components.len()
     inst.end_label = p.labels.len()
     true
@@ -379,6 +381,7 @@ fn build(p: &mut Project, active: usize, overlay: Option<&c.Sheet>) -> bool {
         if !current(&inst.file, inst.updated, inst.bytes) { return problem(p, "Sheet changed during project check ", &inst.id) }
     }
     if !connect_ports(p, &mut g) || !compact(p, &mut g) { return false }
+    check_packages(p, &mut g)
     validate_nets(p)
     constraints(p, &g)
     p.compiled = true
