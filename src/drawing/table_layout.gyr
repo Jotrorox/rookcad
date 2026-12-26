@@ -125,3 +125,55 @@ pub fn replace_grid(s: &mut c.Sheet, i: usize, g: &Grid) -> bool {
     let next = match table(s, p.uid, p.at, g) { Some(v) => v, None => return false }
     use_definition(s, i, next.symbol)
 }
+
+// Fit single cells before distributing any extra space needed by merged
+// headings. Use the same tab stops, line breaks and glyph estimates as
+// the canvas. A short column keeps enough room to type another value.
+pub fn fit_grid(g: &mut Grid) -> bool {
+    if !valid_grid(g) { return false }
+    var sizes = g.format
+    let n = sizes.widths.len()
+    for x in 0..n { sizes.widths[x] = 5080000 }
+    for y in 0..sizes.heights.len() { sizes.heights[y] = 3810000 }
+    var temp = sy.empty()
+    for pass in 0..2 {
+        for i in 0..g.cells.len() {
+            let cell = &g.cells[i]
+            if cell.columns == 0 || cell.text.len() == 0 || (pass == 1) != (cell.columns > 1 || cell.rows > 1) { continue }
+            var v = spec(BOX)
+            v.delta = c.nm(c.LIMIT, c.LIMIT)
+            v.style.size = cell.size
+            v.typeface = cell.typeface
+            v.text = cell_value(g, i)
+            temp.texts.clear()
+            temp.fields.clear()
+            if !layout_rows(&mut temp, &v) { return false }
+            var longest: f64 = 0.0
+            for line in &temp.texts { longest = longest.max(span(&line.value)) }
+            let width = if cell.typeface.width == 0 { cell.size } else { cell.typeface.width }
+            var dx = ((longest + 0.5) * width as f64).ceil() as i64
+            var dy = (1.28 * temp.texts.len().max(1) as f64 * cell.size as f64).ceil() as i64
+            if let Some(insets) = cell.typeface.margins {
+                dx += insets[0] + insets[2]
+                dy += insets[1] + insets[3]
+            } else {
+                dx += cell.size * 16 / 10
+                dy += cell.size * 9 / 10
+            }
+            if !spread(&mut sizes.widths, i % n, cell.columns, if cell.vertical { dy } else { dx }) ||
+                !spread(&mut sizes.heights, i / n, cell.rows, if cell.vertical { dx } else { dy }) { return false }
+        }
+    }
+    if table_sum(&sizes.widths) == 0 || table_sum(&sizes.heights) == 0 { return false }
+    g.format = sizes
+    true
+}
+
+fn spread(sizes: &mut Measures, start: usize, count: usize, required: i64) -> bool {
+    if required > c.LIMIT { return false }
+    let have = table_sum(&sizes[start..start + count])
+    if have >= required { return true }
+    let increment = (required - have + count as i64 - 1) / count as i64
+    for i in start..start + count { sizes[i] = ((sizes[i] + increment + 9999) / 10000) * 10000 }
+    true
+}

@@ -36,7 +36,7 @@ pub fn drawing_title(k: u8) -> &[u8] {
 // Staged changes never touch the schematic, its undo journal or the
 // renderer until a gesture finishes or the user applies a change.
 pub struct Artwork {
-    pub item: dr.Spec, pub pen: dr.Style,
+    pub item: dr.Spec, pub pen: dr.Style, pub chart: Chart,
     pub resume: Option<dr.Spec>, pub previous_stage: u8,
     pub path_mode: bool, pub previous_path: bool, pub typography: bool, pub surface: bool, pub vertices: [c.Point; >..<],
     pub fixed: bool, pub bitmap: dr.Raster, pub stage: u8, pub anchor: c.Point, pub thru: c.Point,
@@ -49,7 +49,7 @@ pub struct Artwork {
 }
 
 pub fn artwork() -> Artwork {
-    Artwork { item: dr.spec(dr.LINE), pen: dr.Style { color: 0x599BC4, ..dr.DEFAULT }, resume: None, previous_stage: 0,
+    Artwork { chart: empty_chart(), item: dr.spec(dr.LINE), pen: dr.Style { color: 0x599BC4, ..dr.DEFAULT }, resume: None, previous_stage: 0,
         path_mode: false, previous_path: false, typography: false, surface: false, vertices: [],
         fixed: false, bitmap: dr.raster(), stage: 0, anchor: c.pt(0, 0), thru: c.pt(0, 0),
         index: c.NONE, uid: 0, path: [], threshold: 128, invert: false, focus: 0, caret: 0,
@@ -173,6 +173,13 @@ pub fn edit_graphic(e: &mut Editor) -> bool {
     a.selecting = false
     a.stage = 0
     a.message.clear()
+    if spec.kind == dr.TABLE {
+        if !dr.read_grid(&mut a.chart.data, &e.sheet, p) {
+            note(e, "Cannot read this table's cells")
+            return true
+        }
+        reset_chart(&mut a.chart)
+    }
     if spec.kind == dr.TEXT || spec.kind == dr.BOX || dr.flag_kind(spec.kind) { graphic_focus(a, ART_TEXT) }
     e.menu = DRAWING
     true
@@ -219,6 +226,7 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
     let a = &mut e.art
     let i = a.index
     var spec = a.item
+    if spec.kind == dr.TABLE { spec.delta = dr.grid_extent(&a.chart.data) }
     if a.path_mode && spec.kind == dr.LINE { spec.kind = dr.POLYLINE }
     if spec.kind == dr.BOX && spec.style.fill && spec.typeface.ink.unwrap_or(spec.style.color) == dr.brush(&spec.style) {
         return graphic_error(a, "Choose different text and fill colors.")
@@ -231,7 +239,7 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
     }
     if i != c.NONE {
         if i >= e.sheet.parts.len() || e.sheet.parts[i].uid != a.uid { return graphic_error(a, "Selection changed. Reopen the drawing.") }
-        let saved = if spec.kind == dr.IMAGE && a.encoded.len() > 0 {
+        let saved = if spec.kind == dr.TABLE { dr.replace_grid(&mut e.sheet, i, &a.chart.data) } else if spec.kind == dr.IMAGE && a.encoded.len() > 0 {
             dr.replace_image(&mut e.sheet, i, &spec, &a.encoded)
         } else { dr.replace(&mut e.sheet, i, &spec) }
         if !saved {
@@ -242,7 +250,7 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
         note(e, "Drawing updated")
         return true
     }
-    if spec.kind != dr.IMAGE && spec.kind != dr.BITMAP && !dr.flag_kind(spec.kind) && !dr.contour_kind(spec.kind) { a.pen = spec.style }
+    if spec.kind != dr.TABLE && spec.kind != dr.IMAGE && spec.kind != dr.BITMAP && !dr.flag_kind(spec.kind) && !dr.contour_kind(spec.kind) { a.pen = spec.style }
     if !a.fixed {
         e.menu = 0
         clear_group(e)
@@ -252,7 +260,9 @@ pub fn graphic_apply(e: &mut Editor) -> bool {
         return true
     }
     let at = grid_snap(e)
-    let built = if spec.kind == dr.IMAGE {
+    let built = if spec.kind == dr.TABLE {
+        dr.table(&mut e.sheet, c.fresh(), at, &a.chart.data)
+    } else if spec.kind == dr.IMAGE {
         dr.place_image(&mut e.sheet, c.fresh(), at, &spec, &a.encoded)
     } else if spec.kind == dr.BITMAP {
         dr.traced(&mut e.sheet, spec.style, c.fresh(), at, &a.bitmap, a.threshold, a.invert)

@@ -1,0 +1,139 @@
+use drawing as dr
+use collections.vec
+use str
+
+// A table draft is isolated from sheet history until Apply or placement.
+// Keep one reversible copy of only the cells changed by each operation.
+// With a full 4096-cell grid a single keystroke still costs one cell.
+const CHART_STEPS: usize = 128
+const CHART_RECORDS: usize = 16384
+
+struct ChartDelta { index: usize, prior: dr.Cell }
+struct ChartStep {
+    base: usize, limit: usize, size: usize, format: dr.GridFormat,
+    anchor: usize, active: usize,
+}
+
+pub struct Chart {
+    pub data: dr.Grid, pub owner: dr.Owners,
+    pub anchor: usize, pub active: usize, pub top: usize, pub left: usize,
+    pub page: u8, pub dragging: u8, pub resize: usize, pub origin: f32, pub extent: i64,
+    pub status: [u8; ..192],
+    steps: [ChartStep; >..<], records: [ChartDelta; >..<], cursor: usize,
+}
+
+fn empty_chart() -> Chart {
+    Chart { data: dr.grid(), owner: [], anchor: 0, active: 0, top: 0, left: 0,
+        page: 0, dragging: 0, resize: 0, origin: 0.0, extent: 0, status: [],
+        steps: [], records: [], cursor: 0 }
+}
+
+pub fn chart_owner(t: &Chart) -> usize { t.owner[t.active] }
+pub fn chart_can_undo(t: &Chart) -> bool { t.cursor != 0 }
+pub fn chart_can_redo(t: &Chart) -> bool { t.cursor < t.steps.len() }
+pub fn chart_range(t: &Chart) -> (usize, usize, usize, usize) {
+    dr.grid_range(&t.data, t.anchor, t.active)
+}
+
+fn chart_indices(t: &mut Chart, anchor: usize, active: usize) {
+    assert(dr.owners(&mut t.owner, &t.data))
+    t.anchor = anchor.min(t.data.cells.len() - 1)
+    t.active = active.min(t.data.cells.len() - 1)
+    t.left = t.left.min(t.data.format.widths.len() - 1)
+    t.top = t.top.min(t.data.format.heights.len() - 1)
+    t.status.clear()
+}
+
+fn reset_chart(t: &mut Chart) {
+    t.cursor = 0
+    t.steps.clear()
+    t.records.clear()
+    t.left = 0
+    t.top = 0
+    t.dragging = 0
+    t.page = 0
+    chart_indices(t, 0, 0)
+}
+
+fn chart_trim(t: &mut Chart, count: usize) {
+    if t.cursor < t.steps.len() {
+        vec.truncate(&mut t.records, t.steps[t.cursor].base)
+        vec.truncate(&mut t.steps, t.cursor)
+    }
+    var drop: usize = 0
+    var first: usize = 0
+    while t.records.len() - first + count > CHART_RECORDS || t.steps.len() - drop >= CHART_STEPS {
+        first = t.steps[drop].limit
+        drop += 1
+    }
+    if drop == 0 { return }
+    for i in first..t.records.len() { t.records[i - first] = t.records[i] }
+    vec.truncate(&mut t.records, t.records.len() - first)
+    for i in drop..t.steps.len() {
+        var entry = t.steps[i]
+        entry.base -= first
+        entry.limit -= first
+        t.steps[i - drop] = entry
+    }
+    vec.truncate(&mut t.steps, t.steps.len() - drop)
+    t.cursor -= drop
+}
+
+fn same_draft_cell(a: &dr.Cell, b: &dr.Cell) -> bool {
+    a.columns == b.columns && a.rows == b.rows && a.size == b.size && a.fill == b.fill &&
+        a.vertical == b.vertical && str.eq(&a.text, &b.text) && str.eq(&a.kiid, &b.kiid) && dr.same_type(&a.typeface, &b.typeface)
+}
+
+fn record_chart(a: &mut Artwork, next: &dr.Grid, anchor: usize, active: usize) -> bool {
+    if !dr.valid_grid(next) { return graphic_error(a, "Check the table dimensions, margins and cell styles.") }
+    let t = &mut a.chart
+    let size = t.data.cells.len()
+    let total = next.cells.len()
+    var dirty: [usize; ..dr.MAX_CELLS] = []
+    for i in 0..size.max(total) {
+        if i >= total || i >= size || !same_draft_cell(&t.data.cells[i], &next.cells[i]) { dirty.push(i).unwrap() }
+    }
+    if dirty.len() != 0 || !dr.same_grid(&t.data, next) {
+        if !t.records.try_reserve(dirty.len()) || !t.steps.try_reserve(1) ||
+            !t.data.cells.try_reserve(total.max(size) - size) { return graphic_error(a, "Insufficient memory for this table edit.") }
+        chart_trim(t, dirty.len())
+        let base = t.records.len()
+        t.steps.push(ChartStep { base: base, limit: base + dirty.len(), size: size, format: t.data.format,
+            anchor: t.anchor, active: t.active })
+        for i in &dirty {
+            let item = if i < size { t.data.cells[i] } else { dr.CELL }
+            t.records.push(ChartDelta { index: i, prior: item })
+        }
+        t.cursor += 1
+        assert(dr.clone_grid(&mut t.data, next))
+    }
+    chart_indices(t, anchor, active)
+    a.message.clear()
+    true
+}
+
+pub fn chart_history(a: &mut Artwork, redo: bool) -> bool {
+    if a.item.kind != dr.TABLE { return false }
+    if a.focus != 0 && !graphic_commit(a) { return false }
+    let t = &mut a.chart
+    if (redo && !chart_can_redo(t)) || (!redo && !chart_can_undo(t)) { return false }
+    if !redo { t.cursor -= 1 }
+    let step = t.steps[t.cursor]
+    let n = t.data.cells.len()
+    // Reserve was checked before the original edit. Truncation does not
+    // release that capacity, so swapping a step cannot partially apply.
+    while t.data.cells.len() < step.size { t.data.cells.push(dr.CELL) }
+    for i in step.base..step.limit {
+        let k = t.records[i].index
+        let now = t.data.cells[k]
+        t.data.cells[k] = t.records[i].prior
+        t.records[i].prior = now
+    }
+    vec.truncate(&mut t.data.cells, step.size)
+    t.steps[t.cursor] = ChartStep { size: n, format: t.data.format, anchor: t.anchor, active: t.active, ..step }
+    t.data.format = step.format
+    if redo { t.cursor += 1 }
+    chart_indices(t, step.anchor, step.active)
+    a.message.clear()
+    true
+}

@@ -1,0 +1,253 @@
+use drawing as dr
+use circuit as c
+
+pub const ART_TABLE: u8 = 46
+pub const CH_CELL: u8 = 47
+pub const CH_TYPE: u8 = 48
+pub const CH_LINES: u8 = 49
+pub const CH_INSERT_ROW: u8 = 50
+pub const CH_INSERT_COL: u8 = 51
+pub const CH_DELETE_ROW: u8 = 52
+pub const CH_DELETE_COL: u8 = 53
+pub const CH_MERGE: u8 = 54
+pub const CH_SPLIT: u8 = 55
+pub const CH_UNDO: u8 = 56
+pub const CH_REDO: u8 = 57
+pub const CH_IMPORT: u8 = 58
+pub const CH_EXPORT: u8 = 59
+pub const CH_TURN: u8 = 60
+pub const CH_FRAME: u8 = 61
+pub const CH_HEADER: u8 = 62
+pub const CH_ROWS: u8 = 63
+pub const CH_COLS: u8 = 64
+pub const CH_PEN: u8 = 65
+pub const CH_PEN_WIDTH: u8 = 66
+pub const CH_PEN_STYLE: u8 = 67
+pub const CH_CLEAR: u8 = 68
+pub const CH_NO_FILL: u8 = 69
+pub const CH_CENTER: u8 = 70
+pub const CH_LEFT: u8 = 71
+pub const CH_RIGHT: u8 = 72
+pub const CH_MIDDLE: u8 = 73
+pub const CH_TOP: u8 = 74
+pub const CH_BOTTOM: u8 = 75
+pub const CH_DIVIDER: u8 = 76
+pub const CH_DIVIDER_WIDTH: u8 = 77
+pub const CH_DIVIDER_STYLE: u8 = 78
+pub const CH_FIT: u8 = 79
+
+pub fn graphic_table(a: &mut Artwork) -> bool {
+    if a.index != c.NONE || !dr.new_grid(&mut a.chart.data, 4, 3) { return false }
+    a.item = dr.spec(dr.TABLE)
+    a.item.delta = dr.grid_extent(&a.chart.data)
+    a.fixed = true
+    a.focus = 0
+    a.stage = 0
+    a.marked.clear()
+    a.selecting = false
+    a.message.clear()
+    a.path_mode = false
+    a.typography = false
+    a.surface = false
+    reset_chart(&mut a.chart)
+    true
+}
+
+pub fn chart_select(a: &mut Artwork, anchor: usize, active: usize) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    let t = &mut a.chart
+    if anchor >= t.owner.len() || active >= t.owner.len() { return false }
+    t.anchor = if active == anchor { t.owner[anchor] } else { anchor }
+    t.active = if active == anchor { t.owner[active] } else { active }
+    t.status.clear()
+    a.message.clear()
+    true
+}
+
+pub fn chart_all(a: &mut Artwork) -> bool {
+    let n = a.chart.data.cells.len()
+    n > 0 && chart_select(a, 0, n - 1)
+}
+
+// Tab visits visible owners in reading order. Enter moves down a column.
+// In both cases skip every covered position, even across a row boundary.
+pub fn chart_next(a: &mut Artwork, down: bool, back: bool) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    let t = &a.chart
+    let size = t.owner.len()
+    let w = t.data.format.widths.len()
+    let h = t.data.format.heights.len()
+    let k = chart_owner(t)
+    var pos = if down { (k % w) * h + k / w } else { k }
+    for _i in 0..size {
+        pos = (pos + if back { size - 1 } else { 1 }) % size
+        let j = if down { (pos % h) * w + pos / h } else { pos }
+        if t.owner[j] == j { return chart_select(a, j, j) }
+    }
+    false
+}
+
+pub fn chart_move(a: &mut Artwork, dx: i32, dy: i32, extend: bool) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    let t = &a.chart
+    let n = t.data.format.widths.len()
+    let h = t.data.format.heights.len()
+    let k = t.active
+    let owner = t.owner[k]
+    let cell = &t.data.cells[owner]
+    var x = (k % n) as i32
+    var y = (k / n) as i32
+    if !extend {
+        if dx == 1 { x = (owner % n + cell.columns - 1) as i32 }
+        if dy == 1 { y = (owner / n + cell.rows - 1) as i32 }
+        if dx == -1 { x = (owner % n) as i32 }
+        if dy == -1 { y = (owner / n) as i32 }
+    }
+    x = (x + dx).max(0).min(n as i32 - 1)
+    y = (y + dy).max(0).min(h as i32 - 1)
+    let target = y as usize * n + x as usize
+    chart_select(a, if extend { t.anchor } else { target }, target)
+}
+
+fn chart_message(a: &mut Artwork, text: &[u8]) -> bool {
+    a.chart.status.clear()
+    a.chart.status.extend(text)
+    a.message.clear()
+    true
+}
+
+pub fn chart_import(a: &mut Artwork, path: &[u8]) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    var next = dr.grid()
+    if !dr.load_cells(&mut next, path) {
+        return graphic_error(a, "Use a rectangular UTF-8 CSV up to 8 MiB, 4096 cells and 256 per axis.")
+    }
+    // Preserve identities for coordinates that still exist. Imported
+    // values replace the whole draft and can be reverted in one step.
+    let g = &a.chart.data
+    let n = g.format.widths.len()
+    let w = next.format.widths.len()
+    for y in 0..g.format.heights.len().min(next.format.heights.len()) {
+        for x in 0..n.min(w) { next.cells[y * w + x].kiid = g.cells[y * n + x].kiid }
+    }
+    if !record_chart(a, &next, 0, 0) { return false }
+    a.chart.top = 0
+    a.chart.left = 0
+    chart_message(a, "CSV imported. Undo restores the previous table.")
+}
+
+pub fn chart_export(a: &mut Artwork, path: &[u8]) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    if !dr.save_cells(&a.chart.data, path) { return graphic_error(a, "Choose a new writable CSV path. Export is limited to 8 MiB.") }
+    chart_message(a, "Saved CSV with cell text and references.")
+}
+
+pub fn chart_copy(a: &mut Artwork, out: &mut [u8; >..]) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    let t = &a.chart
+    if !dr.write_cells(&t.data, t.anchor, t.active, true, out) { return graphic_error(a, "Copy a smaller range, up to 8 MiB.") }
+    true
+}
+
+pub fn chart_paste(a: &mut Artwork, data: &[u8]) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) { return false }
+    let t = &a.chart
+    var next = dr.grid()
+    if !dr.clone_grid(&mut next, &t.data) || !dr.paste_cells(&mut next, t.anchor, t.active, data) {
+        return graphic_error(a, "Paste a matching rectangle, row, column or cell. Split conflicting merges first.")
+    }
+    let n = t.data.format.widths.len()
+    let w = next.format.widths.len()
+    let head = t.anchor / n * w + t.anchor % n
+    let tail = t.active / n * w + t.active % n
+    record_chart(a, &next, head, tail)
+}
+
+fn chart_axis(a: &mut Artwork, code: u8, before: bool) -> bool {
+    let t = &a.chart
+    var g = dr.grid()
+    if !dr.clone_grid(&mut g, &t.data) { return false }
+    let horizontal = code == CH_INSERT_COL || code == CH_DELETE_COL
+    let add = code == CH_INSERT_COL || code == CH_INSERT_ROW
+    let (left, top, right, bottom) = chart_range(t)
+    let low = if horizontal { left } else { top }
+    let high = if horizontal { right } else { bottom }
+    let slot = if add && !before { high } else { low }
+    let count = if add { 1 } else { high - low }
+    if !add && count >= (if horizontal { g.format.widths.len() } else { g.format.heights.len() }) {
+        return graphic_error(a, "Keep at least one row and one column.")
+    }
+    for _i in 0..count {
+        if !dr.change_axis(&mut g, horizontal, slot, add) { return graphic_error(a, "Use up to 256 rows or columns and 4096 cells.") }
+    }
+    let w = g.format.widths.len()
+    let h = g.format.heights.len()
+    let target = if horizontal { top * w + slot.min(w - 1) } else { slot.min(h - 1) * w + left }
+    record_chart(a, &g, target, target)
+}
+
+fn chart_merge(a: &mut Artwork, split: bool) -> bool {
+    let t = &a.chart
+    var next = dr.grid()
+    if !dr.clone_grid(&mut next, &t.data) { return false }
+    let (left, top, right, bottom) = chart_range(t)
+    let n = next.format.widths.len()
+    if split {
+        var selected: [bool; dr.MAX_CELLS] = [false; dr.MAX_CELLS]
+        for y in top..bottom {
+            for x in left..right { selected[t.owner[y * n + x]] = true }
+        }
+        var changed = false
+        for i in 0..t.owner.len() {
+            if selected[t.owner[i]] {
+                if next.cells[i].columns == 0 { changed = true }
+                next.cells[i].columns = 1
+                next.cells[i].rows = 1
+            }
+        }
+        if !changed { return graphic_error(a, "Select a merged cell to split.") }
+    } else if !dr.merge_cells(&mut next, t.anchor, t.active) {
+        return graphic_error(a, "Select a rectangle of at least two cells, including any existing merges in full.")
+    }
+    let k = top * n + left
+    record_chart(a, &next, k, k)
+}
+
+pub fn chart_control(a: &mut Artwork, code: u8, back: bool) -> bool {
+    if a.item.kind != dr.TABLE { return false }
+    if code == a.focus && code != 0 { return true }
+    if !graphic_commit(a) { return false }
+    let t = &mut a.chart
+    if chart_field(code) { graphic_focus(a, code)
+        return true }
+    if code >= CH_CELL && code <= CH_LINES { t.page = code - CH_CELL
+        return true }
+    if code == CH_UNDO || code == CH_REDO { return chart_history(a, code == CH_REDO) }
+    if code >= CH_INSERT_ROW && code <= CH_DELETE_COL { return chart_axis(a, code, back) }
+    if code == CH_MERGE || code == CH_SPLIT { return chart_merge(a, code == CH_SPLIT) }
+    var next = dr.grid()
+    if !dr.clone_grid(&mut next, &t.data) { return false }
+    let step: u8 = if back { 3 } else { 1 }
+    let f = &mut next.format
+    var v = next.cells[chart_owner(t)]
+    match code {
+        CH_PEN_STYLE => { f.border.pattern = (f.border.pattern + step) % 4 }
+        CH_DIVIDER_STYLE => { f.dividers.pattern = (f.dividers.pattern + step) % 4 }
+        CH_FRAME => { f.outer = !f.outer }
+        CH_HEADER => { f.header = !f.header }
+        CH_ROWS => { f.rows = !f.rows }
+        CH_COLS => { f.columns = !f.columns }
+        CH_FIT => { if !dr.fit_grid(&mut next) { return graphic_error(a, "The table is too large to fit automatically.") } }
+        ART_BOLD => { v.typeface.bold = !v.typeface.bold }
+        ART_ITALIC => { v.typeface.italic = !v.typeface.italic }
+        ART_SKIP_SIM => { v.typeface.exclude_sim = !v.typeface.exclude_sim }
+        CH_TURN => { v.vertical = !v.vertical }
+        CH_CENTER | CH_LEFT | CH_RIGHT => { v.typeface.horizontal = code - CH_CENTER }
+        CH_MIDDLE | CH_TOP | CH_BOTTOM => { v.typeface.vertical = code - CH_MIDDLE }
+        CH_NO_FILL => { v.fill = None }
+        CH_CLEAR => {}
+        _ => return false,
+    }
+    chart_style(t, &mut next, &v, code)
+    record_chart(a, &next, t.anchor, t.active)
+}

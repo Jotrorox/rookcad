@@ -1,0 +1,148 @@
+use drawing as dr
+use circuit as c
+use str
+use fmt
+use sexpr as sx
+
+pub fn chart_field(code: u8) -> bool {
+    match code {
+        ART_TEXT | ART_X | ART_Y | ART_SIZE | ART_INK | ART_FILL_COLOR | ART_FACE | ART_MARGINS |
+            ART_FONT_WIDTH | ART_THICKNESS | CH_PEN | CH_PEN_WIDTH | CH_DIVIDER | CH_DIVIDER_WIDTH => true,
+        _ => false,
+    }
+}
+
+fn chart_rgb(color: Option<u32>) -> dr.Content {
+    var out: dr.Content = []
+    if let Some(ink) = color {
+        let v = fmt.text(n = 8, "#{:06x}", ink)
+        out.extend(fmt.bytes(&v))
+    }
+    out
+}
+
+pub fn chart_value(t: &Chart, code: u8) -> dr.Content {
+    let g = &t.data
+    let f = &g.format
+    let cell = &g.cells[chart_owner(t)]
+    let n = f.widths.len()
+    if code == ART_TEXT { return cell.text }
+    if code == ART_INK { return chart_rgb(cell.typeface.ink) }
+    if code == ART_FILL_COLOR { return chart_rgb(cell.fill) }
+    if code == CH_PEN { return chart_rgb(Some(f.border.color)) }
+    if code == CH_DIVIDER { return chart_rgb(Some(f.dividers.color)) }
+    if code == ART_MARGINS || code == ART_FACE || code == ART_FONT_WIDTH || code == ART_THICKNESS {
+        var spec = dr.spec(dr.BOX)
+        spec.typeface = cell.typeface
+        return type_value(&spec, code)
+    }
+    let nm = match code {
+        ART_X => f.widths[t.active % n], ART_Y => f.heights[t.active / n],
+        ART_SIZE => cell.size, CH_PEN_WIDTH => f.border.width, CH_DIVIDER_WIDTH => f.dividers.width,
+        _ => return [],
+    }
+    var bytes: [u8; ..1024] = []
+    field_metric(&mut bytes, nm)
+    var out: dr.Content = []
+    out.extend(&bytes)
+    out
+}
+
+fn cell_attribute(v: &mut dr.Cell, source: &dr.Cell, code: u8) {
+    match code {
+        ART_SIZE => { v.size = source.size }
+        ART_INK => { v.typeface.ink = source.typeface.ink }
+        ART_FILL_COLOR | CH_NO_FILL => { v.fill = source.fill }
+        ART_FACE => { v.typeface.face = source.typeface.face }
+        ART_MARGINS => { v.typeface.margins = source.typeface.margins }
+        ART_FONT_WIDTH => { v.typeface.width = source.typeface.width }
+        ART_THICKNESS => { v.typeface.thickness = source.typeface.thickness }
+        ART_BOLD => { v.typeface.bold = source.typeface.bold }
+        ART_ITALIC => { v.typeface.italic = source.typeface.italic }
+        ART_SKIP_SIM => { v.typeface.exclude_sim = source.typeface.exclude_sim }
+        CH_CENTER | CH_LEFT | CH_RIGHT => { v.typeface.horizontal = source.typeface.horizontal }
+        CH_TOP | CH_BOTTOM | CH_MIDDLE => { v.typeface.vertical = source.typeface.vertical }
+        CH_TURN => { v.vertical = source.vertical }
+        CH_CLEAR => { v.text = [] }
+        _ => {}
+    }
+}
+
+fn chart_style(t: &Chart, g: &mut dr.Grid, source: &dr.Cell, code: u8) {
+    let (left, top, right, bottom) = chart_range(t)
+    let n = g.format.widths.len()
+    for y in top..bottom {
+        for x in left..right { cell_attribute(&mut g.cells[t.owner[y * n + x]], source, code) }
+    }
+}
+
+fn chart_set_size(a: &mut Artwork, code: u8, low: usize, high: usize, nm: i64) -> bool {
+    if nm < 10000 || nm > c.LIMIT { return graphic_error(a, "Enter a positive dimension of at least 0.01 mm.") }
+    let t = &a.chart
+    var g = dr.grid()
+    if !dr.clone_grid(&mut g, &t.data) { return false }
+    let count = if code == ART_X { g.format.widths.len() } else { g.format.heights.len() }
+    if high > count || low >= high { return false }
+    for i in low..high {
+        if code == ART_X { g.format.widths[i] = nm } else { g.format.heights[i] = nm }
+    }
+    record_chart(a, &g, t.anchor, t.active)
+}
+
+pub fn chart_resize(a: &mut Artwork, horizontal: bool, index: usize, nm: i64) -> bool {
+    if a.item.kind != dr.TABLE || !graphic_commit(a) || index >= dr.MAX_AXIS { return false }
+    chart_set_size(a, if horizontal { ART_X } else { ART_Y }, index, index + 1, nm)
+}
+
+fn chart_commit(a: &mut Artwork) -> bool {
+    let t = &a.chart
+    let code = a.focus
+    if str.eq(&a.field, &chart_value(t, code)) {
+        a.focus = 0
+        a.message.clear()
+        return true
+    }
+    let text = str.trim(&a.field)
+    let nm = sx.millimetres(text).unwrap_or(-1)
+    if code == ART_X || code == ART_Y {
+        let (left, top, right, bottom) = chart_range(t)
+        if code == ART_X {
+            if !chart_set_size(a, code, left, right, nm) { return false }
+        } else if !chart_set_size(a, code, top, bottom, nm) { return false }
+        a.focus = 0
+        return true
+    }
+    var next = dr.grid()
+    if !dr.clone_grid(&mut next, &t.data) { return false }
+    var v = next.cells[chart_owner(t)]
+    if code == ART_TEXT { next.cells[chart_owner(t)].text = a.field } else if code == ART_SIZE {
+        if nm < 10000 || nm > 20000000 { return graphic_error(a, "Use a letter height between 0.01 and 20 mm.") }
+        v.size = nm
+    } else if code == CH_PEN_WIDTH || code == CH_DIVIDER_WIDTH {
+        if nm < 0 || nm > 2550000 { return graphic_error(a, "Enter 0 for automatic width, or a width up to 2.55 mm.") }
+        if code == CH_PEN_WIDTH { next.format.border.width = nm } else { next.format.dividers.width = nm }
+    } else if code == ART_INK || code == ART_FILL_COLOR || code == CH_PEN || code == CH_DIVIDER {
+        var rgb: Option<u32> = None
+        if text.len() != 0 || code == CH_PEN || code == CH_DIVIDER {
+            let start: usize = if text.len() == 7 && text[0] == 35 { 1 } else { 0 }
+            rgb = str.parse_hex(&text[start..text.len()])
+            if text.len() - start != 6 || rgb.is_none() { return graphic_error(a, "Use a six-digit RGB color such as #599BC4.") }
+        }
+        if code == ART_INK { v.typeface.ink = rgb } else if code == ART_FILL_COLOR { v.fill = rgb } else if code == CH_PEN { next.format.border.color = rgb.unwrap() } else { next.format.dividers.color = rgb.unwrap() }
+    } else if code == ART_FACE {
+        if text.len() > 128 { return graphic_error(a, "Use a font name of at most 128 UTF-8 bytes.") }
+        v.typeface.face.clear()
+        v.typeface.face.extend(text)
+    } else if code == ART_MARGINS {
+        v.typeface.margins = read_margins(text)
+        if text.len() != 0 && v.typeface.margins.is_none() { return graphic_error(a, "Enter one or four nonnegative margins in mm.") }
+    } else if code == ART_THICKNESS || code == ART_FONT_WIDTH {
+        let value = if text.len() == 0 { 0 } else { nm }
+        if value < 0 || value > 20000000 { return graphic_error(a, "Enter a dimension from 0 to 20 mm. Zero selects automatic.") }
+        if code == ART_THICKNESS { v.typeface.thickness = value } else { v.typeface.width = value }
+    } else { return false }
+    if code != ART_TEXT { chart_style(t, &mut next, &v, code) }
+    if !record_chart(a, &next, t.anchor, t.active) { return false }
+    a.focus = 0
+    true
+}

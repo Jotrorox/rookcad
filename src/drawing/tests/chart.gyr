@@ -1,0 +1,126 @@
+use editor as ed
+use drawing as dr
+use circuit as c
+use str
+use os.temp
+use os.dir
+
+fn type_chart(a: &mut ed.Artwork, code: u8, value: &[u8]) -> bool {
+    if !ed.chart_control(a, code, false) || a.focus != code { return false }
+    ed.graphic_all(a)
+    ed.graphic_replace(a, value, false, false)
+    ed.graphic_commit(a)
+}
+
+#[test]
+fn chart_edits_stage_then_undo_as_one_sheet_change() {
+    var e = ed.init()
+    ed.graphic_command(&mut e, ed.DRAWING)
+    ed.graphic_control(&mut e, ed.ART_TABLE, false)
+    assert(e.art.item.kind == dr.TABLE && e.art.chart.data.cells.len() == 12 && !ed.chart_can_undo(&e.art.chart))
+    assert(ed.chart_paste(&mut e.art, "Power\tHeading\tNotes\tVoltage\nµC\tU12\tCheck\t3V3"))
+    assert(ed.chart_select(&mut e.art, 0, 3))
+    assert(ed.chart_control(&mut e.art, ed.CH_MERGE, false))
+    assert(ed.chart_control(&mut e.art, ed.CH_CENTER, false))
+    assert(type_chart(&mut e.art, ed.ART_INK, "#FDFEFF"))
+    assert(type_chart(&mut e.art, ed.ART_FILL_COLOR, "17546F"))
+    assert(ed.chart_select(&mut e.art, 4, 7))
+    assert(type_chart(&mut e.art, ed.ART_SIZE, "1.5"))
+    assert(type_chart(&mut e.art, ed.ART_Y, "8"))
+    assert(type_chart(&mut e.art, ed.ART_MARGINS, "1 0.3 1 0.5"))
+    assert(ed.chart_control(&mut e.art, ed.ART_ITALIC, false))
+    assert(ed.chart_control(&mut e.art, ed.CH_RIGHT, false))
+    assert(ed.chart_control(&mut e.art, ed.CH_LINES, false))
+    assert(ed.chart_control(&mut e.art, ed.CH_ROWS, false))
+    assert(type_chart(&mut e.art, ed.CH_PEN, "123456"))
+    assert(type_chart(&mut e.art, ed.CH_DIVIDER_WIDTH, "0.19"))
+    assert(ed.chart_control(&mut e.art, ed.CH_DIVIDER_STYLE, true))
+    assert(e.sheet.parts.len() == 0 && e.art.chart.page == 2)
+    assert(ed.graphic_apply(&mut e) && e.tool == ed.PLACE && dr.table_part(&e.ghost))
+    ed.press(&mut e, 1, false)
+    assert(e.sheet.parts.len() == 1 && e.tool == ed.SELECT && c.valid(&e.sheet))
+    var before = dr.grid()
+    assert(dr.read_grid(&mut before, &e.sheet, &e.sheet.parts[0]))
+    assert(before.cells[0].columns == 4 && before.cells[0].typeface.horizontal == dr.CENTER)
+    assert(before.cells[0].typeface.ink == Some(0xFDFEFF) && before.cells[0].fill == Some(0x17546F))
+    assert(before.cells[4].typeface.italic && before.cells[6].size == 1500000 && before.cells[7].typeface.horizontal == dr.END)
+    assert(before.cells[5].typeface.margins.unwrap()[1] == 300000 && !before.cells[8].typeface.italic)
+    assert(!before.format.rows && before.format.dividers.width == 190000 && before.format.dividers.pattern == dr.DASH_DOT)
+    assert(before.format.border.color == 0x123456 && before.format.heights[1] == 8000000)
+    e.selected = 0
+    assert(ed.edit_graphic(&mut e) && !ed.chart_can_undo(&e.art.chart))
+    assert(ed.chart_select(&mut e.art, 3, 3) && e.art.chart.active == 0)
+    assert(ed.chart_control(&mut e.art, ed.CH_SPLIT, false))
+    assert(str.eq(&e.art.chart.data.cells[1].text, "Heading"))
+    assert(ed.chart_select(&mut e.art, 1, 1))
+    assert(type_chart(&mut e.art, ed.ART_TEXT, "A\tB\nTrip µs"))
+    assert(ed.chart_control(&mut e.art, ed.CH_INSERT_ROW, false))
+    assert(ed.graphic_apply(&mut e))
+    assert(e.sheet.parts.len() == 1 && e.menu == 0)
+    var after = dr.grid()
+    assert(dr.read_grid(&mut after, &e.sheet, &e.sheet.parts[0]))
+    assert(after.cells.len() == 16 && str.eq(&after.cells[1].text, "A\tB\nTrip µs"))
+    ed.undo(&mut e, false)
+    var got = dr.grid()
+    assert(dr.read_grid(&mut got, &e.sheet, &e.sheet.parts[0]) && dr.same_grid(&before, &got))
+    ed.undo(&mut e, true)
+    assert(dr.read_grid(&mut got, &e.sheet, &e.sheet.parts[0]) && dr.same_grid(&after, &got))
+    e.selected = 0
+    assert(ed.edit_graphic(&mut e))
+    assert(ed.chart_control(&mut e.art, ed.CH_DELETE_COL, false))
+    ed.graphic_control(&mut e, ed.ART_CANCEL, false)
+    assert(e.menu == 0 && dr.read_grid(&mut got, &e.sheet, &e.sheet.parts[0]) && dr.same_grid(&after, &got))
+}
+
+#[test]
+fn chart_range_history_handles_resize_paste_file_import_and_branching() {
+    var a = ed.artwork()
+    assert(ed.graphic_table(&mut a))
+    assert(ed.chart_import(&mut a, "examples/drawing/rails.csv"))
+    assert(ed.chart_select(&mut a, 0, 3) && ed.chart_control(&mut a, ed.CH_MERGE, false))
+    assert(ed.chart_next(&mut a, false, false) && a.chart.active == 4)
+    assert(ed.chart_next(&mut a, true, true) && a.chart.active == 0)
+    assert(ed.chart_move(&mut a, 0, 1, false) && a.chart.active == 4)
+    assert(ed.chart_move(&mut a, 1, 0, true) && a.chart.anchor == 4 && a.chart.active == 5)
+    assert(ed.chart_control(&mut a, ed.CH_DELETE_COL, false))
+    assert(a.chart.data.cells.len() == 12 && a.chart.data.cells[0].columns == 2)
+    assert(ed.chart_history(&mut a, false) && a.chart.data.cells.len() == 24 && a.chart.active == 5)
+    assert(ed.chart_history(&mut a, true) && a.chart.data.cells.len() == 12)
+    assert(ed.chart_history(&mut a, false) && ed.chart_can_redo(&a.chart))
+    assert(ed.chart_resize(&mut a, true, 0, 17500000))
+    assert(!ed.chart_can_redo(&a.chart) && a.chart.data.format.widths[0] == 17500000)
+    assert(ed.chart_control(&mut a, ed.CH_FIT, false) && dr.valid_grid(&a.chart.data))
+    assert(a.chart.data.format.widths[0] < 17500000)
+    assert(ed.chart_select(&mut a, 23, 23) && ed.chart_paste(&mut a, "x\ty\nz\tw"))
+    assert(a.chart.data.cells.len() == 35 && a.chart.active == 28)
+    assert(ed.chart_history(&mut a, false) && a.chart.data.cells.len() == 24)
+    assert(ed.chart_history(&mut a, true) && a.chart.data.cells.len() == 35 && str.eq(&a.chart.data.cells[34].text, "w"))
+    assert(ed.chart_select(&mut a, 28, 34))
+    var bytes: [u8; >..] = []
+    assert(ed.chart_copy(&mut a, &mut bytes) && str.eq(&bytes, "x\ty\nz\tw\n"))
+    var root: [u8; >..] = []
+    temp.create_dir("rook-chart-ui-", &mut root).unwrap()
+    let file = artwork_path(&root, "test.csv")
+    assert(ed.chart_export(&mut a, &file) && !ed.chart_export(&mut a, &file) && ed.chart_import(&mut a, &file))
+    assert(a.chart.data.cells[0].columns == 1)
+    assert(ed.chart_history(&mut a, false) && a.chart.data.cells[0].columns == 4)
+    assert(ed.chart_all(&mut a) && !ed.chart_control(&mut a, ed.CH_DELETE_ROW, false))
+    assert(!type_chart(&mut a, ed.ART_X, "0.1") && a.focus == ed.ART_X)
+    assert(type_chart(&mut a, ed.ART_X, "12"))
+    assert(a.chart.data.format.widths[4] == 12000000)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn chart_history_keeps_a_bounded_reversible_suffix() {
+    var a = ed.artwork()
+    assert(ed.graphic_table(&mut a))
+    for _i in 0..140 { assert(ed.chart_control(&mut a, ed.ART_ITALIC, false)) }
+    for i in 0..128 {
+        assert(ed.chart_history(&mut a, false))
+        assert(a.chart.data.cells[0].typeface.italic == (i % 2 == 0))
+    }
+    assert(!ed.chart_history(&mut a, false))
+    for _i in 0..128 { assert(ed.chart_history(&mut a, true)) }
+    assert(!ed.chart_history(&mut a, true))
+}
