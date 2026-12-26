@@ -47,7 +47,9 @@ through the project navigator.
   circles can have a solid fill in the pen color.
 - Text size ranges from 0.01 to 20 mm. Each drawing supports 32 lines,
   256 UTF-8 bytes per line and 2048 bytes overall. Text stays readable
-  when a shape rotates through a half turn.
+  when a shape rotates through a half turn. PDF and SVG expand variables
+  such as `${PROJECT}`, `${VARIANT}` and `${PAGE}` in notes and text boxes.
+  The editor keeps the source expressions for future releases.
 
 ## Trace a logo or diagram
 
