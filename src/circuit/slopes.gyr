@@ -1,0 +1,93 @@
+// The largest deltas on the sheet need 38 signed bits. Products can
+// overflow i64. Each factor converts exactly to f64, so unequal rounded
+// products are ordered correctly. At a tie their difference fits in
+// i64 (at most one floating point step), even if both products overflow.
+pub fn side_of(a: Point, b: Point, q: Point) -> i8 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let x = q.x - a.x
+    let y = q.y - a.y
+    let left = dx as f64 * y as f64
+    let right = dy as f64 * x as f64
+    if left < right { return -1 }
+    if left > right { return 1 }
+    let rest = (dx *% y) -% (dy *% x)
+    if rest < 0 { -1 } else if rest > 0 { 1 } else { 0 }
+}
+
+pub fn diagonal(w: Wire) -> bool { w.a.x != w.b.x && w.a.y != w.b.y }
+
+fn factors(w: Wire) -> (Point, i64) {
+    let dx = w.b.x - w.a.x
+    let dy = w.b.y - w.a.y
+    var u = dx.abs()
+    var v = dy.abs()
+    while v != 0 {
+        let r = u % v
+        u = v
+        v = r
+    }
+    let n = u.max(1)
+    (nm(dx / n, dy / n), n)
+}
+
+fn step_point(start: Point, step: Point, at: i64) -> Point {
+    nm(start.x + step.x * at, start.y + step.y * at)
+}
+
+// A contact can only be made at a representable nanometre coordinate.
+// Round along the primitive direction, never independently on each axis.
+pub fn closest_anchor(w: Wire, q: Point) -> Point {
+    if !diagonal(w) {
+        return nm(q.x.max(w.a.x.min(w.b.x)).min(w.a.x.max(w.b.x)),
+            q.y.max(w.a.y.min(w.b.y)).min(w.a.y.max(w.b.y)))
+    }
+    let (step, n) = factors(w)
+    let dx = step.x as f64
+    let dy = step.y as f64
+    let d = ((q.x - w.a.x) as f64 * dx + (q.y - w.a.y) as f64 * dy) / (dx * dx + dy * dy)
+    step_point(w.a, step, d.round().max(0.0).min(n as f64) as i64)
+}
+
+// Find an exact junction on both open segments. A binary search along
+// the integer lattice also handles nearly parallel, very long wires.
+pub fn crossing(a: Wire, b: Wire) -> Option<Point> {
+    if !diagonal(a) && !diagonal(b) {
+        let q = if a.a.x == a.b.x { nm(a.a.x, b.a.y) } else { nm(b.a.x, a.a.y) }
+        if interior(a, q) && interior(b, q) { return Some(q) }
+        return None
+    }
+    let first = side_of(b.a, b.b, a.a)
+    if first == 0 || first != -side_of(b.a, b.b, a.b) { return None }
+    let (step, n) = factors(a)
+    var lo: i64 = 1
+    var hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let q = step_point(a.a, step, mid)
+        let side = side_of(b.a, b.b, q)
+        if side == 0 {
+            if interior(b, q) { return Some(q) }
+            return None
+        }
+        if side == first { lo = mid + 1 } else { hi = mid }
+    }
+    None
+}
+
+pub const ORTHOGONAL: u8 = 0
+pub const FORTY_FIVE: u8 = 1
+pub const STRAIGHT: u8 = 2
+
+// Switch the order of the diagonal and axial legs with the same
+// gesture used to swap a right-angle elbow.
+pub fn waypoint(a: Point, b: Point, alternate: bool, mode: u8) -> Point {
+    if mode == STRAIGHT { return a }
+    if mode != FORTY_FIVE { return elbow(a, b, alternate) }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let d = dx.abs().min(dy.abs())
+    let x = if dx < 0 { -d } else { d }
+    let y = if dy < 0 { -d } else { d }
+    if alternate { nm(a.x + x, a.y + y) } else { nm(b.x - x, b.y - y) }
+}

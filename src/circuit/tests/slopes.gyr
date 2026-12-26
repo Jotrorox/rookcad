@@ -1,0 +1,99 @@
+use circuit as c
+use circuit.{nm, pt, same}
+
+fn line(a: c.Point, b: c.Point) -> c.Wire { c.Wire { uid: 0, a: a, b: b } }
+
+#[test]
+fn diagonal_anchors_are_exact_at_the_sheet_limits() {
+    let edge = c.LIMIT
+    let a = nm(-edge, -edge)
+    let b = nm(edge, edge - 1)
+    let w = line(a, b)
+    // The full determinant is -1. Comparing the large products as f64
+    // alone would accept this point and create an unintended short.
+    assert(c.side_of(a, b, nm(edge - 1, edge - 2)) == -1)
+    assert(!c.on(w, nm(edge - 1, edge - 2)))
+    assert(c.side_of(b, a, nm(edge - 1, edge - 2)) == 1)
+    assert(c.on(w, b) && c.on(w, a))
+    let rising = line(a, nm(edge, edge))
+    let falling = line(nm(-edge, edge), nm(edge, -edge))
+    assert(same(c.crossing(rising, falling).unwrap(), pt(0, 0)))
+    assert(!c.on(rising, nm(edge - 1, edge - 2)))
+    let odd = line(nm(0, 1), nm(1, 0))
+    assert(c.crossing(rising, odd).is_none())
+    assert(c.crossing(rising, w).is_none())
+    let small = line(nm(0, 0), nm(111, -63))
+    assert(same(c.closest_anchor(small, nm(38, -20)), nm(37, -21)))
+    assert(same(c.closest_anchor(small, nm(-9, 3)), nm(0, 0)))
+    assert(!c.crosses_box(small, nm(82, -4), nm(110, 0)))
+    assert(c.crosses_box(small, nm(36, -21), nm(37, -20)))
+}
+
+#[test]
+fn wire_modes_preserve_collinear_overlaps_and_real_bends() {
+    var s = c.empty()
+    let a = pt(-7, 6)
+    let b = pt(5, 0)
+    assert(same(c.waypoint(a, b, false, c.FORTY_FIVE), pt(-1, 6)))
+    assert(same(c.waypoint(a, b, true, c.FORTY_FIVE), pt(-1, 0)))
+    assert(c.route_style(&mut s, b, a, true, c.STRAIGHT))
+    assert(c.valid(&s) && s.wires.len() == 1)
+    assert(c.route_style(&mut s, pt(-5, 5), pt(9, -2), false, c.STRAIGHT))
+    assert(s.wires.len() == 3 && c.valid(&s))
+    c.simplify(&mut s)
+    assert(s.wires.len() == 1 && c.valid(&s))
+    assert(c.place(&mut s, c.part(c.LABEL, 1, pt(-3, 4))))
+    assert(c.route_style(&mut s, pt(9, -2), pt(14, -10), false, c.FORTY_FIVE))
+    c.simplify(&mut s)
+    assert(s.wires.len() == 4 && c.valid(&s))
+    assert(c.append(&mut s, pt(-3, 4), a))
+    assert(!c.valid(&s))
+}
+
+#[test]
+fn diagonal_intersections_join_and_unjoin_without_moving_wires() {
+    var s = c.empty()
+    let a = pt(-10, -5)
+    let b = pt(10, 5)
+    let d = pt(7, -7)
+    let center = pt(0, 0)
+    assert(c.append(&mut s, a, b) && c.append(&mut s, d, pt(-5, 5)))
+    assert(c.valid(&s))
+    assert(!c.split(&mut s, center, false) && s.wires.len() == 2)
+    var g = c.graph()
+    let _ = c.analyze(&mut g, &s)
+    assert(c.graph_net(&mut g, a) != c.graph_net(&mut g, d))
+    assert(c.toggle_junction(&mut s, center) && s.wires.len() == 4 && c.valid(&s))
+    let _ = c.analyze(&mut g, &s)
+    assert(c.graph_net(&mut g, a) == c.graph_net(&mut g, d))
+    assert(c.toggle_junction(&mut s, center) && s.wires.len() == 2 && c.valid(&s))
+    let _ = c.analyze(&mut g, &s)
+    assert(c.graph_net(&mut g, a) != c.graph_net(&mut g, d))
+    assert(c.append(&mut s, pt(8, 4), pt(9, 4)))
+    assert(!c.valid(&s))
+}
+
+#[test]
+fn diagonal_point_index_matches_a_full_scan_in_all_octants() {
+    var tree = c.point_index()
+    for x in 0..53 {
+        for y in 0..49 {
+            tree.sites.push(c.Site { at: pt(x as i32 - 26, y as i32 - 24), index: x * 49 + y })
+        }
+    }
+    c.build_index(&mut tree)
+    var hits: [c.Site; >..<] = []
+    for dx in 0..13 {
+        for dy in 0..13 {
+            let x = dx as i32 - 6
+            let y = dy as i32 - 6
+            if x == 0 && y == 0 { continue }
+            let w = line(pt(-x * 3, -y * 3), pt(x * 4, y * 4))
+            c.sites_on(&tree, w, false, &mut hits)
+            var found: usize = 0
+            for site in &tree.sites { if c.interior(w, site.at) { found += 1 } }
+            assert(found == hits.len())
+            for site in &hits { assert(c.interior(w, site.at)) }
+        }
+    }
+}

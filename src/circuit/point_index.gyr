@@ -1,0 +1,112 @@
+use collections.map
+use collections.vec
+
+// The two scanline sweeps remain the fast path for right-angle designs.
+// For arbitrary angles use a balanced spatial index of actual contacts.
+// Intersections of bare interiors do not generate contacts.
+pub struct Site { pub at: Point, pub index: usize }
+struct Region { lo: Point, hi: Point, start: usize, end: usize, child: usize }
+pub struct PointIndex { pub sites: [Site; >..], regions: [Region; >..] }
+pub fn point_index() -> PointIndex { PointIndex { sites: [], regions: [] } }
+
+fn by_x(a: Site, b: Site) -> bool {
+    if a.at.x == b.at.x { a.at.y < b.at.y } else { a.at.x < b.at.x }
+}
+fn by_y(a: Site, b: Site) -> bool {
+    if a.at.y == b.at.y { a.at.x < b.at.x } else { a.at.y < b.at.y }
+}
+
+fn region(sites: &[Site], start: usize, end: usize) -> Region {
+    var lo = sites[start].at
+    var hi = lo
+    for i in start + 1..end {
+        let q = sites[i].at
+        lo.x = lo.x.min(q.x)
+        lo.y = lo.y.min(q.y)
+        hi.x = hi.x.max(q.x)
+        hi.y = hi.y.max(q.y)
+    }
+    Region { lo: lo, hi: hi, start: start, end: end, child: 0 }
+}
+
+pub fn build_index(tree: &mut PointIndex) {
+    if tree.sites.len() == 0 { return }
+    tree.regions.push(region(&tree.sites, 0, tree.sites.len()))
+    var i: usize = 0
+    while i < tree.regions.len() {
+        let node = tree.regions[i]
+        if node.end - node.start > 16 && !same(node.lo, node.hi) {
+            let mid = node.start + (node.end - node.start) / 2
+            if node.hi.x - node.lo.x >= node.hi.y - node.lo.y {
+                vec.sort(&mut tree.sites[node.start..node.end], by_x)
+            } else {
+                vec.sort(&mut tree.sites[node.start..node.end], by_y)
+            }
+            tree.regions[i].child = tree.regions.len()
+            tree.regions.push(region(&tree.sites, node.start, mid))
+            tree.regions.push(region(&tree.sites, mid, node.end))
+        }
+        i += 1
+    }
+}
+
+// Testing the two extreme corners of the box avoids visiting entire
+// subtrees inside the segment's bounding box but far from the line.
+pub fn crosses_box(w: Wire, lo: Point, hi: Point) -> bool {
+    if w.a.x.min(w.b.x) > hi.x || w.a.x.max(w.b.x) < lo.x ||
+        w.a.y.min(w.b.y) > hi.y || w.a.y.max(w.b.y) < lo.y { return false }
+    if !diagonal(w) { return true }
+    let rising = (w.a.x < w.b.x) == (w.a.y < w.b.y)
+    let a = if rising { nm(lo.x, hi.y) } else { lo }
+    let b = if rising { nm(hi.x, lo.y) } else { hi }
+    let first = side_of(w.a, w.b, a)
+    first == 0 || first != side_of(w.a, w.b, b)
+}
+
+pub fn sites_on(tree: &PointIndex, w: Wire, endpoints: bool, hits: &mut [Site; >..<]) {
+    hits.clear()
+    if tree.regions.len() == 0 { return }
+    var todo: [usize; ..64] = []
+    todo.push(0).unwrap()
+    while let Some(i) = todo.pop() {
+        let node = tree.regions[i]
+        if !crosses_box(w, node.lo, node.hi) { continue }
+        if node.child > 0 {
+            todo.push(node.child).unwrap()
+            todo.push(node.child + 1).unwrap()
+            continue
+        }
+        for k in node.start..node.end {
+            let site = tree.sites[k]
+            if on(w, site.at) && (endpoints || !same(site.at, w.a) && !same(site.at, w.b)) {
+                hits.push(site)
+            }
+        }
+    }
+    vec.sort(hits, by_x)
+}
+
+fn valid_slopes(s: &Sheet) -> bool {
+    var tree = point_index()
+    var seen: [map.Slot<(Point, Point), bool>; >..] = []
+    for w in &s.wires {
+        if diagonal(w) {
+            let key = if w.a.x < w.b.x { (w.a, w.b) } else { (w.b, w.a) }
+            if map.insert(&mut seen, key, true).is_some() { return false }
+        }
+        tree.sites.push(Site { at: w.a, index: 0 })
+        tree.sites.push(Site { at: w.b, index: 0 })
+    }
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        for j in 0..count(p) { tree.sites.push(Site { at: pin_at(s, p, j), index: 0 }) }
+    }
+    build_index(&mut tree)
+    var hits: [Site; >..<] = []
+    for w in &s.wires {
+        if !diagonal(w) { continue }
+        sites_on(&tree, w, false, &mut hits)
+        if hits.len() != 0 { return false }
+    }
+    true
+}
