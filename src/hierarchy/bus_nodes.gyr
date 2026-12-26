@@ -45,11 +45,26 @@ fn first_bus_pin(p: &Project, i: usize) -> bool {
     i == 0 || p.ports[i - 1].sheet != p.ports[i].sheet || !str.eq(&p.ports[i - 1].kiid, &p.ports[i].kiid)
 }
 
-fn declares_port(g: &Network, port: &Port, members: &[Name]) -> bool {
+fn after_bus_pin(p: &Project, first: usize) -> usize {
+    var end = first + 1
+    while end < p.ports.len() && !first_bus_pin(p, end) { end += 1 }
+    end
+}
+
+fn invalidate_pin(p: &mut Project, first: usize, end: usize) {
+    for k in first..end { p.ports[k].intact = false }
+}
+
+fn declares_port(p: &Project, g: &Network, first: usize, end: usize) -> bool {
+    let port = &p.ports[first]
     let name = match intern.lookup(&g.names, &port.bus_pin) { Some(v) => v, None => return false }
-    for member in members {
-        let signal = match intern.lookup(&g.names, &member) { Some(v) => v, None => return false }
-        if !map.contains(&g.bus_ports, (port.sheet, name, signal)) { return false }
+    var members: [Name; >..<] = []
+    for k in first..end {
+        let v = &p.ports[k]
+        if !str.eq(&v.bus_pin, &port.bus_pin) || v.bus_group != port.bus_group ||
+            !expand(p, &v.local, &mut members) || members.len() != 1 { return false }
+        let signal = match intern.lookup(&g.names, &members[0]) { Some(v) => v, None => return false }
+        if map.get(&g.bus_ports, (port.sheet, name, signal)).unwrap_or(0) != end - first { return false }
     }
     true
 }
@@ -57,6 +72,9 @@ fn declares_port(g: &Network, port: &Port, members: &[Name]) -> bool {
 fn collect_bus_nodes(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet) -> bool {
     var pins: [map.Slot<&[u8], usize>; >..] = []
     var probes: [Spot; >..] = []
+    var state = trunks()
+    if !check_runs(p, sheet, s, &mut state) { return false }
+    if p.sheets[sheet].has_bus_pins { trunk_sources(p, sheet, &mut state) }
     var members: [Name; >..<] = []
     var body: AliasBody = []
     for i in 0..s.parts.len() {
@@ -67,17 +85,23 @@ fn collect_bus_nodes(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet
             continue
         }
         if dr.bus_item(part) != dr.BUS_NAME { continue }
-        let kind = match part.label_source { c.BUS_PORT => c.PORT, c.GLOBAL_BUS => c.GLOBAL_LABEL, _ => continue }
+        let kind = match part.label_source { c.BUS_PORT => c.PORT, c.GLOBAL_BUS => c.GLOBAL_LABEL, _ => c.LABEL }
         let text = match dr.read(s, part) { Some(v) => v, None => return false }
         if !resolve_bus_aliases(&p.aliases, &text.text, &mut body) || !expand(p, &body, &mut members) {
+            if part.group != 0 { let _ = map.insert(&mut state.broken, part.group, true) }
             note(p, sheet, part.uid, part.at, true, "Invalid bus label ", &text.text)
             continue
         }
+        if !register_members(g, part.group, &members, &mut state) {
+            let _ = map.insert(&mut state.broken, part.group, true)
+            note(p, sheet, part.uid, part.at, true, "Conflicting bus label ", &text.text)
+        }
+        if kind == c.LABEL || map.contains(&state.broken, part.group) { continue }
         let key = intern.intern(&mut g.names, &text.text)
         for item in &members {
             if kind == c.PORT {
                 let signal = intern.intern(&mut g.names, &item)
-                let _ = map.insert(&mut g.bus_ports, (sheet, key, signal), true)
+                let _ = map.insert(&mut g.bus_ports, (sheet, key, signal), members.len())
             }
             if !bus_node(p, g, sheet, part, kind, item) { return false }
         }
@@ -97,11 +121,10 @@ fn collect_bus_nodes(p: &mut Project, g: &mut Network, sheet: usize, s: &c.Sheet
             }
             let probe = &probes[found]
             let k = probe.index
-            if port.bus_group != 0 && (probe.conflict || probe.bus != port.bus_group) {
-                if first_bus_pin(p, i) { note(p, sheet, s.parts[k].uid, probe.at, true, "Sheet pin detached from bus ", &port.bus_pin) }
-                p.ports[i].intact = false
-            }
             if !expand(p, &port.parent, &mut members) { continue }
+            if port.bus_group != 0 && first_bus_pin(p, i) {
+                check_parent_pin(p, g, sheet, i, probe, &s.parts[k], &state)
+            }
             for item in &members {
                 if !bus_node(p, g, sheet, &s.parts[k], c.LABEL, item) { return false }
             }

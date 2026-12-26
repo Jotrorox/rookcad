@@ -1,0 +1,136 @@
+use drawing as dr
+use circuit as c
+use collections.intern
+use collections.map
+use str
+
+// The group ID records which pieces were one electrical bus at import.
+// Verify the current drawing too. An internal gap can leave both the
+// sheet pin and the bus name apparently attached to different halves.
+struct Trunks {
+    broken: [map.Slot<u64, bool>; >..],
+    named: [map.Slot<u64, usize>; >..],
+    members: [map.Slot<(u64, u32), bool>; >..],
+    sources: [map.Slot<u64, bool>; >..],
+}
+fn trunks() -> Trunks { Trunks { broken: [], named: [], members: [], sources: [] } }
+
+fn broken_run(p: &mut Project, sheet: usize, state: &mut Trunks, site: &Vertex) {
+    if map.insert(&mut state.broken, site.uid, true).is_none() {
+        note(p, sheet, 0, site.at, true, "Bus is split or touches a different bus on ", &p.sheets[sheet].id)
+    }
+}
+
+fn check_runs(p: &mut Project, sheet: usize, s: &c.Sheet, state: &mut Trunks) -> bool {
+    var topology = network()
+    var tree = c.point_index()
+    var runs: [c.Wire; >..] = []
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        let kind = dr.bus_item(v)
+        if v.group == 0 || kind == 0 || kind == dr.BUS_ENTRY { continue }
+        let drawing = match dr.read(s, v) { Some(d) => d, None => return false }
+        let at = if kind == dr.BUS_NAME { bus_end(v, drawing.mid) } else { v.at }
+        let index = new_vertex(&mut topology, sheet, v.group, at)
+        if index == NONE { return false }
+        tree.sites.push(c.Site { at: at, index: index })
+        if kind != dr.BUS_RUN { continue }
+        let end = bus_end(v, drawing.delta)
+        tree.sites.push(c.Site { at: end, index: index })
+        runs.push(c.Wire { uid: index as u64, a: at, b: end })
+    }
+    c.build_index(&mut tree)
+    var hits: [c.Site; >..<] = []
+    var contacts: usize = 0
+    for span in &runs {
+        let k = span.uid as usize
+        c.sites_on(&tree, span, true, &mut hits)
+        contacts += hits.len()
+        if contacts > c.WIRES * 8 { return false }
+        for hit in &hits {
+            if k == hit.index { continue }
+            if topology.nodes[k].uid != topology.nodes[hit.index].uid {
+                broken_run(p, sheet, state, &topology.nodes[k])
+                broken_run(p, sheet, state, &topology.nodes[hit.index])
+            } else { join(&mut topology, k, hit.index) }
+        }
+    }
+    var leaders: [map.Slot<u64, usize>; >..] = []
+    for i in 0..topology.nodes.len() {
+        let key = root(&mut topology, i)
+        let v = &topology.nodes[i]
+        if let Some(other) = map.insert(&mut leaders, v.uid, key) {
+            if other != key { broken_run(p, sheet, state, v) }
+        }
+    }
+    true
+}
+
+fn register_members(g: &mut Network, group: u64, members: &[Name], state: &mut Trunks) -> bool {
+    if group == 0 { return true }
+    if let Some(width) = map.get(&state.named, group) {
+        return width == members.len() && trunk_contains(g, group, members, state)
+    }
+    let _ = map.insert(&mut state.named, group, members.len())
+    for item in members {
+        let id = intern.intern(&mut g.names, &item)
+        let _ = map.insert(&mut state.members, (group, id), true)
+    }
+    true
+}
+
+fn trunk_contains(g: &Network, group: u64, members: &[Name], state: &Trunks) -> bool {
+    for item in members {
+        let id = match intern.lookup(&g.names, &item) { Some(id) => id, None => return false }
+        if !map.contains(&state.members, (group, id)) { return false }
+    }
+    true
+}
+
+// On an unlabelled trunk one of the child ports supplies the names for
+// all the rest. A deleted parent label may remove that source entirely.
+fn trunk_sources(p: &Project, sheet: usize, state: &mut Trunks) {
+    for i in 0..p.ports.len() {
+        let port = &p.ports[i]
+        if port.bus_group == 0 || p.sheets[port.sheet].parent != sheet || !first_bus_pin(p, i) { continue }
+        var matched = true
+        var k = i
+        while k < p.ports.len() && (k == i || !first_bus_pin(p, k)) {
+            if !str.eq(&p.ports[k].local, &p.ports[k].parent) { matched = false
+                break }
+            k += 1
+        }
+        if matched { let _ = map.insert(&mut state.sources, port.bus_group, true) }
+    }
+}
+
+fn check_parent_pin(p: &mut Project, g: &Network, sheet: usize, first: usize, probe: &Spot, part: &c.Part, state: &Trunks) {
+    let port = &p.ports[first]
+    let group = port.bus_group
+    let end = after_bus_pin(p, first)
+    if map.contains(&state.broken, group) {
+        invalidate_pin(p, first, end)
+        return
+    }
+    if probe.conflict || probe.bus != group {
+        note(p, sheet, part.uid, probe.at, true, "Sheet pin detached from bus ", &port.bus_pin)
+        invalidate_pin(p, first, end)
+        return
+    }
+    if let Some(width) = map.get(&state.named, group) {
+        if width == end - first {
+            var members: [Name; >..<] = []
+            for i in first..end {
+                let v = &p.ports[i]
+                if !expand(p, &v.parent, &mut members) || members.len() != 1 || !trunk_contains(g, group, &members, state) {
+                    note(p, sheet, part.uid, probe.at, true, "Parent bus no longer supplies ", &v.parent)
+                    invalidate_pin(p, first, end)
+                    return
+                }
+            }
+            return
+        }
+    } else if map.contains(&state.sources, group) { return }
+    note(p, sheet, part.uid, probe.at, true, "Parent bus no longer matches sheet pin ", &port.bus_pin)
+    invalidate_pin(p, first, end)
+}
