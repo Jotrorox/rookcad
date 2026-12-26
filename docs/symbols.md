@@ -69,8 +69,9 @@ select and remove alternate functions.
 The symbol inspector controls the name, reference prefix, value, footprint,
 description, datasheet and extra properties. Write a custom property as
 `Manufacturer = Example`. To rename one, edit the name before the equals
-sign. To delete it, clear the whole field and press Enter. Set **In BOM**
-and **On board** independently.
+sign. To delete it, clear the whole field and press Enter. Set **In BOM**,
+**On board** and **No sim** independently. These defaults apply to new
+placements. Updating a symbol keeps the flags of existing packages.
 For a power symbol, **Global** controls its scope. Pin name and number
 visibility apply to the entire component.
 
