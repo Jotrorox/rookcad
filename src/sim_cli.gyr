@@ -1,0 +1,77 @@
+use simulation as sim
+use circuit as c
+use publish
+use project
+use os.env
+use str
+use fmt
+
+fn sim_help() {
+    fmt.println("rookcad --sim-template NEW_SETUP.json [INPUT]")
+    fmt.println("rookcad --spice INPUT SETUP NEW_DECK.cir [SETTINGS_JSON VARIANT]")
+    fmt.println("rookcad --simulate INPUT SETUP NEW_DIRECTORY [SETTINGS_JSON VARIANT]")
+    fmt.println("SETUP is a simulation JSON file or --auto for an operating point using symbol fields")
+}
+
+fn sim_arg(i: usize) -> [u8; ..2048] {
+    var arg: [u8; ..2048] = []
+    var buf: [u8; 2048] = undefined
+    let n = env.arg(i, &mut buf).unwrap_or(0)
+    arg.extend(&buf[0..n])
+    arg
+}
+
+fn sim_print(state: sim.Status) -> u8 {
+    if state.message.len() != 0 { fmt.println("{}", &state.message) }
+    if state.ok { 0 } else { 1 }
+}
+
+fn sim_output(s: &c.Sheet, netlist: bool) -> u8 {
+    let setup = sim_arg(3)
+    let target = sim_arg(4)
+    if netlist { return sim_print(sim.export_deck(s, &setup, &target)) }
+    let status = sim.run(s, &setup, &target)
+    if status.ok { fmt.println("{}/index.html", &target) }
+    sim_print(status)
+}
+
+fn sim_cli(op: &[u8]) -> Option<u8> {
+    let template = str.eq(op, "--sim-template")
+    let netlist = str.eq(op, "--spice")
+    if !template && !netlist && !str.eq(op, "--simulate") { return None }
+    let count = env.count()
+    if (template && count != 3 && count != 4) || (!template && count != 5 && count != 7) {
+        sim_help()
+        return Some(2)
+    }
+    for i in 2..count {
+        let n = env.arg_len(i).unwrap_or(0)
+        if n == 0 || n > 2048 {
+            fmt.println("Use nonempty arguments up to 2048 bytes.")
+            return Some(2)
+        }
+    }
+    if template && count == 3 {
+        if sim.template(&sim_arg(2)) { return Some(0) }
+        fmt.println("Choose a new file for the simulation setup.")
+        return Some(1)
+    }
+    let input = sim_arg(if template { 3 } else { 2 })
+    var s = c.empty()
+    if str.eq(&input, "--demo") { c.demo(&mut s) } else if !project.load(&mut s, &input) {
+        fmt.println("Expected a readable RookCAD sheet or --demo.")
+        return Some(2)
+    }
+    if template { return Some(sim_print(sim.setup(&s, &sim_arg(2)))) }
+    if count == 7 {
+        var settings = publish.settings()
+        var effective = c.empty()
+        if !publish.read_settings(&mut settings, &sim_arg(5)) || !publish.select_variant(&mut settings, &sim_arg(6)) ||
+            !publish.effective_sheet(&mut effective, &s, &settings) {
+            fmt.println("Check the variant name and component overrides in the project settings.")
+            return Some(2)
+        }
+        return Some(sim_output(&effective, netlist))
+    }
+    Some(sim_output(&s, netlist))
+}

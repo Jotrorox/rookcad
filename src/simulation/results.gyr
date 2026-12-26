@@ -1,0 +1,180 @@
+// Map ngspice output by vector name. The simulator may reorder vectors and
+// chooses its own transient sample times, including different times per run.
+use str
+use fmt
+use math
+
+struct Sample { re: f64, im: f64 }
+const ZERO: Sample = Sample { re: 0.0, im: 0.0 }
+struct Wave { x: [f64; >..], y: [Sample; >..] }
+fn wave() -> Wave { Wave { x: [], y: [] } }
+const MAX_RAW: usize = 2 * MAX_PROBES + 1
+
+fn finite(text: &[u8]) -> Result<f64, Status> {
+    let v = str.parse_f64(text).ok_or(fail("Could not read numeric ngspice output."))?
+    if v - v != 0.0 { return Err(fail("ngspice returned a non-finite result. Check the model and simulation log.")) }
+    Ok(v)
+}
+
+fn read_raw(p: &Plan, data: &[u8], wave: &mut Wave, budget: usize) -> Result<(), Status> {
+    let incomplete = fail("Incomplete ngspice output. Review the simulation log.")
+    var lines = str.lines(data)
+    var complex = false
+    var rows: usize = 0
+    var columns: usize = 0
+    var ready = false
+    while let Some(row) = lines.next() {
+        let line = str.trim(row)
+        if let Some(raw) = str.strip_prefix(line, "No. Variables:") { columns = str.parse_u32(str.trim(raw)).unwrap_or(0) as usize } else if let Some(raw) = str.strip_prefix(line, "No. Points:") { rows = str.parse_u32(str.trim(raw)).unwrap_or(0) as usize } else if let Some(raw) = str.strip_prefix(line, "Flags:") { complex = str.contains(raw, "complex") } else if str.eq(line, "Variables:") { ready = true
+            break }
+    }
+    if !ready || columns == 0 || columns > MAX_RAW || rows == 0 || complex != (p.analysis == AC) { return Err(incomplete) }
+    if rows > MAX_POINTS || rows * p.probes.len() > budget {
+        return Err(fail("Too many samples. Reduce simulation length, probes or sweep cases."))
+    }
+    var order: [usize; MAX_RAW] = [0; MAX_RAW]
+    var found: [bool; MAX_RAW] = [false; MAX_RAW]
+    for i in 0..columns {
+        let line = lines.next().ok_or(incomplete)?
+        var entry = str.fields(line)
+        if str.parse_u32(entry.next().unwrap_or("")).unwrap_or(0xFFFFFFFF) as usize != i { return Err(incomplete) }
+        let key = entry.next().ok_or(incomplete)?
+        if i == 0 && p.analysis != OP { continue }
+        for j in 0..p.vectors.len() {
+            if str.eq_ignore_case(&p.vectors[j], key) {
+                order[i] = j + 1
+                found[j] = true
+                break
+            }
+        }
+        if order[i] == 0 { return Err(explain(key, "Unexpected ngspice vector.")) }
+    }
+    for j in 0..p.vectors.len() {
+        if !found[j] { return Err(explain(&p.vectors[j], "ngspice did not return this signal.")) }
+    }
+    if !str.eq(str.trim(lines.next().unwrap_or("")), "Values:") {
+        return Err(fail("Expected an ASCII ngspice raw file. Check SPICE_ASCIIRAWFILE support."))
+    }
+    if !wave.x.try_reserve(rows) || !wave.y.try_reserve(rows * p.probes.len()) { return Err(fail("Simulation data is too large.")) }
+    var values: [Sample; MAX_RAW] = [ZERO; MAX_RAW]
+    var tokens = str.fields(lines.rest())
+    for i in 0..rows {
+        if str.parse_u32(tokens.next().unwrap_or("")).unwrap_or(0xFFFFFFFF) as usize != i { return Err(incomplete) }
+        var x = i as f64
+        for j in 0..columns {
+            let item = tokens.next().ok_or(incomplete)?
+            var v = ZERO
+            if complex {
+                let (re, im) = str.split_once(item, 44).ok_or(incomplete)?
+                v.re = finite(re)?
+                // Frequency is real. ngspice leaves the imaginary part of
+                // the frequency axis undefined in some releases.
+                if j != 0 { v.im = finite(im)? }
+            } else { v.re = finite(item)? }
+            if order[j] == 0 { x = v.re } else { values[order[j]] = v }
+        }
+        wave.x.push(x)
+        for probe in &p.probes {
+            let a = values[probe.a]
+            let b = values[probe.b]
+            let diff = Sample { re: a.re - b.re, im: a.im - b.im }
+            if diff.re - diff.re != 0.0 || diff.im - diff.im != 0.0 { return Err(incomplete) }
+            wave.y.push(diff)
+        }
+    }
+    if tokens.next().is_some() { return Err(incomplete) }
+    Ok(())
+}
+
+fn column(out: &mut [u8; >..], title: &[u8], suffix: &[u8]) {
+    out.extend(",\"")
+    for ch in title {
+        if ch == 34 { out.push(34) }
+        out.push(ch)
+    }
+    out.extend(suffix)
+    out.push(34)
+}
+
+fn write_csv(p: &Plan, v: &Wave, path: &[u8]) -> bool {
+    var csv: [u8; >..] = []
+    csv.extend(&p.axis)
+    for probe in &p.probes {
+        if p.analysis == AC {
+            column(&mut csv, &probe.name, " real")
+            column(&mut csv, &probe.name, " imaginary")
+            column(&mut csv, &probe.name, " magnitude")
+            column(&mut csv, &probe.name, " phase (deg)")
+        } else {
+            column(&mut csv, &probe.name, if probe.amps { " (A)" } else { " (V)" })
+        }
+    }
+    csv.extend("\r\n")
+    for i in 0..v.x.len() {
+        fmt.push(&mut csv, "{:e}", v.x[i])
+        for j in 0..p.probes.len() {
+            let y = v.y[i * p.probes.len() + j]
+            fmt.push(&mut csv, ",{:e}", y.re)
+            if p.analysis == AC {
+                let phase = math.atan2_f64(y.im, y.re) * (180.0 / math.PI_F64)
+                fmt.push(&mut csv, ",{:e},{:e},{:e}", y.im, math.hypot_f64(y.re, y.im), phase)
+            }
+        }
+        csv.extend("\r\n")
+    }
+    create(path, &csv)
+}
+
+// JSON strings are embedded in an HTML script element. Escaping '<' also
+// keeps arbitrary sheet labels from terminating that element.
+fn string(out: &mut [u8; >..], value: &[u8]) {
+    out.push(34)
+    for ch in value {
+        if ch == 34 || ch == 92 { out.push(92)
+            out.push(ch) } else if ch < 32 || ch == 60 { fmt.push(out, "\\u00{:02x}", ch) } else { out.push(ch) }
+    }
+    out.push(34)
+}
+
+fn begin_report(p: &Plan, out: &mut [u8; >..]) {
+    out.extend("{\"title\":")
+    string(out, &p.title)
+    out.extend(",\"axis\":")
+    string(out, &p.axis)
+    out.extend(",\"mode\":")
+    string(out, match p.analysis { TRAN => "tran", AC => "ac", DC => "dc", _ => "op" })
+    fmt.push(out, ",\"log\":{},\"probes\":[", p.logarithmic)
+    for i in 0..p.probes.len() {
+        if i > 0 { out.push(44) }
+        string(out, &p.probes[i].name)
+    }
+    out.extend("],\"component\":")
+    string(out, &p.sweep.id)
+    out.extend(",\"unit\":")
+    if p.sweep.id.len() == 0 { string(out, "") } else { string(out, match p.devices[p.sweep.index].kind { b'C' => "F", b'L' => "H", _ => "Ω" }) }
+    out.extend(",\"runs\":[")
+}
+
+fn write_case(p: &Plan, v: &Wave, trial: usize, out: &mut [u8; >..]) {
+    if trial > 0 { out.push(44) }
+    out.extend("{\"setting\":")
+    if p.sweep.id.len() != 0 { fmt.push(out, "{:e}", p.sweep.values[trial]) } else { out.extend("null") }
+    out.extend(",\"x\":[")
+    for i in 0..v.x.len() {
+        if i > 0 { out.push(44) }
+        fmt.push(out, "{:e}", v.x[i])
+    }
+    out.extend("],\"y\":[")
+    for j in 0..p.probes.len() {
+        if j != 0 { out.push(44) }
+        out.push(91)
+        for i in 0..v.x.len() {
+            if i != 0 { out.push(44) }
+            let y = v.y[i * p.probes.len() + j]
+            fmt.push(out, "{:e}", y.re)
+            if p.analysis == AC { fmt.push(out, ",{:e}", y.im) }
+        }
+        out.push(93)
+    }
+    out.extend("]}")
+}

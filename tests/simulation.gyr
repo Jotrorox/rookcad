@@ -117,3 +117,92 @@ fn simulation_subcircuits_differential_probes_and_sweep() {
     assert(str.contains(&out, "2.2e3\n") && str.contains(&out, ".dc VJ1 0e0 5e0 1e-1\n"))
     assert(str.eq(&s.parts[4].value, "1k"))
 }
+
+use project
+use math
+
+fn run_sim_example(s: &c.Sheet, root: &[u8], cfg: &[u8], slug: &[u8]) {
+    let output = temp_path(root, slug)
+    let status = sim.run(s, cfg, &output)
+    if !status.ok { fmt.eprintln("{}", &status.message) }
+    assert(status.ok)
+    assert(!sim.run(s, cfg, &output).ok)
+    var html: [u8; >..] = []
+    let _ = file.read_to(&temp_path(&output, "index.html"), &mut html).unwrap()
+    assert(str.contains(&html, "<canvas") && str.contains(&html, "application/json"))
+    assert(str.contains(&html, "\"runs\":[{\"setting\":"))
+}
+
+fn columns(line: &[u8]) -> [f64; ..16] {
+    var values: [f64; ..16] = []
+    var it = str.split(str.trim(line), b',')
+    while let Some(column) = it.next() { values.push(str.parse_f64(column).unwrap()).unwrap() }
+    values
+}
+
+// Tests intentionally exercise a real ngspice if available. Deck generation,
+// model validation and setup round trips also run on hosts without ngspice.
+#[test]
+fn simulation_ngspice_operating_point_dc_transient_and_ac() {
+    if !sim.available() { return }
+    var s = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-analyses-", &mut root).unwrap()
+    c.demo(&mut s)
+    run_sim_example(&s, &root, "examples/simulation/supply-op.json", "op")
+    var op: [u8; >..] = []
+    let _ = file.read_to(&temp_path(&root, "op/run-1.csv"), &mut op).unwrap()
+    var rows = str.lines(&op)
+    let _ = rows.next()
+    let dc = columns(rows.next().unwrap())
+    assert(dc.len() == 5 && dc[1] == 5.0 && dc[2] == 3.3)
+    assert((dc[3] + dc[4] * 1000.0 - 3.3).abs() < 0.00001)
+    run_sim_example(&s, &root, "examples/simulation/led-dc.json", "dc")
+    var sweep: [u8; >..] = []
+    let _ = file.read_to(&temp_path(&root, "dc/run-3.csv"), &mut sweep).unwrap()
+    rows = str.lines(&sweep)
+    let _ = rows.next()
+    var count: usize = 0
+    while let Some(line) = rows.next() {
+        let v = columns(line)
+        assert((v[0] - v[1] - v[2]).abs() < 0.00001)
+        assert((v[2] - 2200.0 * v[3]).abs() < 0.00001)
+        count += 1
+    }
+    assert(count == 251)
+    assert(project.load(&mut s, "examples/simulation/rc.rooksch"))
+    run_sim_example(&s, &root, "examples/simulation/rc-tran.json", "tran")
+    var transient: [u8; >..] = []
+    let _ = file.read_to(&temp_path(&root, "tran/run-1.csv"), &mut transient).unwrap()
+    rows = str.lines(&transient)
+    let _ = rows.next()
+    var sampled = false
+    while let Some(line) = rows.next() {
+        let v = columns(line)
+        // One time constant after the first rising edge.
+        if (v[0] - 0.0001015).abs() < 0.000001 {
+            sampled = true
+            assert((v[2] - 2.086).abs() < 0.025)
+            assert((v[1] - v[2] - 1000.0 * v[3]).abs() < 0.0001)
+        }
+    }
+    assert(sampled)
+    run_sim_example(&s, &root, "examples/simulation/rc-ac.json", "ac")
+    var ac: [u8; >..] = []
+    let _ = file.read_to(&temp_path(&root, "ac/run-2.csv"), &mut ac).unwrap()
+    rows = str.lines(&ac)
+    let _ = rows.next()
+    count = 0
+    while let Some(line) = rows.next() {
+        let v = columns(line)
+        let ratio = 2.0 * math.PI_F64 * v[0] * 0.0001
+        let expected = 1.0 / (1.0 + ratio * ratio)
+        assert((v[5] - expected).abs() < 0.000001)
+        assert((v[6] + expected * ratio).abs() < 0.000001)
+        assert((v[7] * v[7] - expected).abs() < 0.000001)
+        assert((v[8] + math.atan2_f64(ratio, 1.0) * (180.0 / math.PI_F64)).abs() < 0.000001)
+        count += 1
+    }
+    assert(count == 301)
+    dir.remove_all(&root).unwrap()
+}
