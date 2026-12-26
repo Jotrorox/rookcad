@@ -11,9 +11,10 @@ pub struct WorkRow {
     pub pin: usize,
     pub label: usize,
     pub net: u32,
+    pub total: u32,
 }
 
-const EMPTY_ROW: WorkRow = WorkRow { id: c.NONE, field: 0, proposed: 0, pin: c.NONE, label: c.NONE, net: 0 }
+const EMPTY_ROW: WorkRow = WorkRow { id: c.NONE, field: 0, proposed: 0, pin: c.NONE, label: c.NONE, net: 0, total: 0 }
 
 // A spreadsheet row owns one package. All of its units share the edit,
 // including units hidden by the current filter or outside the marquee.
@@ -118,8 +119,9 @@ pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text:
         if !c.physical(p.kind) || map.insert(&mut selected_rows, package_key(p), lines[if fill { 0 } else { i }]).is_some() { return None }
     }
 
+    // Validate a single temporary part at a time. A fill of a short value
+    // across a large sheet need not allocate a third copy of every symbol.
     var changed: [usize; >..] = []
-    var edits: [c.Part; >..] = []
     var numbers: [u32; >..] = []
     for i in 0..e.sheet.parts.len() {
         let p = &e.sheet.parts[i]
@@ -130,13 +132,24 @@ pub fn paste_table(e: &mut Editor, ids: &[usize], col: usize, name: &[u8], text:
         if !table_line(&mut next, col, name, &text[line.start..line.end]) { return None }
         if same_part(p, &next) { continue }
         if col == 0 { numbers[i] = next.number }
-        if !edits.try_reserve(1) { return None }
         changed.push(i)
-        edits.push(next)
     }
     if col == 0 && !valid_numbers(&e.sheet, &numbers) { return None }
     if changed.len() > 0 {
-        for j in 0..changed.len() { e.sheet.parts[changed[j]] = edits[j] }
+        // The source may itself reference an instance field. Preserve it
+        // before replaying the validated lines into the live records.
+        var source: [u8; >..] = []
+        var field: Cell = []
+        if !source.try_reserve(text.len()) { return None }
+        source.extend(text)
+        let _ = set_cell(&mut field, name)
+        for i in &changed {
+            let k = map.find(&selected_rows, package_key(&e.sheet.parts[i])).unwrap()
+            let line = selected_rows[k].val
+            var next = e.sheet.parts[i]
+            assert(table_line(&mut next, col, &field, &source[line.start..line.end]))
+            e.sheet.parts[i] = next
+        }
         publish_records(e, &changed, &[])
     }
     Some(changed.len())

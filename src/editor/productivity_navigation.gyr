@@ -13,11 +13,11 @@ struct Navigation {
     session: u64,
     back: [ViewPoint; ..64], forward: [ViewPoint; ..64],
     marks: [Option<ViewPoint>; 4],
-    match_id: u64, terminal: Option<Point>,
+    match_id: u64, terminal: Option<Point>, owner: u64, pin: usize,
 }
 
 fn navigation() -> Navigation {
-    Navigation { session: 0, back: [], forward: [], marks: [None; 4], match_id: 0, terminal: None }
+    Navigation { session: 0, back: [], forward: [], marks: [None; 4], match_id: 0, terminal: None, owner: 0, pin: NONE }
 }
 
 fn current_view(e: &Editor) -> ViewPoint {
@@ -153,7 +153,7 @@ fn network_rows(e: &Editor) {
     for i in 0..source_rows.len() {
         let info = nets[map.find(&nets, source_rows[i].net).unwrap()].val
         source_rows[i].label = info.label
-        source_rows[i].proposed = info.total
+        source_rows[i].total = info.total
     }
     vec.sort(&mut source_rows, fn(a: WorkRow, b: WorkRow) -> bool { net_before(s, a, b) })
 }
@@ -165,6 +165,14 @@ fn net_matches(e: &Editor, row: WorkRow, q: &[u8]) -> bool {
     matches(c.terminal_name(&e.sheet, p, row.pin), q) || matches(&p.value, q)
 }
 
+fn remember_terminal(e: &mut Editor, row: WorkRow) {
+    let at = work_point(e, row)
+    e.highlight = Some(at)
+    e.work.nav.terminal = Some(at)
+    e.work.nav.owner = if row.id < e.sheet.parts.len() { e.sheet.parts[row.id].uid } else { 0 }
+    e.work.nav.pin = row.pin
+}
+
 fn jump_work(e: &mut Editor, row: WorkRow) {
     if row.id == NONE { return }
     leaving_view(e)
@@ -173,8 +181,7 @@ fn jump_work(e: &mut Editor, row: WorkRow) {
     let at = work_point(e, row)
     focus(e, at)
     if e.menu == NET_NAVIGATOR {
-        e.highlight = Some(at)
-        e.work.nav.terminal = Some(at)
+        remember_terminal(e, row)
     } else if row.id < e.sheet.parts.len() {
         e.work.nav.match_id = e.sheet.parts[row.id].uid
     }
@@ -191,9 +198,7 @@ fn select_work(e: &mut Editor) {
         for i in 0..e.sheet.wires.len() {
             if selectable(e, PARTS + i) && c.net(e.sheet.wires[i].a) == row.net { include(e, PARTS + i) }
         }
-        let at = work_point(e, row)
-        e.highlight = Some(at)
-        e.work.nav.terminal = Some(at)
+        remember_terminal(e, row)
     } else {
         for i in 0..work_len(e) {
             let id = work_row(e, i).id
@@ -240,13 +245,11 @@ fn step_terminal(e: &mut Editor, reverse: bool) {
     let target = c.net(q)
     if target == 0 { return }
     var list: [WorkRow; >..] = []
-    var current = MAX_ROWS
     for i in 0..e.sheet.parts.len() {
         let p = &e.sheet.parts[i]
         for j in 0..c.count(p) {
             let pos = c.pin_at(&e.sheet, p, j)
             if c.net(pos) == target {
-                if c.same(q, pos) && (current == MAX_ROWS || i == e.selected) { current = list.len() }
                 list.push(WorkRow { id: i, pin: j, net: target, ..EMPTY_ROW })
             }
         }
@@ -254,6 +257,19 @@ fn step_terminal(e: &mut Editor, reverse: bool) {
     let n = list.len()
     if n == 0 { note(e, "This net has no terminals")
         return }
+    vec.sort(&mut list, fn(a: WorkRow, b: WorkRow) -> bool { net_before(&e.sheet, a, b) })
+    var current = MAX_ROWS
+    for i in 0..n {
+        let row = list[i]
+        if !c.same(q, work_point(e, row)) { continue }
+        if current == MAX_ROWS || e.selected == row.id { current = i }
+        // Stacked pins share both an object ID and an anchor. Keep the
+        // terminal index to ensure repeated stepping visits each one.
+        if e.sheet.parts[row.id].uid == e.work.nav.owner && row.pin == e.work.nav.pin {
+            current = i
+            break
+        }
+    }
     let next = if current == MAX_ROWS { 0 } else if reverse { (current + n - 1) % n } else { (current + 1) % n }
     e.menu = NET_NAVIGATOR
     jump_work(e, list[next])
