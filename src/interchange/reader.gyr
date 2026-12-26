@@ -95,33 +95,39 @@ fn link_children(s: &mut c.Sheet, info: &mut Structure, r: &mut Report) -> bool 
     var graph = c.graph()
     c.update_graph(&mut graph, s)
     var names: [map.Slot<u32, usize>; >..] = []
-    var isolated: [map.Slot<c.Point, usize>; >..] = []
+    var labels: [map.Slot<c.Point, usize>; >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if c.named(p.kind) { let _ = map.insert(&mut labels, p.at, i) }
+    }
     for i in 0..info.links.len() {
         let x = &mut info.links[i]
-        let label = c.graph_name(&mut graph, s, x.at)
-        if label.len() > 0 {
-            x.parent.extend(label)
-            continue
-        }
-        // Give anonymous conductors a unique, stable parent-side label.
-        // Entries already connected to one another reuse the first name.
-        let net = c.graph_net(&mut graph, x.at)
-        let previous = if net == 0 { map.get(&isolated, x.at) } else { map.get(&names, net) }
-        if let Some(k) = previous {
+        if let Some(k) = map.get(&labels, x.at) {
             x.parent = s.parts[k].value
             continue
         }
-        var buf: [u8; 64] = undefined
-        let n = fmt.write(&mut buf, "SheetPin_{}", x.uid).unwrap()
+        // A sheet pin is a real anchor, including when a label already
+        // names the net at its other end. Restore that anchor as a local
+        // label to keep the wire attached in the editable parent sheet.
+        let label = c.graph_name(&mut graph, s, x.at)
+        let net = c.graph_net(&mut graph, x.at)
         var p = c.make_part(x.uid, c.LABEL, 1, x.at)
-        p.value.clear()
-        p.value.extend(&buf[0..n])
-        for a in &s.parts {
-            if c.named(a.kind) && str.eq(&a.value, &p.value) { return fail(r, "Sheet entry label collision", &p.value) }
+        if let Some(k) = map.get(&names, net) { p.value = s.parts[k].value }
+        else if label.len() != 0 {
+            p.value.clear()
+            p.value.extend(label)
+        } else {
+            var buf: [u8; 64] = undefined
+            let n = fmt.write(&mut buf, "SheetPin_{}", x.uid).unwrap()
+            p.value.clear()
+            p.value.extend(&buf[0..n])
+            for a in &s.parts {
+                if c.named(a.kind) && str.eq(&a.value, &p.value) { return fail(r, "Sheet entry label collision", &p.value) }
+            }
         }
         x.parent = p.value
-        if net == 0 { let _ = map.insert(&mut isolated, x.at, s.parts.len()) }
-        else { let _ = map.insert(&mut names, net, s.parts.len()) }
+        let _ = map.insert(&mut labels, x.at, s.parts.len())
+        if net != 0 { let _ = map.insert(&mut names, net, s.parts.len()) }
         if !add_part(s, p, r) { return false }
         r.labels += 1
     }
