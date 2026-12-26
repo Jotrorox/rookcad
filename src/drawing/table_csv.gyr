@@ -1,0 +1,133 @@
+use encoding.csv
+use encoding.csv.write as csv_write
+use storage
+use storage.documents
+use str
+use str.utf8
+
+const CELL_FILE_LIMIT: usize = 8 * 1024 * 1024
+
+fn cell_escape(value: &[u8]) -> bool {
+    (value.len() != 0 && value[0] == 39) || storage.formula(value)
+}
+
+fn cell_text(cell: &mut Cell, text: &[u8]) -> bool {
+    var i: usize = 0
+    // Remove one export escape only if writing the remainder would add it.
+    if text.len() != 0 && text[0] == 39 && cell_escape(&text[1..text.len()]) { i = 1 }
+    while i < text.len() {
+        let v = text[i]
+        if cell.text.push(if v == 13 { 10 } else { v }).is_none() { return false }
+        i += 1
+        if v == 13 && i < text.len() && text[i] == 10 { i += 1 }
+    }
+    valid_cell(cell)
+}
+
+fn parse_cells(g: &mut Grid, input: &[u8], tab: bool) -> bool {
+    if input.len() == 0 || input.len() > CELL_FILE_LIMIT || !utf8.valid(input) { return false }
+    let start: usize = if input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 { 3 } else { 0 }
+    var r = csv.reader_with(&input[start..input.len()], if tab { csv.TSV } else { csv.RFC4180 })
+    var records: [csv.Record; ..MAX_AXIS] = []
+    var width: usize = 0
+    while true {
+        let row = match csv.next_record(&mut r) {
+            Ok(Some(v)) => v, Ok(None) => break, Err(_) => return false,
+        }
+        if width == 0 { width = csv.len(&row) }
+        if width != csv.len(&row) || !dimensions_ok(width, records.len() + 1) { return false }
+        records.push(row).unwrap()
+    }
+    if !new_grid(g, width, records.len()) { return false }
+    var scratch: [u8; 2081] = undefined
+    var i: usize = 0
+    for y in 0..records.len() {
+        while let Some(field) = csv.next_field(&mut records[y]) {
+            let text = match csv.text(field, &mut scratch) { Some(v) => v, None => return false }
+            if !cell_text(&mut g.cells[i], text) { return false }
+            i += 1
+        }
+    }
+    i == g.cells.len()
+}
+
+pub fn read_cells(g: &mut Grid, data: &[u8], tab: bool) -> bool {
+    var imported = grid()
+    parse_cells(&mut imported, data, tab) && clone_grid(g, &imported)
+}
+
+pub fn load_cells(g: &mut Grid, path: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    path.len() > 0 && str.find(path, 0).is_none() && documents.read_bytes(&mut data, path, CELL_FILE_LIMIT) &&
+        read_cells(g, &data, false)
+}
+
+fn encode_cells(g: &Grid, a: usize, b: usize, tab: bool, out: &mut [u8]) -> usize {
+    let n = g.format.widths.len()
+    let (left, top, right, bottom) = grid_range(g, a, b)
+    var w = csv.writer_with(out, if tab { 9 } else { 44 }, !tab)
+    var escaped: [u8; ..2049] = []
+    for y in top..bottom {
+        for x in left..right {
+            let cell = &g.cells[y * n + x]
+            if cell.columns == 0 { w.field("") } else if cell_escape(&cell.text) {
+                escaped.clear()
+                escaped.push(39).unwrap()
+                escaped.extend(&cell.text)
+                w.field(&escaped)
+            } else { w.field(&cell.text) }
+        }
+        w.end_row()
+        if csv_write.written(&w) > CELL_FILE_LIMIT { return 0 }
+    }
+    csv_write.written(&w)
+}
+
+// Export raw expressions and preserve spaces, explicit newlines and tabs.
+// There is no CSV representation of a merge. Hide the covered values.
+pub fn write_cells(g: &Grid, a: usize, b: usize, tab: bool, out: &mut [u8; >..]) -> bool {
+    var index: Owners = []
+    if a >= g.cells.len() || b >= g.cells.len() || !owners(&mut index, g) || out.len() != 0 { return false }
+    var dry: [u8; 1] = undefined
+    let size = encode_cells(g, a, b, tab, &mut dry)
+    size != 0 && storage.grow(out, size) && encode_cells(g, a, b, tab, out) == size
+}
+
+pub fn save_cells(g: &Grid, path: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    g.cells.len() > 0 && write_cells(g, 0, g.cells.len() - 1, false, &mut data) && documents.create_new(path, &data)
+}
+
+// Allow filling a range with a single cell, row or column. Never partially
+// write a mismatched rectangle or silently discard data under merged cells.
+pub fn paste_cells(g: &mut Grid, a: usize, b: usize, bytes: &[u8]) -> bool {
+    var index: Owners = []
+    var source = grid()
+    if a >= g.cells.len() || b >= g.cells.len() || !owners(&mut index, g) || !parse_cells(&mut source, bytes, true) { return false }
+    let (left, top, right, bottom) = grid_range(g, a, b)
+    let cols = source.format.widths.len()
+    let rows = source.format.heights.len()
+    let width = right - left
+    let height = bottom - top
+    if (cols != 1 && width != 1 && width != cols) || (rows != 1 && height != 1 && rows != height) { return false }
+    let n = g.format.widths.len()
+    let m = g.format.heights.len()
+    let w = n.max(left + cols)
+    let h = m.max(top + rows)
+    var next = grid()
+    if !new_grid(&mut next, w, h) { return false }
+    next.format = g.format
+    for _i in n..w { next.format.widths.push(g.format.widths[n - 1]).unwrap() }
+    for _i in m..h { next.format.heights.push(g.format.heights[m - 1]).unwrap() }
+    for y in 0..m {
+        for x in 0..n { next.cells[y * w + x] = g.cells[y * n + x] }
+    }
+    for y in 0..height.max(rows) {
+        for x in 0..width.max(cols) {
+            let i = (top + y) * w + left + x
+            let cell = &source.cells[(y % rows) * cols + x % cols]
+            if next.cells[i].columns > 0 { next.cells[i].text = cell.text } else if cell.text.len() != 0 && source.cells.len() != 1 { return false }
+        }
+    }
+    valid_grid(&next) && clone_grid(g, &next)
+}
