@@ -2,6 +2,7 @@ use circuit as c
 use str.utf8
 use win
 use win.Key
+use gfx.grapheme
 
 pub const PROJECT: u8 = 205
 pub const PROJECT_NEW: u8 = 206
@@ -81,7 +82,7 @@ pub struct Hierarchy {
     pub status: [u8; ..640],
     pub edit_time: u64, pub edit_size: u64, pub edit_group: u64, pub edit_revision: u64,
     pub actions: bool, pub action: usize, pub request: u8,
-    pub form: u8, pub input: usize, pub replace: bool,
+    pub form: u8, pub input: usize, pub caret: usize, pub anchor: usize, pub from_canvas: bool,
     pub values: [[u8; ..512]; 4], pub source: [u8; ..2048],
 }
 
@@ -90,7 +91,7 @@ pub fn hierarchy() -> Hierarchy {
         target: project_row(), tab: SHEETS_TAB, query: [], signal: [], plan: [], rows: [], matches: [],
         pages: 0, errors: 0, warnings: 0, status: [],
         edit_time: 0, edit_size: 0, edit_group: 0, edit_revision: 0, actions: false, action: 0, request: 0,
-        form: 0, input: 0, replace: false, values: [[], [], [], []], source: [] }
+        form: 0, input: 0, caret: 0, anchor: 0, from_canvas: false, values: [[], [], [], []], source: [] }
 }
 
 pub fn hierarchy_filter(e: &mut Editor) {
@@ -104,18 +105,78 @@ pub fn hierarchy_filter(e: &mut Editor) {
     }
 }
 
-pub fn hierarchy_text(e: &mut Editor, bytes: &[u8]) {
-    if e.hierarchy.actions { return }
-    if bytes.len() == 0 || !utf8.valid(bytes) { return }
-    for ch in bytes { if ch < 32 || ch == 127 { return } }
+fn replace_hierarchy_selection(e: &mut Editor, bytes: &[u8]) {
     let h = &mut e.hierarchy
     let field = if h.form != 0 { &mut h.values[h.input] } else { &mut h.query }
-    let n: usize = if h.replace { 0 } else { field.len() }
-    if n + bytes.len() > 512 { return }
-    if h.replace { field.clear() }
+    let a = h.caret.min(h.anchor).min(field.len())
+    let b = h.caret.max(h.anchor).min(field.len())
+    if field.len() - (b - a) + bytes.len() > 512 {
+        h.status.clear()
+        h.status.extend("This field accepts up to 512 UTF-8 bytes.")
+        return
+    }
+    let old = if h.form != 0 { h.values[h.input] } else { h.query }
+    field.clear()
+    field.extend(&old[0..a])
     field.extend(bytes)
-    h.replace = false
+    field.extend(&old[b..old.len()])
+    h.caret = a + bytes.len()
+    h.anchor = h.caret
+    h.status.clear()
     if h.form == 0 { hierarchy_filter(e) }
+}
+
+pub fn hierarchy_text(e: &mut Editor, bytes: &[u8]) {
+    if e.hierarchy.actions || bytes.len() == 0 || !utf8.valid(bytes) { return }
+    for ch in bytes { if ch < 32 || ch == 127 { return } }
+    replace_hierarchy_selection(e, bytes)
+}
+
+fn hierarchy_edit_key(e: &mut Editor, key: Key, mods: win.Mods) -> bool {
+    let h = &mut e.hierarchy
+    let field = if h.form != 0 { &h.values[h.input] } else { &h.query }
+    h.caret = h.caret.min(field.len())
+    h.anchor = h.anchor.min(field.len())
+    let a = h.caret.min(h.anchor)
+    let b = h.caret.max(h.anchor)
+    let ctrl = mods.cmd || mods.ctrl
+    match key {
+        Key.Backspace | Key.Delete => {
+            if a == b { h.anchor = if key == Key.Backspace { grapheme.prev(field, a) } else { grapheme.next(field, b) } }
+            replace_hierarchy_selection(e, "")
+        }
+        Key.Left | Key.Right | Key.Home | Key.End => {
+            if h.form == 0 && !mods.shift && !ctrl { return false }
+            h.caret = match key {
+                Key.Home => 0,
+                Key.End => field.len(),
+                Key.Left => if ctrl { 0 } else if !mods.shift && a < b { a } else { grapheme.prev(field, h.caret) },
+                _ => if ctrl { field.len() } else if !mods.shift && a < b { b } else { grapheme.next(field, h.caret) },
+            }
+            if !mods.shift { h.anchor = h.caret }
+        }
+        Key.C | Key.X => {
+            if !ctrl || a == b { return false }
+            win.clipboard_set(&field[a..b])
+            if key == Key.X { replace_hierarchy_selection(e, "") }
+        }
+        Key.A => {
+            if !ctrl { return false }
+            h.anchor = 0
+            h.caret = field.len()
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn hierarchy_cancel_form(e: &mut Editor) -> u8 {
+    if !e.hierarchy.from_canvas { return hierarchy_tab(e, e.hierarchy.tab) }
+    e.hierarchy.form = 0
+    e.hierarchy.edit_group = 0
+    e.hierarchy.plan.clear()
+    e.menu = 0
+    0
 }
 
 pub fn hierarchy_tab(e: &mut Editor, tab: u8) -> u8 {
@@ -125,7 +186,8 @@ pub fn hierarchy_tab(e: &mut Editor, tab: u8) -> u8 {
     e.hierarchy.edit_group = 0
     e.hierarchy.request = 0
     e.hierarchy.actions = false
-    e.hierarchy.replace = false
+    e.hierarchy.caret = 0
+    e.hierarchy.anchor = 0
     e.row = 0
     PROJECT_REFRESH
 }
@@ -141,7 +203,8 @@ pub fn hierarchy_fields(form: u8) -> usize {
 
 pub fn hierarchy_input(e: &mut Editor, i: usize) {
     e.hierarchy.input = i
-    e.hierarchy.replace = true
+    e.hierarchy.anchor = 0
+    e.hierarchy.caret = e.hierarchy.values[i].len()
 }
 
 pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
@@ -158,6 +221,7 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
         }
         return 0
     }
+    if hierarchy_edit_key(e, key, mods) { return 0 }
     if mods.ctrl || mods.cmd {
         match key {
             Key.V => {
@@ -165,7 +229,6 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
                 let n = win.clipboard_get(&mut clip)
                 hierarchy_text(e, &clip[0..n])
             }
-            Key.A => { e.hierarchy.replace = true }
             Key.C => {
                 if form != 0 { win.clipboard_set(&e.hierarchy.values[e.hierarchy.input]) }
                 else if e.row < e.hierarchy.matches.len() {
@@ -182,7 +245,7 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
     let last = e.hierarchy.matches.len().max(1) - 1
     match key {
         Key.Escape => {
-            if form != 0 { return hierarchy_tab(e, tab) }
+            if form != 0 { return hierarchy_cancel_form(e) }
             if tab == TARGETS_TAB { return hierarchy_tab(e, NETS_TAB) }
             e.menu = 0
         }
@@ -194,15 +257,6 @@ pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
             } else {
                 return hierarchy_tab(e, (tab.min(ISSUES_TAB) + if mods.shift { 4 } else { 1 }) % 5)
             }
-        }
-        Key.Backspace | Key.Delete => {
-            let h = &mut e.hierarchy
-            let field = if form != 0 { &mut h.values[h.input] } else { &mut h.query }
-            if h.replace { field.clear() } else {
-                while let Some(ch) = field.pop() { if ch & 0xC0 != 0x80 { break } }
-            }
-            h.replace = false
-            if form == 0 { hierarchy_filter(e) }
         }
         _ => if form == 0 {
             match key {

@@ -62,7 +62,9 @@ navigator to return to **headers**.
 | Open actions for the selected row | Click **…**, click **Actions** or press Cmd/Ctrl+E |
 | Copy the selected name or form field | Cmd/Ctrl+C |
 | Refresh other files from disk | Cmd/Ctrl+R |
-| Edit form values | Tab or Shift+Tab, Cmd/Ctrl+A, Cmd/Ctrl+V, Enter |
+| Edit form values | Tab or Shift+Tab between fields, Left/Right and Home/End within a field |
+| Select, cut and paste | Shift+arrows, Cmd/Ctrl+A, Cmd/Ctrl+X, Cmd/Ctrl+V |
+| Apply a form | Enter |
 | Return from net endpoints or a form | Esc |
 
 **Probe highlighted net across project** uses a highlighted point, a
