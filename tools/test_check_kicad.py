@@ -52,6 +52,22 @@ class TestNetlists(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "more than one"):
             check.partition([(self.pads, "A", ""), (self.pads, "B", "")])
 
+    def test_component_classes_match_per_package_even_for_pinless_components(self):
+        with tempfile.TemporaryDirectory() as folder:
+            xml = Path(folder) / "nets.xml"
+            xml.write_text('<export><components><comp ref="J1"><component_classes>'
+                           '<class>Power</class><class>Stage 2</class></component_classes></comp>'
+                           '</components><nets/></export>', encoding="utf-8")
+            source = check.kicad_nodes(xml)
+        gate = {"reference": "J1", "component_classes": ["Stage 2", "Power"]}
+        data = {"report": "project-check", "nets": [], "components": [gate, gate]}
+        self.assertEqual(check.compare(source, check.native_nodes(data), "import", flags), 0)
+        for incomplete in ([], [{"reference": "J1"}, gate], [gate, dict(gate, reference="U5")]):
+            got = check.native_nodes(dict(data, components=incomplete))
+            with self.assertRaisesRegex(ValueError, "component classes differ"):
+                check.compare(source, got, "import", flags)
+            self.assertEqual(check.compare(source, got, "import", Namespace(names=False, classes=False)), 0)
+
     def test_anonymous_names_are_checked_after_export(self):
         native = check.partition([(self.pads, None, "Default")])
         source = check.partition([(self.pads, "Net-(J1-PadA1)", "Default")])

@@ -13,7 +13,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 
-Network = namedtuple("Network", "pins attributes")
+Network = namedtuple("Network", "pins attributes component_classes")
 
 
 def schematics(source):
@@ -30,7 +30,7 @@ def schematics(source):
             yield root
 
 
-def partition(groups):
+def partition(groups, component_classes=()):
     """Keep attributes separate so renames can never mask connectivity errors."""
     pins = {}
     attributes = {}
@@ -45,29 +45,43 @@ def partition(groups):
             if pin in pins:
                 raise ValueError(f"{pin[0]}.{pin[1]} appears on more than one net")
             pins[pin] = members
-    return Network(pins, attributes)
+    # Component classes apply to a package, including every gate of a
+    # multi-unit symbol. Keep each gate's row so one missing assignment
+    # cannot be hidden by taking the union over a package.
+    by_ref = {}
+    for ref, names in component_classes:
+        by_ref.setdefault(ref, set()).add(tuple(sorted(set(names))))
+    return Network(pins, attributes, {ref: values for ref, values in by_ref.items() if values != {()}})
 
 
 def kicad_nodes(path):
-    nets = ET.parse(path).find("./nets")
+    doc = ET.parse(path)
+    nets = doc.find("./nets")
     if nets is None:
         raise ValueError("KiCad XML has no netlist")
-    return partition(
+    groups = (
         ([(pin.attrib["ref"], pin.attrib["pin"]) for pin in net.findall("node")],
          net.attrib["name"], net.get("class") or "Default")
         for net in nets.findall("net")
     )
+    classes = (
+        (part.attrib["ref"], (v.text for v in part.findall("./component_classes/class") if v.text))
+        for part in doc.findall("./components/comp")
+    )
+    return partition(groups, classes)
 
 
 def native_nodes(report):
     if report["report"] != "project-check":
         raise ValueError("Expected a RookCAD project report")
-    return partition(
+    groups = (
         ([(pin["reference"], pin["pin"]) for pin in net["pins"]],
          net.get("kicad_name", "" if net["labels"] else None),
          ",".join(net.get("classes", [])) or net.get("class") or "Default")
         for net in report["nets"]
     )
+    classes = ((part["reference"], part.get("component_classes", [])) for part in report.get("components", []))
+    return partition(groups, classes)
 
 
 def describe(group):
@@ -105,6 +119,13 @@ def compare(expected, actual, stage, args, native=False):
         if args.classes and classes != membership:
             raise ValueError(f"{stage} classes differ on {name!r} [{describe(group)}]. "
                              f"Expected {classes!r}, got {membership!r}")
+    if args.classes:
+        for ref in sorted(expected.component_classes.keys() | actual.component_classes.keys()):
+            wanted = expected.component_classes.get(ref, {()})
+            got = actual.component_classes.get(ref, {()})
+            if wanted != got:
+                raise ValueError(f"{stage} component classes differ on {ref}. "
+                                 f"Expected {sorted(wanted)!r}, got {sorted(got)!r}")
     return len(seen)
 
 
@@ -171,6 +192,7 @@ def check_one(sch, folder, args):
     return {
         "sheets": len(report["sheets"]), "pins": len(expected.pins), "nets": nets,
         "named": sum(bool(name) for name, _ in imported.attributes.values()),
+        "classified_packages": len(expected.component_classes),
         "checked_names": args.names, "checked_classes": args.classes,
         "checked_export": args.round_trip or args.review_copy, "checked_reimport": args.reimport,
         "errors": report["errors"], "warnings": report["warnings"],
@@ -187,7 +209,7 @@ def main():
     checks.add_argument("--review-copy", action="store_true", help="Compare the exported schematic even with ERC errors or missing footprints")
     checks.add_argument("--round-trip", action="store_true", help="Also require a checked KiCad bundle and compare its pins")
     parser.add_argument("--names", action="store_true", help="Check all named nets and KiCad's generated names on export")
-    parser.add_argument("--classes", action="store_true", help="Compare ordered net class membership on each physical net")
+    parser.add_argument("--classes", action="store_true", help="Compare ordered net classes and component class assignments per package")
     parser.add_argument("--reimport", action="store_true", help="Import the exported project into a second native directory and check it again")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds allowed for each command")
     args = parser.parse_args()
@@ -231,6 +253,9 @@ def main():
             (root / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     pins, nets, named = (sum(row.get(key, 0) for row in results) for key in ("pins", "nets", "named"))
     suffix = f", {named} named" if args.names else ""
+    if args.classes:
+        classified = sum(row.get("classified_packages", 0) for row in results)
+        suffix += f", {classified} classified packages"
     print(f"{len(files) - failures}/{len(files)} projects match, {pins} pins on {nets} nets{suffix}")
     return int(failures != 0)
 

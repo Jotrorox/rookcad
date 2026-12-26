@@ -417,13 +417,15 @@ the command. Net numbers and ordering can differ.
 - `--names` checks the native report's KiCad path for each named net.
   Native anonymous nets use stable internal identifiers. KiCad's generated
   names are compared when KiCad reads the exported design.
-- `--classes` compares the ordered list of class names on every net with
-  physical pins. Check actual rule values separately.
+- `--classes` checks the ordered list of classes on each net with physical
+  pins. It also checks the set of component classes on every classified
+  package. Every gate must have the complete set, even when the gates are
+  on separate sheets. Check actual rule values separately.
 - `--reimport` reads the exported project into a second native directory
   and compares the new report with the original KiCad XML. Combine it with
   `--review-copy` or `--round-trip`.
 - `python3 -B tools/test_check_kicad.py` tests the comparator with
-  deliberately changed pin sets, names and class priorities.
+  deliberately changed pin sets, names, class priorities and package assignments.
 
 The optional `--keep` directory must be new. It contains KiCad XML,
 the native projects, diagnostic snapshots, command logs and a JSON summary.
