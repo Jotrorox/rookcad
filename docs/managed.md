@@ -206,7 +206,10 @@ back to the recommended offer. **Import quotes** accepts the supplier CSV
 format. **Import revision** accepts the complete JSON component record.
 Both operations require a fresh output filename and load the resulting
 catalog into the panel. **Source CSV** uses the quantity as a board count
-for the whole fitted assembly. Use the CLI for a named variant.
+for the whole fitted assembly. To price a named variant in the editor,
+choose it under **Publish drawings and variants** and apply your overrides
+before opening the catalog. The catalog shows the selected CSV variant.
+Assignments and batch edits always affect the base sheet.
 
 **Run batch edit script** applies an entire JSON script as one undo step.
 Load the catalog first if the script uses managed assignments. Neither
