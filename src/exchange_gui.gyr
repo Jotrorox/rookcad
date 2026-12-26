@@ -5,6 +5,7 @@ use circuit as c
 use interchange as ix
 use interchange.preview as pv
 use interchange.projects as kp
+use hierarchy as h
 use win
 use win.Key
 use str
@@ -61,26 +62,51 @@ fn review_position(q: c.Point) -> [u8; ..512] {
     result
 }
 
-fn review_input(p: &mut ix.Plan, s: &c.Sheet, path: &[u8], creating: bool) -> bool {
-    if creating { ix.create_plan(p, s, path) } else { ix.compare(p, s, path) }
+fn review_input(p: &mut ix.Plan, s: &c.Sheet, manifest: &[u8], flat: &mut c.Sheet, path: &[u8], creating: bool, book: bool, source: &[u8]) -> bool {
+    if book {
+        if creating { return ix.project_plan(p, flat, manifest, "") }
+        return ix.project_plan(p, flat, manifest, path)
+    }
+    if creating { ix.create_plan(p, s, path) } else { ix.compare_document(p, s, path, source) }
 }
 
-fn review_gui(e: &mut Editor, path: &[u8], creating: bool) {
+fn project_review_ready(e: &mut Editor) -> bool {
+    if e.hierarchy.manifest.len() == 0 {
+        ed.note(e, "Open a multi-sheet project first")
+        return false
+    }
+    if !project.saved_source(e) {
+        ed.note(e, "Save your edits or reopen the changed sheet before reviewing the project")
+        return false
+    }
+    true
+}
+
+fn review_gui(e: &mut Editor, path: &[u8], creating: bool, book: bool) {
     var p = ix.plan()
-    if !review_input(&mut p, &e.sheet, path, creating) {
+    var flat = c.empty()
+    let source = if e.exchange.source.len() > 0 { e.exchange.source } else { e.path }
+    if !review_input(&mut p, &e.sheet, &e.hierarchy.manifest, &mut flat, path, creating, book, &source) {
         ed.note(e, &p.report.message)
         return
     }
     ed.begin_review(e, path, p.fingerprint, p.conflicts, p.changes.len())
     e.exchange.creating = creating
+    e.exchange.project = book
+    if book {
+        e.exchange.part_count = flat.parts.len()
+        if e.selected < e.sheet.parts.len() {
+            e.exchange.initial_part = ix.project_selection(&p, &e.hierarchy.active, e.sheet.parts[e.selected].uid)
+        }
+    }
     for v in &p.changes {
         var row = ed.ReviewRow { key: v.reference, field: [], pad: v.pad, schematic: v.schematic, board: v.board,
             forward: v.forward, back: v.back, selected: v.forward, part: v.part }
-        if v.kind == ix.PROPERTY { row.field.extend(&v.field) }
-        else { row.field.extend(ix.title(v.kind)) }
+        if v.kind == ix.PROPERTY { row.field.extend(&v.field) } else { row.field.extend(ix.title(v.kind)) }
         if !ed.review_push(e, row) { return }
     }
-    if !ix.preview(&mut e.exchange.board, &p, &e.sheet) {
+    let ok = if book { ix.preview(&mut e.exchange.board, &p, &flat) } else { ix.preview(&mut e.exchange.board, &p, &e.sheet) }
+    if !ok {
         pv.reset(&mut e.exchange.board)
         e.exchange.board.partial = true
     }
@@ -89,7 +115,13 @@ fn review_gui(e: &mut Editor, path: &[u8], creating: bool) {
         let at = c.nm((q.at.x * 1000000.0).round() as i64, (q.at.y * 1000000.0).round() as i64)
         var row = ed.ReviewRow { key: q.reference, field: [], pad: [], schematic: [],
             board: review_position(at), forward: false, back: false, selected: false, part: q.part }
-        if q.part < e.sheet.parts.len() { row.schematic = review_position(q.schematic) }
+        if q.part < e.exchange.part_count {
+            if let Some(item) = h.board_origin(&p.sources, q.part) {
+                row.schematic.extend(h.board_sheet_id(&p.sources, item.sheet))
+                row.schematic.extend("  ")
+            }
+            row.schematic.extend(&review_position(q.schematic))
+        }
         row.field.extend(if q.back { "B.Cu" } else { "F.Cu" })
         if !str.eq(&q.source, &row.key) {
             row.field.extend("  ")
@@ -103,9 +135,51 @@ fn review_gui(e: &mut Editor, path: &[u8], creating: bool) {
     ed.exchange_start(e)
 }
 
-fn focus_from_review(e: &mut Editor) {
+fn reviewed(v: &ed.Exchange, s: &c.Sheet, manifest: &[u8], p: &mut ix.Plan, flat: &mut c.Sheet, path: &[u8]) -> bool {
+    let source = if v.source.len() > 0 { &v.source[0..v.source.len()] } else { path }
+    review_input(p, s, manifest, flat, &v.path, v.creating, v.project, source) &&
+        p.fingerprint == v.fingerprint && p.changes.len() == v.changes
+}
+
+fn stale_review(e: &mut Editor) {
+    e.menu = 0
+    ed.note(e, "Schematic, PCB or library changed. Open the review again.")
+}
+
+fn focus_project_pad(e: &mut Editor, recovery: &mut project.Recovery, v: &ed.ReviewRow, pad: usize) {
+    var p = ix.plan()
+    var flat = c.empty()
+    if e.revision != e.exchange.revision || (e.exchange.project && !project.saved_source(e)) ||
+        !reviewed(&e.exchange, &e.sheet, &e.hierarchy.manifest, &mut p, &mut flat, &e.path) {
+        stale_review(e)
+        return
+    }
+    let part = if pad == pv.NO { v.part } else { e.exchange.board.pads[pad].part }
+    let src = match h.board_origin(&p.sources, part) { Some(src) => src, None => {
+        ed.note(e, "No project component for this pad")
+        return
+    } }
+    let a = flat.parts[part].at
+    let at = if pad != pv.NO { e.exchange.board.pads[pad].schematic } else { c.nm(a.x + src.delta.x, a.y + src.delta.y) }
+    var name: [u8; ..160] = []
+    name.extend(&v.key)
+    if pad != pv.NO {
+        name.push(46).unwrap()
+        name.extend(&e.exchange.board.pads[pad].number)
+    }
+    name.extend("    Local ")
+    name.extend(&src.local)
+    e.menu = 0
+    if !h.board_jump(e, recovery, &p.sources, part, at, &name) { ed.note(e, "Project changed. Open the review again.") }
+}
+
+fn focus_from_review(e: &mut Editor, recovery: &mut project.Recovery) {
     if e.row >= ed.exchange_rows(e) { return }
     let v = ed.exchange_row(e, e.row)
+    if e.exchange.project {
+        focus_project_pad(e, recovery, &v, ed.exchange_pad(e))
+        return
+    }
     if v.part >= e.sheet.parts.len() || e.revision != e.exchange.revision {
         e.menu = 0
         ed.note(e, "No matching symbol on this sheet")
@@ -140,10 +214,10 @@ fn focus_from_review(e: &mut Editor) {
 
 fn apply_review(e: &mut Editor, reverse: bool) {
     var p = ix.plan()
-    if e.revision != e.exchange.revision || !review_input(&mut p, &e.sheet, &e.exchange.path, e.exchange.creating) ||
-        p.fingerprint != e.exchange.fingerprint || p.changes.len() != e.exchange.changes {
-        e.menu = 0
-        ed.note(e, "Schematic, PCB or library changed. Review again before applying.")
+    var flat = c.empty()
+    if e.revision != e.exchange.revision || (e.exchange.project && !project.saved_source(e)) ||
+        !reviewed(&e.exchange, &e.sheet, &e.hierarchy.manifest, &mut p, &mut flat, &e.path) {
+        stale_review(e)
         return
     }
     for i in 0..p.changes.len() { p.changes[i].selected = e.exchange.rows[i].selected }
@@ -154,13 +228,21 @@ fn apply_review(e: &mut Editor, reverse: bool) {
         ed.note(e, "A new PCB needs all footprints selected and all conflicts resolved.")
         return
     }
-    if reverse {
+    if reverse && e.exchange.project {
+        var path: [u8; 2048] = undefined
+        let n = win.save_file_dialog("Save instance changes in a new project", "Updated.rookpro", &mut path)
+        if n == 0 { return }
+        var result = ix.report()
+        e.menu = 0
+        if ix.back_project(&p, &flat, &path[0..n], &mut result) {
+            ed.note(e, "Saved a new project with instance overrides. Source sheets are unchanged.")
+        } else { ed.note(e, &result.message) }
+    } else if reverse {
         var buf: [u8; 224] = undefined
         let n = fmt.write(&mut buf, "Apply {} selected change{} across all rows? This creates one undo step. The PCB stays untouched.",
             count, exchange_suffix(count)).unwrap()
         if !win.confirm("Apply PCB changes to schematic?", &buf[0..n], "Apply", "Cancel") { return }
-        if ix.back(&p, &mut e.sheet) { ed.review_applied(e) }
-        else {
+        if ix.back(&p, &mut e.sheet) { ed.review_applied(e) } else {
             e.menu = 0
             ed.note(e, "Cannot apply selection. Check for duplicate references, changed connectivity or stale data.")
         }
@@ -170,7 +252,8 @@ fn apply_review(e: &mut Editor, reverse: bool) {
         if n == 0 { return }
         var result = ix.report()
         e.menu = 0
-        if ix.forward_report(&p, &e.sheet, &path[0..n], &mut result) {
+        let ok = if e.exchange.project { ix.forward_report(&p, &flat, &path[0..n], &mut result) } else { ix.forward_report(&p, &e.sheet, &path[0..n], &mut result) }
+        if ok {
             ed.note(e, "Saved PCB copy. Check new placements and run DRC in KiCad.")
         } else { ed.note(e, &result.message) }
     }
@@ -202,9 +285,10 @@ fn update_gui(e: &mut Editor) {
 fn exchange_drop(e: &mut Editor, r: &mut project.Recovery, path: &[u8]) -> bool {
     if !str.ends_with(path, ".kicad_sch") && !str.ends_with(path, ".kicad_pcb") && !str.ends_with(path, ".kicad_pro") { return false }
     project.flush(r, e)
-    if str.ends_with(path, ".kicad_pcb") { review_gui(e, path, false) }
-    else if str.ends_with(path, ".kicad_pro") { import_book(e, r, path) }
-    else { import_gui(e, r, path) }
+    if str.ends_with(path, ".kicad_pcb") {
+        let book = e.hierarchy.manifest.len() > 0
+        if !book || project_review_ready(e) { review_gui(e, path, false, book) }
+    } else if str.ends_with(path, ".kicad_pro") { import_book(e, r, path) } else { import_gui(e, r, path) }
     true
 }
 
@@ -212,7 +296,7 @@ fn exchange_gui(e: &mut Editor, r: &mut project.Recovery, code: u8) {
     if e.blocked || e.verifying { return }
     project.flush(r, e)
     if code == ed.FOCUS_PCB {
-        focus_from_review(e)
+        focus_from_review(e, r)
         return
     }
     if code == ed.TO_PCB || code == ed.FROM_PCB {
@@ -222,18 +306,25 @@ fn exchange_gui(e: &mut Editor, r: &mut project.Recovery, code: u8) {
     ed.cancel(e)
     if code == ed.UPDATE_KICAD { update_gui(e)
         return }
+    if code == ed.PROJECT_PCB || code == ed.PROJECT_ECO {
+        if !project_review_ready(e) { return }
+        if code == ed.PROJECT_PCB { review_gui(e, "", true, true) } else {
+            var board: [u8; 2048] = undefined
+            let count = win.open_file_dialog(ed.exchange_title(code), &mut board)
+            if count > 0 { review_gui(e, &board[0..count], false, true) }
+        }
+        return
+    }
     if code == ed.CREATE_PCB {
         let context = if e.exchange.source.len() > 0 { e.exchange.source } else { e.path }
-        review_gui(e, &context, true)
+        review_gui(e, &context, true, false)
         return
     }
     var path: [u8; 2048] = undefined
     if code == ed.IMPORT_KICAD || code == ed.REVIEW_PCB || code == ed.IMPORT_PROJECT {
         let n = win.open_file_dialog(ed.exchange_title(code), &mut path)
         if n == 0 { return }
-        if code == ed.IMPORT_PROJECT { import_book(e, r, &path[0..n]) }
-        else if code == ed.REVIEW_PCB { review_gui(e, &path[0..n], false) }
-        else { import_gui(e, r, &path[0..n]) }
+        if code == ed.IMPORT_PROJECT { import_book(e, r, &path[0..n]) } else if code == ed.REVIEW_PCB { review_gui(e, &path[0..n], false, false) } else { import_gui(e, r, &path[0..n]) }
     }
 }
 
@@ -241,7 +332,7 @@ fn exchange_capture(e: &mut Editor, mode: &[u8]) -> bool {
     var r = ix.report()
     if !ix.read(&mut e.sheet, "examples/exchange/divider.kicad_sch", &mut r) { return false }
     ed.reset(e)
-    review_gui(e, "examples/exchange/divider.kicad_pcb", false)
+    review_gui(e, "examples/exchange/divider.kicad_pcb", false, false)
     if str.eq(mode, "pcb") { let _ = ed.exchange_key(e, Key.Tab) }
     e.menu == ed.REVIEW_PCB
 }

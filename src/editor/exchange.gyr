@@ -11,6 +11,8 @@ pub const TO_PCB: u8 = 199
 pub const FROM_PCB: u8 = 200
 pub const FOCUS_PCB: u8 = 201
 pub const CREATE_PCB: u8 = 202
+pub const PROJECT_PCB: u8 = 203
+pub const PROJECT_ECO: u8 = 204
 
 pub fn exchange_title(k: u8) -> &[u8] {
     match k {
@@ -22,6 +24,8 @@ pub fn exchange_title(k: u8) -> &[u8] {
         FROM_PCB => "Apply PCB changes to schematic",
         FOCUS_PCB => "Locate component on schematic",
         CREATE_PCB => "Create KiCad PCB from assigned footprints",
+        PROJECT_PCB => "Create KiCad PCB from project",
+        PROJECT_ECO => "Review project PCB changes and cross-probe",
         _ => "",
     }
 }
@@ -30,13 +34,13 @@ pub fn exchange_title(k: u8) -> &[u8] {
 // Applying a selection reopens and checks the design against the preview.
 pub struct Exchange {
     pub path: [u8; ..2048], pub source: [u8; ..2048], pub creating: bool,
-    pub revision: u64, pub fingerprint: u64,
+    pub revision: u64, pub fingerprint: u64, pub project: bool, pub part_count: usize, pub initial_part: usize,
     pub conflicts: usize, pub changes: usize, pub selected: usize,
     pub placements: bool, pub reverse: bool, pub rows: [ReviewRow; >..<],
     pub board: pv.BoardMap, pub pad: usize, pub zoomed: bool, pub detail: bool, change_row: usize,
 }
 pub fn exchange() -> Exchange {
-    Exchange { path: [], source: [], creating: false, revision: 0, fingerprint: 0, conflicts: 0, changes: 0,
+    Exchange { path: [], source: [], creating: false, project: false, part_count: 0, initial_part: c.NONE, revision: 0, fingerprint: 0, conflicts: 0, changes: 0,
         selected: 0, placements: false, reverse: false, rows: [], board: pv.empty(), pad: pv.NO,
         zoomed: false, detail: false, change_row: 0 }
 }
@@ -62,6 +66,9 @@ pub fn reset_exchange(e: &mut Editor) {
     e.exchange.path.clear()
     e.exchange.source.clear()
     e.exchange.creating = false
+    e.exchange.project = false
+    e.exchange.part_count = 0
+    e.exchange.initial_part = c.NONE
     e.exchange.revision = 0
     e.exchange.fingerprint = 0
     e.exchange.changes = 0
@@ -76,6 +83,7 @@ pub fn begin_review(e: &mut Editor, path: &[u8], fingerprint: u64, conflicts: us
     e.exchange.source = source
     e.exchange.path.extend(path)
     e.exchange.revision = e.revision
+    e.exchange.part_count = e.sheet.parts.len()
     e.exchange.fingerprint = fingerprint
     e.exchange.conflicts = conflicts
     e.exchange.changes = changes
@@ -175,6 +183,7 @@ pub fn exchange_cycle(e: &mut Editor, next: bool) {
 }
 
 fn same_review_part(e: &Editor, i: usize, j: usize) -> bool {
+    if e.exchange.project { return i < e.exchange.part_count && i == j }
     i < e.sheet.parts.len() && j < e.sheet.parts.len() && c.same_package(&e.sheet.parts[i], &e.sheet.parts[j])
 }
 
@@ -210,7 +219,7 @@ fn exchange_tab(e: &mut Editor) {
     let v = e.exchange.rows[e.exchange.change_row]
     for i in 0..e.exchange.board.parts.len() {
         let f = &e.exchange.board.parts[i]
-        if same_review_part(e, v.part, f.part) || (f.part >= e.sheet.parts.len() && str.eq(&f.source, &v.key)) {
+        if same_review_part(e, v.part, f.part) || (f.part >= e.exchange.part_count && str.eq(&f.source, &v.key)) || (e.exchange.project && str.eq(&f.reference, &v.key)) {
             var pad = pv.NO
             for j in f.first..f.end {
                 if v.pad.len() > 0 && str.eq(&v.pad, &e.exchange.board.pads[j].number) { pad = j
@@ -223,13 +232,14 @@ fn exchange_tab(e: &mut Editor) {
 }
 
 pub fn exchange_start(e: &mut Editor) {
-    if e.selected >= e.sheet.parts.len() { return }
+    let selected = if e.exchange.project { e.exchange.initial_part } else { e.selected }
+    if selected >= e.exchange.part_count { return }
     for i in 0..exchange_rows(e) {
-        if same_review_part(e, e.selected, e.exchange.rows[filtered[i]].part) { e.row = i
+        if same_review_part(e, selected, e.exchange.rows[filtered[i]].part) { e.row = i
             return }
     }
     for i in 0..e.exchange.board.parts.len() {
-        if same_review_part(e, e.selected, e.exchange.board.parts[i].part) { exchange_pick(e, i, pv.NO)
+        if same_review_part(e, selected, e.exchange.board.parts[i].part) { exchange_pick(e, i, pv.NO)
             return }
     }
 }

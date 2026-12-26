@@ -72,3 +72,91 @@ fn project_board_routes_and_applies_overrides_per_channel() {
     assert(!ix.forward_report(&plan, &s, &blocked, &mut r) && !file.exists(&blocked))
     dir.remove_all(&root).unwrap()
 }
+
+use project
+use editor as ed
+use interchange.preview as pv
+use os.process
+use encoding.json
+
+#[test]
+fn project_board_cross_probe_uses_source_pin_and_active_channel() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-probe-", &mut root).unwrap()
+    let source = import_path(&root, "base.rookpro")
+    var design = h.empty()
+    board_fixture(&root, &source, &mut design)
+    var s = c.empty()
+    var plan = ix.plan()
+    assert(ix.project_plan(&mut plan, &mut s, &source, ""))
+    var map = pv.empty()
+    assert(ix.preview(&mut map, &plan, &s))
+    check_probe_routes(&plan, &map, &source)
+    dir.remove_all(&root).unwrap()
+}
+
+fn check_probe_routes(plan: &ix.Plan, map: &pv.BoardMap, source: &[u8]) {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1024.0, 768.0, 1.0)
+    var r = project.recovery()
+    assert(h.open_in_editor(&mut e, &mut r, source))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(project.saved_source(&e))
+    var previous: u64 = 0
+    var located: usize = 0
+    for target in ["R201", "R101"] {
+        for v in &map.parts {
+            if !str.eq(&v.reference, target) { continue }
+            let pad = map.pads[v.first]
+            assert(h.board_jump(&mut e, &mut r, &plan.sources, pad.part, pad.schematic, target))
+            project.flush(&mut r, &mut e)
+            h.finish_jump(&mut e, &r)
+            let id = if str.eq(target, "R201") { "headers/filter2" } else { "headers/filter1" }
+            assert(str.eq(&e.hierarchy.active, id) && e.selected < e.sheet.parts.len())
+            let component = &e.sheet.parts[e.selected]
+            assert(component.number == 1 && c.same(e.highlight.unwrap(), pad.schematic))
+            assert(c.same(pad.schematic, c.pin_at(&e.sheet, component, if str.eq(&pad.number, "1") { 0 } else { 1 })))
+            assert(ix.project_selection(plan, id, component.uid) == v.part)
+            if previous != 0 { assert(e.session == previous) }
+            previous = e.session
+            located += 1
+        }
+    }
+    assert(located == 2)
+}
+
+#[test]
+fn kicad_checks_project_board_matches_hierarchical_schematic() {
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-drc-", &mut root).unwrap()
+    let source = import_path(&root, "base.rookpro")
+    let folder = import_path(&root, "export")
+    var design = h.empty()
+    board_fixture(&root, &source, &mut design)
+    assert(h.load(&mut design, &source) && h.bundle(&mut design, &folder))
+    var s = c.empty()
+    var plan = ix.plan()
+    assert(ix.project_plan(&mut plan, &mut s, &source, ""))
+    assert(ix.forward(&plan, &s, &import_path(&folder, "RookCAD.kicad_pcb")))
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, &folder)
+    process.args(&mut cmd, &["pcb", "drc", "--schematic-parity", "--format", "json", "-o", "drc.json", "RookCAD.kicad_pcb"])
+    var output: [u8; >..] = []
+    var err: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut output, &mut err).unwrap()
+    if result.code != 0 { fmt.println("KiCad DRC failed {} {} {}", &folder, &output, &err) }
+    assert(result.code == 0)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&import_path(&folder, "drc.json"), &mut data).unwrap()
+    var tape: [json.Node; 4096] = [json.NODE; 4096]
+    let obj = json.parse(&data, &mut tape).unwrap()
+    let parity = json.get(obj, "schematic_parity")
+    if json.len(parity) != 0 { fmt.println("KiCad project mismatch {} {}", &folder, &output) }
+    // A placement draft deliberately has no copper connections or outline.
+    assert(json.is_array(parity) && json.len(parity) == 0 && json.len(json.get(obj, "unconnected_items")) > 0)
+    dir.remove_all(&root).unwrap()
+}

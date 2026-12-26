@@ -141,6 +141,39 @@ here. Board updates consult the PCB directory and its `fp-lib-table`.
 Creation consults the schematic directory. When moving a native copy,
 keep project libraries beside it or set `ROOKCAD_FOOTPRINT_PATH`.
 
+## Review a complete project against its PCB
+
+Open a saved `.rookpro` file and choose **Create KiCad PCB from project**
+or **Review project PCB changes and cross-probe**. You can also drop a PCB
+on an open project. Save any edits to the active drawing first. Tab switches
+between the change list and the PCB map. **Locate schematic** opens the
+source sheet and the specific instance that owns the pad.
+
+For example, try the [two-channel filter](../examples/hierarchy/blocks.rookpro)
+with the standard KiCad footprint libraries installed.
+
+```sh
+design=examples/hierarchy/blocks.rookpro
+./rookcad --project-bundle "$design" "$work/filters"
+board="$work/filters/RookCAD.kicad_pcb"
+./rookcad --create-pcb "$design" "$board"
+./rookcad --eco "$design" "$board"
+./rookcad --cross-probe "$design" "$board" R201.1
+kicad-cli pcb drc --schematic-parity -o "$work/placement.rpt" "$board"
+```
+
+All eight footprints should match. `R201.1` belongs to the second channel
+on `/IN2`. `R101.1` opens the same drawing in the first channel on `/IN1`.
+Use the project as the input for both commands so KiCad sees the same
+sheet paths and net names. The draft still needs an outline and routing.
+
+**Update PCB** and `--apply-eco` write a new PCB. **Update project** →
+**Save project copy** and `--back-annotate` write a new `.rookpro` with
+instance-specific reference, value, footprint, DNP, BOM and property
+overrides. This leaves shared drawings and sibling instances alone.
+Change port connections or net names in the schematic. A changed project,
+drawing, library or board can invalidate a pending review.
+
 ## Import an entire schematic hierarchy
 
 Choose **Import KiCad project**, or drag the `.kicad_pro` onto the editor.
@@ -169,8 +202,8 @@ Child paths resolve relative to their parent file or to `${KIPRJMOD}`.
 Recursive links, missing files, paths outside the source project folder and
 unresolved port bindings stop conversion. KiCad project settings and PCB
 rules remain in the original project. Use the project tools to work across
-the hierarchy. PCB review and source updating here operate on a single
-sheet at a time.
+the hierarchy. Updating a copy of the original KiCad schematic still
+operates on one sheet at a time.
 
 To export the example hierarchy back to KiCad, supply its footprint table
 and keep the external library alongside the new project.
@@ -218,7 +251,7 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   definitions and unfamiliar records in place, then reimports the candidate
   and checks its objects, wires and terminals. If a library definition changed
   or a compound drawing needs several shapes, use a fresh KiCad export.
-- PCB commands accept a native sheet, a single `.kicad_sch` or `--demo`.
+- PCB commands accept a `.rookpro`, a native sheet, a single `.kicad_sch` or `--demo`.
   Run electrical checks, inspect board changes and rerun KiCad DRC after
   synchronization.
 

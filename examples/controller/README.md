@@ -34,12 +34,13 @@ PDF, an SVG, a parts list, a pin list, a JSON netlist and a release manifest.
 Unpopulated parts remain on the schematic and are omitted from these BOMs.
 
 With [KiCad 10 footprint libraries](../../docs/footprints.md) installed,
-create an unrouted placement draft and compare it to the sheet.
+create an unrouted placement draft and compare it to the exported project.
 
 ```sh
-./rookcad --create-pcb examples/controller/f405.rooksch f405.kicad_pcb
-./rookcad --eco examples/controller/f405.rooksch f405.kicad_pcb
-./rookcad --cross-probe examples/controller/f405.rooksch f405.kicad_pcb U1.44
+./rookcad --create-pcb examples/controller/f405.rookpro f405-kicad/RookCAD.kicad_pcb
+./rookcad --eco examples/controller/f405.rookpro f405-kicad/RookCAD.kicad_pcb
+./rookcad --cross-probe examples/controller/f405.rookpro f405-kicad/RookCAD.kicad_pcb U1.44
+kicad-cli pcb drc --schematic-parity -o f405-parity.rpt f405-kicad/RookCAD.kicad_pcb
 ```
 
 The initial comparison should match 35 footprints with no changes or
