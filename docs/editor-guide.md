@@ -17,7 +17,7 @@ display sync enabled and sleeps between events when no work is pending.
 | Move | Drag a component or group, or use G and click to drop. M or Alt/Option-drag detaches. Red rings mark both sides of each broken physical contact. Escape cancels a pending move. |
 | Copy | Cmd/Ctrl + C and V copy and paste within RookCAD. Paste places at the pointer with fresh IDs and references. Equal label names join nets, including pasted ones. |
 | Properties | Select a part to edit reference, value, footprint and manufacturer part number. Double-click or E edits its value. Click or drag in the text to select. Tab and Shift + Tab commit and move between fields. Enter commits. Escape cancels. |
-| Custom fields | Choose **Fields** on a physical component. Enter a unique pair such as `Tolerance = 1%`. Use **−** to remove a field. |
+| Custom fields | Select a physical component and choose **Fields**. Use **+ Add field** for a new property and **−** to remove one. Choose **Back** to return to the standard properties. |
 | Grid | Click **Grid** in the status bar or find **Change snap grid** to cycle spacing. Existing geometry stays in place. Undo restores the previous spacing. |
 | Wire | W over a pin starts a wire. Otherwise click the start. Click for corners, Space flips the elbow, Backspace retracts. Finish on a target, double-click or press Enter. Escape cancels the draft. A route is one undo step. |
 | Connect | J toggles a junction at a crossing. Insulated crossings stay separate. A pin or wire end on one conductor splits it. Q toggles a no-connect on a pin. |
@@ -38,6 +38,28 @@ is ready. Ordinary edits can continue. For a complex connected move, the
 editor waits for the worker to confirm that the same pins remain connected
 before adding the move to history. You can pan, zoom or cancel during that
 check.
+
+### Component properties
+
+Select a physical component to see its reference, value, footprint and
+manufacturer part number in the inspector. Press B to show the inspector if
+it is hidden. Choose **Fields** to view custom properties on that instance.
+
+Enter a name and a value separated by the first equals sign, such as
+`Tolerance = 1%` or `Supplier code = AB=17`. Enter saves the edit. Escape
+cancels it. Tab and Shift + Tab save and step through the list, including
+the next page. Use the arrow buttons to browse eight rows at a time, or
+press Page Up or Page Down while editing. If the last page is full, the
+next page offers **+ Add field** until you reach 256 properties.
+
+Names must be unique on the component regardless of ASCII case. They cannot
+contain an equals sign. `Reference`, `Value`, `Footprint`, `MPN` and
+`RookCAD_Library` are reserved. Each custom property holds a single line of
+text. An empty value is permitted. Removing a property is a separate action.
+
+To edit a named field across several packages, open the
+[component table](productivity.md#editing-the-component-table) with
+Cmd/Ctrl + T. For catalog part assignments, see [managed components](managed.md).
 
 ### Custom ICs and power
 
@@ -107,8 +129,9 @@ status 0. Check or export failures exit with 1. Unreadable native input exits wi
 - Sheets grow as needed up to 65,536 symbols and annotations and 262,144 wire
   segments. Each wire gesture supports 256 sections. The native file limit
   is 128 MiB. Each export file can use up to 240 MiB. Component values and
-  notes hold 32 UTF-8 bytes. Physical components support eight additional
-  fields with names up to 24 bytes and values up to 64 bytes. KiCad receives
+  notes hold 192 UTF-8 bytes, footprints 256 bytes and manufacturer part
+  numbers 96 bytes. A physical component can store 256 custom fields with
+  names up to 64 UTF-8 bytes and values up to 512 UTF-8 bytes. KiCad receives
   these as hidden properties.
 - History keeps up to 31 undo steps. It stores changed records and evicts
   whole oldest steps when either record budget fills. A single-part drag
