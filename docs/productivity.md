@@ -36,7 +36,7 @@ R rotates selected symbols and wires around the active symbol or a selected wire
 
 Use the alignment commands on two or more symbols and distribution on three or more. Attached wires follow the symbols. Mod+D duplicates a selection. **Create rectangular array** (Mod+Shift+D) uses signed offsets in snap-grid steps. Counts include the source cell. Each copy receives new component identities, references and group identities. Copies of the same label name remain electrically connected. Use a different label name if the circuits must be independent.
 
-Drag a wire segment to slide it perpendicular to its direction. Drag near a free end or a bend to reposition it. **Add wire jog** and **Add opposite wire jog** offset a section of a selected wire by two grid steps in either direction. Choose the middle segment and run **Remove wire jog** to restore a straight path. **Flip wire bend** switches an isolated elbow to the opposite corner. Pins and branches constrain which bends can move. Connected moves are checked against the original pin connectivity. Escape cancels an active drag or pending check. F4 repeats the most recent repeatable tool, arrangement or duplicate operation.
+Drag a wire segment to slide it perpendicular to its direction. Drag near a free end or a bend to reposition it. **Add wire jog** and **Add opposite wire jog** offset a section of a selected wire by two grid steps in either direction. Choose the middle segment and run **Remove wire jog** to restore a straight path. **Flip wire bend** switches an isolated elbow to the opposite corner. Pins and branches constrain which bends can move. Connected moves are checked against the original pin connectivity. Escape cancels an active drag or pending check. F4 repeats the most recent repeatable tool, arrangement or duplicate operation. This includes drawing lines, arrows, shapes, text and text boxes.
 
 ## Transferring a selection
 
@@ -48,7 +48,7 @@ The system clipboard accepts marked selections up to 32 MiB. Mod+Shift+V pastes 
 
 ## Preferences
 
-Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
+Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. The 148 available actions include symbol and footprint tools, drawing, project navigation, ERC review, simulation and publishing. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
 
 **Canvas theme and grid preferences** (F8) offers Dark, Blueprint, High contrast and Paper themes. Choose dots, lines, crosses or a hidden grid. The major grid cycles through 2, 5 and 10 steps. Stroke weight changes the display of symbols and wires. Drawing objects retain their own stroke colors and widths. The panel and inspector chrome keep their dark background.
 
