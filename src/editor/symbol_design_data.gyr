@@ -1,0 +1,252 @@
+use symbols as sy
+use circuit as c
+use str
+use os.path as fs_path
+use sexpr as sx
+use fmt
+
+// Assemble all units off to the side. A bad later CSV row or missing style
+// must not discard the current drawing, its source file or undo history.
+struct DesignSeed { library: c.Library, keys: [u32; >..] }
+fn design_seed() -> DesignSeed { DesignSeed { library: c.library(), keys: [] } }
+
+fn stage_page(seed: &mut DesignSeed, s: &sy.Symbol) -> bool {
+    if !seed.keys.try_reserve(1) { return false }
+    let key = c.intern(&mut seed.library, s, "Symbol editor")
+    if key == 0 { return false }
+    seed.keys.push(key)
+    true
+}
+
+fn adopt_design(d: &mut Designer, seed: &DesignSeed, id: &[u8], path: &[u8], saved: bool) -> bool {
+    let n = seed.keys.len()
+    if n == 0 || id.len() > 256 || path.len() > 4096 || !d.changes.try_reserve(n) { return false }
+    if !c.extract(&mut d.symbol, &seed.library, seed.keys[n - 1]) { return false }
+    c.copy_library(&mut d.history, &seed.library)
+    d.changes.clear()
+    for key in &seed.keys { d.changes.push(DesignStep { key: key, group: 0 }) }
+    d.cursor = n
+    d.initial = n
+    d.saved = if saved { n } else { 0 }
+    d.active = true
+    d.browsing = false
+    d.path.clear()
+    d.path.extend(path)
+    d.id.clear()
+    d.id.extend(id)
+    d.original = d.symbol.name
+    d.expected = if path.len() == 0 { sy.NEW_FILE } else { sy.destination(path) }
+    d.index = c.NONE
+    d.uid = 0
+    d.session = 0
+    d.tool = SD_PICK
+    d.auto_angle = true
+    d.grid = c.GRID
+    d.pan = false
+    d.drag = false
+    d.start = None
+    d.mid = None
+    d.offset = 0
+    d.attribute = 0
+    design_select(d, 0, 0, 0)
+    true
+}
+
+pub fn design_id(d: &Designer) -> [u8; ..256] {
+    var id: [u8; ..256] = []
+    let name = &d.symbol.name
+    if d.path.len() != 0 {
+        let nick = fs_path.stem(&d.path)
+        if nick.len() + name.len() + 1 <= 256 && str.find(nick, b':').is_none() { id.extend(nick) }
+    } else if let Some((nick, _)) = str.split_once(&d.id, b':') {
+        if nick.len() + name.len() + 1 <= 256 { id.extend(nick) }
+    }
+    if id.len() == 0 { id.extend("Local") }
+    id.push(58).unwrap()
+    id.extend(name)
+    id
+}
+
+fn seed_library(seed: &mut DesignSeed, cat: &sy.Catalog, entry: usize, s: &sy.Symbol) -> bool {
+    if s.units as usize * s.styles as usize > 4096 { return false }
+    var page = sy.empty()
+    for u in 1..s.units as usize + 1 {
+        for a in 1..s.styles as usize + 1 {
+            if s.unit == u as u16 && s.style == a as u16 { continue }
+            if !sy.load_entry(&mut page, cat, entry, u as u16, a as u16) || !stage_page(seed, &page) { return false }
+        }
+    }
+    stage_page(seed, s)
+}
+
+pub fn design_open(d: &mut Designer, s: &sy.Symbol, id: &[u8], path: &[u8]) -> bool {
+    var seed = design_seed()
+    if path.len() != 0 && (s.units > 1 || s.styles > 1) {
+        var cat = sy.catalog()
+        if !sy.discover(&mut cat, path) || !sy.index_all(&mut cat) { return false }
+        var index = sx.NONE
+        for i in 0..cat.entries.len() { if str.eq(&cat.entries[i].name, &s.name) { index = i } }
+        if index == sx.NONE || !seed_library(&mut seed, &cat, index, s) { return false }
+    } else if !stage_page(&mut seed, s) { return false }
+    adopt_design(d, &seed, id, path, true)
+}
+
+pub fn design_browse(d: &mut Designer, path: &[u8]) -> bool {
+    sy.clear(&mut d.source)
+    if !str.ends_with(path, ".kicad_sym") || !sy.discover(&mut d.source, path) ||
+        !sy.index_all(&mut d.source) || sy.search(&mut d.source, "") == 0 {
+        design_note(d, "Choose a readable .kicad_sym library containing at least one symbol.", true)
+        return false
+    }
+    d.active = true
+    d.browsing = true
+    d.row = 0
+    d.first = 0
+    d.field = SD_SEARCH
+    d.text.clear()
+    d.caret = 0
+    d.anchor = 0
+    d.marked.clear()
+    d.selecting = false
+    d.prompt.clear()
+    true
+}
+
+pub fn design_choose(d: &mut Designer) -> bool {
+    if d.row >= d.source.results.len() { return false }
+    let entry = d.source.results[d.row]
+    var page = sy.empty()
+    var seed = design_seed()
+    let file = d.source.libraries[d.source.entries[entry].library].path
+    if !sy.load_entry(&mut page, &d.source, entry, 1, 1) || !seed_library(&mut seed, &d.source, entry, &page) ||
+        !adopt_design(d, &seed, "", &file, true) {
+        design_note(d, "The library changed or this definition cannot be edited. Reopen the library.", true)
+        return false
+    }
+    d.id = design_id(d)
+    sy.clear(&mut d.source)
+    true
+}
+
+pub fn design_end_browse(d: &mut Designer) {
+    d.browsing = false
+    d.field = 0
+    d.active = d.cursor != 0
+    sy.clear(&mut d.source)
+}
+
+pub fn design_csv(d: &mut Designer, bytes: &[u8], name: &[u8], build: bool) -> bool {
+    var error = sy.CSV_OK
+    var seed = design_seed()
+    var page = sy.empty()
+    if !build && !sy.copy(&mut page, &d.symbol) { return false }
+    var unit: u16 = if build { 1 } else { d.symbol.unit }
+    loop {
+        if !sy.import_pins(&mut page, bytes, name, "U", unit, build, &mut error) {
+            var buf: [u8; 192] = undefined
+            let n = fmt.write(&mut buf, "CSV row {}  {}", error.line, &error.message).unwrap_or(0)
+            design_note(d, &buf[0..n], true)
+            return false
+        }
+        if !build {
+            if !sy.copy(&mut d.symbol, &page) || !design_publish(d, false) { return false }
+            design_select(d, 0, 0, 0)
+            d.offset = 0
+            return true
+        }
+        if !stage_page(&mut seed, &page) || page.units > 4096 {
+            design_note(d, "Check the name, pin coordinates and unit count in the CSV.", true)
+            return false
+        }
+        if unit == page.units { break }
+        unit += 1
+    }
+    if unit > 1 { seed.keys.push(seed.keys[0]) }
+    adopt_design(d, &seed, "", "", false)
+}
+
+pub fn design_new(d: &mut Designer) -> bool {
+    var s = sy.empty()
+    var seed = design_seed()
+    if !sy.from_csv(&mut s, "number,side\n1,L\n2,R", "NewSymbol", "U", 1) { return false }
+    s.pins.clear()
+    if !sy.redraw_pins(&mut s) || !stage_page(&mut seed, &s) || !adopt_design(d, &seed, "", "", true) { return false }
+    design_note(d, "Choose Pin to add terminals, or import a CSV pin table.", false)
+    true
+}
+
+fn local_point(x: f64, y: f64) -> sy.Point {
+    sy.Point { x: (x * c.GRID as f64).round() as i64, y: (y * c.GRID as f64).round() as i64 }
+}
+
+fn local_builtin(s: &mut sy.Symbol, part: &c.Part) -> bool {
+    var p: c.Part = part
+    p.at = c.nm(0, 0)
+    p.turn = 0
+    p.mirror = false
+    s.prefix.extend(c.ref_prefix(&p))
+    s.value = p.value
+    if sy.name_ok(&p.value) { s.name = p.value } else { s.name.extend(c.name(p.kind)) }
+    s.footprint = p.footprint
+    for i in 0..c.count(&p) {
+        let q = c.pin(&p, i)
+        var pin = sy.Pin { at: sy.Point { x: q.x, y: q.y }, role: c.role(&p, i), shape: sy.LINE,
+            number: [], name: [], angle: 0, length: 0, hidden: false }
+        pin.name.extend(c.pin_name(&p, i))
+        pin.number.extend(c.pin_number(&p, i))
+        s.pins.push(pin)
+    }
+    let shape = c.shape(&p)
+    for l in &shape {
+        let a = local_point(l.x, l.y)
+        let b = local_point(l.u, l.v)
+        var lead = false
+        if a.x == b.x || a.y == b.y {
+            for j in 0..s.pins.len() {
+                let at = s.pins[j].at
+                let from_a = at.x == a.x && at.y == a.y
+                if s.pins[j].length != 0 || (!from_a && (at.x != b.x || at.y != b.y)) { continue }
+                let tip = if from_a { b } else { a }
+                s.pins[j].length = (at.x - tip.x).abs() + (at.y - tip.y).abs()
+                s.pins[j].angle = if at.x < tip.x { 0 } else if at.x > tip.x { 180 } else if at.y < tip.y { 270 } else { 90 }
+                lead = true
+                break
+            }
+        }
+        if !lead { s.strokes.push(sy.Stroke { a: a, b: b, width: 254000 }) }
+    }
+    s.body_strokes = s.strokes.len()
+    sy.redraw_pins(s)
+}
+
+pub fn design_component(d: &mut Designer, sheet: &c.Sheet, i: usize, session: u64) -> bool {
+    if i >= sheet.parts.len() || !c.physical(sheet.parts[i].kind) { return false }
+    let p = &sheet.parts[i]
+    var s = sy.empty()
+    var seed = design_seed()
+    var id: [u8; ..256] = []
+    if p.symbol == 0 {
+        if !local_builtin(&mut s, p) { return false }
+    } else {
+        if !c.extract(&mut s, &sheet.library, p.symbol) { return false }
+        id = c.entry(sheet, p).meta.id
+        var unit = sy.empty()
+        for other in &sheet.parts {
+            if other.symbol == 0 || other.symbol == p.symbol || other.package == 0 || other.package != p.package { continue }
+            if !str.eq(&c.entry(sheet, &other).meta.id, &id) { continue }
+            if !c.extract(&mut unit, &sheet.library, other.symbol) || !stage_page(&mut seed, &unit) { return false }
+        }
+    }
+    if !stage_page(&mut seed, &s) || !adopt_design(d, &seed, &id, "", true) { return false }
+    d.index = i
+    d.uid = p.uid
+    d.session = session
+    true
+}
+
+pub fn symbol_design_capture(e: &mut Editor) {
+    let csv = "number,name,side,type,shape\n1,SDA,L,bidirectional,line\n2,SCL,L,input,clock\n3,A0,L,input,line\n4,A1,L,input,line\n5,INT,R,open_collector,inverted\n6,RST,R,input,inverted\n7,VDD,T,power_in,line\n8,GND,B,power_in,line"
+    assert(design_csv(&mut e.designer, csv, "IOX8", true))
+    design_select(&mut e.designer, SD_PIN, 1, 1)
+    design_fit(&mut e.designer, e.w, e.h)
+}

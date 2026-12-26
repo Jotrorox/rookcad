@@ -1,0 +1,277 @@
+use symbols as sy
+use circuit as c
+use str
+use fmt
+use sexpr as sx
+
+pub fn design_canvas(width: f32, height: f32, x: f32, y: f32) -> bool {
+    x >= SD_LEFT && x < width - SD_RIGHT && y >= SD_TOP && y < height - FOOT
+}
+
+pub fn design_x(d: &Designer, w: f32, x: i64) -> f32 {
+    (SD_LEFT + w - SD_RIGHT) * 0.5 + (d.ox + c.units(x) * d.zoom) as f32
+}
+
+pub fn design_y(d: &Designer, h: f32, y: i64) -> f32 {
+    (SD_TOP + h - FOOT) * 0.5 + (d.oy + c.units(y) * d.zoom) as f32
+}
+
+fn design_coordinate(pixels: f32, z: f64, grid: i64) -> i64 {
+    let v = pixels as f64 / z * c.GRID as f64
+    (v.max(-c.LIMIT as f64).min(c.LIMIT as f64) / grid as f64).round() as i64 * grid
+}
+
+pub fn design_point(d: &Designer, w: f32, h: f32, x: f32, y: f32, snap: bool) -> sy.Point {
+    let step = if snap { d.grid } else { 1 }
+    sy.Point { x: design_coordinate(x - design_x(d, w, 0), d.zoom, step),
+        y: design_coordinate(y - design_y(d, h, 0), d.zoom, step) }
+}
+
+pub fn design_zoom(d: &mut Designer, w: f32, h: f32, x: f32, y: f32, factor: f64) {
+    let before = design_point(d, w, h, x, y, false)
+    d.zoom = (d.zoom * factor).min(180.0).max(0.001)
+    d.ox += (x - design_x(d, w, before.x)) as f64
+    d.oy += (y - design_y(d, h, before.y)) as f64
+}
+
+fn design_extent(a: &mut sy.Point, b: &mut sy.Point, at: sy.Point) {
+    a.x = a.x.min(at.x)
+    a.y = a.y.min(at.y)
+    b.x = b.x.max(at.x)
+    b.y = b.y.max(at.y)
+}
+
+pub fn design_fit(d: &mut Designer, w: f32, h: f32) {
+    var a = sy.Point { x: -c.GRID, y: -c.GRID }
+    var b = sy.Point { x: c.GRID, y: c.GRID }
+    for p in &d.symbol.pins { design_extent(&mut a, &mut b, p.at) }
+    for l in &d.symbol.strokes {
+        design_extent(&mut a, &mut b, l.a)
+        design_extent(&mut a, &mut b, l.b)
+    }
+    for t in &d.symbol.texts { design_extent(&mut a, &mut b, t.at) }
+    let width = (w - SD_LEFT - SD_RIGHT - 70.0).max(1.0) as f64
+    let height = (h - SD_TOP - FOOT - 100.0).max(1.0) as f64
+    d.zoom = (width / (c.units(b.x - a.x) + 2.0)).min(height / (c.units(b.y - a.y) + 2.0)).min(32.0).max(0.001)
+    d.ox = -d.zoom * c.units(a.x + b.x) * 0.5
+    d.oy = -d.zoom * c.units(a.y + b.y) * 0.5
+}
+
+pub fn design_rows(height: f32) -> usize {
+    ((height - SD_TABLE - FOOT - 43.0) / SD_ENTRY).max(1.0) as usize
+}
+
+pub fn design_reveal(d: &mut Designer, height: f32, id: usize) {
+    let visible = design_rows(height)
+    if id < d.offset { d.offset = id } else if id >= d.offset + visible { d.offset = id + 1 - visible }
+}
+
+fn design_same(a: sy.Point, b: sy.Point) -> bool { a.x == b.x && a.y == b.y }
+
+fn design_distance(a: sy.Point, b: sy.Point, q: sy.Point) -> f64 {
+    let dx = (b.x - a.x) as f64
+    let dy = (b.y - a.y) as f64
+    let r = dx * dx + dy * dy
+    let x = (q.x - a.x) as f64
+    let y = (q.y - a.y) as f64
+    let t: f64 = if r == 0.0 { 0.0 } else { ((x * dx + y * dy) / r).max(0.0).min(1.0) }
+    let u = x - dx * t
+    let v = y - dy * t
+    u * u + v * v
+}
+
+// A closed path, or a run of same-width joined segments, behaves as a
+// single object. Alt-clicking an individual edge bypasses grouping.
+fn design_chain(s: &sy.Symbol, index: usize) -> DesignSelection {
+    var lo = index
+    var hi = index
+    let width = s.strokes[index].width
+    while lo > 0 && s.strokes[lo - 1].width == width && design_same(s.strokes[lo - 1].b, s.strokes[lo].a) {
+        lo -= 1
+        if design_same(s.strokes[lo].a, s.strokes[hi].b) { break }
+    }
+    while hi + 1 < s.body_strokes && !design_same(s.strokes[lo].a, s.strokes[hi].b) &&
+        s.strokes[hi + 1].width == width && design_same(s.strokes[hi].b, s.strokes[hi + 1].a) { hi += 1 }
+    DesignSelection { kind: SD_LINE, first: lo, last: hi }
+}
+
+pub fn design_hit(d: &Designer, at: sy.Point, edge: bool) -> DesignSelection {
+    let aperture = 7.0 / d.zoom * c.GRID as f64
+    var r = aperture * aperture
+    var hit = SD_NONE
+    for i in 0..d.symbol.body_strokes {
+        let l = d.symbol.strokes[i]
+        let dist = design_distance(l.a, l.b, at)
+        if dist <= r {
+            hit = DesignSelection { kind: SD_LINE, first: i, last: i }
+            r = dist
+        }
+    }
+    for i in 0..d.symbol.texts.len() {
+        let t = &d.symbol.texts[i]
+        let half = (t.value.len() as i64 * t.size * 3 / 10).min(c.LIMIT)
+        let a = sy.Point { x: t.at.x - half, y: t.at.y }
+        let b = sy.Point { x: t.at.x + half, y: t.at.y }
+        let dist = design_distance(a, b, at)
+        if dist <= r {
+            hit = DesignSelection { kind: SD_TEXT, first: i, last: i }
+            r = dist
+        }
+    }
+    for i in 0..d.symbol.pins.len() {
+        let p = &d.symbol.pins[i]
+        let dist = design_distance(p.at, sy.tip(p), at)
+        if dist <= r && !(p.hidden && hit.kind == SD_PIN && dist == r) {
+            hit = DesignSelection { kind: SD_PIN, first: i, last: i }
+            r = dist
+        }
+    }
+    if hit.kind == SD_LINE && !edge { design_chain(&d.symbol, hit.first) } else { hit }
+}
+
+pub fn design_direction(d: &Designer, at: sy.Point) -> u16 {
+    if !d.auto_angle { return d.angle }
+    var low = ORIGIN
+    var high = ORIGIN
+    for i in 0..d.symbol.body_strokes {
+        design_extent(&mut low, &mut high, d.symbol.strokes[i].a)
+        design_extent(&mut low, &mut high, d.symbol.strokes[i].b)
+    }
+    let x = at.x - (low.x + high.x) / 2
+    let y = at.y - (low.y + high.y) / 2
+    if x.abs() - (high.x - low.x) / 2 >= y.abs() - (high.y - low.y) / 2 {
+        if x <= 0 { 0 } else { 180 }
+    } else if y <= 0 { 270 } else { 90 }
+}
+
+fn design_number(s: &sy.Symbol) -> [u8; ..32] {
+    var value: usize = 0
+    for p in &s.pins { value = value.max(str.parse_u32(&p.number).unwrap_or(0) as usize) }
+    var num: [u8; ..32] = []
+    var buf: [u8; 32] = undefined
+    if value < 4294967295 { value += 1 } else {
+        value = 1
+        loop {
+            let n = fmt.write(&mut buf, "{}", value).unwrap()
+            var taken = false
+            for p in &s.pins { if str.eq(&p.number, &buf[0..n]) { taken = true
+                break } }
+            if !taken { break }
+            value += 1
+        }
+    }
+    let n = fmt.write(&mut buf, "{}", value).unwrap()
+    num.extend(&buf[0..n])
+    num
+}
+
+pub fn design_add_pin(d: &mut Designer, at: sy.Point) -> bool {
+    let pin = sy.Pin { at: at, number: design_number(&d.symbol), name: [], angle: design_direction(d, at),
+        role: sy.PASSIVE, shape: sy.LINE, length: 2 * c.GRID, hidden: false }
+    let i = d.symbol.pins.len()
+    if !d.symbol.pins.try_reserve(1) { return false }
+    d.symbol.pins.push(pin)
+    if !design_publish(d, true) { return false }
+    design_select(d, SD_PIN, i, i)
+    true
+}
+
+fn translated(q: sy.Point, delta: sy.Point) -> sy.Point { sy.Point { x: q.x + delta.x, y: q.y + delta.y } }
+
+fn design_translate(d: &mut Designer, delta: sy.Point) -> bool {
+    let sel = d.selection
+    if sel.kind == 0 || design_same(delta, ORIGIN) { return false }
+    for i in sel.first..sel.last + 1 {
+        match sel.kind {
+            SD_PIN => { d.symbol.pins[i].at = translated(d.symbol.pins[i].at, delta) }
+            SD_TEXT => { d.symbol.texts[i].at = translated(d.symbol.texts[i].at, delta) }
+            SD_LINE => {
+                d.symbol.strokes[i].a = translated(d.symbol.strokes[i].a, delta)
+                d.symbol.strokes[i].b = translated(d.symbol.strokes[i].b, delta)
+            }
+            _ => {}
+        }
+    }
+    if sel.kind == SD_PIN && !sy.redraw_pins(&mut d.symbol) { return design_fail(d, "Movement outside drawing limits") }
+    true
+}
+
+pub fn design_move(d: &mut Designer, dx: i64, dy: i64) -> bool {
+    design_translate(d, sy.Point { x: dx, y: dy }) && design_publish(d, false)
+}
+
+pub fn design_motion(d: &mut Designer, at: sy.Point) {
+    if !d.drag { return }
+    let a = d.start.unwrap_or(at)
+    let off = sy.Point { x: at.x - a.x, y: at.y - a.y }
+    if design_translate(d, sy.Point { x: off.x - d.delta.x, y: off.y - d.delta.y }) { d.delta = off }
+}
+
+pub fn design_release(d: &mut Designer, cancel: bool) {
+    if !d.drag { return }
+    d.drag = false
+    d.start = None
+    if cancel {
+        let _ = design_translate(d, sy.Point { x: -d.delta.x, y: -d.delta.y })
+    } else if !design_same(d.delta, ORIGIN) { let _ = design_publish(d, false) }
+    d.delta = ORIGIN
+}
+
+pub fn design_tool(d: &mut Designer, tool: u8) {
+    design_release(d, true)
+    d.tool = tool
+    d.start = None
+    d.mid = None
+    d.auto_angle = true
+    if tool != SD_PICK { design_select(d, 0, 0, 0) }
+}
+
+pub fn design_press(d: &mut Designer, at: sy.Point, raw: sy.Point, shift: bool, edge: bool) -> bool {
+    if d.tool == SD_PICK {
+        let h = design_hit(d, raw, edge)
+        let sel = d.selection
+        if h.kind == SD_PIN && sel.kind == SD_PIN && shift {
+            design_select(d, SD_PIN, sel.first, h.first)
+        } else if h.kind != SD_PIN || sel.kind != SD_PIN || h.first < sel.first || h.first > sel.last {
+            design_select(d, h.kind, h.first, h.last)
+        }
+        if h.kind != 0 {
+            d.start = Some(at)
+            d.delta = ORIGIN
+            d.drag = true
+        }
+        return true
+    }
+    if d.tool == SD_PIN { return design_add_pin(d, at) }
+    if d.tool == SD_TEXT {
+        let i = d.symbol.texts.len()
+        if !d.symbol.texts.try_reserve(1) { return false }
+        d.symbol.texts.push(sy.Text { at: at, size: c.GRID, angle: 0, value: "Text" })
+        if !design_publish(d, false) { return false }
+        design_select(d, SD_TEXT, i, i)
+        d.tool = SD_PICK
+        return true
+    }
+    if d.start.is_none() {
+        d.start = Some(at)
+        return true
+    }
+    let a = d.start.unwrap()
+    if design_same(a, at) { return false }
+    if d.tool == SD_ARC && d.mid.is_none() {
+        d.mid = Some(at)
+        return true
+    }
+    let first = d.symbol.body_strokes
+    if !sy.draw_shape(&mut d.symbol, d.tool - SD_LINE, a, at, d.mid.unwrap_or(a), 254000) {
+        design_note(d, "Choose distinct drawing points within the canvas.", true)
+        return false
+    }
+    let next = if d.tool == SD_LINE && shift { Some(at) } else { None }
+    d.start = next
+    d.mid = None
+    if !design_publish(d, false) { return false }
+    design_select(d, SD_LINE, first, d.symbol.body_strokes - 1)
+    if next.is_none() { d.tool = SD_PICK }
+    true
+}
