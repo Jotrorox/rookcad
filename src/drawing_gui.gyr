@@ -1,0 +1,150 @@
+use editor as ed
+use editor.Editor
+use drawing as dr
+use gfx.grapheme
+use ui
+use win
+use win.{Event, Button, Key}
+use str
+use os.path as paths
+
+fn graphic_image(e:&mut Editor) {
+    var path: [u8; 2048] = undefined
+    let n = win.open_file_dialog("Trace a PNG, JPEG, BMP or PPM image",&mut path)
+    if n > 0 { let _ = ed.graphic_file(&mut e.art,&path[0..n]) }
+}
+
+fn drawing_drop(e:&mut Editor,path:&[u8]) -> bool {
+    if e.blocked || e.verifying { return false }
+    let ext = paths.ext(path)
+    if !str.eq_ignore_case(ext,"png") && !str.eq_ignore_case(ext,"jpg") && !str.eq_ignore_case(ext,"bmp") &&
+        !str.eq_ignore_case(ext,"ppm") && !str.eq_ignore_case(ext,"jpeg") { return false }
+    ed.graphic_command(e,ed.GRAPHIC_BITMAP)
+    let _ = ed.graphic_file(&mut e.art,path)
+    true
+}
+
+fn drawing_command(e:&mut Editor, code:u8) {
+    ed.action(e,code)
+    if code == ed.GRAPHIC_BITMAP && e.menu == ed.DRAWING { graphic_image(e) }
+}
+
+fn drawing_press(e:&mut Editor,id:u8,back:bool) {
+    if id == ed.ART_FILE {
+        if ed.graphic_commit(&mut e.art) { graphic_image(e) }
+        return
+    }
+    ed.graphic_control(e,id,back)
+    if id == ed.GRAPHIC_BITMAP && e.art.item.kind == dr.BITMAP && e.art.path.len() == 0 { graphic_image(e) }
+}
+
+fn art_line_home(data:&[u8],index:usize) -> usize {
+    var i = index
+    while i != 0 && data[i - 1] != 10 { i -= 1 }
+    i
+}
+
+fn art_line_end(data:&[u8],index:usize) -> usize {
+    var i = index
+    while i < data.len() && data[i] != 10 { i += 1 }
+    i
+}
+
+fn art_move_line(data:&[u8],index:usize,up:bool) -> usize {
+    let home = art_line_home(data,index)
+    var next: usize = 0
+    if up {
+        if home == 0 { return 0 }
+        next = art_line_home(data,home - 1)
+    } else {
+        let end = art_line_end(data,index)
+        if end == data.len() { return end }
+        next = end + 1
+    }
+    var i = home
+    while i < index && next < data.len() && data[next] != 10 {
+        i = grapheme.next(data,i)
+        next = grapheme.next(data,next)
+    }
+    next
+}
+
+fn drawing_key(e:&mut Editor,key:Key,ctrl:bool,shift:bool,repeat:bool) {
+    let a = &mut e.art
+    e.modifier = ctrl
+    e.skip_text = ctrl
+    let enter = key == Key.Return || key == Key.PadEnter
+    if key == Key.Escape {
+        if a.focus != 0 { a.focus = 0
+            a.message.clear() }
+        else { drawing_press(e,ed.ART_CANCEL,false) }
+        return
+    }
+    if enter {
+        e.skip_text = true
+        if !ctrl && a.focus == ed.ART_TEXT { ed.graphic_replace(a,"\n",false,false) }
+        else if !repeat { let _ = ed.graphic_apply(e) }
+        return
+    }
+    if key == Key.Tab {
+        e.skip_text = true
+        let last = a.focus
+        if ed.graphic_commit(a) { a.focus = last
+            ed.graphic_tab(a,shift) }
+        return
+    }
+    if a.focus == 0 { return }
+    if ctrl {
+        match key {
+            Key.A => { a.selected = true }
+            Key.C | Key.X => {
+                win.clipboard_set(&a.field)
+                if key == Key.X { a.selected = true
+                    ed.graphic_replace(a,"",true,false) }
+            }
+            Key.V => {
+                var paste: [u8; 2049] = undefined
+                let n = win.clipboard_get(&mut paste)
+                if n > 0 { ed.graphic_replace(a,&paste[0..n],false,false) }
+            }
+            _ => {}
+        }
+        return
+    }
+    match key {
+        Key.Backspace | Key.Delete => ed.graphic_replace(a,"",true,key == Key.Delete),
+        Key.Left | Key.Right | Key.Up | Key.Down | Key.Home | Key.End => {
+            if key == Key.Home { a.caret = art_line_home(&a.field,a.caret) }
+            else if key == Key.End { a.caret = art_line_end(&a.field,a.caret) }
+            else if key == Key.Up || key == Key.Down { a.caret = art_move_line(&a.field,a.caret,key == Key.Up) }
+            else if a.selected { a.caret = if key == Key.Left { 0 } else { a.field.len() } }
+            else if key == Key.Left { a.caret = grapheme.prev(&a.field,a.caret) }
+            else { a.caret = grapheme.next(&a.field,a.caret) }
+            a.selected = false
+        }
+        _ => {}
+    }
+}
+
+fn drawing_event(e:&mut Editor,event:Event) -> bool {
+    match event {
+        Event.MouseMove { x,y } => { e.mx = x / e.scale
+            e.my = y / e.scale }
+        Event.MouseDown { button,x,y,mods,.. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Left { drawing_press(e,ui.drawing_hit(e),mods.shift) }
+            if button == Button.Right { drawing_press(e,ed.ART_CANCEL,false) }
+        }
+        Event.MouseUp { .. } | Event.Scroll { .. } | Event.Preedit { .. } => {}
+        Event.KeyDown { key,mods,repeat } => drawing_key(e,key,mods.ctrl || mods.cmd,mods.shift,repeat),
+        Event.KeyUp { mods,.. } => { e.modifier = mods.ctrl || mods.cmd
+            e.skip_text = false }
+        Event.Text(data) => {
+            if !e.skip_text { ed.graphic_replace(&mut e.art,&data,false,false) }
+            e.skip_text = false
+        }
+        _ => return false,
+    }
+    true
+}

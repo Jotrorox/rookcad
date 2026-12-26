@@ -1,0 +1,147 @@
+use editor as ed
+use editor.Editor
+use drawing as dr
+use circuit as c
+use symbols as sy
+use gfx
+use fmt
+use str
+use math.scalar64 as math
+
+fn art_paint(d:&mut Draw, sym:&sy.Symbol, x:f32, y:f32, z:f32, color:u32, v:&dr.Spec) {
+    let a = d.scale
+    if v.style.fill {
+        if v.kind == dr.RECT {
+            let w = v.delta.x as f32 * z
+            let h = v.delta.y as f32 * z
+            rect(d,x + w.min(0.0),y + h.min(0.0),w.abs(),h.abs(),0.0,color)
+        } else if v.kind == dr.CIRCLE {
+            let r = math.hypot_f64(v.delta.x as f64,v.delta.y as f64) as f32 * z
+            gfx.circle(d.r,x * a,y * a,r * a,gfx.rgb(color))
+        }
+    }
+    for i in dr.filled_strokes(v)..sym.strokes.len() {
+        let l = sym.strokes[i]
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { break }
+        ln(d,x + l.a.x as f32 * z,y + l.a.y as f32 * z,x + l.b.x as f32 * z,y + l.b.y as f32 * z,
+            (l.width as f32 * z).max(0.95),color)
+    }
+    for t in &sym.texts {
+        if t.value.len() == 0 { continue }
+        let size = (t.size as f32 * z).min(48.0)
+        if size < 4.0 || gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { continue }
+        mono(d,x + t.at.x as f32 * z,y + t.at.y as f32 * z + 0.33 * size,size,&t.value,color,true)
+    }
+}
+
+fn drawing_preview(d:&mut Draw,e:&Editor) {
+    let p = &e.art
+    if p.stage == 0 || !ed.canvas(e) || e.pan { return }
+    let v = ed.sketch_spec(e,d.target.at)
+    let scale = d.scale
+    let x = screen_x(e,p.anchor.x)
+    let y = screen_y(e,p.anchor.y)
+    let z = (e.zoom / c.GRID as f64) as f32
+    let u = x + v.delta.x as f32 * z
+    let t = y + v.delta.y as f32 * z
+    let ready = p.item.kind != dr.ARC || p.stage == 2
+    var sym = sy.empty()
+    if ready && dr.geometry(&mut sym,&v) {
+        art_paint(d,&sym,x,y,z,v.style.color,&v)
+    } else { ln(d,x,y,u,t,1.35,WARM) }
+    if p.stage == 2 {
+        gfx.ring(d.r,screen_x(e,p.thru.x) * scale,screen_y(e,p.thru.y) * scale,
+            4.0 * scale,1.5 * scale,gfx.rgb(canvas_ink(BLUE)))
+    }
+    gfx.ring(d.r,x * scale,y * scale,4.0 * scale,1.5 * scale,gfx.rgb(canvas_ink(MINT)))
+    let distance = math.hypot_f64(v.delta.x as f64,v.delta.y as f64) / 1000000.0
+    var label: [u8; 104] = undefined
+    let n = if v.kind == dr.CIRCLE { fmt.write(&mut label,"R {:.3} mm",distance).unwrap() }
+        else if v.kind == dr.RECT || v.kind == dr.BOX {
+            fmt.write(&mut label,"{:.2} × {:.2} mm",v.delta.x.abs() as f64 / 1000000.0,v.delta.y.abs() as f64 / 1000000.0).unwrap()
+        } else { fmt.write(&mut label,"{:.3} mm",distance).unwrap() }
+    let width = run_width(d.mono,12.0 * scale,&label[0..n]) / scale + 18.0
+    let left = (u + 16.0).min(ed.width(e) - width - 8.0).max(ed.left(e) + 6.0)
+    let top = (t + 16.0).min(e.h - ed.FOOT - 32.0).max(ed.TOP + 6.0)
+    rect(d,left,top,width,25.0,5.0,PANEL)
+    mono(d,left + 9.0,top + 17.0,12.0,&label[0..n],MINT,false)
+}
+
+fn art_bitmap_preview(d:&mut Draw,e:&Editor,x:f32,y:f32,w:f32,h:f32) {
+    let a = &e.art
+    let item = &a.item
+    let r = &a.bitmap
+    let color = item.style.color
+    if a.index < e.sheet.parts.len() {
+        let part = &e.sheet.parts[a.index]
+        let entry = c.entry(&e.sheet,part)
+        let old = match dr.read(&e.sheet,part) { Some(v) => v, None => return }
+        let z = (w / old.delta.x as f32).min(h / old.delta.y as f32)
+        let ox = x + (w - z * old.delta.x as f32) * 0.5
+        let oy = y + (h - z * old.delta.y as f32) * 0.5
+        for i in entry.stroke..entry.stroke + entry.strokes {
+            let l = e.sheet.library.strokes[i]
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { break }
+            let width = l.width as f32 * z
+            rect(d,ox + l.a.x as f32 * z - width * 0.5,oy + l.a.y as f32 * z - width * 0.5,
+                width + (l.b.x - l.a.x) as f32 * z,width,0.0,color)
+        }
+        return
+    }
+    if r.nx == 0 || r.ny == 0 { mono(d,x + w * 0.5,y + h * 0.5,12.0,"No image selected",MUTED,true)
+        return }
+    let z = (w / r.nx as f32).min(h / r.ny as f32)
+    let ox = x + (w - z * r.nx as f32) * 0.5
+    let oy = y + (h - z * r.ny as f32) * 0.5
+    let threshold = if a.focus == ed.ART_THRESHOLD { str.parse_u32(&a.field).unwrap_or(0).min(255) as u8 } else { a.threshold }
+    for j in 0..r.ny {
+        var start = r.nx
+        for i in 0..r.nx + 1 {
+            if dr.ink(r,i,j,threshold,a.invert) { start = start.min(i) }
+            else if start != r.nx {
+                if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return }
+                rect(d,ox + start as f32 * z,oy + j as f32 * z,(i - start) as f32 * z,z,0.0,color)
+                start = r.nx
+            }
+        }
+    }
+}
+
+fn art_sample(d:&mut Draw,e:&Editor,x:f32,y:f32,w:f32,h:f32) {
+    let a = &e.art
+    var spec = a.item
+    if spec.kind == dr.TEXT || spec.kind == dr.BOX {
+        spec.text = ed.graphic_value(a,ed.ART_TEXT)
+        if spec.text.len() == 0 { spec.text.extend("Signal path") }
+    }
+    let color = spec.style.color
+    let light = ((color >> 16) + 2 * ((color >> 8) & 255) + (color & 255)) < 382
+    rect(d,x,y,w,h,7.0,if light { 0xF5F7FA } else { 0x10161E })
+    if spec.kind == dr.BITMAP { art_bitmap_preview(d,e,x + 12.0,y + 12.0,w - 24.0,h - 24.0)
+        return }
+    var sym = sy.empty()
+    if !dr.geometry(&mut sym,&spec) { mono(d,x + w * 0.5,y + h * 0.5,12.0,"Check dimensions",MUTED,true)
+        return }
+    var lo = sy.Point { x:0,y:0 }
+    var hi = lo
+    for g in &sym.strokes {
+        let pad = g.width / 2
+        lo.x = lo.x.min(g.a.x.min(g.b.x) - pad)
+        lo.y = lo.y.min(g.a.y.min(g.b.y) - pad)
+        hi.x = hi.x.max(g.a.x.max(g.b.x) + pad)
+        hi.y = hi.y.max(g.a.y.max(g.b.y) + pad)
+    }
+    for t in &sym.texts {
+        lo.x = lo.x.min(t.at.x)
+        lo.y = lo.y.min(t.at.y)
+        hi.x = hi.x.max(t.at.x)
+        hi.y = hi.y.max(t.at.y)
+    }
+    let z = ((w - 42.0) / (hi.x - lo.x).max(10000) as f32).min((h - 42.0) / (hi.y - lo.y).max(10000) as f32)
+    let ox = x + (w - (lo.x + hi.x) as f32 * z) * 0.5
+    let oy = y + (h - (lo.y + hi.y) as f32 * z) * 0.5
+    let k = d.scale
+    gfx.push_clip(d.r,x * k,y * k,w * k,h * k)
+    art_paint(d,&sym,ox,oy,z,color,&spec)
+    gfx.pop_clip(d.r)
+}
