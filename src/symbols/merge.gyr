@@ -44,11 +44,58 @@ fn member(t: &sx.Tree, id: usize, unit: u16, style: u16) -> bool {
     (u == 0 || u == unit) && (a == 0 || a == style)
 }
 
+// Prefer pad identity when pins move. A renumber can still retain its
+// UUID, font and extensions when its named anchor uniquely identifies an
+// unused source pin. Never duplicate one source UUID across several pins.
+fn match_pins(matches: &mut [usize; >..], t: &sx.Tree, nodes: &[usize], s: &Symbol) -> bool {
+    if !matches.try_reserve(s.pins.len()) { return false }
+    if nodes.len() == 0 {
+        for _p in &s.pins { matches.push(sx.NONE) }
+        return true
+    }
+    var numbers: [map.Slot<&[u8], usize>; >..] = []
+    var used: [bool; >..] = []
+    if !used.try_reserve(nodes.len()) || !map.try_reserve(&mut numbers, nodes.len()) { return false }
+    for i in 0..nodes.len() {
+        let n = sx.arg(t, sx.child(t, nodes[i], "number"), 1)
+        if map.insert(&mut numbers, n, i).is_some() { let _ = map.insert(&mut numbers, n, sx.NONE) }
+        used.push(false)
+    }
+    var missing = false
+    for p in &s.pins {
+        let i = map.get(&numbers, &p.number).unwrap_or(sx.NONE)
+        if i != sx.NONE {
+            matches.push(nodes[i])
+            used[i] = true
+        } else {
+            matches.push(sx.NONE)
+            missing = true
+        }
+    }
+    if !missing { return true }
+    var anchors: [map.Slot<Point, usize>; >..] = []
+    for i in 0..nodes.len() {
+        if used[i] { continue }
+        let at = match read_point(t, sx.child(t, nodes[i], "at")) { Some(v) => v, None => return false }
+        if !map.try_reserve(&mut anchors, 1) { return false }
+        if map.insert(&mut anchors, at, i).is_some() { let _ = map.insert(&mut anchors, at, sx.NONE) }
+    }
+    for j in 0..s.pins.len() {
+        if matches[j] != sx.NONE { continue }
+        let pin = &s.pins[j]
+        let i = map.get(&anchors, pin.at).unwrap_or(sx.NONE)
+        if i == sx.NONE || used[i] || !str.eq(&pin.name, sx.arg(t, sx.child(t, nodes[i], "name"), 1)) { continue }
+        matches[j] = nodes[i]
+        used[i] = true
+    }
+    true
+}
+
 fn body(w: &mut Writer, src: &Origin, name: &[u8], s: &Symbol, keep_pins: bool, keep_drawing: bool) -> bool {
     emit(w, "\n    (symbol \"{}_{}_{}\"", name, s.unit as u32, s.style as u32)
     var cursor = Cursor { line: 0, text: 0 }
     var shape = empty()
-    var pins: [map.Slot<&[u8], usize>; >..] = []
+    var pins: [usize; >..] = []
     var item = sx.child(src.tree, src.root, "symbol")
     while item != sx.NONE {
         if member(src.tree, item, s.unit, s.style) {
@@ -58,8 +105,8 @@ fn body(w: &mut Writer, src: &Origin, name: &[u8], s: &Symbol, keep_pins: bool, 
                 if str.eq(sx.head(src.tree, k), "pin") {
                     keep = keep_pins
                     if !keep {
-                        let number = sx.arg(src.tree, sx.child(src.tree, k, "number"), 1)
-                        let _ = map.insert(&mut pins, number, k)
+                        if !pins.try_reserve(1) { return false }
+                        pins.push(k)
                     }
                 } else if !keep_drawing && sx.list(src.tree, k) {
                     shape.strokes.clear()
@@ -84,11 +131,13 @@ fn body(w: &mut Writer, src: &Origin, name: &[u8], s: &Symbol, keep_pins: bool, 
         flush_art(w, s, &mut cursor, Cursor { line: s.body_strokes, text: s.texts.len() })
     }
     if !keep_pins {
+        var matched: [usize; >..] = []
+        if !match_pins(&mut matched, src.tree, &pins, s) { return false }
         var alt: usize = 0
         for i in 0..s.pins.len() {
             let first = alt
             while alt < s.alternates.len() && s.alternates[alt].pin == i { alt += 1 }
-            write_pin_range(w, src, map.get(&pins, &s.pins[i].number).unwrap_or(sx.NONE), s, i, first, alt)
+            write_pin_range(w, src, matched[i], s, i, first, alt)
         }
     }
     add_str(w, "\n    )")
