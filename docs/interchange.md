@@ -1,0 +1,223 @@
+# KiCad import, PCB review and cross-probing
+
+RookCAD reads modern KiCad schematic and board files directly. Keep the
+originals. The file writers in this guide create new outputs and refuse
+existing paths. You only need KiCad for the optional independent checks and
+for board layout.
+
+## Try a complete review
+
+The [divider](../examples/exchange/divider.kicad_sch) and its
+[board](../examples/exchange/divider.kicad_pcb) intentionally disagree. Run
+these commands from the repository root with a built `rookcad` executable.
+
+```sh
+sample=examples/exchange/divider
+work=$(mktemp -d)
+./rookcad --import-kicad "$sample.kicad_sch" "$work/divider.rooksch"
+./rookcad --eco "$work/divider.rooksch" "$sample.kicad_pcb"
+./rookcad --cross-probe "$work/divider.rooksch" "$sample.kicad_pcb" R17.1
+```
+
+All three packages match. The engineering change order (ECO) has four rows.
+
+| Row | Target | Schematic | Board |
+| --- | --- | --- | --- |
+| 1 | Net at R1.2 | /SENSE | /TAP |
+| 2 | R1 value | 10k | 12k |
+| 3 | Reference on the second resistor | R2 | R17 |
+| 4 | Do not populate (DNP) on that resistor | No | Yes |
+
+The PCB path still points to the second resistor's symbol UUID. Probing
+`R17.1` therefore locates schematic pin `R2.1` and the pad at 103.8, 50 mm
+on the board. The command also accepts the schematic reference, footprint
+UUID or linked symbol UUID, with an optional pad suffix. Sheet positions
+are in the native coordinate system. Board coordinates use the PCB origin.
+
+Write one copy with all four schematic changes and another with just the
+new value. Running the comparison against the first copy should show zero
+changes.
+
+```sh
+./rookcad --apply-eco "$work/divider.rooksch" "$sample.kicad_pcb" "$work/divider.kicad_pcb"
+./rookcad --eco "$work/divider.rooksch" "$work/divider.kicad_pcb"
+./rookcad --apply-eco "$work/divider.rooksch" "$sample.kicad_pcb" "$work/value.kicad_pcb" --only 2
+```
+
+To take the board's values instead, back-annotate the original schematic
+and write the result into a copy of the original KiCad source.
+
+```sh
+./rookcad --back-annotate "$work/divider.rooksch" "$sample.kicad_pcb" "$work/from-board.rooksch"
+./rookcad --update-kicad "$work/from-board.rooksch" "$sample.kicad_sch" "$work/from-board.kicad_sch"
+./rookcad --eco "$work/from-board.kicad_sch" "$sample.kicad_pcb"
+```
+
+`--only 1,4` selects distinct one-based review rows in either direction.
+Review the same files immediately before applying. Row numbers belong to
+that comparison. A new comparison can assign different numbers after an
+edit. The CLI blocks an unqualified apply when a row needs manual review.
+A reviewed subset can proceed if the combination passes validation.
+No applicable changes means success with no output file.
+
+## Use the editor
+
+1. Drag a `.kicad_sch` onto the editor or choose **Commands → Import KiCad
+   schematic**. Review import warnings, then save an editable `.rooksch`
+   document. A single-sheet import opens untitled.
+2. Select a symbol if you want to start there. Drag a `.kicad_pcb` onto the
+   sheet or choose **Review KiCad PCB changes and cross-probe**. Choose
+   **Update PCB** or **Update schematic**. The target column is green.
+3. Type to filter. Use Up, Down, Page Up, Page Down, Home and End to navigate.
+   Click a row or press Enter to toggle it. A dash means the change is
+   unavailable in this direction. **Clear all** and **Select all** affect
+   every applicable row, including those hidden by a filter. Check the
+   selected count before continuing. Choose **Details** or press F1 to
+   inspect the full values, including long custom properties. Esc returns
+   to the list.
+4. Press Tab or choose **Cross-probe**. Select a footprint or click a pad
+   on the board. Matching tracks, vias and pads light up. Use **Fit
+   footprint** for dense packages, then Left and Right to cycle pads.
+   Search by PCB or schematic reference, footprint, PCB net or footprint
+   UUID. **Locate schematic** centres the corresponding unit and highlights
+   its terminal. Unlinked board objects have no schematic target.
+5. Tab returns to the changes. **Save PCB copy** writes a new board.
+   **Apply to sheet** changes the open schematic in one undo step. Save
+   the native sheet separately.
+
+The map shows the loaded board's outline, front and back traces, vias,
+package geometry and pads. Read it as a locator. It omits zone fills,
+3D models and some drawing details and approximates custom pad outlines.
+The board writer preserves the original geometry. A fresh board starts as
+a placement draft. The review rechecks the schematic revision, board and
+library inputs before applying.
+
+## What the two directions can change
+
+| Difference | Schematic to PCB | PCB to schematic |
+| --- | --- | --- |
+| Reference, value, DNP, BOM exclusion | Update linked package | Update unlocked units together |
+| Manufacturer part number | Transfer a nonempty MPN | Import an existing PCB MPN |
+| Custom property already present on both sides | Update value | Update an unlocked single-unit part |
+| One-to-one net rename | Rename all references including tracks, vias and zones together | Rename editable labels if scope and pin connectivity stay intact |
+| Changed pad assignment | Update unrouted pads when safe | Review manually |
+| Unlinked matching reference | Attach the schematic UUID | Review manually |
+| Missing board footprint | Stage a real library footprint with checked pads | Review manually |
+| Changed footprint ID | Replace geometry in the board editor | Accept a compatible assignment |
+| Extra footprint, wrong UUID link, incompatible pads, routed split or ambiguous net | Review manually | Review manually |
+
+A link by UUID takes priority over a matching reference. An explicit link
+to a different symbol blocks automatic relinking. Reference swaps must
+leave every package uniquely named. Net changes must preserve stacked pads
+and avoid new shorts. Hidden power-input names stay global and read-only.
+Board-only objects, unshared custom properties, track coordinates, locks and
+placement remain in the board source. Moving a footprint never moves its
+schematic symbol.
+
+## Start a board
+
+Use **Create KiCad PCB from assigned footprints** or run
+
+```sh
+./rookcad --create-pcb "$sample.kicad_sch" "$work/staged.kicad_pcb"
+```
+
+The example includes local symbol and footprint libraries. RookCAD checks
+the actual pad numbers, copies the assigned footprints, gives each new
+placement its own UUID, links it to the schematic and assigns its pad nets.
+A new board requires every footprint and every conflict to be resolved.
+The KiCad 10 draft uses a two-layer, 1.6 mm board setup. Define the outline,
+place the components and route the board in KiCad before manufacturing.
+
+The [footprint search paths](footprints.md#library-search-paths) also apply
+here. Board updates consult the PCB directory and its `fp-lib-table`.
+Creation consults the schematic directory. When moving a native copy,
+keep project libraries beside it or set `ROOKCAD_FOOTPRINT_PATH`.
+
+## Import an entire schematic hierarchy
+
+Choose **Import KiCad project**, or drag the `.kicad_pro` onto the editor.
+Select an unused destination directory. The project file identifies a
+sibling root schematic with the same base name. A root `.kicad_sch` is
+also accepted directly.
+
+```sh
+./rookcad --import-kicad-project examples/exchange/channels/main.kicad_pro "$work/channels"
+./rookcad --project-check "$work/channels/project.rookpro"
+./rookcad --project-probe "$work/channels/project.rookpro" R2.1
+```
+
+The [two-channel example](../examples/exchange/channels/main.kicad_sch)
+creates a native project and two distinct drawing files. Each instance
+of the reused channel has its own annotation. J1.1 reaches R1.1 on SENSOR_A,
+J1.2 reaches R2.1 on SENSOR_B, and the other resistor pins share ground.
+Parent sheet pins become [project bindings](hierarchy.md). The editor
+reconstructs the sheet outline and terminal positions where possible.
+If a block layout cannot be reconstructed, the import reports it and
+keeps the pin anchors and their electrical bindings. An anonymous parent
+conductor receives a stable local label. Inspect the project diagnostics
+after import.
+
+Child paths resolve relative to their parent file or to `${KIPRJMOD}`.
+Recursive links, missing files, paths outside the source project folder and
+unresolved port bindings stop conversion. KiCad project settings and PCB
+rules remain in the original project. Use the project tools to work across
+the hierarchy. PCB review and source updating here operate on a single
+sheet at a time.
+
+To export the example hierarchy back to KiCad, supply its footprint table
+and keep the external library alongside the new project.
+
+```sh
+ROOKCAD_FOOTPRINT_PATH="$PWD/examples/exchange/fp-lib-table" \
+  ./rookcad --project-bundle "$work/channels/project.rookpro" "$work/rebuilt"
+cp -R examples/exchange/Example.pretty examples/exchange/fp-lib-table "$work/rebuilt/"
+kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
+```
+
+## Import and round-trip boundaries
+
+- The reader accepts modern S-expression files and was exercised with KiCad
+  9 and 10 formats, including both numbered and named PCB net records.
+  Legacy `.sch` files need conversion in KiCad. Input files are limited to
+  128 MiB apiece.
+- Embedded symbols retain their library identity, unit, pin numbers, roles,
+  chosen alternate functions, orientation and no-connect markers. An
+  unannotated reference such as `R?` receives a number with a warning.
+  Check package assignments for unannotated multi-unit parts.
+- A component can carry up to 256 single-line custom properties with names
+  up to 64 UTF-8 bytes and values up to 512 bytes. Oversized or unsupported
+  fields are reported and stay in the original source.
+- Orthogonal wires split at pins, endpoints, labels and explicit junctions.
+  An ordinary crossover stays separate. Ambiguous intersections, overlapping
+  or diagonal wires, graphical bus objects, netclass flags and unsupported
+  electrical items stop import. Resolve them in KiCad before trying again.
+- Two-point graphic lines, rectangles, circles, arcs, centred text and text
+  boxes become editable drawings where representable. Text with explicit
+  alignment can become native notes. Some font styles and fills are
+  simplified. Unsupported artwork stays in the source.
+- **Update original KiCad schematic in a copy** requires the original sheet
+  UUID. Keep the exact source used for import. The native document supplies
+  the desired edits, so a separate edit made to the original after import
+  could otherwise be overwritten in the copy. A source update keeps untouched
+  definitions and unfamiliar records in place, then reimports the candidate
+  and checks its objects, wires and terminals. If a library definition changed
+  or a compound drawing needs several shapes, use a fresh KiCad export.
+- PCB commands accept a native sheet, a single `.kicad_sch` or `--demo`.
+  Run electrical checks, inspect board changes and rerun KiCad DRC after
+  synchronization.
+
+## Independent check with KiCad
+
+The corrected divider PCB and the original schematic should agree. Give
+the pair the same base name and copy the example libraries into the
+temporary directory before running the checks. The deliberately unrouted
+`staged.kicad_pcb` has no outline and will need layout work.
+
+```sh
+cp "$sample.kicad_sch" "$sample.kicad_pro" "$work/"
+cp -R examples/exchange/*.pretty examples/exchange/*.kicad_sym "$work/"
+cp examples/exchange/fp-lib-table examples/exchange/sym-lib-table "$work/"
+kicad-cli sch erc -o "$work/sheet.rpt" "$work/divider.kicad_sch"
+kicad-cli pcb drc --schematic-parity -o "$work/board.rpt" "$work/divider.kicad_pcb"
+```
