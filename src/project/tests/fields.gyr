@@ -1,4 +1,5 @@
 use circuit as c
+use editor as ed
 use project
 use os.temp
 use os.file
@@ -73,5 +74,59 @@ fn invalid_extended_property_lists_leave_the_loaded_sheet_untouched() {
         assert(!project.load(&mut dest, &path))
         assert(dest.parts.len() == 9 && dest.project == 100)
     }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn background_save_and_open_transfer_immutable_property_revisions() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-field-jobs-", &mut root).unwrap()
+    let path = file_at(&root, "many.rooksch")
+    var r = project.recovery()
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    var value: [u8; ..512] = []
+    for _i in 0..256 { value.extend("µ") }
+    for i in 0..3 {
+        assert(c.place(&mut e.sheet, c.make_part(i as u64 + 1, c.RES, i as u32 + 1, c.pt(i as i32 * 15, 0))))
+        for j in 0..c.MAX_FIELDS {
+            let key = fmt.text(n = 64, "Data {}", j)
+            assert(c.assign_field(&mut e.sheet, i, fmt.bytes(&key), &value))
+        }
+    }
+    ed.reset(&mut e)
+    // At most sixteen pages can leave the editor synchronously. Edit
+    // the last value before the worker receives that page.
+    assert(c.library_pages(&e.sheet.library) > 16)
+    project.save_async(&mut r, &mut e, &path)
+    assert(r.writing && project.snapshot_records(&r) == 3)
+    e.selected = 2
+    ed.action(&mut e, ed.FIELDS)
+    ed.action(&mut e, ed.PREV_FIELDS)
+    ed.action(&mut e, ed.CUSTOM + 7)
+    ed.type_text(&mut e, "Data 255 = Updated µ")
+    ed.finish_field(&mut e)
+    project.flush(&mut r, &mut e)
+    var saved = c.empty()
+    assert(ed.dirty(&e) && project.load(&mut saved, &path))
+    assert(str.eq(c.field_at(&saved, &saved.parts[2], 255).value, &value))
+    assert(str.eq(c.field_at(&e.sheet, &e.sheet.parts[2], 255).value, "Updated µ"))
+
+    project.save_async(&mut r, &mut e, &path)
+    assert(r.writing && project.snapshot_records(&r) == 1)
+    ed.undo(&mut e, false)
+    project.flush(&mut r, &mut e)
+    assert(ed.dirty(&e) && str.eq(c.field_at(&e.sheet, &e.sheet.parts[2], 255).value, &value))
+    ed.undo(&mut e, true)
+    assert(!ed.dirty(&e))
+    let session = e.session
+    project.open_async(&mut r, &mut e, &path)
+    assert(r.writing)
+    project.flush(&mut r, &mut e)
+    assert(e.session != session && c.valid(&e.sheet) && !ed.dirty(&e))
+    assert(str.eq(c.field_at(&e.sheet, &e.sheet.parts[2], 255).value, "Updated µ"))
+    assert(str.eq(c.field_at(&e.sheet, &e.sheet.parts[1], 255).value, &value))
+    project.release(&mut r, None)
     dir.remove_all(&root).unwrap()
 }
