@@ -1,0 +1,177 @@
+use circuit as c
+use project
+use handoff
+use interchange as ix
+use os.temp
+use os.process
+use os.dir
+use os.file
+use str
+use fmt
+
+// A missing T-junction can pass an ERC if both halves of a connection
+// still have at least two terminals. Verify every pad against design intent.
+fn expected_contact(list: &[u8], reference: &[u8], pad: &[u8]) -> (usize, &[u8]) {
+    var rows = str.split(list, 10)
+    var group: usize = 0
+    while let Some(row) = rows.next() {
+        var cols = str.split(row, 32)
+        let name = cols.next().unwrap_or("")
+        while let Some(token) = cols.next() {
+            if token.len() != reference.len() + 1 + pad.len() || !str.starts_with(token, reference) { continue }
+            if token[reference.len()] == b'.' && str.eq(&token[reference.len() + 1..token.len()], pad) { return (group, name) }
+        }
+        group += 1
+    }
+    fmt.println("Unexpected pad {}.{}", reference, pad)
+    assert(false)
+    (0, "")
+}
+
+struct Partition { groups: [u32; 30], count: usize, open: usize }
+fn partition() -> Partition { Partition { groups: [0; 30], count: 0, open: 0 } }
+
+fn join_pad(p: &mut Partition, expected: usize, actual: u32) {
+    assert(expected < 30 && actual > 0)
+    for i in 0..30 {
+        if i != expected { assert(p.groups[i] != actual) }
+    }
+    assert(p.groups[expected] == 0 || p.groups[expected] == actual)
+    p.groups[expected] = actual
+    p.count += 1
+}
+
+fn verify_pads(p: &Partition) {
+    assert(p.count == 125 && p.open == 37)
+    for i in 0..30 { assert(p.groups[i] != 0) }
+}
+
+fn verify_controller(s: &c.Sheet, list: &[u8]) {
+    assert(c.valid(s))
+    var g = c.graph()
+    let erc = c.analyze(&mut g, s)
+    assert(erc.errors == 0 && erc.warnings == 0)
+    var packages: usize = 0
+    var nets = partition()
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if !c.physical(v.kind) { continue }
+        assert(v.footprint.len() > 0 && v.symbol != 0)
+        var buf: [u8; 64] = undefined
+        let n = fmt.write(&mut buf, "{}{}", c.ref_prefix(v), v.number).unwrap()
+        for j in 0..c.count(v) {
+            let (group, name) = expected_contact(list, &buf[0..n], c.terminal_number(s, v, j))
+            let open = str.eq(name, "NC")
+            assert(c.terminal_marked(s, v, j) == open)
+            if open {
+                nets.open += 1
+                continue
+            }
+            let at = c.pin_at(s, v, j)
+            if !str.eq(name, "-") { assert(str.eq(c.graph_name(&mut g, s, at), name)) }
+            join_pad(&mut nets, group, c.graph_net(&mut g, at))
+        }
+        packages += 1
+    }
+    assert(packages == 35)
+    verify_pads(&nets)
+}
+
+fn controller_path(root: &[u8], file_name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(root)
+    p.extend("/")
+    p.extend(file_name)
+    p
+}
+
+#[test]
+fn controller_has_the_same_contacts_after_embedded_symbol_round_trip() {
+    var s = c.empty()
+    var list: [u8; >..] = []
+    let _ = file.read_to("examples/controller/connections.txt", &mut list).unwrap()
+    assert(project.load(&mut s, "examples/controller/f405.rooksch"))
+    verify_controller(&s, &list)
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-controller-", &mut root).unwrap()
+    let path = controller_path(&root, "Reimport.kicad_sch")
+    assert(handoff.export_file(&s, &path, false))
+    var imported = c.empty()
+    var report = ix.report()
+    assert(ix.read(&mut imported, &path, &mut report))
+    assert(report.ignored == 0 && report.simplified == 0)
+    verify_controller(&imported, &list)
+    dir.remove_all(&root).unwrap()
+}
+
+fn contact_attribute(node: &[u8], attribute: &[u8]) -> &[u8] {
+    let a = str.find_str(node, attribute).unwrap() + attribute.len()
+    let b = str.find(&node[a..node.len()], b'"').unwrap()
+    &node[a..a + b]
+}
+
+fn verify_controller_xml(xml: &[u8], list: &[u8]) {
+    var groups = str.split_str(xml, "<net code=\"")
+    let _ = groups.next()
+    var actual: u32 = 0
+    var nets = partition()
+    while let Some(net) = groups.next() {
+        actual += 1
+        let net_name = contact_attribute(net, "name=\"")
+        var nodes = str.split_str(net, "<node ref=\"")
+        let _ = nodes.next()
+        var count: usize = 0
+        var open = false
+        while let Some(node) = nodes.next() {
+            count += 1
+            let reference = &node[0..str.find(node, b'"').unwrap()]
+            let pad = contact_attribute(node, "pin=\"")
+            let (group, name) = expected_contact(list, reference, pad)
+            if str.eq(name, "NC") {
+                nets.open += 1
+                open = true
+            } else {
+                if !str.eq(name, "-") { assert(str.eq(name, net_name)) }
+                join_pad(&mut nets, group, actual)
+            }
+        }
+        if open { assert(count == 1) } else { assert(count >= 2) }
+    }
+    assert(actual == 67)
+    verify_pads(&nets)
+}
+
+#[test]
+fn controller_with_kicad_erc_and_external_netlist() {
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) {
+        fmt.println("KiCad CLI unavailable. Skipped external reader.")
+        return
+    }
+    var s = c.empty()
+    var root: [u8; >..] = []
+    assert(project.load(&mut s, "examples/controller/f405.rooksch"))
+    temp.create_dir("rookcad-xml-", &mut root).unwrap()
+    let folder = controller_path(&root, "f405")
+    assert(handoff.bundle(&s, &folder))
+    for k in 0..2 {
+        var cmd = process.command("kicad-cli")
+        process.current_dir(&mut cmd, &folder)
+        if k == 0 {
+            process.args(&mut cmd, &["sch", "erc", "--exit-code-violations", "-o", "erc.txt", "RookCAD.kicad_sch"])
+        } else {
+            process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "board.xml", "RookCAD.kicad_sch"])
+        }
+        var out: [u8; >..] = []
+        var err: [u8; >..] = []
+        let status = process.capture(&mut cmd, &mut out, &mut err).unwrap()
+        if status.code != 0 { fmt.println("{}\n{}", &out, &err) }
+        assert(status.code == 0)
+    }
+    var list: [u8; >..] = []
+    var xml: [u8; >..] = []
+    let _ = file.read_to("examples/controller/connections.txt", &mut list).unwrap()
+    let _ = file.read_to(&controller_path(&folder, "board.xml"), &mut xml).unwrap()
+    verify_controller_xml(&xml, &list)
+    dir.remove_all(&root).unwrap()
+}
