@@ -257,6 +257,11 @@ kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
   markers. Reference and value fields keep their visibility and positions. An
   unannotated reference such as `R?` receives a number with a warning.
   Check package assignments for unannotated multi-unit parts.
+- Standalone schematics retain local, global and hierarchical labels, their
+  orientation and the five [KiCad label and pin shapes](https://dev-docs.kicad.org/en/file-formats/sexpr-schematic/#label-and-pin-shapes).
+  A project bundle emits the interface defined by each port binding and
+  gives local labels their normal per-sheet scope. Project global names
+  still apply to all occurrences explicitly declared in the manifest.
 - A component can carry up to 256 single-line custom properties with names
   up to 64 UTF-8 bytes and values up to 512 bytes. Oversized or unsupported
   fields are reported and stay in the original source.

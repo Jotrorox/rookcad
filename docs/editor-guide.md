@@ -30,7 +30,19 @@ For wiring and electrical labels, the closest eligible pin within six logical
 screen pixels takes priority. Next come wire endpoints, junctions and the
 nearest point on a wire, in that order. The grid is the fallback. The status
 bar identifies the target. J also finds the exact intersection of two
-unjoined wires. At a free angle the nearest possible contact must still fall exactly on the wire at nanometre resolution. A crossing between representable coordinates cannot be joined until you move an endpoint or insert a bend.
+unjoined wires. At a free angle the nearest possible contact must still
+fall exactly on the wire at nanometre resolution. A crossing between
+representable coordinates cannot be joined until you move an endpoint
+or insert a bend.
+
+Select a label to change **Label scope** in the inspector. Local labels
+connect within the sheet, global labels connect across the project, and
+hierarchical ports require a parent binding. Use **Direction** for input,
+output, bidirectional, tri-state or passive graphics on global labels and
+ports. The [project port binding](hierarchy.md) controls electrical checks
+and the generated child interface. Changing a label's drawing leaves that
+binding in place. Switching back to a local label clears the direction.
+The same commands can be assigned keyboard shortcuts.
 
 A worker updates connectivity and rechecks affected nets. **Nets pending**
 hides old markers, highlights and check results until the latest revision

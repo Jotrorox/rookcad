@@ -157,9 +157,11 @@ list of project references and an unused directory.
   immediate parent's labelled signals. Ordinary child net labels may also
   be bound explicitly. A dedicated child port without a binding produces
   an error. Parent and child spellings may differ.
-- The directions are `in`, `out`, `inout` and `passive`. The default is
-  `passive`. A direction describes the child's interface. Electrical drive
-  comes from the actual connected pins and power flags.
+- The directions are `in`, `out`, `inout`, `tristate` and `passive`. The
+  default is `passive`. A direction describes the child's interface. A
+  tri-state port is checked for an internal source like an output, and
+  keeps its tri-state shape in KiCad. Electrical drive comes from the
+  actual connected pins and power flags.
 - The same label can appear at multiple locations in one drawing.
   Bind a signal once. Use a scoped selector such as `headers/filter2:INPUT`
   for ambiguous labels. `R201.1` addresses a project reference and

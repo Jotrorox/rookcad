@@ -1,0 +1,50 @@
+use hierarchy as h
+use circuit as c
+use project
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn tristate_interfaces_keep_direction_on_each_instance_and_global_shape() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-tristate-", &mut root).unwrap()
+    local_channels(&root)
+    let main = import_path(&root, "main.kicad_sch")
+    let channel = import_path(&root, "channel.kicad_sch")
+    for _i in 0..2 { swap_bus_text(&main, "(pin \"IN\" input", "(pin \"IN\" tri_state") }
+    swap_bus_text(&channel, "(shape input)", "(shape tri_state)")
+    swap_bus_text(&channel, "(shape bidirectional)", "(shape passive)")
+    var result = kp.empty()
+    let target = import_path(&root, "native")
+    assert(kp.convert(&mut result, &main, &target))
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    assert(p.ports.len() == 2 && p.ports[0].direction == h.TRISTATE && p.ports[1].direction == h.TRISTATE)
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[1].file))
+    for v in &s.parts {
+        if v.kind == c.PORT { assert(v.label_shape == c.TAG_TRI) }
+        if v.kind == c.GLOBAL_LABEL { assert(v.label_shape == c.TAG_PASSIVE) }
+    }
+    let folder = import_path(&root, "out")
+    assert(h.bundle(&mut p, &folder))
+    let copy = import_path(&folder, "RookCAD.kicad_sch")
+    var data: [u8; >..] = []
+    let _ = file.read_to(&copy, &mut data).unwrap()
+    assert(str.contains(&data, " tri_state (at "))
+    let back = import_path(&root, "reopened")
+    assert(kp.convert(&mut result, &copy, &back))
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    assert(p.ports.len() == 2)
+    for pin in &p.ports { assert(pin.direction == h.TRISTATE) }
+    var grounds: usize = 0
+    for v in &p.labels {
+        if v.global && str.eq(&v.name, "GND") { assert(v.shape == c.TAG_PASSIVE)
+            grounds += 1 }
+    }
+    assert(grounds == 2)
+    dir.remove_all(&root).unwrap()
+}

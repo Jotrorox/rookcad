@@ -1,0 +1,73 @@
+use editor as ed
+use interchange as ix
+use circuit as c
+use str
+use project
+use handoff
+use os.file
+use os.temp
+use os.dir
+
+#[test]
+fn label_directions_keep_uuid_and_update_only_the_shape_in_kicad() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-directions-", &mut root).unwrap()
+    let source = exchange_file(&root, "input.kicad_sch")
+    let target = exchange_file(&root, "edited.kicad_sch")
+    let revised = exchange_file(&root, "rescope.kicad_sch")
+    let native = exchange_file(&root, "native.rooksch")
+    let copy = exchange_file(&root, "copy.kicad_sch")
+    var r = ix.report()
+    var e = ed.init()
+    ed.start(&mut e)
+    var input: [u8; >..] = []
+    input.extend("(global_label \"A\" (shape input) (at 20 20 0) (uuid \"11111111-2222-3333-4444-000000000001\"))")
+    input.extend("(global_label \"B\" (shape passive) (at 40 20 90) (uuid \"11111111-2222-3333-4444-000000000002\"))")
+    input.extend("(hierarchical_label \"C\" (shape tri_state) (at 60 20 180) (uuid \"11111111-2222-3333-4444-000000000003\"))")
+    input.extend("(global_label \"D\" (shape bidirectional) (at 80 20 270) (uuid \"11111111-2222-3333-4444-000000000004\"))")
+    exchange_write(&source, &input)
+    assert(ix.read(&mut e.sheet, &source, &mut r))
+    ed.reset(&mut e)
+    assert(e.sheet.parts[0].label_shape == c.TAG_INPUT && e.sheet.parts[1].label_shape == c.TAG_PASSIVE)
+    assert(e.sheet.parts[2].label_shape == c.TAG_TRI && e.sheet.parts[3].label_shape == c.TAG_BOTH)
+    e.selected = 0
+    ed.action(&mut e, ed.LABEL_SHAPE)
+    assert(e.sheet.parts[0].label_shape == c.TAG_OUTPUT && e.current == 1)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[0].label_shape == c.TAG_INPUT)
+    ed.undo(&mut e, true)
+    assert(ix.update(&e.sheet, &source, &target, &mut r))
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    let _ = file.read_to(&source, &mut before).unwrap()
+    let _ = file.read_to(&target, &mut after).unwrap()
+    let at = str.find_str(&before, "input").unwrap()
+    assert(str.eq(&before[0..at], &after[0..at]) && str.eq(&after[at..at + 6], "output"))
+    assert(str.eq(&before[at + 5..before.len()], &after[at + 6..after.len()]))
+    e.selected = 0
+    ed.action(&mut e, ed.LABEL_SCOPE)
+    assert(e.sheet.parts[0].kind == c.PORT && e.sheet.parts[0].label_shape == c.TAG_OUTPUT)
+    ed.action(&mut e, ed.LABEL_SCOPE)
+    assert(e.sheet.parts[0].kind == c.LABEL && e.sheet.parts[0].label_shape == c.TAG_BOTH)
+    assert(ix.update(&e.sheet, &source, &revised, &mut r))
+    assert(ix.read(&mut e.sheet, &revised, &mut r) && e.sheet.parts[0].kind == c.LABEL)
+    e.sheet.parts.push(c.make_part_v1(c.fresh(), c.LABEL, 2, c.pt(40, 20)))
+    assert(project.write(&e.sheet, &native))
+    var s = c.empty()
+    assert(project.load(&mut s, &native) && s.parts.len() == 5)
+    var seen: [bool; 3] = [false; 3]
+    for v in &s.parts {
+        if v.kind == c.LABEL { seen[v.definition as usize] = true }
+        if v.kind == c.PORT { assert(v.label_shape == c.TAG_TRI) }
+    }
+    assert(seen[1] && seen[2])
+    assert(handoff.export_file(&s, &copy, false))
+    assert(ix.read(&mut s, &copy, &mut r))
+    for v in &s.parts {
+        if v.kind == c.PORT { assert(v.label_shape == c.TAG_TRI) }
+        if str.eq(&v.value, "B") { assert(v.label_shape == c.TAG_PASSIVE) }
+    }
+    exchange_write(&source, "(global_label \"A\"(shape banana)(at 0 0 0)(uuid \"11111111-2222-3333-4444-000000000001\"))")
+    assert(!ix.read(&mut s, &source, &mut r) && s.parts.len() == 5)
+    dir.remove_all(&root).unwrap()
+}
