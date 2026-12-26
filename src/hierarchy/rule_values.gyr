@@ -1,0 +1,165 @@
+use editor as ed
+use str
+use fmt
+use sexpr as sx
+
+// Form dimensions use millimetres. Keep all six decimal places available
+// without sending integer length or skew constraints through a float.
+pub fn rule_metric(nm: u64) -> Expression {
+    var value: Expression = []
+    let whole = fmt.text(n = 32, "{}", nm / 1000000)
+    value.extend(fmt.bytes(&whole))
+    var fraction = nm % 1000000
+    if fraction > 0 { value.push(46).unwrap() }
+    var divisor: u64 = 100000
+    while fraction > 0 {
+        value.push(48 + (fraction / divisor) as u8).unwrap()
+        fraction = fraction % divisor
+        divisor /= 10
+    }
+    value
+}
+
+pub fn rule_measure(text: &[u8]) -> Option<u64> {
+    let v = str.trim(text)
+    var scale: u64 = 1000000
+    var end = v.len()
+    for unit in ["mm", "mil", "um", "µm", "nm", "in"] {
+        if end < unit.len() || !str.eq_ignore_case(&v[end - unit.len()..end], unit) { continue }
+        end -= unit.len()
+        if str.eq(unit, "in") { scale = 25400000 } else if str.eq(unit, "mil") { scale = 25400 } else if str.eq(unit, "nm") { scale = 1 } else if !str.eq(unit, "mm") { scale = 1000 }
+        break
+    }
+    let body = str.trim(&v[0..end])
+    let dot = str.find(body, 46).unwrap_or(body.len())
+    let whole = if dot > 0 { str.parse_u64(&body[0..dot]) } else { Some(0 as u64) }
+    if whole.is_none() || body.len() == 0 { return None }
+    var fraction: u64 = 0
+    var denom: u64 = 1
+    if dot < body.len() {
+        if body.len() == 1 { return None }
+        for k in dot + 1..body.len() {
+            if body[k] < 48 || body[k] > 57 { return None }
+            if denom == 1000000000 {
+                if body[k] != 48 { return None }
+                continue
+            }
+            fraction = fraction * 10 + (body[k] - 48) as u64
+            denom *= 10
+        }
+    }
+    if fraction * scale % denom != 0 { return None }
+    let part = fraction * scale / denom
+    if whole.unwrap() > (18446744073709551615 - part) / scale { return None }
+    Some(whole.unwrap() * scale + part)
+}
+
+fn class_ink(value: &[u8], original: ClassColor) -> Option<ClassColor> {
+    var out: ClassColor = []
+    if value.len() == 0 { return Some(out) }
+    if str.eq(value, &original) { return Some(original) }
+    if value[0] == 35 && value.len() == 7 {
+        let rgb = match str.parse_hex(&value[1..7]) { Some(v) => v, None => return None }
+        let text = fmt.text(n = 64, "rgb({}, {}, {})", rgb >> 16, (rgb >> 8) & 255, rgb & 255)
+        out.extend(fmt.bytes(&text))
+        return Some(out)
+    }
+    let alpha = str.starts_with(value, "rgba(")
+    if (!alpha && !str.starts_with(value, "rgb(")) || value.len() < 7 || value.len() > 96 ||
+        value[value.len() - 1] != 41 { return None }
+    let first: usize = if alpha { 5 } else { 4 }
+    var items = str.split(&value[first..value.len() - 1], 44)
+    for _i in 0..3 {
+        if str.parse_u32(str.trim(items.next().unwrap_or(""))).unwrap_or(256) > 255 { return None }
+    }
+    if alpha {
+        let k = sx.millimetres(str.trim(items.next().unwrap_or(""))).unwrap_or(-1)
+        if k < 0 || k > 1000000 { return None }
+    }
+    if items.next().is_some() { return None }
+    out.extend(value)
+    Some(out)
+}
+
+const CLASS_INPUT: [usize; DIMENSIONS] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15]
+
+fn fill_class(p: &Project, index: usize, fields: &mut ed.HierarchyValues) {
+    if index == NONE { return }
+    let rule = &p.classes[index]
+    fields[0].extend(&rule.name)
+    let rank = class_priority(p, index)
+    if rank != 0 { fields[1] = form_number(rank as u32) }
+    for k in 0..DIMENSIONS {
+        if specified(rule, k) { fields[CLASS_INPUT[k]] = rule_metric(dimension(rule, k) as u64) }
+    }
+    if rule.impedance_ohms > 0 { fields[11] = form_number(rule.impedance_ohms) }
+    if rule.max_length_nm > 0 { fields[12] = rule_metric(rule.max_length_nm) }
+    fields[13].extend(&rule.tuning_profile)
+    if let Some(line) = rule.line_style { fields[16] = form_number(line as u32) }
+    fields[17].extend(&rule.schematic_color)
+    fields[18].extend(&rule.pcb_color)
+}
+
+fn bad_rule_input(p: &mut Project, e: &mut ed.Editor, input: usize, msg: &[u8]) -> bool {
+    ed.hierarchy_input(e, input)
+    fail(p, msg)
+}
+
+fn read_class_inputs(p: &mut Project, e: &mut ed.Editor, index: usize) -> bool {
+    let fields = &e.hierarchy.values
+    var rule = EMPTY_CLASS
+    if !assign(&mut rule.name, str.trim(&fields[0])) || !nonempty(&rule.name) {
+        return bad_rule_input(p, e, 0, "Enter a class name of up to 192 bytes.")
+    }
+    var rank: usize = 0
+    if str.trim(&fields[1]).len() != 0 {
+        rank = str.parse_u32(str.trim(&fields[1])).unwrap_or(0) as usize
+        if rank == 0 || rank > p.classes.len() + if index == NONE { 1 } else { 0 } {
+            return bad_rule_input(p, e, 1, "Enter a priority starting at 1 or leave it blank for automatic placement.")
+        }
+    }
+    for k in 0..DIMENSIONS {
+        let slot = CLASS_INPUT[k]
+        let value = str.trim(&fields[slot])
+        if value.len() == 0 { continue }
+        let distance = rule_measure(value)
+        if distance.is_none() || distance.unwrap() > 4294967295 {
+            return bad_rule_input(p, e, slot, "Enter a nonnegative dimension in mm or mil, precise to a whole nanometre.")
+        }
+        if distance.unwrap() == 0 && !p.priority_classes {
+            return bad_rule_input(p, e, slot, "Clear the field for inheritance. Explicit zero requires priority order.")
+        }
+        set_dimension(&mut rule, k, distance.unwrap() as u32)
+    }
+    if !valid_drills(&rule) {
+        let via = specified(&rule, VIA) && rule.via_drill_nm > 0 && rule.via_drill_nm >= rule.via_diameter_nm
+        return bad_rule_input(p, e, if via { 5 } else { 7 }, "The drill must be smaller than the corresponding via diameter.")
+    }
+    if str.trim(&fields[11]).len() > 0 {
+        rule.impedance_ohms = match str.parse_u32(str.trim(&fields[11])) {
+            Some(n) => n, None => return bad_rule_input(p, e, 11, "Enter impedance in whole ohms."),
+        }
+    }
+    if str.trim(&fields[12]).len() > 0 {
+        rule.max_length_nm = match rule_measure(&fields[12]) {
+            Some(n) => n, None => return bad_rule_input(p, e, 12, "Enter a maximum length in mm or mil."),
+        }
+    }
+    if !assign(&mut rule.tuning_profile, str.trim(&fields[13])) {
+        return bad_rule_input(p, e, 13, "Reduce the tuning profile name to 192 bytes.")
+    }
+    if str.trim(&fields[16]).len() > 0 {
+        let line = str.parse_u32(str.trim(&fields[16])).unwrap_or(5)
+        if line > 4 { return bad_rule_input(p, e, 16, "Choose line style 0 to 4, or clear the field for inheritance.") }
+        rule.line_style = Some(line as u8)
+    }
+    let old = if index == NONE { EMPTY_CLASS } else { p.classes[index] }
+    for i in 17..19 {
+        let was = if i == 17 { old.schematic_color } else { old.pcb_color }
+        let color = match class_ink(str.trim(&fields[i]), was) {
+            Some(c) => c, None => return bad_rule_input(p, e, i, "Use #RRGGBB, rgb(r, g, b), rgba(r, g, b, a) or leave blank."),
+        }
+        if i == 17 { rule.schematic_color = color } else { rule.pcb_color = color }
+    }
+    define_class(p, index, rule, rank)
+}

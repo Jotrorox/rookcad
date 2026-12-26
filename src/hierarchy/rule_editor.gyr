@@ -1,0 +1,176 @@
+use editor as ed
+use collections.map
+use collections.intern
+use str
+
+fn rule_target(p: &Project, row: &ed.ProjectRow) -> bool {
+    let i = row.index
+    if row.kind == ed.H_RULE_CLASS { return i < p.classes.len() && str.eq(&row.name, &p.classes[i].name) }
+    if row.kind == ed.H_RULE_PAIR { return i < p.pairs.len() && str.eq(&row.name, &p.pairs[i].name) }
+    if row.kind != ed.H_RULE_LINK || i >= p.assignments.len() { return false }
+    let item = &p.assignments[i]
+    str.eq(&row.name, &item.signal) && str.eq(&row.scope, &p.classes[item.class].name) &&
+        item.pattern == str.eq(&row.detail, "Pattern")
+}
+
+fn start_constraint(p: &Project, e: &mut ed.Editor, code: u8) -> bool {
+    let row = selected_row(e)
+    let v = &mut e.hierarchy
+    if v.tab != ed.RULES_TAB { return show_status(e, "Choose Rules in the project navigator.") }
+    if v.edit_time != p.changed || v.edit_size != p.bytes {
+        return show_status(e, "Project changed on disk. Refresh the navigator.")
+    }
+    let current = code == ed.H_RULE_DROP || code == ed.H_RULE_NETS || code == ed.H_RULE_EDIT
+    if current && !rule_target(p, &row) { return show_status(e, "Choose an existing rule.") }
+    if code == ed.H_RULE_NETS {
+        let _ = ed.hierarchy_tab(e, ed.NETS_TAB)
+        v.net_kind = row.kind
+        v.target = row
+        if row.kind == ed.H_RULE_LINK { v.net_filter.extend(&row.scope) } else { v.net_filter.extend(&row.name) }
+        return refresh_view(e, false)
+    }
+    if code == ed.H_RULE_LINK && p.classes.len() == 0 { return show_status(e, "Create a net class before adding an assignment.") }
+    v.rule_edit = current
+    v.rule_priority = p.priority_classes
+    v.rule_count = 0
+    v.target = row
+    v.edit_revision = e.revision
+    v.edit_group = 0
+    v.from_canvas = false
+    v.form = if code == ed.H_RULE_EDIT { row.kind } else { code }
+    v.status.clear()
+    v.values = ed.EMPTY_HIERARCHY_VALUES
+    let index = if current { row.index } else { NONE }
+    var focus: usize = 0
+    if v.form == ed.H_RULE_CLASS {
+        fill_class(p, index, &mut v.values)
+        if current { focus = 2 }
+    } else if v.form == ed.H_RULE_LINK {
+        var rule: usize = 0
+        if row.kind == ed.H_RULE_CLASS { rule = row.index }
+        if row.kind == ed.H_RULE_LINK { rule = p.assignments[row.index].class }
+        v.values[0].extend(&p.classes[rule].name)
+        if current { v.values[1] = p.assignments[index].signal }
+        v.values[2].extend(if current && p.assignments[index].pattern { "pattern" } else { "net" })
+        focus = 1
+    } else if v.form == ed.H_RULE_PAIR && current {
+        let pair = &p.pairs[index]
+        v.values[0].extend(&pair.name)
+        v.values[1] = pair.positive
+        v.values[2] = pair.negative
+        if pair.gap_nm > 0 { v.values[3] = rule_metric(pair.gap_nm as u64) }
+        if pair.skew_nm > 0 { v.values[4] = rule_metric(pair.skew_nm) }
+        focus = 3
+    } else if v.form == ed.H_RULE_DROP && row.kind == ed.H_RULE_CLASS {
+        for a in &p.assignments { if a.class == index { v.rule_count += 1 } }
+    }
+    ed.hierarchy_input(e, focus)
+    true
+}
+
+fn read_pair_inputs(p: &mut Project, e: &mut ed.Editor, index: usize) -> bool {
+    let fields = &e.hierarchy.values
+    var value = Pair { name: [], positive: [], negative: [], gap_nm: 0, skew_nm: 0 }
+    if !assign(&mut value.name, str.trim(&fields[0])) { return bad_rule_input(p, e, 0, "Enter a shorter differential pair name.") }
+    let _ = assign(&mut value.positive, str.trim(&fields[1]))
+    let _ = assign(&mut value.negative, str.trim(&fields[2]))
+    if str.trim(&fields[3]).len() != 0 {
+        let gap = rule_measure(&fields[3])
+        if gap.is_none() || gap.unwrap() > 4294967295 { return bad_rule_input(p, e, 3, "Enter a valid gap in mm or mil.") }
+        value.gap_nm = gap.unwrap() as u32
+    }
+    if str.trim(&fields[4]).len() != 0 {
+        value.skew_nm = match rule_measure(&fields[4]) {
+            Some(n) => n, None => return bad_rule_input(p, e, 4, "Enter the maximum length difference in mm or mil."),
+        }
+    }
+    define_pair(p, index, value)
+}
+
+fn change_constraint(p: &mut Project, e: &mut ed.Editor) -> bool {
+    let v = &e.hierarchy
+    let row = &v.target
+    if v.rule_edit && !rule_target(p, row) { return fail(p, "The selected rule changed. Reopen Rules.") }
+    let i = if v.rule_edit { row.index } else { NONE }
+    match v.form {
+        ed.H_RULE_POLICY => class_order(p, !v.rule_priority),
+        ed.H_RULE_CLASS => read_class_inputs(p, e, i),
+        ed.H_RULE_PAIR => read_pair_inputs(p, e, i),
+        ed.H_RULE_LINK => {
+            let mode = str.trim(&v.values[2])
+            let pattern = str.eq_ignore_case(mode, "pattern")
+            if !pattern && !str.eq_ignore_case(mode, "net") {
+                return bad_rule_input(p, e, 2, "Choose net or pattern.")
+            }
+            define_assignment(p, i, str.trim(&v.values[0]), str.trim(&v.values[1]), pattern)
+        }
+        ed.H_RULE_DROP => match row.kind {
+            ed.H_RULE_CLASS => drop_class(p, i),
+            ed.H_RULE_LINK => drop_assignment(p, i),
+            ed.H_RULE_PAIR => drop_pair(p, i),
+            _ => fail(p, "Select a rule to remove"),
+        },
+        _ => fail(p, "Unknown rule operation"),
+    }
+}
+
+// Existing ERC errors do not prevent rule edits, but replacing one error
+// with another is unsafe even when the totals happen to match.
+fn check_rule_errors(old: &Project, p: &mut Project) -> bool {
+    if p.errors == 0 { return true }
+    var messages = intern.new()
+    var counts: [map.Slot<(usize, u64, u32), usize>; >..] = []
+    for item in &old.issues {
+        if !item.error { continue }
+        let id = intern.intern(&mut messages, &item.message)
+        let key = (item.sheet, item.uid, id)
+        let n = map.get(&counts, key).unwrap_or(0)
+        let _ = map.insert(&mut counts, key, n + 1)
+    }
+    var checked: usize = 0
+    for issue in &p.issues {
+        if !issue.error { continue }
+        let id = intern.intern(&mut messages, &issue.message)
+        let key = (issue.sheet, issue.uid, id)
+        let n = map.get(&counts, key).unwrap_or(0)
+        if n == 0 { return fail(p, &issue.message) }
+        let _ = map.insert(&mut counts, key, n - 1)
+        checked += 1
+    }
+    checked == p.errors || fail(p, "Too many errors to verify this rule change")
+}
+
+fn save_constraint(p: &mut Project, e: &mut ed.Editor) -> bool {
+    let v = &mut e.hierarchy
+    if e.revision != v.edit_revision { return show_status(e, "Drawing changed. Cancel and reopen Rules.") }
+    var old = empty()
+    copy_manifest(&mut old, p)
+    if !compile(&mut old) { return show_status(e, &old.error) }
+    if v.rule_edit && v.target.kind == ed.H_RULE_CLASS && !compile(p) { return show_status(e, &p.error) }
+    if !change_constraint(p, e) || !compile(p) || !check_rule_errors(&old, p) { return show_status(e, &p.error) }
+    if !current_project(&old) || !current_project(p) { return show_status(e, "Project changed. Cancel and refresh the navigator.") }
+    let active = active_page(p, &e.path, &v.active)
+    if active != NONE && ed.dirty(e) {
+        if !compile_active(&mut old, active, ed.committed(e)) { return show_status(e, &old.error) }
+        if !compile_active(p, active, ed.committed(e)) || !check_rule_errors(&old, p) { return show_status(e, &p.error) }
+    }
+    if !save(p) { return show_status(e, &p.error) }
+    let code = v.form
+    let prior = e.row
+    let _ = ed.hierarchy_tab(e, ed.RULES_TAB)
+    if !refresh_view(e, false) { return false }
+    if code == ed.H_RULE_DROP || code == ed.H_RULE_POLICY {
+        e.row = prior.min(v.matches.len().max(1) - 1)
+        return true
+    }
+    let field: usize = if code == ed.H_RULE_LINK { 1 } else { 0 }
+    for i in 0..v.matches.len() {
+        let row = &v.rows[v.matches[i]]
+        if row.kind != code || !str.eq(&row.name, str.trim(&v.values[field])) { continue }
+        if code == ed.H_RULE_LINK && (!str.eq(&row.scope, str.trim(&v.values[0])) ||
+            str.eq(&row.detail, "Pattern") != str.eq_ignore_case(str.trim(&v.values[2]), "pattern")) { continue }
+        e.row = i
+        break
+    }
+    true
+}

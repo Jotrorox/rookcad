@@ -1,0 +1,157 @@
+// The navigator edits one row at a time. Editing reuses the same fields
+// as adding a row, with the original identity kept separately in target.
+pub const H_RULE_CLASS: u8 = 20
+pub const H_RULE_LINK: u8 = 21
+pub const H_RULE_PAIR: u8 = 22
+pub const H_RULE_DROP: u8 = 23
+pub const H_RULE_POLICY: u8 = 24
+pub const H_RULE_EDIT: u8 = 25
+pub const H_RULE_NETS: u8 = 26
+pub const H_RULE_FIELDS: usize = 19
+pub type HierarchyValues = [[u8; ..512]; H_RULE_FIELDS]
+pub const EMPTY_HIERARCHY_VALUES: HierarchyValues = [[]; H_RULE_FIELDS]
+pub const RULE_ACTIONS: [u8; 6] = [H_RULE_CLASS, H_RULE_LINK, H_RULE_PAIR, H_RULE_EDIT, H_RULE_DROP, H_RULE_NETS]
+pub const RULE_PAGES: [usize; 4] = [0, 8, 14, H_RULE_FIELDS]
+
+pub fn rule_form(code: u8) -> bool { code >= H_RULE_CLASS && code <= H_RULE_POLICY }
+
+pub fn class_page(input: usize) -> usize {
+    if input >= RULE_PAGES[2] { 2 } else if input >= RULE_PAGES[1] { 1 } else { 0 }
+}
+
+pub fn rule_action(e: &mut Editor, code: u8) -> u8 {
+    if e.hierarchy.manifest.len() == 0 { return 0 }
+    if (code == H_RULE_EDIT || code == H_RULE_DROP || code == H_RULE_NETS) && e.row >= e.hierarchy.matches.len() { return 0 }
+    e.hierarchy.request = code
+    PROJECT_REFRESH
+}
+
+use str
+
+pub struct RuleCell { pub left: f32, pub top: f32, pub width: f32 }
+
+pub fn rule_count(form: u8, input: usize) -> (usize, usize) {
+    if form == H_RULE_CLASS {
+        let page = class_page(input)
+        return (RULE_PAGES[page], RULE_PAGES[page + 1])
+    }
+    (0, hierarchy_fields(form))
+}
+
+pub fn rule_cell(form: u8, k: usize, w: f32) -> RuleCell {
+    let full = w - 40.0
+    let half = (full - 18.0) * 0.5
+    var cell = RuleCell { left: 20.0, top: 96.0, width: full }
+    if form == H_RULE_LINK {
+        cell.top += k as f32 * 90.0
+        if k == 0 { cell.width = full - 104.0 }
+    } else if form == H_RULE_CLASS || (form == H_RULE_PAIR && k > 0) {
+        let n = if form == H_RULE_CLASS { k - RULE_PAGES[class_page(k)] } else { k + 1 }
+        cell.top += (n / 2) as f32 * 78.0
+        cell.left += (n % 2) as f32 * (half + 18.0)
+        cell.width = half
+    }
+    cell
+}
+
+fn next_rule_class(e: &mut Editor, up: bool) {
+    let v = &mut e.hierarchy
+    let n = v.rows.len()
+    var start: usize = 0
+    for i in 0..n {
+        if v.rows[i].kind == H_RULE_CLASS && str.eq(&v.rows[i].name, &v.values[0]) { start = i
+            break }
+    }
+    for i in 1..n + 1 {
+        let row = &v.rows[if up { (start + n - i) % n } else { (start + i) % n }]
+        if row.kind == H_RULE_CLASS {
+            v.values[0].clear()
+            v.values[0].extend(&row.name)
+            hierarchy_input(e, 0)
+            return
+        }
+    }
+}
+
+pub fn constraint_click(e: &mut Editor, x: f32, y: f32, w: f32) -> u8 {
+    let form = e.hierarchy.form
+    if form == H_RULE_CLASS && y >= 46.0 && y < 78.0 && x >= 20.0 && x < w - 20.0 {
+        let page = (((x - 20.0) * 3.0 / (w - 40.0)) as usize).min(2)
+        hierarchy_input(e, RULE_PAGES[page])
+        return 0
+    }
+    if form == H_RULE_PAIR && x >= 20.0 && x < 198.0 && y >= 348.0 && y < 380.0 {
+        let v = &mut e.hierarchy
+        let up = v.values[1]
+        v.values[1] = v.values[2]
+        v.values[2] = up
+        hierarchy_input(e, 1)
+        return 0
+    }
+    if form == H_RULE_LINK {
+        if x >= w - 114.0 && x < w - 20.0 && y >= 120.0 && y < 154.0 {
+            next_rule_class(e, x < w - 68.0)
+            return 0
+        }
+    }
+    let (a, b) = rule_count(form, e.hierarchy.input)
+    for k in a..b {
+        let item = rule_cell(form, k, w)
+        if x >= item.left && x < item.left + item.width && y >= item.top && y < item.top + 60.0 {
+            let n = rule_choices(form, k)
+            if n > 0 && y >= item.top + 24.0 {
+                let choice = ((x - item.left) * n as f32 / item.width) as usize
+                choose_rule_option(e, k, choice.min(n - 1))
+                if form == H_RULE_LINK { hierarchy_input(e, 1) }
+            } else { hierarchy_input(e, k) }
+            return 0
+        }
+    }
+    0
+}
+
+use win.Key
+
+pub fn rule_choices(form: u8, k: usize) -> usize {
+    if form == H_RULE_LINK && k == 2 { 2 } else if form == H_RULE_CLASS && k == 16 { 6 } else { 0 }
+}
+
+pub fn rule_choice(v: &Hierarchy, k: usize) -> usize {
+    if v.form == H_RULE_LINK { return if str.eq_ignore_case(&v.values[k], "pattern") { 1 } else { 0 } }
+    let code = str.parse_u32(&v.values[k]).unwrap_or(5)
+    if code > 4 { 0 } else { code as usize + 1 }
+}
+
+fn choose_rule_option(e: &mut Editor, k: usize, i: usize) {
+    let v = &mut e.hierarchy
+    v.values[k].clear()
+    if v.form == H_RULE_LINK { v.values[k].extend(if i == 0 { "net" } else { "pattern" }) } else if i > 0 { v.values[k].push(47 + i as u8).unwrap() }
+    v.status.clear()
+    hierarchy_input(e, k)
+}
+
+fn rule_option_key(e: &mut Editor, key: Key) -> bool {
+    let v = &e.hierarchy
+    let n = rule_choices(v.form, v.input)
+    if n == 0 { return false }
+    let old = rule_choice(v, v.input)
+    let next = match key {
+        Key.Left | Key.Up => (old + n - 1) % n,
+        Key.Right | Key.Down | Key.Space => (old + 1) % n,
+        Key.Home | Key.Backspace | Key.Delete => 0,
+        Key.End => n - 1,
+        _ => return false,
+    }
+    choose_rule_option(e, v.input, next)
+    true
+}
+
+fn rule_option_text(e: &mut Editor, bytes: &[u8]) -> bool {
+    let v = &e.hierarchy
+    if rule_choices(v.form, v.input) == 0 { return false }
+    if v.form == H_RULE_LINK {
+        if str.eq_ignore_case(bytes, "pattern") || str.eq_ignore_case(bytes, "p") { choose_rule_option(e, 2, 1) }
+        if str.eq_ignore_case(bytes, "net") || str.eq_ignore_case(bytes, "n") { choose_rule_option(e, 2, 0) }
+    } else if bytes.len() == 1 && bytes[0] >= 48 && bytes[0] <= 52 { choose_rule_option(e, 16, (bytes[0] - 47) as usize) }
+    true
+}

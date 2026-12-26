@@ -1,0 +1,109 @@
+use editor as ed
+use str
+use fmt
+use str.utf8
+
+fn class_summary(p: &Project, i: usize, total: usize, rank: usize) -> ed.ProjectRow {
+    let c = &p.classes[i]
+    var v = ed.project_row()
+    v.kind = ed.H_RULE_CLASS
+    v.accent = 1
+    v.name.extend(&c.name)
+    v.index = i
+    let amount = fmt.text(n = 40, "{} {}", total, if total == 1 { "net" } else { "nets" })
+    v.detail.extend(fmt.bytes(&amount))
+    if specified(c, 0) {
+        v.detail.extend("    W ")
+        v.detail.extend(&rule_metric(c.width_nm as u64))
+    }
+    if specified(c, 1) {
+        v.detail.extend("    C ")
+        v.detail.extend(&rule_metric(c.clearance_nm as u64))
+    }
+    if specified(c, 0) || specified(c, 1) { v.detail.extend(" mm") }
+    if str.eq(&c.name, "Default") { v.scope.extend("Fallback") } else {
+        let priority = fmt.text(n = 40, "Class   ·   {}", rank)
+        v.scope.extend(fmt.bytes(&priority))
+    }
+    v
+}
+
+fn assignment_summary(p: &Project, i: usize) -> ed.ProjectRow {
+    let a = &p.assignments[i]
+    var v = ed.project_row()
+    v.kind = ed.H_RULE_LINK
+    v.indent = 1
+    v.index = i
+    v.name.extend(&a.signal)
+    v.detail.extend(if a.pattern { "Pattern" } else { "Net or bus" })
+    v.scope.extend(&p.classes[a.class].name)
+    v
+}
+
+fn pair_summary(p: &Project, i: usize) -> ed.ProjectRow {
+    let pair = &p.pairs[i]
+    var v = ed.project_row()
+    v.kind = ed.H_RULE_PAIR
+    v.accent = 3
+    v.index = i
+    v.name.extend(&pair.name)
+    let endpoints = fmt.text(n = 1100, "+ {}    − {}", &pair.positive, &pair.negative)
+    let text = fmt.bytes(&endpoints)
+    v.detail.extend(&text[0..utf8.valid_up_to(&text[0..text.len().min(640)])])
+    v.scope.extend("Differential pair")
+    v
+}
+
+fn show_rules(p: &Project, v: &mut ed.Hierarchy) {
+    v.rule_priority = p.priority_classes
+    v.edit_time = p.changed
+    v.edit_size = p.bytes
+    var first: [usize; >..] = []
+    var next: [usize; >..] = []
+    var count: [usize; >..] = []
+    for _i in 0..p.classes.len() { first.push(NONE)
+        count.push(0) }
+    for _i in 0..p.assignments.len() { next.push(NONE) }
+    var n = p.assignments.len()
+    while n > 0 {
+        n -= 1
+        let key = p.assignments[n].class
+        next[n] = first[key]
+        first[key] = n
+    }
+    for m in &p.memberships { count[m.class] += 1 }
+    if p.default_class != NONE {
+        count[p.default_class] = 0
+        for net in &p.nets {
+            if net.class == p.default_class || uses_default(p, &net, &assigned_settings(p, &net)) ||
+                (net.class_count > 0 && p.memberships[net.class_start + net.class_count - 1].class == p.default_class) {
+                count[p.default_class] += 1
+            }
+        }
+    }
+    var rank: usize = 0
+    for j in 0..p.classes.len() + 1 {
+        if j == p.default_class { continue }
+        let i = if j == p.classes.len() { p.default_class } else { j }
+        if i == NONE { continue }
+        rank += 1
+        if !add_row(v, class_summary(p, i, count[i], rank)) { return }
+        var k = first[i]
+        while k != NONE {
+            if !add_row(v, assignment_summary(p, k)) { return }
+            k = next[k]
+        }
+    }
+    for i in 0..p.pairs.len() { if !add_row(v, pair_summary(p, i)) { return } }
+}
+
+fn filtered_net(p: &Project, v: &ed.Hierarchy, i: usize) -> bool {
+    if v.net_filter.len() == 0 { return true }
+    let net = &p.nets[i]
+    if v.net_kind == ed.H_RULE_LINK { return net.selected_rule }
+    if v.net_kind == ed.H_RULE_PAIR { return net.pair != NONE && str.eq(&p.pairs[net.pair].name, &v.net_filter) }
+    for j in net.class_start..net.class_start + net.class_count {
+        if str.eq(&p.classes[p.memberships[j].class].name, &v.net_filter) { return true }
+    }
+    str.eq(&v.net_filter, "Default") && p.default_class != NONE && uses_default(p, net, &assigned_settings(p, net))
+}

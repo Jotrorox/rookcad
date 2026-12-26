@@ -1,0 +1,191 @@
+use hierarchy as h
+use editor as ed
+use project
+use os.temp
+use os.dir
+use win
+use win.Key
+use str
+use fmt
+
+fn open_rule(e: &mut ed.Editor) -> bool {
+    var recovery = project.recovery()
+    h.choose_row(e, &mut recovery)
+}
+
+fn rule_editor_start(e: &mut ed.Editor, path: h.Path) {
+    ed.start(e)
+    ed.resize(e, 900.0, 640.0, 1.0)
+    e.hierarchy.manifest = path
+    let _ = ed.hierarchy_tab(e, ed.RULES_TAB)
+    assert(h.refresh_view(e, false))
+}
+
+fn fill_rule(e: &mut ed.Editor, i: usize, text: &[u8]) {
+    ed.hierarchy_input(e, i)
+    if text.len() == 0 { let _ = ed.hierarchy_key(e, Key.Backspace, win.NO_MODS) } else { ed.hierarchy_text(e, text) }
+}
+
+fn save_rule_ok(e: &mut ed.Editor) {
+    let ok = h.submit_form(e)
+    if !ok { fmt.println("Rule error {}", &e.hierarchy.status) }
+    assert(ok && e.hierarchy.tab == ed.RULES_TAB && e.hierarchy.form == 0)
+}
+
+#[test]
+fn rule_lengths_accept_exact_metric_and_imperial_units_across_the_full_range() {
+    for k in [0 as u64, 1, 150001, 150000, 4294967295, 8000000000000000, 18446744073709551615] {
+        assert(h.rule_measure(&h.rule_metric(k)) == Some(k))
+    }
+    assert(h.rule_measure("6 mil") == Some(152400 as u64))
+    assert(h.rule_measure(".025in") == Some(635000 as u64))
+    assert(h.rule_measure("12.5 µm") == Some(12500 as u64))
+    assert(h.rule_measure(" 12.5UM ") == Some(12500 as u64))
+    assert(h.rule_measure("0.001001 mm") == Some(1001 as u64))
+    assert(h.rule_measure("10nm") == Some(10 as u64))
+    for value in ["", "cm", "-0.15", ".1nm", "nan", "0.12.3", ".", "18446744073709.551616", "1.001 mil"] {
+        assert(h.rule_measure(value).is_none())
+    }
+}
+
+#[test]
+fn project_rules_tab_edits_dimensions_assignments_and_pair_targets() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rule-editor-", &mut root).unwrap()
+    var p = h.empty()
+    let path = hierarch_location(&root, "design.rookpro")
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro") && h.write(&p, &path))
+    var e = ed.init()
+    rule_editor_start(&mut e, path)
+    assert(e.hierarchy.matches.len() == 4 && ed.hierarchy_actions(&e).len() == ed.MAX_PROJECT_ACTIONS)
+    assert(ed.hierarchy_key(&mut e, Key.Right, win.NO_MODS) == ed.PROJECT_REFRESH && e.hierarchy.tab == ed.SHEETS_TAB)
+    assert(ed.hierarchy_key(&mut e, Key.Left, win.NO_MODS) == ed.PROJECT_REFRESH && e.hierarchy.tab == ed.RULES_TAB)
+    assert(h.refresh_view(&mut e, false))
+    assert(h.start_form(&mut e, ed.H_RULE_POLICY, ""))
+    save_rule_ok(&mut e)
+    assert(e.hierarchy.rule_priority)
+    assert(open_rule(&mut e) && e.hierarchy.form == ed.H_RULE_CLASS)
+    assert(str.eq(&e.hierarchy.values[2], "0.25"))
+    fill_rule(&mut e, 2, "6mil")
+    fill_rule(&mut e, 3, "0")
+    fill_rule(&mut e, 4, "0.6")
+    fill_rule(&mut e, 5, "0.7")
+    assert(!h.submit_form(&mut e) && e.hierarchy.input == 5 && str.contains(&e.hierarchy.status, "drill"))
+    fill_rule(&mut e, 5, ".25")
+    assert(ed.hierarchy_key(&mut e, Key.PageDown, win.NO_MODS) == 0 && e.hierarchy.input == 8)
+    ed.hierarchy_text(&mut e, "0.17")
+    fill_rule(&mut e, 9, ".2")
+    fill_rule(&mut e, 10, ".22")
+    fill_rule(&mut e, 11, "90")
+    fill_rule(&mut e, 12, "84mm")
+    fill_rule(&mut e, 13, "Low skew")
+    let _ = ed.hierarchy_key(&mut e, Key.Tab, win.NO_MODS)
+    assert(e.hierarchy.input == 14)
+    fill_rule(&mut e, 14, "8 mil")
+    fill_rule(&mut e, 15, "14mil")
+    fill_rule(&mut e, 16, "2")
+    fill_rule(&mut e, 17, "#2a6391")
+    fill_rule(&mut e, 18, "rgba(0, 0, 256, 1)")
+    assert(!h.submit_form(&mut e) && e.hierarchy.input == 18)
+    fill_rule(&mut e, 18, "rgba(32, 90, 8, 0.500)")
+    save_rule_ok(&mut e)
+    assert(h.load(&mut p, &path) && h.compile(&mut p))
+    let v = h.effective_class(&p, h.find_net(&p, "IN1").unwrap())
+    assert(v.width_nm == 152400 && v.clearance_nm == 0 && h.specified(&v, 1))
+    assert(v.impedance_ohms == 90 && v.max_length_nm == 84000000 && str.eq(&v.tuning_profile, "Low skew"))
+    assert(v.wire_width_nm == 203200 && v.bus_width_nm == 355600 && v.line_style == Some(2 as u8))
+    assert(str.eq(&v.schematic_color, "rgb(42, 99, 145)") && str.eq(&v.pcb_color, "rgba(32, 90, 8, 0.500)"))
+    assert(h.start_form(&mut e, ed.H_RULE_CLASS, ""))
+    fill_rule(&mut e, 0, "Inputs")
+    fill_rule(&mut e, 1, "1")
+    fill_rule(&mut e, 2, "0.12")
+    save_rule_ok(&mut e)
+    assert(e.row == 0)
+    assert(h.start_form(&mut e, ed.H_RULE_LINK, ""))
+    assert(str.eq(&e.hierarchy.values[0], "Inputs"))
+    fill_rule(&mut e, 1, "headers:DOES_NOT_EXIST")
+    assert(!h.submit_form(&mut e) && str.contains(&e.hierarchy.status, "Missing"))
+    fill_rule(&mut e, 1, "/IN?")
+    fill_rule(&mut e, 2, "pattern")
+    save_rule_ok(&mut e)
+    assert(e.row == 1 && h.start_form(&mut e, ed.H_RULE_NETS, ""))
+    assert(e.hierarchy.tab == ed.NETS_TAB && e.hierarchy.matches.len() == 2)
+    assert(ed.hierarchy_key(&mut e, Key.Escape, win.NO_MODS) == ed.PROJECT_REFRESH)
+    assert(h.refresh_view(&mut e, false) && e.hierarchy.tab == ed.RULES_TAB)
+    assert(h.start_form(&mut e, ed.H_RULE_PAIR, ""))
+    fill_rule(&mut e, 0, "Sensing")
+    fill_rule(&mut e, 1, "headers:IN1")
+    fill_rule(&mut e, 2, "headers:IN2")
+    fill_rule(&mut e, 3, ".18")
+    fill_rule(&mut e, 4, ".71")
+    save_rule_ok(&mut e)
+    assert(h.load(&mut p, &path) && h.compile(&mut p))
+    assert(h.effective_class(&p, h.find_net(&p, "IN1").unwrap()).width_nm == 120000)
+    assert(p.pairs.len() == 1 && p.pairs[0].skew_nm == 710000 && p.pairs[0].gap_nm == 180000)
+    assert(h.start_form(&mut e, ed.H_RULE_EDIT, "") && e.hierarchy.form == ed.H_RULE_PAIR)
+    fill_rule(&mut e, 3, "1.5")
+    assert(ed.hierarchy_cancel_form(&mut e) == ed.PROJECT_REFRESH && h.refresh_view(&mut e, false))
+    assert(h.load(&mut p, &path) && p.pairs[0].gap_nm == 180000)
+    assert(h.start_form(&mut e, ed.H_RULE_DROP, "") && e.hierarchy.rule_count == 1)
+    save_rule_ok(&mut e)
+    assert(h.load(&mut p, &path) && h.compile(&mut p))
+    assert(p.classes.len() == 2 && p.assignments.len() == 2 && p.pairs.len() == 1)
+    assert(h.effective_class(&p, h.find_net(&p, "IN1").unwrap()).width_nm == 152400)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn rule_edits_reject_a_substituted_error_and_stale_manifests() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rule-safe-", &mut root).unwrap()
+    let path = hierarch_location(&root, "design.rookpro")
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.define_assignment(&mut p, 0, "Signal", "headers:LOST", false))
+    assert(h.write(&p, &path))
+    var e = ed.init()
+    rule_editor_start(&mut e, path)
+    assert(e.hierarchy.errors == 1)
+    e.row = 1
+    assert(h.start_form(&mut e, ed.H_RULE_EDIT, "") && e.hierarchy.form == ed.H_RULE_LINK)
+    fill_rule(&mut e, 1, "headers:OTHER")
+    assert(!h.submit_form(&mut e) && str.contains(&e.hierarchy.status, "OTHER"))
+    assert(h.load(&mut p, &path) && str.eq(&p.assignments[0].signal, "headers:LOST"))
+    fill_rule(&mut e, 1, "headers:IN2")
+    assert(h.set_class(&mut p, "External", "", 0, 0) && h.save(&mut p))
+    assert(!h.submit_form(&mut e) && str.contains(&e.hierarchy.status, "changed on disk"))
+    assert(h.load(&mut p, &path) && p.classes.len() == 3 && str.eq(&p.assignments[0].signal, "headers:LOST"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn show_nets_matches_only_one_assignment_even_when_patterns_overlap() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-rule-probe-", &mut root).unwrap()
+    let path = hierarch_location(&root, "design.rookpro")
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.define_assignment(&mut p, h.NONE, "Signal", "/IN?", true))
+    assert(h.define_assignment(&mut p, h.NONE, "Signal", "/IN1", true))
+    assert(h.define_assignment(&mut p, h.NONE, "Signal", "headers:OUT1", false))
+    assert(h.write(&p, &path))
+    var e = ed.init()
+    rule_editor_start(&mut e, path)
+    for name in ["Signal", "headers:@IO", "/IN?", "/IN1", "headers:OUT1"] {
+        var found = false
+        for j in 0..e.hierarchy.matches.len() {
+            if str.eq(name, &e.hierarchy.rows[e.hierarchy.matches[j]].name) {
+                found = true
+                e.row = j
+                break
+            }
+        }
+        assert(found && h.start_form(&mut e, ed.H_RULE_NETS, ""))
+        let count: usize = if str.eq(name, "Signal") || str.eq(name, "headers:@IO") { 4 } else if str.eq(name, "/IN?") { 2 } else { 1 }
+        assert(e.hierarchy.matches.len() == count)
+        if count == 1 { assert(str.contains(&e.hierarchy.rows[0].name, if str.eq(name, "/IN1") { "IN1" } else { "OUT1" })) }
+        let _ = ed.hierarchy_key(&mut e, Key.Escape, win.NO_MODS)
+        assert(h.refresh_view(&mut e, false))
+    }
+    dir.remove_all(&root).unwrap()
+}
