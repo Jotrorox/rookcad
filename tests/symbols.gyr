@@ -1,0 +1,48 @@
+use sexpr as sx
+use str
+
+#[test]
+fn sexpr_tape_links_and_spans() {
+    var t = sx.tree()
+    let source = "# library\n(kicad_symbol_lib (symbol \"Ω \\\\ \\\"Q\\\"\\n\" (at -2.54 1.270001 -90))(empty)(symbol \"R\"))\r\n"
+    assert(sx.parse(&mut t, source))
+    assert(str.eq(sx.head(&t, sx.ROOT), "kicad_symbol_lib"))
+    let a = sx.child(&t, sx.ROOT, "symbol")
+    assert(str.eq(sx.arg(&t, a, 1), "Ω \\ \"Q\"\n"))
+    let at = sx.child(&t, a, "at")
+    assert(sx.nm(&t, at, 1).unwrap() == -2540000)
+    assert(sx.nm(&t, at, 2).unwrap() == 1270001)
+    assert(sx.number(&t, at, 3).unwrap() == -90.0)
+    assert(sx.nm(&t, at, 4).is_none())
+    let (begin, end) = sx.span(&t, at)
+    assert(str.eq(&source[begin..end], "(at -2.54 1.270001 -90)"))
+    let b = sx.next(&t, sx.next(&t, a))
+    assert(str.eq(sx.arg(&t, b, 1), "R"))
+    assert(sx.next(&t, b) == sx.NONE && sx.next(&t, at) == sx.NONE)
+    assert(sx.first(&t, sx.NONE) == sx.NONE && sx.next(&t, sx.NONE) == sx.NONE)
+    assert(sx.child(&t, sx.ROOT, "at") == sx.NONE)
+}
+
+#[test]
+fn sexpr_rejects_bad_input_without_leaking_partial_nodes() {
+    var t = sx.tree()
+    let bad: [&[u8]; 10] = ["", " stray ", "(a", "(a))", "(a)(b)", "(a \"unfinished)", "(a \"c\"x)", "(a \"\\", b"(a \x80)", b"(a \x00)"]
+    for s in bad {
+        assert(sx.parse(&mut t, "(good 0)"))
+        assert(!sx.parse(&mut t, s))
+        assert(t.error <= s.len() && !sx.list(&t, sx.ROOT))
+    }
+    var deep: [u8; >..] = []
+    for _i in 0..257 { deep.push(40) }
+    for _i in 0..257 { deep.push(41) }
+    assert(!sx.parse(&mut t, &deep))
+    assert(sx.parse(&mut t, "(a () .5 nan inf -inf)"))
+    assert(sx.first(&t, sx.nth(&t, sx.ROOT, 1)) == sx.NONE)
+    for i in 3..6 { assert(sx.number(&t, sx.ROOT, i).is_none()) }
+    assert(sx.millimetres("+.5").unwrap() == 500000)
+    assert(sx.millimetres("-0.0000010").unwrap() == -1)
+    assert(sx.millimetres("0.0000001").is_none())
+    assert(sx.millimetres("123456789012345678901").is_none())
+    assert(sx.millimetres("9223372036854.775807").unwrap() == 9223372036854775807)
+    assert(sx.millimetres("9223372036854.775808").is_none())
+}

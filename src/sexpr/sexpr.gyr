@@ -1,0 +1,213 @@
+use str
+use str.utf8
+use encoding.num
+
+// The tape is in source order. Sibling links skip subtrees, while spans
+// include the original parentheses or quotes for lossless document patches.
+pub const ROOT: usize = 0
+pub const NONE: usize = 0xFFFFFFFF
+const LIST: u32 = 0xFFFFFFFF
+const DEPTH: usize = 256
+struct Node { start: u32, end: u32, at: u32, size: u32, next: u32 }
+pub struct Tree { nodes: [Node; >..<], bytes: [u8; >..<], pub error: usize }
+
+pub fn tree() -> Tree { Tree { nodes: [], bytes: [], error: NONE } }
+
+pub fn list(t: &Tree, id: usize) -> bool {
+    id < t.nodes.len() && t.nodes[id].size == LIST
+}
+
+pub fn span(t: &Tree, id: usize) -> (usize, usize) {
+    if id >= t.nodes.len() { return (0, 0) }
+    (t.nodes[id].start as usize, t.nodes[id].end as usize)
+}
+
+pub fn text(t: &Tree, id: usize) -> &[u8] {
+    if id >= t.nodes.len() || t.nodes[id].size == LIST { return "" }
+    let i = t.nodes[id].at as usize
+    &t.bytes[i..i + t.nodes[id].size as usize]
+}
+
+pub fn first(t: &Tree, id: usize) -> usize {
+    if !list(t, id) || id + 1 >= t.nodes.len() || t.nodes[id + 1].start >= t.nodes[id].end { return NONE }
+    id + 1
+}
+
+pub fn next(t: &Tree, id: usize) -> usize {
+    if id >= t.nodes.len() || t.nodes[id].next == 0 { return NONE }
+    t.nodes[id].next as usize
+}
+
+pub fn nth(t: &Tree, id: usize, n: usize) -> usize {
+    var k = first(t, id)
+    for _i in 0..n {
+        if k == NONE { break }
+        k = next(t, k)
+    }
+    k
+}
+
+pub fn arg(t: &Tree, id: usize, n: usize) -> &[u8] { text(t, nth(t, id, n)) }
+pub fn head(t: &Tree, id: usize) -> &[u8] { text(t, first(t, id)) }
+
+pub fn child(t: &Tree, id: usize, key: &[u8]) -> usize {
+    var k = first(t, id)
+    while k != NONE {
+        if list(t, k) && str.eq(head(t, k), key) { return k }
+        k = next(t, k)
+    }
+    NONE
+}
+
+pub fn number(t: &Tree, id: usize, n: usize) -> Option<f64> {
+    let v = match str.parse_f64_bits(arg(t, id, n)) { Some(v) => v, None => return None }
+    if (v >> 52) & 2047 == 2047 { None } else { Some(num.from_bits(v)) }
+}
+
+// File coordinates are decimal millimetres. Reject a fractional nanometre
+// rather than silently making two different electrical anchors coincide.
+pub fn millimetres(s: &[u8]) -> Option<i64> {
+    if s.len() == 0 { return None }
+    let negative = s[0] == 45
+    var i: usize = if negative || s[0] == 43 { 1 } else { 0 }
+    var value: i64 = 0
+    var decimal = false
+    var digit = false
+    var remaining: usize = 6
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == 46 && !decimal { decimal = true
+            continue }
+        if c < 48 || c > 57 { return None }
+        digit = true
+        if decimal {
+            if remaining == 0 {
+                if c != 48 { return None }
+                continue
+            }
+            remaining -= 1
+        }
+        let d = (c - 48) as i64
+        if value > (9223372036854775807 - d) / 10 { return None }
+        value = value * 10 + d
+    }
+    if !digit { return None }
+    for _i in 0..remaining {
+        if value > 922337203685477580 { return None }
+        value *= 10
+    }
+    Some(if negative { -value } else { value })
+}
+
+pub fn nm(t: &Tree, id: usize, n: usize) -> Option<i64> { millimetres(arg(t, id, n)) }
+
+fn whitespace(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn quoted(t: &mut Tree, s: &[u8], start: usize) -> usize {
+    var i = start + 1
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == 34 { return i }
+        if c != 92 {
+            t.bytes.push(c)
+            continue
+        }
+        if i >= s.len() { break }
+        let ch = s[i]
+        i += 1
+        match ch {
+            34 | 92 => t.bytes.push(ch),
+            110 => t.bytes.push(10),
+            114 => t.bytes.push(13),
+            116 => t.bytes.push(9),
+            _ => {
+                // Keep unknown escapes intact, including Windows paths.
+                t.bytes.push(92)
+                t.bytes.push(ch)
+            }
+        }
+    }
+    NONE
+}
+
+fn read(t: &mut Tree, s: &[u8]) -> bool {
+    t.error = 0
+    if s.len() == 0 || s.len() >= NONE || !t.bytes.try_reserve(s.len()) { return false }
+    let valid = utf8.valid_up_to(s)
+    if valid != s.len() { t.error = valid
+        return false }
+    if let Some(i) = str.find(s, 0) { t.error = i
+        return false }
+
+    var open: [usize; DEPTH] = [0; DEPTH]
+    var last: [usize; DEPTH] = [0; DEPTH]
+    var depth: usize = 0
+    var i: usize = if str.starts_with(s, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while i < s.len() {
+        let c = s[i]
+        if whitespace(c) { i += 1
+            continue }
+        if c == 59 || c == 35 {
+            while i < s.len() && s[i] != 10 && s[i] != 13 { i += 1 }
+            continue
+        }
+        t.error = i
+        if c == 41 {
+            if depth == 0 { return false }
+            depth -= 1
+            i += 1
+            t.nodes[open[depth]].end = i as u32
+            continue
+        }
+        if depth == 0 && (t.nodes.len() != 0 || c != 40) { return false }
+        if !t.nodes.try_reserve(1) { return false }
+        let k = t.nodes.len()
+        if depth > 0 {
+            let previous = last[depth - 1]
+            if previous != 0 { t.nodes[previous].next = k as u32 }
+            last[depth - 1] = k
+        }
+        let start = i
+        let at = t.bytes.len()
+        var size = LIST
+        if c == 40 {
+            if depth >= DEPTH { return false }
+            last[depth] = 0
+            open[depth] = k
+            depth += 1
+            i += 1
+        } else {
+            if c == 34 {
+                i = quoted(t, s, start)
+                if i == NONE { return false }
+                if i < s.len() && !whitespace(s[i]) && s[i] != 40 && s[i] != 41 { return false }
+            } else {
+                while i < s.len() && !whitespace(s[i]) && s[i] != 40 && s[i] != 41 {
+                    if s[i] < 32 || s[i] == 34 { return false }
+                    i += 1
+                }
+                t.bytes.extend(&s[start..i])
+            }
+            size = (t.bytes.len() - at) as u32
+        }
+        t.nodes.push(Node { start: start as u32, end: i as u32, at: at as u32, size: size, next: 0 })
+    }
+    t.error = s.len()
+    depth == 0 && t.nodes.len() > 0
+}
+
+// Parse one complete list. A failed parse leaves an empty tree and the
+// offending byte position in error. The source can be dropped on return.
+pub fn parse(t: &mut Tree, s: &[u8]) -> bool {
+    t.nodes.clear()
+    t.bytes.clear()
+    if read(t, s) {
+        t.error = NONE
+        return true
+    }
+    t.nodes.clear()
+    t.bytes.clear()
+    false
+}
