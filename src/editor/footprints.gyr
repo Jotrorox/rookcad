@@ -1,4 +1,6 @@
 use circuit as c
+use collections.vec
+use os.clock
 use footprints as fp
 use str
 use win
@@ -13,6 +15,7 @@ pub const FP_ROW: f32 = 44.0
 pub struct Packages {
     pub roots: fp.Roots, pub catalog: fp.Catalog, pub model: fp.Model, pub report: fp.Report,
     pub issue: fp.Issue, pub query: [u8; ..256], pub filters: [u8; ..512],
+    pub filter_problem: u8, last_draw: u64,
     pub filtered: bool, pub all: bool, pub marked: bool, pub complete: bool,
     pub failures: usize, pub target: usize, pub selected: usize,
     pub zoom: f32, pub dx: f32, pub dy: f32,
@@ -24,6 +27,7 @@ fn packages() -> Packages {
     Packages {
         roots: fp.EMPTY_ROOTS, catalog: fp.catalog(), model: fp.model(), report: fp.report(),
         issue: fp.Issue { id: c.NONE, code: fp.NOT_ASSIGNABLE, number: [] },
+        filter_problem: fp.OK, last_draw: 0,
         query: [], filters: [], filtered: false, all: false, marked: false, complete: false,
         failures: 0, target: c.NONE, selected: 0, zoom: 1.0, dx: 0.0, dy: 0.0,
         scanned: false, repair: false, previous: 0, first: 0, session: 0, revision: 0,
@@ -130,6 +134,9 @@ fn search_packages(e: &mut Editor, current: bool) {
     } else {
         let _ = fp.search(&mut e.packages.catalog, &e.packages.query)
     }
+    if fp.pending(&e.packages.catalog) {
+        fp.advance_filter(&mut e.packages.catalog, &e.packages.roots, clock.monotonic_us() + 1000)
+    }
     let i = e.packages.target
     if current && i < e.sheet.parts.len() && e.sheet.parts[i].footprint.len() != 0 {
         for j in 0..package_rows(e) {
@@ -143,10 +150,14 @@ fn search_packages(e: &mut Editor, current: bool) {
     preview_package(e)
 }
 
-fn inspect_packages(e: &mut Editor, row: usize) {
-    let _ = fp.inspect(&mut e.packages.report, &e.sheet, &e.packages.roots, e.packages.all)
+fn inspect_packages(e: &mut Editor, row: usize, show_passing: bool) {
+    let valid = fp.inspect(&mut e.packages.report, &e.sheet, &e.packages.roots, true)
+    if valid && show_passing && e.packages.report.checked > 0 { e.packages.all = true }
     e.packages.failures = 0
     for v in &e.packages.report.issues { if v.code != fp.OK { e.packages.failures += 1 } }
+    if !e.packages.all {
+        vec.retain(&mut e.packages.report.issues, fn(v: fp.Issue) -> bool { v.code != fp.OK })
+    }
     e.row = if package_rows(e) == 0 { 0 } else { row.min(package_rows(e) - 1) }
     e.packages.first = package_first(e)
     preview_package(e)
@@ -156,11 +167,12 @@ pub fn refresh_packages(e: &mut Editor) {
     e.packages.roots = fp.discover()
     e.packages.scanned = false
     if e.menu == FP_CHECK {
-        inspect_packages(e, e.row)
+        inspect_packages(e, e.row, false)
     } else {
+        let compatible = fp.matching(&e.packages.catalog)
         e.packages.complete = fp.scan(&mut e.packages.catalog, &e.packages.roots)
         e.packages.scanned = true
-        search_packages(e, true)
+        if compatible { package_compatible(e) } else { search_packages(e, true) }
     }
 }
 
@@ -177,10 +189,12 @@ fn open_packages(e: &mut Editor, code: u8) {
     e.packages.repair = false
     e.packages.target = c.NONE
     e.packages.selected = 0
+    e.packages.filter_problem = fp.OK
+    if fp.matching(&e.packages.catalog) { let _ = fp.match_selection(&mut e.packages.catalog, &e.sheet, &[]) }
     if code == FP_CHECK {
         e.packages.all = false
         if !fp.ready(&e.packages.roots) { e.packages.roots = fp.discover() }
-        inspect_packages(e, 0)
+        inspect_packages(e, 0, true)
         return
     }
     e.packages.query.clear()
@@ -208,11 +222,37 @@ pub fn package_switch(e: &mut Editor) {
 pub fn package_filter(e: &mut Editor) {
     if e.menu == FP_CHECK {
         e.packages.all = !e.packages.all
-        inspect_packages(e, 0)
+        inspect_packages(e, 0, false)
     } else if e.packages.filters.len() != 0 {
         e.packages.filtered = !e.packages.filtered
         search_packages(e, true)
     }
+}
+
+pub fn package_compatible(e: &mut Editor) {
+    if e.menu != FP_BROWSE || !package_valid(e) || e.packages.selected == 0 { return }
+    var ids: [usize; >..<] = []
+    if !fp.matching(&e.packages.catalog) { package_targets(&mut ids, e) }
+    let v = fp.match_selection(&mut e.packages.catalog, &e.sheet, &ids)
+    e.packages.filter_problem = if ids.len() == 0 { fp.OK } else { v.code }
+    search_packages(e, true)
+}
+
+// Yield between files to keep input, background analysis and autosave
+// responsive. A changing result count needs a redraw only occasionally.
+pub fn poll_packages(e: &mut Editor, now: u64, deadline: &mut u64) -> bool {
+    if e.menu != FP_BROWSE || !package_valid(e) || !fp.pending(&e.packages.catalog) { return false }
+    let before = package_rows(e)
+    fp.advance_filter(&mut e.packages.catalog, &e.packages.roots, clock.monotonic_us() + 2000)
+    let first = before == 0 && package_rows(e) != 0
+    if first { preview_package(e) }
+    let done = !fp.pending(&e.packages.catalog)
+    if !done && (deadline == 0 || deadline > now + 2500) { deadline = now + 2500 }
+    if done || first || now >= e.packages.last_draw + 100000 {
+        e.packages.last_draw = now
+        return true
+    }
+    false
 }
 
 pub fn package_locate(e: &mut Editor) {
@@ -262,7 +302,7 @@ pub fn package_primary(e: &mut Editor) {
         e.menu = FP_CHECK
         e.packages.revision = e.revision
         e.packages.repair = false
-        inspect_packages(e, e.packages.previous)
+        inspect_packages(e, e.packages.previous, false)
     } else {
         cancel(e)
         note(e, if ids.len() > 0 { "Assigned footprint" } else { "Footprint is already assigned" })
@@ -333,6 +373,7 @@ fn footprint_key(e: &mut Editor, k: Key, mods: win.Mods) {
             let n = win.clipboard_get(&mut data)
             type_text(e, str.trim(&data[0..n]))
         },
+        Key.P => if control { package_compatible(e) },
         Key.R => if control { refresh_packages(e) },
         Key.F => if control { package_filter(e) },
         Key.L => if e.menu == FP_CHECK { package_locate(e) },

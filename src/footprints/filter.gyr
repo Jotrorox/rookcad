@@ -1,0 +1,107 @@
+use circuit as c
+use collections.vec
+use os.clock
+use str
+
+// A browser keeps the sorted pin-number set once, after its catalog's
+// identifier strings. Prefixing each number with its length distinguishes
+// e.g. [1, 23] and [12, 3]. No lossy fingerprint participates in a match.
+fn same_number(index: &Catalog, offset: &mut usize, number: &[u8]) -> bool {
+    if offset >= index.text.len() || index.text[offset] as usize != number.len() { return false }
+    let start = offset + 1
+    offset = start + number.len()
+    offset <= index.text.len() && str.eq(&index.text[start..offset], number)
+}
+
+fn common_pins(index: &mut Catalog, s: &c.Sheet, ids: &[usize]) -> Issue {
+    if ids.len() == 0 { return issue(c.NONE, NOT_ASSIGNABLE, "") }
+    var parts = Packages { first: [], next: [] }
+    group(&mut parts, s)
+    var done: [bool; >..] = []
+    for _i in 0..s.parts.len() { done.push(false) }
+    var numbers: [Number; >..<] = []
+    for i in ids {
+        if i >= s.parts.len() || !on_board(&s.parts[i]) { return issue(i, NOT_ASSIGNABLE, "") }
+        if done[i] { continue }
+        numbers.clear()
+        var j = i
+        loop {
+            let p = &s.parts[j]
+            for k in 0..c.count(p) {
+                let pin = c.terminal_number(s, p, k)
+                if pin.len() == 0 || pin.len() > 64 { return issue(j, MISSING_PAD, pin) }
+                var number: Number = []
+                number.extend(pin)
+                numbers.push(number)
+            }
+            done[j] = true
+            j = parts.next[j]
+            if j == i { break }
+        }
+        vec.sort(&mut numbers, fn(a: Number, b: Number) -> bool { str.less(&a, &b) })
+        vec.dedup_by(&mut numbers, fn(a: Number, b: Number) -> bool { str.eq(&a, &b) })
+        if i == ids[0] {
+            index.required = numbers.len()
+            for n in &numbers {
+                index.text.push(n.len() as u8)
+                index.text.extend(&n)
+            }
+        } else {
+            if index.required != numbers.len() { return issue(i, DIFFERENT_PINS, "") }
+            var offset = index.text_end
+            for n in &numbers {
+                if !same_number(index, &mut offset, &n) { return issue(i, DIFFERENT_PINS, "") }
+            }
+        }
+    }
+    issue(ids[0], OK, "")
+}
+
+// Change the selection before running search or search_filtered again.
+// A new query can reuse prior decisions for this selection. A catalog
+// rescan clears them, and assignment always reopens the selected file.
+pub fn match_selection(index: &mut Catalog, s: &c.Sheet, ids: &[usize]) -> Issue {
+    while index.text.len() > index.text_end { let _ = index.text.pop() }
+    for i in 0..count(index) { index.names[i].match_state = 0 }
+    index.compatible = ids.len() != 0
+    index.tested = 0
+    index.kept = 0
+    let v = common_pins(index, s, ids)
+    index.possible = v.code == OK
+    v
+}
+
+pub fn matching(index: &Catalog) -> bool { index.compatible }
+pub fn pending(index: &Catalog) -> bool { index.compatible && index.possible && index.tested < index.hits.len() }
+pub fn progress(index: &Catalog) -> usize {
+    if index.hits.len() == 0 { 100 } else { index.tested * 100 / index.hits.len() }
+}
+
+fn compatible_file(index: &Catalog, m: &Model) -> bool {
+    if contacts(m) != index.required { return false }
+    var offset = index.text_end
+    for i in 0..contacts(m) {
+        if !same_number(index, &mut offset, contact(m, i)) { return false }
+    }
+    true
+}
+
+// Compact the candidate list in place. Accepted names never move again
+// during this pass, so a user can preview or assign as results arrive.
+pub fn advance_filter(index: &mut Catalog, r: &Roots, until: u64) {
+    var m = model()
+    while pending(index) {
+        let i = index.hits[index.tested]
+        let entry = index.names[i]
+        if entry.match_state == 0 {
+            let ok = load(&mut m, r, value(index, entry)) == OK && compatible_file(index, &m)
+            index.names[i].match_state = if ok { 1 } else { 2 }
+        }
+        if index.names[i].match_state == 1 {
+            index.hits[index.kept] = i
+            index.kept += 1
+        }
+        index.tested += 1
+        if clock.monotonic_us() >= until { break }
+    }
+}

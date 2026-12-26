@@ -16,6 +16,7 @@ const PK_PRIMARY: u8 = 7
 const PK_FIT: u8 = 8
 const PK_ZOOM_OUT: u8 = 9
 const PK_ZOOM_IN: u8 = 10
+const PK_MATCH: u8 = 11
 
 fn package_buttons(e: &Editor) -> Buttons {
     let f = ed.package_frame(e)
@@ -27,7 +28,9 @@ fn package_buttons(e: &Editor) -> Buttons {
     add(&mut b, PK_RELOAD, right - 112.0, f.y + 13.0, 74.0, 30.0)
     add(&mut b, PK_CLOSE, right - 30.0, f.y + 13.0, 30.0, 30.0)
     if browse && e.packages.query.len() != 0 { add(&mut b, PK_CLEAR, f.split - 48.0, f.y + 67.0, 26.0, 26.0) }
-    if !browse || e.packages.filters.len() != 0 { add(&mut b, PK_FILTER, f.x + 18.0, bottom - 46.0, 138.0, 30.0) }
+    if !browse { add(&mut b, PK_FILTER, f.x + 18.0, bottom - 46.0, 138.0, 30.0) }
+    if browse && e.packages.selected > 0 { add(&mut b, PK_MATCH, f.x + 18.0, bottom - 46.0, 106.0, 30.0) }
+    if browse && e.packages.filters.len() != 0 { add(&mut b, PK_FILTER, f.x + 132.0, bottom - 46.0, 111.0, 30.0) }
     if !browse && ed.package_rows(e) > 0 { add(&mut b, PK_LOCATE, right - 236.0, bottom - 47.0, 88.0, 32.0) }
     add(&mut b, PK_PRIMARY, right - 140.0, bottom - 47.0, 140.0, 32.0)
     if e.packages.model.loaded {
@@ -52,6 +55,7 @@ fn package_click(e: &mut Editor) {
             PK_CLOSE => ed.cancel(e),
             PK_CLEAR => ed.clear_package_query(e),
             PK_FILTER => ed.package_filter(e),
+            PK_MATCH => ed.package_compatible(e),
             PK_LOCATE => ed.package_locate(e),
             PK_PRIMARY => ed.package_primary(e),
             PK_FIT => ed.package_fit(e),
@@ -77,14 +81,16 @@ fn package_button(d: &mut Draw, e: &Editor, b: Button) {
     let browse = e.menu == ed.FP_BROWSE
     let primary = b.code == PK_PRIMARY
     let disabled = primary && (ed.package_rows(e) == 0 || (browse && e.packages.issue.code != fp.OK))
-    let selected = b.code == PK_FILTER && if browse { e.packages.filtered } else { e.packages.all }
+    let selected = (b.code == PK_MATCH && fp.matching(&e.packages.catalog)) ||
+        (b.code == PK_FILTER && if browse { e.packages.filtered } else { e.packages.all })
     let hot = contains(b, e)
     let label: &[u8] = match b.code {
         PK_MODE => if browse { "Check assignments" } else { "Browse library" },
         PK_RELOAD => "Rescan",
         PK_CLOSE | PK_CLEAR => "×",
+        PK_MATCH => if selected { "✓   Match pads" } else { "Match pads" },
         PK_FILTER => if browse {
-            if selected { "✓   Symbol filters" } else { "Use symbol filters" }
+            if selected { "✓   Symbol filter" } else { "Symbol filter" }
         } else if selected { "Show issues only" } else { "Show all parts" },
         PK_LOCATE => "Locate",
         PK_PRIMARY => if browse { "Assign footprint" } else { "Choose footprint" },
@@ -143,7 +149,8 @@ fn package_row(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, row: usize) {
         var b: [u8; 512] = undefined
         let n = fmt.write(&mut b, "{}{}    {}", c.ref_prefix(p), p.number, &p.value).unwrap_or(0)
         package_text(d, x + 12.0, y + 17.0, w - 24.0, 14.0, &b[0..n], ink)
-        let m = fmt.write(&mut b, "{} {}", fp.message(v.code), &v.number).unwrap_or(0)
+        let m = if v.code == fp.OK { fmt.write(&mut b, "{}", &p.footprint).unwrap_or(0) }
+            else { fmt.write(&mut b, "{} {}", fp.message(v.code), &v.number).unwrap_or(0) }
         package_text(d, x + 12.0, y + 34.0, w - 24.0, 12.0, &b[0..m], if v.code == fp.OK { MUTED } else { WARM })
     } else {
         let id = fp.choice(&e.packages.catalog, row)
@@ -183,14 +190,20 @@ fn package_list(d: &mut Draw, e: &Editor, f: ed.PackageFrame) {
         let label: &[u8] = if !browse {
             if e.packages.report.checked == 0 { "No board components on this sheet" } else { "All assigned pin numbers match" }
         } else if !fp.ready(&e.packages.roots) { "No footprint libraries found" }
+        else if e.packages.filter_problem != fp.OK { fp.message(e.packages.filter_problem) }
+        else if fp.pending(&e.packages.catalog) { "Checking pad numbers…" }
+        else if fp.matching(&e.packages.catalog) { "No matching pad numbers" }
         else if e.packages.filtered { "No matches with the symbol filters" } else { "No matching footprints" }
         package_text(d, x, y + 30.0, w, 14.0, label, FG)
         if browse && !fp.ready(&e.packages.roots) { text(d, x, y + 57.0, 12.0, "Set ROOKCAD_FOOTPRINT_PATH and reopen.", WARM) }
     }
-    let m = fmt.write(&mut b, "{} / {}", (e.row + 1).min(n), n).unwrap_or(0)
+    let m = if browse && fp.pending(&e.packages.catalog) {
+        fmt.write(&mut b, "{}  •  {}%", n, fp.progress(&e.packages.catalog)).unwrap_or(0)
+    } else { fmt.write(&mut b, "{} / {}", (e.row + 1).min(n), n).unwrap_or(0) }
     mono(d, f.split - 76.0, f.y + f.h - 27.0, 12.0, &b[0..m], MUTED, true)
-    if browse && e.packages.filters.len() == 0 {
-        text(d, x, f.y + f.h - 27.0, 12.5, if e.packages.complete { "↑ ↓   Select     Enter   Assign" } else { "Library scan incomplete" }, if e.packages.complete { MUTED } else { WARM })
+    if browse && (e.packages.selected == 0 || !e.packages.complete) && e.packages.filters.len() == 0 {
+        text(d, x + if e.packages.selected == 0 { 0.0 } else { 114.0 }, f.y + f.h - 27.0, 12.5,
+            if e.packages.complete { "↑ ↓   Select     Ctrl+C   Copy" } else { "Partial scan" }, if e.packages.complete { MUTED } else { WARM })
     }
 }
 

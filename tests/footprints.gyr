@@ -353,3 +353,76 @@ fn footprint_table_aliases_and_installed_templates() {
         assert(fp.load(&mut m, &installed, "Resistor_SMD:R_0805_2012Metric") == fp.OK)
     }
 }
+
+#[test]
+fn footprint_incremental_filter_intersection_and_rescan() {
+    var root: [u8; >..] = []
+    let roots = fp_fixture(&mut root)
+    var s = c.empty()
+    s.parts.push(c.part(c.RES, 1, c.pt(0, 0)))
+    s.parts.push(c.part(c.CAP, 2, c.pt(12, 0)))
+    s.parts.push(c.part(c.REG, 2, c.pt(24, 0)))
+    var index = fp.catalog()
+    assert(fp.scan(&mut index, &roots))
+    assert(fp.match_selection(&mut index, &s, &[0, 1]).code == fp.OK)
+    assert(fp.search(&mut index, "lab") == 0 && fp.pending(&index))
+    fp.advance_filter(&mut index, &roots, 0)
+    assert(fp.pending(&index) && fp.progress(&index) == 33)
+    fp.advance_filter(&mut index, &roots, 0)
+    assert(fp.results(&index) == 1 && str.eq(fp.choice(&index, 0), "Lab:Pair"))
+    fp.advance_filter(&mut index, &roots, 0)
+    assert(!fp.pending(&index) && fp.progress(&index) == 100)
+    assert(fp.results(&index) == 1 && str.eq(fp.choice(&index, 0), "Lab:Pair"))
+    assert(fp.search_filtered(&mut index, "", "Tri*") == 0)
+    fp.advance_filter(&mut index, &roots, 0)
+    assert(!fp.pending(&index) && fp.results(&index) == 0)
+    assert(fp.match_selection(&mut index, &s, &[0, 1, 2]).code == fp.DIFFERENT_PINS)
+    assert(fp.search(&mut index, "") == 0 && !fp.pending(&index))
+    assert(fp.match_selection(&mut index, &s, &[2]).code == fp.OK)
+    let _ = fp.search(&mut index, "Lab")
+    while fp.pending(&index) { fp.advance_filter(&mut index, &roots, 0) }
+    assert(fp.results(&index) == 1 && str.eq(fp.choice(&index, 0), "Lab:Triple"))
+    file.remove(&fp_child(&root, "Lab.pretty/Triple.kicad_mod")).unwrap()
+    assert(fp.scan(&mut index, &roots) && !fp.matching(&index))
+    assert(fp.search(&mut index, "Lab") == 2)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn footprint_editor_compatible_and_recheck() {
+    var root: [u8; >..] = []
+    let _ = fp_fixture(&mut root)
+    env.set("ROOKCAD_FOOTPRINT_PATH", &root).unwrap()
+    var e = ed.init()
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    e.sheet.parts.push(c.part(c.RES, 1, c.pt(0, 0)))
+    fp_set(&mut e.sheet.parts[0], "Lab:Pair")
+    ed.reset(&mut e)
+    e.selected = 0
+    ed.action(&mut e, ed.FP_BROWSE)
+    ed.type_text(&mut e, "Lab:")
+    let f = ed.package_frame(&e)
+    ed.package_compatible(&mut e)
+    assert(fp.matching(&e.packages.catalog))
+    var deadline: u64 = 0
+    while fp.pending(&e.packages.catalog) { let _ = ed.poll_packages(&mut e, 1, &mut deadline) }
+    assert(ed.rows(&e) == 1 && str.eq(ed.package_id(&e), "Lab:Pair"))
+    e.mx = f.split + 62.0
+    e.my = f.y + 160.0
+    ed.scroll_menu(&mut e, false)
+    assert(e.packages.zoom > 1.0 && e.packages.dx > 0.0)
+    ed.package_fit(&mut e)
+    assert(e.packages.zoom == 1.0 && e.packages.dx == 0.0)
+    ed.package_switch(&mut e)
+    assert(e.menu == ed.FP_CHECK && ed.rows(&e) == 1 && e.packages.all && e.packages.failures == 0)
+    ed.package_primary(&mut e)
+    assert(e.menu == ed.FP_BROWSE && e.packages.issue.code == fp.OK)
+    file.remove(&fp_child(&root, "Lab.pretty/Pair.kicad_mod")).unwrap()
+    ed.package_primary(&mut e)
+    assert(e.menu == ed.FP_BROWSE && e.packages.issue.code == fp.NOT_FOUND && !ed.dirty(&e))
+    ed.refresh_packages(&mut e)
+    ed.type_text(&mut e, "Lab:Pair")
+    assert(ed.rows(&e) == 0 && !e.packages.model.loaded)
+    env.unset("ROOKCAD_FOOTPRINT_PATH").unwrap()
+    dir.remove_all(&root).unwrap()
+}

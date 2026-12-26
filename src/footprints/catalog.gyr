@@ -4,13 +4,17 @@ use str
 
 // Keep just the identifiers resident. Opening every .kicad_mod here would
 // parse hundreds of thousands of pads before the first search.
-struct Entry { start: usize, end: usize }
+struct Entry { start: usize, end: usize, match_state: u8 }
 pub struct Catalog {
     text: [u8; >..<], names: [Entry; >..<], hits: [usize; >..<],
+    text_end: usize, required: usize, compatible: bool, possible: bool, tested: usize, kept: usize,
 }
-pub fn catalog() -> Catalog { Catalog { text: [], names: [], hits: [] } }
+pub fn catalog() -> Catalog {
+    Catalog { text: [], names: [], hits: [], text_end: 0, required: 0,
+        compatible: false, possible: false, tested: 0, kept: 0 }
+}
 pub fn count(index: &Catalog) -> usize { index.names.len() }
-pub fn results(index: &Catalog) -> usize { index.hits.len() }
+pub fn results(index: &Catalog) -> usize { if index.compatible { index.kept } else { index.hits.len() } }
 
 fn value(index: &Catalog, e: Entry) -> &[u8] { &index.text[e.start..e.end] }
 
@@ -44,7 +48,7 @@ fn scan_library(index: &mut Catalog, folder: &[u8], lib: &[u8]) -> bool {
         index.text.extend(lib)
         index.text.push(b':')
         index.text.extend(name)
-        index.names.push(Entry { start: start, end: index.text.len() })
+        index.names.push(Entry { start: start, end: index.text.len(), match_state: 0 })
     }
     dir.close(d).is_ok() && ok
 }
@@ -79,6 +83,7 @@ fn scan_folder(index: &mut Catalog, folder: &[u8]) -> bool {
 // Sort and collapse shadowed names. Resolution always follows root order,
 // regardless of directory enumeration order.
 pub fn scan(index: &mut Catalog, r: &Roots) -> bool {
+    index.compatible = false
     index.names.clear()
     index.hits.clear()
     index.text.clear()
@@ -90,6 +95,7 @@ pub fn scan(index: &mut Catalog, r: &Roots) -> bool {
             if !scan_folder(index, folder) { ok = false }
         } else if !scan_library(index, folder, alias) { ok = false }
     }
+    index.text_end = index.text.len()
     vec.sort(&mut index.names, fn(a: Entry, b: Entry) -> bool { str.less(value(index, a), value(index, b)) })
     vec.dedup_by(&mut index.names, fn(a: Entry, b: Entry) -> bool { str.eq(value(index, a), value(index, b)) })
     if !index.hits.try_reserve(count(index)) { return false }
@@ -129,6 +135,8 @@ pub fn filter_matches(id: &[u8], patterns: &[u8]) -> bool {
 
 pub fn search_filtered(index: &mut Catalog, query: &[u8], patterns: &[u8]) -> usize {
     index.hits.clear()
+    index.tested = 0
+    index.kept = 0
     var lowercase: [u8; >..] = []
     str.push_lower(&mut lowercase, query)
     for i in 0..count(index) {
