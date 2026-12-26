@@ -1,4 +1,8 @@
 use gpu
+use gfx
+use drawing as dr
+use ui
+use symbols as sy
 use scene
 use circuit as c
 use editor as ed
@@ -153,4 +157,67 @@ fn retained_page_growth() {
 fn verify_rendering() {
     distant_cell_alignment()
     retained_page_growth()
+    image_orientation_and_wire_order()
+}
+
+// Paint a distinctive red quadrant above and below each mirror axis.
+// A full-length green wire must stay visible and selectable over the image.
+fn image_orientation_and_wire_order() {
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 256, 256, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var r = gfx.new_offscreen(&mut dev).unwrap()
+    let atlas = ui.image_cache(&dev).unwrap()
+    var drawing = scene.open(&mut dev).unwrap()
+    var e = ed.init()
+    ed.resize(&mut e, 256.0, 256.0, 1.0)
+    var rgba: [u8; >..] = []
+    for y in 0..4 {
+        for x in 0..4 {
+            if x < 2 && y < 2 { rgba.extend(&[255, 0, 0, 255]) } else { rgba.extend(&[0, 0, 255, 255]) }
+        }
+    }
+    var data: [u8; >..] = []
+    assert(dr.encode_pixels(4, 4, &rgba, &mut data))
+    let pic = dr.image(&mut e.sheet, c.fresh(), c.pt(0, 0), &data, 30.0).unwrap()
+    assert(c.place(&mut e.sheet, pic))
+    assert(c.append(&mut e.sheet, c.pt(-6, 0), c.pt(6, 0)))
+    var pixels: [u8; 256 * 256 * 4] = undefined
+    for i in 0..8 {
+        e.sheet.parts[0].turn = (i % 4) as u8
+        e.sheet.parts[0].mirror = i >= 4
+        ed.reset(&mut e)
+        e.hidden = true
+        e.zoom = 16.0
+        e.ox = 128.0
+        e.oy = 128.0
+        e.mx = 100.0
+        e.my = 128.0
+        assert(ed.pick(&e) == c.PARTS)
+        e.my = 100.0
+        assert(ed.pick(&e) == 0)
+        gfx.begin(&mut r)
+        gfx.target_size(&mut r, e.w, e.h)
+        drawing = scene.update(drawing, &mut dev, &e)
+        scene.draw_paper(&mut drawing, &e)
+        ui.canvas_images(&mut r, &atlas, &e)
+        scene.draw_ink(&mut drawing)
+        gfx.end(&mut r)
+        gpu.finish(&mut dev)
+        gpu.read_texture(&target, &mut dev, &mut pixels)
+        let q = c.local_to_world(&e.sheet.parts[0], sy.Point { x: -2 * c.GRID, y: -2 * c.GRID })
+        let x = ed.screen_x(&e, q.x) as usize
+        let y = ed.screen_y(&e, q.y) as usize
+        let red = (256 * y + x) * 4
+        let blue = (256 * (256 - y) + 256 - x) * 4
+        assert(pixels[red] > 210 && pixels[red + 2] < 30)
+        assert(pixels[blue] < 30 && pixels[blue + 2] > 210)
+        assert(pixels[(128 * 256 + 100) * 4 + 1] > 120 && r.dropped == 0)
+    }
+    scene.close(&mut dev, drawing)
+    gfx.close(r)
+    gpu.release_texture(atlas)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
 }

@@ -1,0 +1,159 @@
+use editor as ed
+use editor.Editor
+use drawing as dr
+use circuit as c
+use str
+use gfx
+use gfx.xform.Transform
+use gpu
+use img.ops
+
+// The canvas, print proof and placement ghost use the same GPU texture.
+// A changed library epoch invalidates symbol keys. Panning, zooming and
+// rotating an image reuse the decoded pixels already on the device.
+struct Region { key: u64, gray: bool, x: u32, y: u32, w: u32, h: u32 }
+static var regions: [Region; ..1024] = []
+static var source_epoch: u64 = 0
+static var shelf_x: u32 = 0
+static var shelf_y: u32 = 0
+static var shelf_h: u32 = 0
+static var has_images: bool = false
+
+fn reset_regions() {
+    regions.clear()
+    shelf_x = 0
+    shelf_y = 0
+    shelf_h = 0
+}
+
+pub fn image_cache(dev: &gpu.Gpu) -> Result<gpu.Texture, gpu.Error> {
+    source_epoch = 0
+    has_images = false
+    reset_regions()
+    gpu.texture(dev, 2048, 2048, gpu.Format.U8x4)
+}
+
+fn update_images(e: &Editor) {
+    let epoch = e.sheet.library.epoch
+    if source_epoch != epoch {
+        source_epoch = epoch
+        reset_regions()
+        has_images = false
+        for entry in &e.sheet.library.entries {
+            if str.eq(&entry.meta.id, "RookCAD:Drawing/Image") { has_images = true
+                break }
+        }
+    }
+}
+
+fn cached(key: u64, gray: bool) -> Option<Region> {
+    for entry in &regions { if entry.key == key && entry.gray == gray { return Some(entry) } }
+    None
+}
+
+fn cache_pixels(r: &mut gfx.Renderer, tex: &gpu.Texture, key: u64, w: u32, h: u32, rgba: &mut [u8], gray: bool) -> Option<Region> {
+    let side = gpu.raw_texture(tex).width
+    if w == 0 || h == 0 || w > side || h > side || rgba.len() != w as usize * h as usize * 4 { return None }
+    if shelf_x + w > side {
+        shelf_x = 0
+        shelf_y += shelf_h
+        shelf_h = 0
+    }
+    if shelf_y + h > side || regions.len() == 1024 {
+        // Submit users of the old texels before the next ordered upload.
+        gfx.end(r)
+        reset_regions()
+    }
+    let area = Region { key: key, gray: gray, x: shelf_x, y: shelf_y, w: w, h: h }
+    if gray { dr.gray_pixels(rgba) }
+    gpu.upload_region(tex, gfx.device(r), shelf_x, shelf_y, w, h, rgba)
+    regions.push(area).unwrap()
+    shelf_x += w
+    shelf_h = shelf_h.max(h)
+    Some(area)
+}
+
+fn picture_area(r: &mut gfx.Renderer, tex: &gpu.Texture, s: &c.Sheet, p: &c.Part, gray: bool) -> Option<Region> {
+    let key = p.symbol as u64
+    if let Some(area) = cached(key, gray) { return Some(area) }
+    var rgba: [u8; >..] = []
+    let (w, h) = match dr.image_pixels(s, p, &mut rgba) { Some(size) => size, None => return None }
+    let side = gpu.raw_texture(tex).width
+    if w > side as usize || h > side as usize {
+        var filtered: [u8; >..] = []
+        let small = match ops.thumbnail(w as u32, h as u32, &rgba, side, side, &mut filtered) {
+            Ok(v) => v, Err(_) => return None,
+        }
+        return cache_pixels(r, tex, key, small.width, small.height, &mut filtered, gray)
+    }
+    cache_pixels(r, tex, key, w as u32, h as u32, &mut rgba, gray)
+}
+
+fn photo(r: &mut gfx.Renderer, tex: &gpu.Texture, area: Region, x: f32, y: f32, w: f32, h: f32, turn: u8, mirror: bool, opacity: f32) {
+    let a: f32 = match turn { 1 | 3 => 0.0, 2 => -1.0, _ => 1.0 }
+    let b: f32 = match turn { 1 => 1.0, 3 => -1.0, _ => 0.0 }
+    let camera = Transform { a: if mirror { -a } else { a }, b: if mirror { -b } else { b }, c: -b, d: a, tx: x, ty: y }
+    let prior = gfx.camera_of(r)
+    gfx.camera(r, &camera)
+    gfx.sprite_part(r, tex, -w * 0.5, -h * 0.5, w, h, area.x as f32, area.y as f32,
+        area.w as f32, area.h as f32, gfx.rgba(0xffffff, opacity))
+    gfx.camera(r, &prior)
+}
+
+fn canvas_photo(r: &mut gfx.Renderer, tex: &gpu.Texture, e: &Editor, p: &c.Part, selected: bool, hover: bool, ghost: bool) {
+    let entry = c.entry(&e.sheet, p)
+    let scale = e.scale
+    let factor = e.zoom * scale as f64
+    let w = (c.units(entry.hi.x - entry.lo.x) * factor) as f32
+    let h = (c.units(entry.hi.y - entry.lo.y) * factor) as f32
+    let x = screen_x(e, p.at.x) * scale
+    let y = screen_y(e, p.at.y) * scale
+    let a = 0.5 * (if p.turn % 2 == 0 { w } else { h })
+    let b = 0.5 * (if p.turn % 2 == 0 { h } else { w })
+    if x + a < ed.left(e) * scale || x - a > ed.width(e) * scale ||
+        y + b < ed.TOP * scale || y - b > (e.h - ed.FOOT) * scale { return }
+    let region = picture_area(r, tex, &e.sheet, p, false)
+    if let Some(area) = region {
+        photo(r, tex, area, x, y, w, h, p.turn, p.mirror, if ghost { 0.72 } else { 1.0 })
+    } else {
+        gfx.line(r, x - a, y - b, x + a, y + b, scale, gfx.rgb(WARM))
+        gfx.line(r, x - a, y + b, x + a, y - b, scale, gfx.rgb(WARM))
+    }
+    if selected || hover || ghost || region.is_none() {
+        let color = gfx.rgb(if selected || region.is_none() { WARM } else { MINT })
+        let pen = scale * (if selected { 2.0 } else { 1.0 })
+        gfx.line(r, x - a, y - b, x + a, y - b, pen, color)
+        gfx.line(r, x + a, y - b, x + a, y + b, pen, color)
+        gfx.line(r, x + a, y + b, x - a, y + b, pen, color)
+        gfx.line(r, x - a, y + b, x - a, y - b, pen, color)
+    }
+}
+
+pub fn canvas_images(r: &mut gfx.Renderer, tex: &gpu.Texture, e: &Editor) {
+    update_images(e)
+    if !has_images || e.designer.active { return }
+    for i in ed.text_candidates(e) {
+        let p = &e.sheet.parts[i]
+        if dr.embedded(p) { canvas_photo(r, tex, e, p, ed.selected(e, i), i == e.hover, false) }
+    }
+    if e.tool == ed.PLACE && dr.embedded(&e.ghost) { canvas_photo(r, tex, e, &e.ghost, false, false, true) }
+    gfx.end(r)
+}
+
+fn proof_images(d: &mut Draw, e: &Editor, left: f32, top: f32, k: f32) {
+    let tex = match d.images { Some(v) => v, None => return }
+    let a = d.scale
+    for v in &e.printing.proof.pictures {
+        for p in &e.sheet.parts {
+            if p.uid != v.uid || !dr.embedded(&p) { continue }
+            if let Some(area) = picture_area(d.r, tex, &e.sheet, &p, e.printing.ticket.page.monochrome) {
+                let x = (left + (v.x + v.width * 0.5) * k) * a
+                let y = (top + (v.y + v.height * 0.5) * k) * a
+                let w = (if p.turn % 2 == 0 { v.width } else { v.height }) * k * a
+                let h = (if p.turn % 2 == 0 { v.height } else { v.width }) * k * a
+                photo(d.r, tex, area, x, y, w, h, p.turn, p.mirror, 1.0)
+            }
+            break
+        }
+    }
+}
