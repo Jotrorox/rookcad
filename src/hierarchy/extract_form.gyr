@@ -1,0 +1,126 @@
+use editor as ed
+use circuit as c
+use str
+use fmt
+use project
+
+fn selection_ids(e: &ed.Editor, selection: &mut [u64; >..]) {
+    for i in 0..e.sheet.parts.len() {
+        if ed.selected(e, i) { selection.push(e.sheet.parts[i].uid) }
+    }
+    for j in 0..e.sheet.wires.len() {
+        if ed.selected(e, c.PARTS + j) { selection.push(e.sheet.wires[j].uid) }
+    }
+}
+
+fn extraction_parent(p: &mut Project, e: &ed.Editor) -> Option<usize> {
+    if e.path.len() == 0 || ed.dirty(e) {
+        let _ = fail(p, "Save this drawing before moving components to a child sheet.")
+        return None
+    }
+    if e.hierarchy.manifest.len() == 0 {
+        if !add_sheet(p, "root", &e.path, 0) { return None }
+        return Some(0)
+    }
+    let i = active_page(p, &e.path, &e.hierarchy.active)
+    if i == NONE || (e.hierarchy.active.len() > 0 && !str.eq(&p.sheets[i].id, &e.hierarchy.active)) {
+        let _ = fail(p, "Open the parent sheet in the project navigator first.")
+        return None
+    }
+    Some(i)
+}
+
+fn preview_split(p: &mut Project, s: &c.Sheet, i: usize, selection: &[u64], values: &mut [Expression; 4]) -> bool {
+    if !compile_active(p, i, s) { return false }
+    var cut = section()
+    if !section_nets(p, &mut cut, i, s, selection) { return false }
+    var preview = empty()
+    if !name_ports(p, &mut preview, &mut cut, NONE) { return fail(p, &preview.error) }
+    var parts: usize = 0
+    var wires: usize = 0
+    var pins: usize = 0
+    for v in &s.parts {
+        if c.physical(v.kind) && included(&cut, v.uid) { parts += 1 }
+    }
+    for w in &s.wires { if included(&cut, w.uid) { wires += 1 } }
+    var buf: [u8; 128] = undefined
+    var number: usize = 1
+    loop {
+        values[0].clear()
+        if number == 1 { values[0].extend("Section") } else {
+            let n = fmt.write(&mut buf, "Section{}", number).unwrap()
+            values[0].extend(&buf[0..n])
+        }
+        if child_id(p, i, &values[0]).is_none() { break }
+        number += 1
+    }
+    values[1].extend(&p.sheets[i].id)
+    var more = false
+    for net in &cut.signals {
+        if !cross_sheet(&net) { continue }
+        pins += 1
+        if more { continue }
+        if values[3].len() + net.name.len() + 8 > 512 {
+            values[3].extend("  …")
+            more = true
+            continue
+        }
+        if values[3].len() > 0 { values[3].extend("    ") }
+        values[3].extend(&net.name)
+    }
+    if pins == 0 { values[3].extend("No local signals cross this boundary.") }
+    let n = fmt.write(&mut buf, "{} symbol{}      {} wire segment{}      {} sheet pin{}",
+        parts, if parts == 1 { "" } else { "s" }, wires, if wires == 1 { "" } else { "s" },
+        pins, if pins == 1 { "" } else { "s" }).unwrap()
+    values[2].extend(&buf[0..n])
+    true
+}
+
+fn start_extraction(p: &mut Project, e: &mut ed.Editor) -> bool {
+    let i = match extraction_parent(p, e) { Some(i) => i, None => return show_status(e, &p.error) }
+    var selection: [u64; >..] = []
+    selection_ids(e, &mut selection)
+    if selection.len() == 0 { return show_status(e, "Select a component or a group of components first.") }
+    var details: [Expression; 4] = [[], [], [], []]
+    if !preview_split(p, &e.sheet, i, &selection, &mut details) { return show_status(e, &p.error) }
+    let v = &mut e.hierarchy
+    v.source.clear()
+    v.edit_time = p.changed
+    v.edit_size = p.bytes
+    v.edit_group = 0
+    v.edit_revision = e.revision
+    v.from_canvas = e.menu != ed.PROJECT
+    v.form = ed.H_EXTRACT
+    v.status.clear()
+    v.values = details
+    e.menu = ed.PROJECT
+    ed.hierarchy_input(e, 0)
+    true
+}
+
+fn save_extraction(p: &mut Project, e: &mut ed.Editor) -> bool {
+    if e.hierarchy.edit_revision != e.revision || !project.saved_source(e) {
+        return show_status(e, "The drawing changed. Save or reload it before extracting a child sheet.")
+    }
+    let i = match extraction_parent(p, e) { Some(i) => i, None => return show_status(e, &p.error) }
+    if !str.eq(&p.sheets[i].id, &e.hierarchy.values[1]) { return show_status(e, "The parent sheet changed.") }
+    var selection: [u64; >..] = []
+    selection_ids(e, &mut selection)
+    let name = str.trim(&e.hierarchy.values[0])
+    if !extract(p, i, name, &selection, &e.hierarchy.source) { return show_status(e, &p.error) }
+    e.hierarchy.form = 0
+    e.menu = 0
+    ed.note(e, "Saved the parent and child in the new project folder.")
+    true
+}
+
+// Navigate to the split parent, even when it is a deep channel in the
+// tree. Double-clicking its new sheet block opens the extracted circuit.
+pub fn open_extraction(e: &mut ed.Editor, r: &mut project.Recovery) -> bool {
+    let folder = match resolve("", &e.hierarchy.source) { Some(v) => v, None => return false }
+    if folder.len() > 1980 { return false }
+    var p = empty()
+    if !load(&mut p, &file_at(&folder, "Project.rookpro")) { return show_status(e, &p.error) }
+    let i = match sheet_id(&p, &e.hierarchy.values[1]) { Some(i) => i, None => return show_status(e, "Cannot find the new parent sheet.") }
+    jump(e, r, p.manifest, p.sheets[i].file, entry(&p, i, 0, c.nm(0, 0)))
+}

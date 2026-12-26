@@ -107,6 +107,44 @@ normalizes a compact repeated declaration into explicit instances and
 preserves the channel index. Keep a copy of template text if you need to
 edit the original shorthand later.
 
+## Move a selection into a child sheet
+
+Select a circuit on the canvas and save the drawing. Choose **Move selection
+to child sheet** in the command palette or under **Sheets → Actions**. The
+parent is the instance open on the canvas, even when another navigator row
+is highlighted. A standalone drawing becomes the root of a new project.
+
+1. Review the parent name, symbol and wire counts and proposed sheet pins.
+   Enter a short child name without a slash.
+2. Choose **Save copy** and give the project a new directory. RookCAD
+   opens the parent in the copy and places a sheet block beside the drawing.
+   Double-click it to open the child.
+3. Review the passive ports in **Ports**. Assign more specific directions
+   such as input or output where appropriate. Check the project and review
+   PCB changes before applying any updated sheet paths to an existing board.
+
+All units of a package and all members of a persistent group move together.
+Unlock them first. Select wires explicitly to control where a boundary
+falls. Wires and labels connected only to moved parts follow automatically.
+Local nets crossing the boundary get a port. Unnamed connections get unused
+names such as `LINK_1`. Supplies retain global scope. Existing child sheet
+blocks have their own branch actions.
+
+RookCAD reads the written sheets back and checks the original pin and wire
+connections, class and pair assignments, assembly flags and electrical
+errors before writing `Project.rookpro`. It copies the referenced local
+footprints. Only the selected channel is split. Other instances keep their
+shared source in the new directory. The old project stays unchanged.
+
+In the terminal, specify a parent instance, a child name, a comma-separated
+list of project references and an unused directory.
+
+```sh
+./rookcad --project-extract examples/hierarchy/blocks.rookpro headers/filter2 Series R201 filter-split
+./rookcad --project-check filter-split/Project.rookpro
+./rookcad --project-extract examples/controller/f405.rookpro controller Flash U3,R11,R12 controller-split
+```
+
 ## Scope and connections
 
 - A regular label is local to one instance, including on flat projects.

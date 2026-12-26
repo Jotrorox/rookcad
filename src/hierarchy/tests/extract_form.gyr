@@ -1,0 +1,95 @@
+use hierarchy as h
+use editor as ed
+use circuit as c
+use str
+use os.dir
+use os.file
+use os.temp
+use project
+
+#[test]
+fn extract_form_previews_active_channel_opens_parent_and_preserves_original() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookmove-", &mut root).unwrap()
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1024.0, 768.0, 1.0)
+    var r = project.recovery()
+    assert(h.open_in_editor(&mut e, &mut r, "examples/hierarchy/blocks.rookpro"))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(project.saved_source(&e))
+    let _ = ed.hierarchy_tab(&mut e, ed.PARTS_TAB)
+    assert(h.refresh_view(&mut e, false))
+    ed.hierarchy_text(&mut e, "r201")
+    assert(e.hierarchy.matches.len() == 1 && h.choose_row(&mut e, &mut r))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(str.eq(&e.hierarchy.active, "headers/filter2") && e.selected < c.PARTS)
+    let original = e.path
+    let _ = ed.hierarchy_tab(&mut e, ed.SHEETS_TAB)
+    assert(h.refresh_view(&mut e, false))
+    assert(ed.hierarchy_actions(&e)[0] == ed.H_EXTRACT)
+    assert(ed.hierarchy_action(&mut e, 0) == ed.PROJECT_REFRESH)
+    assert(e.hierarchy.request == ed.H_EXTRACT)
+    assert(h.start_form(&mut e, ed.H_EXTRACT, ""))
+    assert(str.eq(&e.hierarchy.values[1], "headers/filter2"))
+    assert(str.contains(&e.hierarchy.values[2], "1 symbol") && str.contains(&e.hierarchy.values[2], "2 sheet pins"))
+    assert(str.contains(&e.hierarchy.values[3], "INPUT") && str.contains(&e.hierarchy.values[3], "OUTPUT"))
+    ed.hierarchy_text(&mut e, "Series")
+    let folder = hierarch_location(&root, "staged")
+    e.hierarchy.source = folder
+    assert(h.submit_form(&mut e) && h.open_extraction(&mut e, &mut r))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(str.eq(&e.hierarchy.active, "headers/filter2"))
+    assert(str.eq(&e.path, &hierarch_location(&folder, "Parent.rooksch")))
+    assert(project.saved_source(&e) && file.is_file(&original))
+    var count: usize = 0
+    var blocks: usize = 0
+    for v in &e.sheet.parts {
+        if c.physical(v.kind) { count += 1 }
+        if str.starts_with(&v.value, "RookCAD:sheet:") { blocks += 1 }
+    }
+    assert(count == 1 && blocks == 1)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn extract_standalone_drawing_and_refuse_changed_manifest() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookstandalone-", &mut root).unwrap()
+    var e = ed.init()
+    ed.start(&mut e)
+    var r = project.recovery()
+    let file_name = hierarch_location(&root, "chain.rooksch")
+    var s = c.empty()
+    extraction_chain(&mut s)
+    assert(project.write(&s, &file_name))
+    project.open_async(&mut r, &mut e, &file_name)
+    project.flush(&mut r, &mut e)
+    e.selected = 1
+    e.menu = ed.COMMANDS
+    e.query.extend("Move selection to child")
+    assert(ed.rows(&e) == 1 && ed.choose(&mut e, 0) == ed.PROJECT_EXTRACT)
+    assert(h.start_form(&mut e, ed.H_EXTRACT, "") && str.eq(&e.hierarchy.values[1], "root"))
+    assert(str.contains(&e.hierarchy.values[3], "LINK_2") && str.contains(&e.hierarchy.values[3], "LINK_3"))
+    let folder = hierarch_location(&root, "split")
+    e.hierarchy.source = folder
+    assert(h.submit_form(&mut e) && h.open_extraction(&mut e, &mut r))
+    project.flush(&mut r, &mut e)
+    h.finish_jump(&mut e, &r)
+    assert(str.eq(&e.hierarchy.active, "root"))
+    e.selected = 0
+    assert(h.start_form(&mut e, ed.H_EXTRACT, ""))
+    assert(str.eq(&e.hierarchy.values[0], "Section2"))
+    let retry = hierarch_location(&root, "retry")
+    e.hierarchy.source = retry
+    var changed: [u8; >..] = []
+    let _ = file.read_to(&e.hierarchy.manifest, &mut changed).unwrap()
+    changed.extend("  ")
+    file.write_all(&e.hierarchy.manifest, &changed).unwrap()
+    assert(!h.submit_form(&mut e) && !file.exists(&retry))
+    assert(str.contains(&e.hierarchy.status, "changed on disk"))
+    dir.remove_all(&root).unwrap()
+}
