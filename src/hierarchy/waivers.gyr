@@ -1,0 +1,141 @@
+use circuit as c
+use str
+use fmt
+use collections.map
+use collections.vec
+use collections.intern as names
+use encoding.json
+use encoding.json.write.Writer
+
+// Exceptions live in the instance, never in the shared drawing. The
+// compiled sheet combines them with the source drawing's own decisions.
+pub struct Waiver {
+    pub sheet: usize, pub key: c.Exclusion, pub present: bool, pub at: c.Point,
+}
+
+pub fn waiver_tag(p: &Project, item: &Waiver) -> CheckTag {
+    let v = &item.key
+    check_tag(p, item.sheet, v.uid, v.code, &v.pin, v.endpoint)
+}
+
+struct StoredWaiver {
+    id: [u8; ..20], rule: [u8; ..48], pin: [u8; ..32], endpoint: u8, reason: [u8; ..256],
+}
+
+fn recorded(sheet: usize, v: c.Exclusion) -> Waiver {
+    Waiver { sheet: sheet, key: v, present: false, at: c.nm(0, 0) }
+}
+
+fn read_waivers(p: &mut Project, row: json.Value, sheet: usize) -> bool {
+    let data = json.get(row, "exclusions")
+    if !json.exists(data) { return true }
+    if !json.is_array(data) || json.len(data) > c.EXCLUSION_LIMIT || json.len(data) > c.PARTS - p.waivers.len() { return false }
+    var seen: [map.Slot<(u64, u32), bool>; >..] = []
+    var pins = names.new()
+    var items = json.iter(data)
+    while let Some(item) = json.next(&mut items) {
+        if !keys(item, "id rule pin endpoint reason") { return false }
+        let v = match json.decode<StoredWaiver>(item) { Ok(x) => x, Err(_) => return false }
+        let k = c.Exclusion { uid: str.parse_u64(&v.id).unwrap_or(0), code: c.parse_rule(&v.rule),
+            pin: v.pin, endpoint: v.endpoint, reason: v.reason }
+        if !c.valid_exclusion(&k) || k.code == c.PAIR_LIMIT { return false }
+        let detail = (names.intern(&mut pins, &k.pin) << 10) | (k.code as u32 << 2) | k.endpoint as u32
+        if map.insert(&mut seen, (k.uid, detail), true).is_some() { return false }
+        p.waivers.push(recorded(sheet, k))
+    }
+    true
+}
+
+fn write_waivers(w: &mut Writer, p: &Project, sheet: usize) {
+    var started = false
+    for item in &p.waivers {
+        if item.sheet != sheet { continue }
+        if !started {
+            w.key("exclusions").begin_array()
+            started = true
+        }
+        let v = &item.key
+        let uid = fmt.text(n = 24, "{}", v.uid)
+        w.begin_object().key("id").str(fmt.bytes(&uid)).key("rule").str(c.rule_key(v.code))
+        w.key("pin").str(&v.pin).key("endpoint").uint(v.endpoint as u64).key("reason").str(&v.reason).end()
+    }
+    if started { w.end() }
+}
+
+fn target_location(s: &c.Sheet, i: usize, key: &c.Exclusion) -> c.Point {
+    if i >= c.PARTS {
+        let wire = &s.wires[i - c.PARTS]
+        return if key.endpoint == 2 { wire.b } else { wire.a }
+    }
+    let part = &s.parts[i]
+    if key.pin.len() != 0 {
+        for j in 0..c.count(part) {
+            if str.eq(c.terminal_number(s, part, j), &key.pin) { return c.pin_at(s, part, j) }
+        }
+    }
+    part.at
+}
+
+fn instance_waivers(p: &mut Project, sheet: usize, s: &mut c.Sheet) -> bool {
+    var any = false
+    for v in &p.waivers {
+        if v.sheet == sheet { any = true
+            break }
+    }
+    if !any { return true }
+    var owners: [map.Slot<u64, usize>; >..] = []
+    for i in 0..s.parts.len() { let _ = map.insert(&mut owners, s.parts[i].uid, i) }
+    for i in 0..s.wires.len() { let _ = map.insert(&mut owners, s.wires[i].uid, c.PARTS + i) }
+    var combined: [c.Exclusion; >..] = []
+    for i in 0..s.policy.count as usize { combined.push(c.exclusion(s, i)) }
+    for i in 0..p.waivers.len() {
+        let v = &mut p.waivers[i]
+        if v.sheet != sheet { continue }
+        let id = map.get(&owners, v.key.uid).unwrap_or(NONE)
+        v.present = waiver_target(s, id, &v.key)
+        if !v.present { continue }
+        v.at = target_location(s, id, &v.key)
+        if !c.has_exclusion(s, &v.key) { combined.push(v.key) }
+    }
+    if combined.len() == s.policy.count as usize { return true }
+    vec.sort(&mut combined, fn(a: c.Exclusion, b: c.Exclusion) -> bool { a.uid < b.uid })
+    if !c.load_policy(s, s.policy, &combined) { return problem(p, "Too many electrical exclusions on ", &p.sheets[sheet].id) }
+    true
+}
+
+// Apply only to an exact hit from this project, never a row number left
+// over from an older check. Missing targets remain visible for restoration.
+pub fn waive_issue(p: &mut Project, target: &[u8], reason: &[u8]) -> bool {
+    if !current_project(p) { return fail(p, "Save and recheck the project before excluding an issue") }
+    if target.len() == 0 { return fail(p, "Project structure errors cannot be excluded") }
+    for x in &p.issues {
+        if x.code == 0 || !str.eq(&issue_tag(p, x), target) { continue }
+        var k = c.Exclusion { uid: x.uid, code: x.code, pin: x.pin, endpoint: x.endpoint, reason: [] }
+        if !assign(&mut k.reason, reason) || !c.valid_exclusion(&k) {
+            return fail(p, "Give a one-line reason up to 256 UTF-8 bytes")
+        }
+        var count: usize = 0
+        for existing in &p.waivers {
+            if existing.sheet == x.sheet { count += 1 }
+            if str.eq(&waiver_tag(p, existing), target) { return fail(p, "Already excluded in this instance") }
+        }
+        if count >= c.EXCLUSION_LIMIT || p.sheets[x.sheet].policy.count as usize >= c.EXCLUSION_LIMIT || p.waivers.len() >= c.PARTS {
+            return fail(p, "Electrical exclusion limit reached")
+        }
+        p.waivers.push(recorded(x.sheet, k))
+        invalidate(p)
+        return true
+    }
+    fail(p, "No current electrical issue matches this target. Refresh project checks.")
+}
+
+pub fn restore_issue(p: &mut Project, target: &[u8]) -> bool {
+    for i in 0..p.waivers.len() {
+        if !str.eq(&waiver_tag(p, &p.waivers[i]), target) { continue }
+        for j in i + 1..p.waivers.len() { p.waivers[j - 1] = p.waivers[j] }
+        let _ = p.waivers.pop()
+        invalidate(p)
+        return true
+    }
+    fail(p, "No project exclusion matches this target")
+}

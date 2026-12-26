@@ -1,0 +1,135 @@
+use hierarchy as h
+use circuit as c
+use project
+use str
+use os.temp
+use os.dir
+use os.file
+use os.env
+
+#[test]
+fn project_waiver_covers_one_pad_on_one_channel_and_follows_instance_rename() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-waive-", &mut root).unwrap()
+    let path = command_file(&root, "shared.rooksch")
+    let manifest = command_file(&root, "board.rookpro")
+    var s = c.empty()
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "SYNC", c.OUTPUT)
+    assert(project.write(&s, &path))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "master", &path, 0) && h.add_sheet(&mut p, "line", &path, 100))
+    assert(h.write(&p, &manifest) && h.load(&mut p, &manifest) && h.compile(&mut p))
+    assert(p.errors == 1 && p.issues[0].sheet == 1 && p.issues[0].code == c.DRIVERS)
+    let target = h.issue_tag(&p, &p.issues[0])
+    assert(str.starts_with(&target, "line:") && str.ends_with(&target, ":multiple_drivers:pin:1"))
+    assert(!h.waive_issue(&mut p, &target, "  ") && !h.waive_issue(&mut p, &target, "Bad\ncomment"))
+    assert(!h.waive_issue(&mut p, "1", "Row numbers are not targets"))
+    assert(h.waive_issue(&mut p, &target, "Only one channel drives SYNC at a time"))
+    assert(h.save(&mut p) && h.load(&mut p, &manifest) && h.compile(&mut p))
+    assert(p.errors == 0 && p.waivers.len() == 1 && p.waivers[0].present)
+    assert(c.same(p.waivers[0].at, c.pin(&s.parts[0], 0)))
+    assert(h.read_instance(&mut p, 0, &mut s) && s.policy.count == 0)
+    assert(h.read_instance(&mut p, 1, &mut s) && s.policy.count == 1)
+    assert(project.load(&mut s, &path) && s.policy.count == 0)
+    var combined = c.empty()
+    assert(h.flatten(&mut p, &mut combined) && combined.policy.count == 1 && c.check(&combined).errors == 0)
+    assert(h.duplicate(&mut p, 1, "other", 100) && h.compile(&mut p))
+    assert(p.errors == 1 && p.issues[0].sheet == 2 && p.waivers.len() == 1)
+    assert(h.rename_sheet(&mut p, 1, "renamed") && h.compile(&mut p) && p.errors == 1)
+    let updated = h.waiver_tag(&p, &p.waivers[0])
+    assert(str.starts_with(&updated, "renamed:") && !h.restore_issue(&mut p, &target))
+    assert(h.restore_issue(&mut p, &updated) && h.compile(&mut p) && p.errors == 2)
+    assert(h.waive_issue(&mut p, &updated, "After renaming") && h.detach_sheet(&mut p, 1))
+    assert(p.waivers.len() == 0 && h.compile(&mut p) && p.errors == 1)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn project_waivers_preserve_wire_endpoints_and_remain_reviewable_after_target_removal() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-ends-", &mut root).unwrap()
+    let path = command_file(&root, "draft.rooksch")
+    let manifest = command_file(&root, "test.rookpro")
+    var s = c.empty()
+    let a = c.pt(0, 0)
+    let b = c.pt(20, 0)
+    assert(c.route(&mut s, a, b, false) && project.write(&s, &path) && h.create(&manifest, &path))
+    var p = h.empty()
+    assert(h.load(&mut p, &manifest) && h.compile(&mut p))
+    assert(p.warnings == 2 && p.issues[0].endpoint == 1 && p.issues[1].endpoint == 2)
+    let target = h.issue_tag(&p, &p.issues[1])
+    assert(str.ends_with(&target, ":dangling_wire:end2"))
+    assert(h.compile_active(&mut p, 0, &s) && !h.waive_issue(&mut p, &target, "Unsaved"))
+    assert(h.compile(&mut p) && h.waive_issue(&mut p, &target, "Reserved wire end"))
+    assert(h.save(&mut p) && h.load(&mut p, &manifest) && h.compile(&mut p))
+    assert(p.warnings == 1 && c.same(p.issues[0].at, a) && c.same(p.waivers[0].at, b))
+    var g = c.graph()
+    assert(c.analyze(&mut g, &s).warnings == 2 && c.waive(&mut s, &c.graph_issue(&g, 0), "All instances"))
+    assert(h.compile_active(&mut p, 0, &s) && p.warnings == 0)
+    assert(c.waive(&mut s, &c.graph_issue(&g, 1), "Source exception"))
+    assert(h.compile_active(&mut p, 0, &s) && p.warnings == 0)
+    c.clear(&mut s)
+    assert(project.write(&s, &path) && h.compile(&mut p))
+    assert(p.waivers.len() == 1 && !p.waivers[0].present)
+    assert(h.restore_issue(&mut p, &target) && h.save(&mut p) && h.load(&mut p, &manifest))
+    assert(p.waivers.len() == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn project_waiver_cli_round_trip_keeps_the_repeated_source_intact() {
+    var envbuf: [u8; 2048] = undefined
+    let size = env.get("ROOKCAD_TEST_BIN", &mut envbuf).unwrap_or(0)
+    if size == 0 { return }
+    let bin = &envbuf[0..size]
+    var root: [u8; >..] = []
+    temp.create_dir("rook-cli-waive-", &mut root).unwrap()
+    let path = command_file(&root, "io.rooksch")
+    let manifest = command_file(&root, "test.rookpro")
+    let report = command_file(&root, "diagnostics.json")
+    var s = c.empty()
+    hierarch_chip(&mut s, 1, c.GLOBAL_LABEL, "SYNC", c.OUTPUT)
+    assert(project.write(&s, &path))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "root", &path, 0) && h.add_sheet(&mut p, "root/aux", &path, 100))
+    assert(h.write(&p, &manifest) && h.compile(&mut p) && p.errors == 1)
+    let target = h.issue_tag(&p, &p.issues[0])
+    check_project_command(bin, &["--project-check", &manifest, "--targets"], 1, &target)
+    check_project_command(bin, &["--project-exclude", &manifest, &target, "Open drain in alternate mode"], 0, "Excluded")
+    check_project_command(bin, &["--project-check", &manifest], 0, "0 errors")
+    check_project_command(bin, &["--project-exclusions", &manifest], 0, "Open drain in alternate mode")
+    check_project_command(bin, &["--project-report", &manifest, &report], 0, "Saved project report")
+    var data: [u8; >..] = []
+    let _ = file.read_to(&report, &mut data).unwrap()
+    assert(str.contains(&data, "Open drain in alternate mode") && str.contains(&data, &target))
+    check_project_command(bin, &["--project-exclude", &manifest, &target, "Stale"], 1, "No current electrical issue")
+    check_project_command(bin, &["--project-restore", &manifest, &target], 0, "Restored")
+    check_project_command(bin, &["--project-check", &manifest], 1, "Multiple output drivers")
+    assert(project.load(&mut s, &path) && s.policy.count == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn malformed_instance_exceptions_are_not_silently_applied() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-waive-invalid-", &mut root).unwrap()
+    let path = command_file(&root, "test.rookpro")
+    let entry = "{\"id\":\"4\",\"rule\":\"no_power_source\",\"pin\":\"9\",\"endpoint\":0,\"reason\":\"Test only\"}"
+    var p = h.empty()
+    for test in 0..5 {
+        var data: [u8; ..4096] = []
+        data.extend("{\"version\":1,\"sheets\":[{\"id\":\"main\",\"file\":\"a.rooksch\",")
+        if test == 1 { data.extend("\"repeat\":2,") }
+        data.extend("\"exclusions\":[")
+        if test == 2 { data.extend("{\"id\":\"4\",\"rule\":\"open_pin\",\"pin\":\"1\",\"endpoint\":1,\"reason\":\"Conflict\"}") } else if test == 3 { data.extend("{\"id\":\"5\",\"rule\":\"unrecognized\",\"pin\":\"\",\"endpoint\":0,\"reason\":\"Unknown\"}") } else {
+            data.extend(entry)
+            if test == 4 { data.extend(",")
+                data.extend(entry) }
+        }
+        data.extend("]}]}")
+        file.write_all(&path, &data).unwrap()
+        assert(h.load(&mut p, &path) == (test == 0))
+        assert(p.waivers.len() == 1 && p.waivers[0].key.uid == 4)
+    }
+    dir.remove_all(&root).unwrap()
+}
