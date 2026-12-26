@@ -1,0 +1,233 @@
+use str
+use str.utf8
+
+// The first four display slots have stable meanings. Other slots follow
+// the ordered custom field list. A placed gate owns its layout independently
+// of the other units in the same package.
+pub const FIELD_REF: usize = 0
+pub const FIELD_VALUE: usize = 1
+pub const FIELD_FOOTPRINT: usize = 2
+pub const FIELD_MPN: usize = 3
+pub const FIELD_CUSTOM: usize = 4
+pub const DISPLAY_LIMIT: usize = FIELD_CUSTOM + MAX_FIELDS
+pub const ALIGN_CENTER: u8 = 0
+pub const ALIGN_START: u8 = 1
+pub const ALIGN_END: u8 = 2
+
+// With follows set, justification and text orientation are expressed
+// in the local symbol frame. Native captions are upright by default.
+pub struct FieldStyle {
+    pub horizontal: u8, pub vertical: u8, pub rotated: bool, pub follows: bool,
+    pub bold: bool, pub italic: bool, pub show_name: bool, pub manual: bool,
+    pub height: i64, pub width: i64, pub thickness: i64, pub ink: Option<u32>,
+    pub face: [u8; ..128],
+}
+
+pub const DEFAULT_FIELD_STYLE: FieldStyle = FieldStyle {
+    horizontal: ALIGN_CENTER, vertical: ALIGN_CENTER, rotated: false, follows: false,
+    bold: false, italic: false, show_name: false, manual: false,
+    height: GRID, width: 0, thickness: 0, ink: None, face: [],
+}
+
+pub struct FieldLayout { pub slot: usize, pub anchor: FieldAnchor, pub style: FieldStyle }
+pub type FieldLayouts = [FieldLayout; ..DISPLAY_LIMIT]
+
+pub fn default_layout(slot: usize) -> FieldLayout {
+    var anchor = AUTO_ANCHOR
+    anchor.hidden = slot >= FIELD_FOOTPRINT
+    FieldLayout { slot: slot, anchor: anchor, style: DEFAULT_FIELD_STYLE }
+}
+
+pub fn same_field_style(a: &FieldStyle, b: &FieldStyle) -> bool {
+    a.horizontal == b.horizontal && a.vertical == b.vertical && a.rotated == b.rotated && a.follows == b.follows &&
+        a.bold == b.bold && a.italic == b.italic && a.show_name == b.show_name && a.manual == b.manual &&
+        a.height == b.height && a.width == b.width && a.thickness == b.thickness &&
+        a.ink == b.ink && str.eq(&a.face, &b.face)
+}
+
+pub fn same_field_layout(a: &FieldLayout, b: &FieldLayout) -> bool {
+    a.slot == b.slot && same_anchor(a.anchor, b.anchor) && same_field_style(&a.style, &b.style)
+}
+
+fn valid_style(v: &FieldStyle) -> bool {
+    if v.horizontal > ALIGN_END || v.vertical > ALIGN_END ||
+        v.height <= 0 || v.height > 20000000 || v.width < 0 || v.width > 20000000 ||
+        v.thickness < 0 || v.thickness > 20000000 || v.ink.unwrap_or(0) > 0xFFFFFF { return false }
+    utf8.valid(&v.face) && single_line(&v.face)
+}
+
+pub fn display_count(s: &Sheet, p: &Part) -> usize {
+    if !physical(p.kind) { 0 } else { FIELD_CUSTOM + field_count(s, p) }
+}
+
+pub fn display_slot(s: &Sheet, p: &Part, name: &[u8]) -> usize {
+    if str.eq_ignore_case(name, "Reference") { return FIELD_REF }
+    if str.eq_ignore_case(name, "Value") { return FIELD_VALUE }
+    if str.eq_ignore_case(name, "Footprint") { return FIELD_FOOTPRINT }
+    if str.eq_ignore_case(name, "MPN") { return FIELD_MPN }
+    let i = field_index(s, p, name)
+    if i == NONE { NONE } else { FIELD_CUSTOM + i }
+}
+
+pub fn display_name(s: &Sheet, p: &Part, slot: usize) -> &[u8] {
+    match slot {
+        FIELD_REF => "Reference",
+        FIELD_VALUE => "Value",
+        FIELD_FOOTPRINT => "Footprint",
+        FIELD_MPN => "MPN",
+        _ => field_at(s, p, slot - FIELD_CUSTOM).name,
+    }
+}
+
+// Reference and value positions remain in the original captions record
+// for v3 readers. The sparse records only add styling for these two fields.
+pub fn field_layouts(s: &Sheet, p: &Part) -> &[FieldLayout] {
+    let a = p.layout_start as usize
+    let b = a + p.layout_count as usize
+    if b > s.library.layouts.len() { return &s.library.layouts[0..0] }
+    &s.library.layouts[a..b]
+}
+
+fn layout_index(rows: &[FieldLayout], slot: usize) -> usize {
+    var lo: usize = 0
+    var hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].slot < slot { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn field_layout(s: &Sheet, p: &Part, slot: usize) -> FieldLayout {
+    let rows = field_layouts(s, p)
+    let k = layout_index(rows, slot)
+    var v = if k < rows.len() && rows[k].slot == slot { rows[k] } else { default_layout(slot) }
+    if slot == FIELD_REF { v.anchor = p.captions.reference }
+    if slot == FIELD_VALUE { v.anchor = p.captions.value }
+    v
+}
+
+fn valid_layouts(rows: &[FieldLayout], n: usize) -> bool {
+    if rows.len() > n || n > DISPLAY_LIMIT { return false }
+    for i in 0..rows.len() {
+        let item = &rows[i]
+        if item.slot >= n || (i > 0 && rows[i - 1].slot >= item.slot) ||
+            !valid_anchor(item.anchor) || !valid_style(&item.style) { return false }
+        if item.slot < FIELD_FOOTPRINT && !same_anchor(item.anchor, AUTO_ANCHOR) { return false }
+    }
+    true
+}
+
+pub fn valid_field_layouts(s: &Sheet, p: &Part) -> bool {
+    if p.layout_count == 0 { return p.layout_start == 0 }
+    let rows = field_layouts(s, p)
+    rows.len() == p.layout_count as usize && valid_layouts(rows, display_count(s, p))
+}
+
+pub fn store_layouts(s: &mut Sheet, p: &mut Part, rows: &[FieldLayout]) -> bool {
+    if !valid_layouts(rows, display_count(s, p)) { return false }
+    if rows.len() == 0 {
+        p.layout_count = 0
+        p.layout_start = 0
+        return true
+    }
+    let old = field_layouts(s, p)
+    var equal = old.len() == rows.len()
+    if equal {
+        for i in 0..rows.len() {
+            if !same_field_layout(&old[i], &rows[i]) { equal = false
+                break }
+        }
+        if equal { return true }
+    }
+    let lib = &mut s.library
+    if lib.layouts.len() + rows.len() > 4294967295 || !lib.layouts.try_reserve(rows.len()) { return false }
+    p.layout_start = lib.layouts.len() as u32
+    p.layout_count = rows.len() as u16
+    for v in rows { lib.layouts.push(v) }
+    new_content(lib)
+    true
+}
+
+// Batch import and single-field edits share the same canonical ordering.
+// A reset removes its sparse record. No references into a growable arena
+// are retained by a history entry or sent to a background worker.
+pub fn stage_layout(p: &mut Part, rows: &mut FieldLayouts, item: FieldLayout) -> bool {
+    if !physical(p.kind) || item.slot >= DISPLAY_LIMIT || !valid_style(&item.style) || !valid_anchor(item.anchor) { return false }
+    var v = item
+    if item.slot < FIELD_FOOTPRINT {
+        if item.slot == FIELD_REF { p.captions.reference = item.anchor } else { p.captions.value = item.anchor }
+        v.anchor = AUTO_ANCHOR
+    }
+    let i = layout_index(rows, v.slot)
+    let exists = i < rows.len() && rows[i].slot == v.slot
+    if same_field_layout(&v, &default_layout(v.slot)) {
+        if exists {
+            for j in i + 1..rows.len() { rows[j - 1] = rows[j] }
+            let _ = rows.pop()
+        }
+        return true
+    }
+    if !exists {
+        if rows.push(v).is_none() { return false }
+        var j = rows.len() - 1
+        while j > i { rows[j] = rows[j - 1]
+            j -= 1 }
+    }
+    rows[i] = v
+    true
+}
+
+pub fn set_layout(s: &mut Sheet, p: &mut Part, v: FieldLayout) -> bool {
+    if v.slot >= display_count(s, p) || !valid_field_layouts(s, p) { return false }
+    var rows: FieldLayouts = []
+    for row in field_layouts(s, p) { rows.push(row).unwrap() }
+    var next: Part = p
+    if !stage_layout(&mut next, &mut rows, v) || !store_layouts(s, &mut next, &rows) { return false }
+    p.captions = next.captions
+    p.layout_count = next.layout_count
+    p.layout_start = next.layout_start
+    true
+}
+
+fn copy_layouts(dst: &mut Sheet, src: &Sheet, p: &mut Part) -> bool {
+    if p.layout_count == 0 { return p.layout_start == 0 }
+    let items = field_layouts(src, p)
+    if items.len() != p.layout_count as usize { return false }
+    p.layout_count = 0
+    p.layout_start = 0
+    store_layouts(dst, p, items)
+}
+
+// On replacement of a whole set of fields the names identify surviving
+// displays. An in-place rename in set_field_at keeps the original slot.
+fn repack_fields(s: &mut Sheet, p: &mut Part, items: &[FieldView]) -> bool {
+    if p.layout_count == 0 { return pack_fields(s, p, items) }
+    if !valid_field_layouts(s, p) { return false }
+    var rows: FieldLayouts = []
+    let prior = field_layouts(s, p)
+    for row in prior {
+        if row.slot >= FIELD_CUSTOM { break }
+        rows.push(row).unwrap()
+    }
+    if rows.len() < prior.len() {
+        for j in 0..items.len() {
+            let prev = field_index(s, p, items[j].name)
+            if prev == NONE { continue }
+            let k = layout_index(prior, prev + FIELD_CUSTOM)
+            if k < prior.len() && prior[k].slot == prev + FIELD_CUSTOM {
+                var layout = prior[k]
+                layout.slot = j + FIELD_CUSTOM
+                rows.push(layout).unwrap()
+            }
+        }
+    }
+    var next: Part = p
+    if !pack_fields(s, &mut next, items) || !store_layouts(s, &mut next, &rows) { return false }
+    p.fields = next.fields
+    p.field_start = next.field_start
+    p.field_extra = next.field_extra
+    p.layout_count = next.layout_count
+    p.layout_start = next.layout_start
+    true
+}
