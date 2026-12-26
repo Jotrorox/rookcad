@@ -24,6 +24,14 @@ fn exchange_click(e: &mut Editor) -> u8 {
         else if x >= 164.0 && x < 310.0 { ed.exchange_direction(e, true) }
         else if x >= 310.0 && x < 456.0 && !e.exchange.placements { return ed.exchange_key(e, Key.Tab) }
     } else if e.exchange.placements { return board_click(e, x, y)
+    } else if e.exchange.detail && e.row < ed.exchange_rows(e) {
+        if y >= REVIEW_FOOT + 32.0 && y <= REVIEW_FOOT + 66.0 {
+            if x >= 18.0 && x < 166.0 { e.exchange.detail = false }
+            if x >= 282.0 && x < 387.0 { ed.scroll_menu(e, false) }
+            if x >= 395.0 && x < 500.0 { ed.scroll_menu(e, true) }
+            if x >= 508.0 && x < 636.0 { return ed.exchange_key(e, Key.Tab) }
+            if x >= 644.0 && x < 798.0 { ed.exchange_toggle(e, e.row) }
+        }
     } else if y >= REVIEW_TOP && y < REVIEW_FOOT {
         let i = review_first(e) + ((y - REVIEW_TOP) / REVIEW_STEP) as usize
         if i < ed.exchange_rows(e) { ed.exchange_toggle(e, i) }
@@ -32,6 +40,7 @@ fn exchange_click(e: &mut Editor) -> u8 {
             return if e.exchange.reverse { ed.FROM_PCB } else { ed.TO_PCB }
         }
         if x >= 505.0 && x < 634.0 { return ed.FOCUS_PCB }
+        if x >= 397.0 && x < 497.0 && e.row < ed.exchange_rows(e) { e.exchange.detail = true }
         if x >= 18.0 && x < 100.0 { e.menu = 0 }
         if x >= 108.0 && x < 212.0 { ed.review_all(e) }
     }
@@ -53,6 +62,49 @@ fn review_text(d: &mut Draw, x: f32, y: f32, bytes: &[u8], limit: usize, color: 
     mono(d, x, y, 12.0, &v, color, false)
 }
 
+// Keep the full UTF-8 property visible before accepting a change. The
+// compact table truncates long values, including UUIDs and datasheet URLs.
+fn exchange_value(d: &mut Draw, x: f32, y: f32, value: &[u8]) {
+    if value.len() == 0 { mono(d, x, y, 12.0, "(empty)", MUTED, false)
+        return }
+    var pos: usize = 0
+    var top = y
+    while pos < value.len() {
+        var n = utf8.valid_up_to(&value[pos..(pos + 49).min(value.len())])
+        while n > 4 && run_width(d.mono, 12.0 * d.scale, &value[pos..pos + n]) > 360.0 * d.scale {
+            n = utf8.valid_up_to(&value[pos..pos + n - 1])
+        }
+        if n == 0 { return }
+        mono(d, x, top, 12.0, &value[pos..pos + n], FG, false)
+        pos += n
+        top += 17.0
+    }
+}
+
+fn exchange_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
+    let v = ed.exchange_row(e, e.row)
+    let reverse = e.exchange.reverse
+    let enabled = if reverse { v.back } else { v.forward }
+    var buf: [u8; 160] = undefined
+    let n = fmt.write(&mut buf, "{}{}{}    {}", &v.key, if v.pad.len() > 0 { "." } else { "" }, &v.pad, &v.field).unwrap()
+    exchange_value(d, x + 20.0, y + 108.0, &buf[0..n])
+    let y0 = y + REVIEW_FOOT
+    text(d, x + 22.0, y + 169.0, 13.0, "Schematic", if reverse { MINT } else { BLUE })
+    text(d, x + 416.0, y + 169.0, 13.0, "Board", if reverse { BLUE } else { MINT })
+    rect(d, x + 18.0, y + 180.0, 384.0, 248.0, 6.0, PANEL)
+    rect(d, x + 412.0, y + 180.0, 386.0, 248.0, 6.0, PANEL)
+    exchange_value(d, x + 29.0, y + 202.0, &v.schematic)
+    exchange_value(d, x + 423.0, y + 202.0, &v.board)
+    rect(d, x + 18.0, y0, 780.0, 1.0, 0.0, EDGE)
+    text(d, x + 20.0, y0 + 20.0, 12.0, if enabled { "Up / Down   Inspect another change      Enter   Toggle selection      Esc   Return to list" }
+        else { "Unavailable in this direction. Check the original files before continuing." }, if enabled { MUTED } else { WARM })
+    review_button(d, x + 18.0, y0 + 32.0, 148.0, "Back to list", false)
+    review_button(d, x + 282.0, y0 + 32.0, 105.0, "Previous", false)
+    review_button(d, x + 395.0, y0 + 32.0, 105.0, "Next", false)
+    review_button(d, x + 508.0, y0 + 32.0, 128.0, "Cross-probe", false)
+    review_button(d, x + 644.0, y0 + 32.0, 154.0, if !enabled { "Unavailable" } else if v.selected { "Deselect row" } else { "Select row" }, enabled && v.selected)
+}
+
 fn exchange_palette(d: &mut Draw, e: &Editor) {
     let x = review_left(e)
     let y = review_top(e)
@@ -72,6 +124,8 @@ fn exchange_palette(d: &mut Draw, e: &Editor) {
     if e.query.len() == 0 { text(d, x + 480.0, y + 67.0, 13.0, if placements { "Filter by ref, footprint or PCB net…" } else { "Type to filter by reference or value…" }, MUTED) }
     else { review_text(d, x + 480.0, y + 67.0, &e.query, 39, FG) }
     if placements { board_panel(d, e, x, y)
+        return }
+    if e.exchange.detail && e.row < n { exchange_detail(d, e, x, y)
         return }
     text(d, x + 51.0, y + 105.0, 12.0, "Ref / pad", MUTED)
     text(d, x + 163.0, y + 105.0, 12.0, "Change", MUTED)
@@ -97,11 +151,14 @@ fn exchange_palette(d: &mut Draw, e: &Editor) {
     }
     let y0 = y + REVIEW_FOOT
     rect(d, x + 18.0, y0, 780.0, 1.0, 0.0, EDGE)
-    text(d, x + 20.0, y0 + 20.0, 12.0, "Click or Enter   Toggle row         Tab   Cross-probe         Gray dash   Unavailable in this direction", MUTED)
+    text(d, x + 20.0, y0 + 20.0, 12.0, "Click or Enter   Toggle row       F1   Details       Tab   Cross-probe       Gray dash   Unavailable in this direction", MUTED)
     review_button(d, x + 18.0, y0 + 32.0, 82.0, "Close", false)
-    let rows = fmt.write(&mut buf, "{} selected across all rows", e.exchange.selected).unwrap()
+    let rows = fmt.write(&mut buf, "{} selected in total", e.exchange.selected).unwrap()
     review_button(d, x + 108.0, y0 + 32.0, 104.0, if e.exchange.selected == 0 { "Select all" } else { "Clear all" }, false)
     text(d, x + 224.0, y0 + 53.0, 13.0, &buf[0..rows], MUTED)
     review_button(d, x + 644.0, y0 + 32.0, 154.0, if reverse { "Apply to sheet" } else { "Save PCB copy" }, e.exchange.selected > 0)
-    if e.row < n { review_button(d, x + 505.0, y0 + 32.0, 129.0, "Locate", false) }
+    if e.row < n {
+        review_button(d, x + 397.0, y0 + 32.0, 100.0, "Details", false)
+        review_button(d, x + 505.0, y0 + 32.0, 129.0, "Locate", false)
+    }
 }

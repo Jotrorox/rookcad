@@ -2,6 +2,9 @@ use interchange as ix
 use interchange.preview as pv
 use circuit as c
 use str
+use os.file
+use os.dir
+use os.temp
 
 #[test]
 fn interchange_board_map_geometry_and_pad_selection() {
@@ -28,4 +31,42 @@ fn interchange_board_map_geometry_and_pad_selection() {
     assert(ix.create_plan(&mut p, &s, sch) && ix.preview(&mut m, &p, &s))
     assert(m.parts.len() == 3 && m.pads.len() == 6 && m.edges == 0)
     assert(str.eq(&m.names[m.pads[1].net], "/SENSE"))
+}
+
+#[test]
+fn interchange_board_map_rotation_offsets_layers_and_curves() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-map-", &mut root).unwrap()
+    let sch = exchange_file(&root, "src.kicad_sch")
+    let pcb = exchange_file(&root, "src.kicad_pcb")
+    var src: [u8; >..] = []
+    exchange_symbol(&mut src)
+    file.write_all(&sch, &src).unwrap()
+    var data: [u8; >..] = []
+    data.extend("(kicad_pcb(version 20260206)(footprint \"Test:BGA\"(layer \"B.Cu\")(at 30 21 90)")
+    data.extend("(property \"Reference\" \"IC1\"(at 0 2))(property \"Value\" \"Rev B\")")
+    data.extend("(pad \"A1\" smd roundrect(at 1.25 2 90)(size 1 1)(layers \"B.Cu\")(drill(offset 0.5 0))(net \"VREF\"))")
+    data.extend("(pad \"A2\" smd rect(at 0 2))(pad \"B1\" smd rect(at -1 2)))")
+    data.extend("(gr_arc (start 20 20)(mid 25 15)(end 30 20)(layer \"Edge.Cuts\"))")
+    data.extend("(via(at 25 20)(size 1.2)(drill 0.4)(net \"VREF\")))")
+    file.write_all(&pcb, &data).unwrap()
+    var p = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    var m = pv.empty()
+    assert(ix.read(&mut s, &sch, &mut r) && ix.compare(&mut p, &s, &pcb))
+    assert(ix.preview(&mut m, &p, &s))
+    assert(m.parts.len() == 1 && m.parts[0].back && m.pads.len() == 4 && m.edges > 12)
+    assert((m.bounds.y - 15.0).abs() < 0.01)
+    assert((m.parts[0].caption.unwrap().x - 32.0).abs() < 0.00001)
+    let target = &m.pads[0]
+    assert(target.back && target.radius == 0.25)
+    assert((target.anchor.x - 32.0).abs() < 0.00001 && (target.anchor.y - 19.75).abs() < 0.00001)
+    assert((target.at.x - 32.0).abs() < 0.00001 && (target.at.y - 19.25).abs() < 0.00001)
+    assert(m.pads[3].foot == pv.NO && m.pads[3].net == target.net)
+    let z = pv.fit(&m, 0, 0.0, 0.0, 520.0, 350.0)
+    let (x, y) = pv.screen(z, target.at)
+    let (foot, pad) = pv.pick(&m, z, x, y)
+    assert(foot == 0 && pad == 0)
+    dir.remove_all(&root).unwrap()
 }

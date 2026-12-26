@@ -118,10 +118,21 @@ fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Conta
     let width = sx.number(t, size, 1).unwrap_or(1.0).max(0.01).min(500.0)
     let height = sx.number(t, size, 2).unwrap_or(width).max(0.01).min(500.0)
     let radius: f64 = if foot == pv.NO || str.eq(shape, "circle") || str.eq(shape, "oval") { 0.5 }
-        else { sx.number(t, sx.child(t, k, "roundrect_rratio"), 1).unwrap_or(0.0).max(0.0).min(0.5) }
-    let angle = sx.number(t, at, 3).unwrap_or(0.0) * math.PI_F64 / 180.0
+        else if str.eq(shape, "roundrect") { sx.number(t, sx.child(t, k, "roundrect_rratio"), 1).unwrap_or(0.25).max(0.0).min(0.5) }
+        else { 0.0 }
+    let angle = sx.number(t, at, 3).unwrap_or(0.0).max(-36000.0).min(36000.0) * math.PI_F64 / 180.0
+    let anchor = preview_xy(t, at, f).unwrap_or(f.at)
+    var centre = anchor
+    let offset = sx.child(t, drill, "offset")
+    if offset != sx.NONE {
+        let (sn, cs) = math.sincos_f64(angle)
+        let origin = Frame { at: anchor, sn: sn, cs: cs }
+        centre = preview_xy(t, offset, origin).unwrap_or(anchor)
+    }
+    let layers = sx.child(t, k, "layers")
+    let back = flag_node(t, layers, "B.Cu") != sx.NONE && flag_node(t, layers, "F.Cu") == sx.NONE
     pv.Contact { foot: foot, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
-        at: preview_xy(t, at, f).unwrap_or(f.at), width: width, height: height, angle: angle,
+        at: centre, anchor: anchor, back: back, width: width, height: height, angle: angle,
         radius: radius * width.min(height), drill_x: hole,
         drill_y: if oval { sx.number(t, drill, 3).unwrap_or(hole).max(0.0).min(200.0) } else { hole } }
 }
@@ -164,13 +175,12 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
             let _ = map.insert(&mut pins, pin_key(lead, number_of(s, pin)), i)
         }
     }
-    map_art(m, b)
     for i in 0..b.placements.len() {
         let v = &b.placements[i]
         let f = frame(v)
         let owner = if p.creating { p.additions[i].part } else { p.owners[i] }
         let part = if owner < s.parts.len() { owner } else { c.NONE }
-        var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: part, schematic: c.nm(0, 0),
+        var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: part, schematic: c.nm(0, 0), caption: None,
             reference: v.reference, source: v.reference, footprint: v.footprint, uuid: v.uuid, back: v.back,
             first: m.pads.len(), end: m.pads.len() }
         pv.include(&mut m.bounds, f.at, 0.6)
@@ -179,16 +189,27 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
             foot.schematic = s.parts[part].at
             foot.reference = ref_name(&s.parts[part])
         }
+        let start = m.lines.len()
         var n = sx.first(&b.src.tree, v.node)
         while n != sx.NONE {
-            if str.starts_with(sx.head(&b.src.tree, n), "fp_") { preview_shape(m, &b.src.tree, n, f, 0) }
+            let tag = sx.head(&b.src.tree, n)
+            if str.starts_with(tag, "fp_") { preview_shape(m, &b.src.tree, n, f, 0) }
+            if (str.eq(tag, "property") || str.eq(tag, "fp_text")) && sx.nth(&b.src.tree, n, 2) == v.ref_node {
+                foot.caption = preview_xy(&b.src.tree, sx.child(&b.src.tree, n, "at"), f)
+            }
             n = sx.next(&b.src.tree, n)
+        }
+        for j in start..m.lines.len() {
+            pv.include(&mut foot.bounds, m.lines[j].a, 0.0)
+            pv.include(&mut foot.bounds, m.lines[j].b, 0.0)
         }
         for j in v.first..v.first + v.pads {
             if m.pads.len() >= 500000 || !m.pads.try_reserve(1) { m.partial = true
                 break }
             let pad = b.pads[j]
             let num = pad_number(b, j)
+            let shape = sx.arg(&b.src.tree, pad.node, 3)
+            if str.eq(shape, "custom") || str.eq(shape, "trapezoid") || str.eq(shape, "chamfered_rect") { m.partial = true }
             var q = contact(&b.src.tree, pad.node, f, pad.net, i)
             if num.len() <= 32 { q.number.extend(num) }
             let pin = if p.creating { map.get(&pins, pin_key(part, num)).unwrap_or(sx.NONE) } else { p.pads[j] }
@@ -204,6 +225,7 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
         }
         m.parts.push(foot)
     }
+    map_art(m, b)
     true
 }
 
