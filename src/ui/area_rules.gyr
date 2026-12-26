@@ -1,0 +1,85 @@
+use editor as ed
+use editor.Editor
+use circuit as c
+use str
+
+// A drawing's attributes are immutable between editor revisions. Invalidate
+// the mask on undo, redo, library changes and switches to another document.
+// Skip the part scan altogether for documents without area definitions.
+static var area_masks: [u8; ..c.PARTS] = []
+static var area_epoch: u64 = 0
+static var area_session: u64 = 0
+static var area_revision: u64 = 0
+static var area_definitions: bool = false
+static var area_drag: usize = c.NONE
+static var area_position: c.Point = c.Point { x: 0, y: 0 }
+
+fn update_area_masks(e: &Editor) {
+    let drag = if e.preview { e.selected } else { c.NONE }
+    if area_epoch != e.sheet.library.epoch || area_session != e.session {
+        area_epoch = e.sheet.library.epoch
+        area_session = e.session
+        area_definitions = false
+        for item in &e.sheet.library.entries {
+            if str.eq(&item.meta.id, c.AREA_DEFINITION) {
+                area_definitions = true
+                break
+            }
+        }
+    } else if area_revision == e.revision {
+        // A single-item drag moves in place without publishing a revision.
+        // Recompute only on a snap change, and again if the drag is canceled.
+        if area_masks.len() == 0 || (area_drag == drag && (drag == c.NONE || c.same(area_position, e.sheet.parts[drag].at))) { return }
+    }
+    area_drag = drag
+    if drag != c.NONE { area_position = e.sheet.parts[drag].at }
+    area_revision = e.revision
+    area_masks.clear()
+    if !area_definitions { return }
+    var masks: [u8; >..] = []
+    c.area_effects(&e.sheet, &mut masks)
+    area_masks.extend(&masks)
+}
+
+fn area_toggle(i: usize, code: u8) -> bool {
+    if i >= area_masks.len() { return false }
+    let bit: u8 = match code {
+        ed.TOGGLE_DNP => c.AREA_DNP,
+        ed.TOGGLE_BOM => c.AREA_BOM,
+        ed.TOGGLE_BOARD => c.AREA_BOARD,
+        ed.TOGGLE_SIM => c.AREA_SIM,
+        _ => 0,
+    }
+    (area_masks[i] & bit) != 0
+}
+
+fn area_column(i: usize, column: u8) -> bool {
+    let code: u8 = match column {
+        ed.TABLE_DNP => ed.TOGGLE_DNP,
+        ed.TABLE_EXCLUDE => ed.TOGGLE_BOM,
+        ed.TABLE_NO_BOARD => ed.TOGGLE_BOARD,
+        ed.TABLE_NO_SIM => ed.TOGGLE_SIM,
+        _ => 0,
+    }
+    area_toggle(i, code)
+}
+
+fn area_indicator(d: &mut Draw, x: f32, y: f32) {
+    rect(d, x - 8.0, y, 16.0, 2.0, 1.0, WARM)
+}
+
+// Mark only the physical body. A displaced field can independently
+// intersect an area without enlarging the do-not-populate mark.
+fn dnp_mark(d: &mut Draw, e: &Editor, p: &c.Part, mask: u8) {
+    if !p.dnp && (mask & c.AREA_DNP) == 0 { return }
+    if !c.physical(p.kind) { return }
+    let bounds = c.body_envelope(&e.sheet, p)
+    let left = screen_x(e, bounds.low.x)
+    let top = screen_y(e, bounds.low.y)
+    let right = screen_x(e, bounds.high.x)
+    let bottom = screen_y(e, bounds.high.y)
+    let dx = (5.0 - (right - left)).max(0.0) * 0.5
+    let dy = (5.0 - (bottom - top)).max(0.0) * 0.5
+    ln(d, left - dx, top - dy, right + dx, bottom + dy, 1.5, WARM)
+    ln(d, right + dx, top - dy, left - dx, bottom + dy, 1.5, WARM)
+}

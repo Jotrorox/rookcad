@@ -57,7 +57,7 @@ fn refdes(p: &Part, buf: &mut [u8]) -> usize {
 fn screen_x(e: &Editor, x: i64) -> f32 { (e.ox + c.units(x) * e.zoom) as f32 }
 fn screen_y(e: &Editor, y: i64) -> f32 { (e.oy + c.units(y) * e.zoom) as f32 }
 
-fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool) {
+fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) {
     if p.kind == c.OPEN_END { return }
     if c.sheet_contact(p) {
         if selected { rect(d, screen_x(e, p.at.x) - 3.5, screen_y(e, p.at.y) - 3.5, 7.0, 7.0, 3.5, WARM) }
@@ -94,14 +94,9 @@ fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool) {
         return
     }
     if p.symbol != 0 {
-        let (lo, hi) = c.symbol_bounds(&e.sheet, p)
         terminal_labels(d, e, p, selected, false)
         terminal_labels(d, e, p, selected, true)
         if p.kind == c.ART { return }
-        if p.dnp {
-            ln(d, screen_x(e, lo.x), screen_y(e, lo.y), screen_x(e, hi.x), screen_y(e, hi.y), 1.5, WARM)
-            ln(d, screen_x(e, hi.x), screen_y(e, lo.y), screen_x(e, lo.x), screen_y(e, hi.y), 1.5, WARM)
-        }
     } else if p.kind == c.IC {
         if z >= 12.0 || selected {
             let small = (0.62 * z).max(8.0).min(24.0)
@@ -130,6 +125,7 @@ fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool) {
         mono(d, screen_x(e, b.x), screen_y(e, b.y) + small * 0.35, small, "OUT", BLUE, true)
         mono(d, screen_x(e, g.x), screen_y(e, g.y) + small * 0.35, small, "GND", BLUE, true)
     }
+    dnp_mark(d, e, p, area)
     let (a, b) = c.caption_centers(&e.sheet, p)
     let moving = ed.moving_caption(e) && e.selected < e.sheet.parts.len() && p.uid == e.sheet.parts[e.selected].uid
     let move_ref = moving && e.tool == ed.MOVE_REFERENCE
@@ -208,17 +204,24 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
                 complete = false
                 break
             }
-            labels(d, e, &e.sheet.parts[i], ed.selected(e, i))
+            labels(d, e, &e.sheet.parts[i], ed.selected(e, i), c.area_mask(&area_masks, i))
         }
         canvas_theme = 0
     } else {
         // Keep section headings visible when a board fits in the window.
         // At distant zoom avoid a scan of the entire stress fixture.
-        if z >= 1.0 && e.sheet.parts.len() <= 4096 && e.sheet.library.texts.len() != 0 {
+        if z >= 3.5 || (z >= 1.0 && e.sheet.parts.len() <= 4096 && e.sheet.library.texts.len() != 0) {
             canvas_theme = e.work.display.theme
             for i in ed.text_candidates(e) {
                 let p = &e.sheet.parts[i]
-                if p.kind != c.ART { continue }
+                if p.kind != c.ART {
+                    if z >= 3.5 && (p.dnp || (c.area_mask(&area_masks, i) & c.AREA_DNP) != 0) {
+                        if gfx.quads(d.r) + 4098 >= gfx.capacity(d.r) { complete = false
+                            break }
+                        dnp_mark(d, e, p, c.area_mask(&area_masks, i))
+                    }
+                    continue
+                }
                 if z < 3.5 && p.group != 0 && gfx.quads(d.r) + 4352 < gfx.capacity(d.r) {
                     block_heading(d, e, p, ed.selected(e, i))
                 }
@@ -249,7 +252,7 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
         let y = screen_y(e, b.y)
         if ed.moving_caption(e) { caption_preview(d, e) }
         else if e.tool == ed.PLACE {
-            labels(d, e, &e.ghost, true)
+            labels(d, e, &e.ghost, true, 0)
         } else {
             if let Some(start) = e.start {
                 let m = c.waypoint(start, b, e.vertical, e.route_mode)
@@ -272,6 +275,7 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
 pub fn draw(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &Editor, images: Option<&gpu.Texture> = None) -> bool {
     if e.designer.active { return draw_designer(r, face, fixed, e) }
     var d = Draw { r: r, images: images, face: face, mono: fixed, scale: e.scale, entry: None, target: ed.target(e) }
+    update_area_masks(e)
     let complete = overlay(&mut d, e)
     library(&mut d, e)
     shell(&mut d, e)
