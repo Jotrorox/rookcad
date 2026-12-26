@@ -1,0 +1,189 @@
+use circuit as c
+use str.utf8
+use win
+use win.Key
+
+pub const PROJECT: u8 = 205
+pub const PROJECT_NEW: u8 = 206
+pub const PROJECT_OPEN: u8 = 207
+pub const PROJECT_ADD: u8 = 208
+pub const PROJECT_BLANK: u8 = 209
+pub const PROJECT_BIND: u8 = 210
+pub const PROJECT_CHECK: u8 = 211
+pub const PROJECT_PROBE: u8 = 212
+pub const PROJECT_EXPORT: u8 = 213
+pub const PROJECT_FLATTEN: u8 = 214
+pub const PROJECT_ANNOTATE: u8 = 215
+pub const PROJECT_NETLIST: u8 = 216
+pub const PROJECT_REFRESH: u8 = 217
+pub const PROJECT_CHOOSE: u8 = 218
+pub const PROJECT_SUBMIT: u8 = 219
+
+pub const HIERARCHY_COMMANDS: [u8; 12] = [
+    PROJECT, PROJECT_NEW, PROJECT_OPEN, PROJECT_ADD, PROJECT_BLANK, PROJECT_BIND,
+    PROJECT_CHECK, PROJECT_PROBE, PROJECT_EXPORT, PROJECT_FLATTEN, PROJECT_ANNOTATE, PROJECT_NETLIST,
+]
+
+pub fn hierarchy_title(code: u8) -> &[u8] {
+    match code {
+        PROJECT => "Project navigator",
+        PROJECT_NEW => "Create project from current sheet",
+        PROJECT_OPEN => "Open multi-sheet project",
+        PROJECT_ADD => "Add existing sheet or channel to project",
+        PROJECT_BLANK => "Create sheet in project",
+        PROJECT_BIND => "Connect project ports or buses",
+        PROJECT_CHECK => "Run project electrical checks",
+        PROJECT_PROBE => "Probe highlighted net across project",
+        PROJECT_EXPORT => "Export hierarchical KiCad project and BOM",
+        PROJECT_FLATTEN => "Flatten project into one sheet",
+        PROJECT_ANNOTATE => "Annotate project references in a copy",
+        PROJECT_NETLIST => "Export project netlist and constraints",
+        _ => "",
+    }
+}
+
+pub const SHEETS_TAB: u8 = 0
+pub const NETS_TAB: u8 = 1
+pub const PARTS_TAB: u8 = 2
+pub const PORTS_TAB: u8 = 3
+pub const ISSUES_TAB: u8 = 4
+pub const TARGETS_TAB: u8 = 5
+pub const PROJECT_ROWS: usize = 9
+
+// The editor keeps a filtered view of a single tab. The much larger project
+// graph belongs to the project command and is released before returning to
+// the event loop. Reopening the navigator re-reads edited sibling sheets.
+pub struct ProjectRow {
+    pub name: [u8; ..640], pub detail: [u8; ..640], pub scope: [u8; ..256],
+    pub sheet: usize, pub uid: u64, pub at: c.Point, pub index: usize,
+    pub indent: usize, pub accent: u8,
+}
+
+pub fn project_row() -> ProjectRow {
+    ProjectRow { name: [], detail: [], scope: [], sheet: 0, uid: 0, at: c.nm(0, 0), index: 0,
+        indent: 0, accent: 0 }
+}
+
+pub struct Hierarchy {
+    pub manifest: [u8; ..2048], pub active: [u8; ..256],
+    pub pending: bool, pub pending_path: [u8; ..2048], pub pending_manifest: [u8; ..2048],
+    pub target: ProjectRow,
+    pub tab: u8, pub query: [u8; ..512], pub signal: [u8; ..512],
+    pub rows: [ProjectRow; >..<], pub matches: [usize; >..<],
+    pub pages: usize, pub errors: usize, pub warnings: usize,
+    pub status: [u8; ..640],
+    pub form: u8, pub input: usize, pub replace: bool,
+    pub values: [[u8; ..512]; 4], pub source: [u8; ..2048],
+}
+
+pub fn hierarchy() -> Hierarchy {
+    Hierarchy { manifest: [], active: [], pending: false, pending_path: [], pending_manifest: [],
+        target: project_row(), tab: SHEETS_TAB, query: [], signal: [], rows: [], matches: [],
+        pages: 0, errors: 0, warnings: 0, status: [],
+        form: 0, input: 0, replace: false, values: [[], [], [], []], source: [] }
+}
+
+pub fn hierarchy_filter(e: &mut Editor) {
+    let v = &mut e.hierarchy
+    v.matches.clear()
+    e.row = 0
+    for i in 0..v.rows.len() {
+        let r = &v.rows[i]
+        if v.query.len() == 0 || matches(&r.name, &v.query) || matches(&r.detail, &v.query) ||
+            matches(&r.scope, &v.query) { v.matches.push(i) }
+    }
+}
+
+pub fn hierarchy_text(e: &mut Editor, bytes: &[u8]) {
+    if bytes.len() == 0 || !utf8.valid(bytes) { return }
+    for ch in bytes { if ch < 32 || ch == 127 { return } }
+    let h = &mut e.hierarchy
+    let field = if h.form != 0 { &mut h.values[h.input] } else { &mut h.query }
+    let n: usize = if h.replace { 0 } else { field.len() }
+    if n + bytes.len() > 512 { return }
+    if h.replace { field.clear() }
+    field.extend(bytes)
+    h.replace = false
+    if h.form == 0 { hierarchy_filter(e) }
+}
+
+pub fn hierarchy_tab(e: &mut Editor, tab: u8) -> u8 {
+    e.hierarchy.tab = tab
+    e.hierarchy.query.clear()
+    e.hierarchy.form = 0
+    e.hierarchy.replace = false
+    e.row = 0
+    PROJECT_REFRESH
+}
+
+pub fn hierarchy_fields(form: u8) -> usize { if form == PROJECT_BIND { 4 } else { 2 } }
+
+pub fn hierarchy_input(e: &mut Editor, i: usize) {
+    e.hierarchy.input = i
+    e.hierarchy.replace = true
+}
+
+pub fn hierarchy_key(e: &mut Editor, key: Key, mods: win.Mods) -> u8 {
+    let form = e.hierarchy.form
+    let tab = e.hierarchy.tab
+    if mods.ctrl || mods.cmd {
+        match key {
+            Key.V => {
+                var clip: [u8; 1024] = undefined
+                let n = win.clipboard_get(&mut clip)
+                hierarchy_text(e, &clip[0..n])
+            }
+            Key.A => { e.hierarchy.replace = true }
+            Key.C => {
+                if form != 0 { win.clipboard_set(&e.hierarchy.values[e.hierarchy.input]) }
+                else if e.row < e.hierarchy.matches.len() {
+                    let i = e.hierarchy.matches[e.row]
+                    win.clipboard_set(&e.hierarchy.rows[i].name)
+                }
+            }
+            Key.R => if form == 0 { return PROJECT_REFRESH },
+            _ => {}
+        }
+        return 0
+    }
+    let last = e.hierarchy.matches.len().max(1) - 1
+    match key {
+        Key.Escape => {
+            if form != 0 { return hierarchy_tab(e, tab) }
+            if tab == TARGETS_TAB { return hierarchy_tab(e, NETS_TAB) }
+            e.menu = 0
+        }
+        Key.Return | Key.PadEnter => return if form == 0 { PROJECT_CHOOSE } else { PROJECT_SUBMIT },
+        Key.Tab => {
+            if form != 0 {
+                let n = hierarchy_fields(form)
+                hierarchy_input(e, (e.hierarchy.input + if mods.shift { n - 1 } else { 1 }) % n)
+            } else {
+                return hierarchy_tab(e, (tab.min(ISSUES_TAB) + if mods.shift { 4 } else { 1 }) % 5)
+            }
+        }
+        Key.Backspace | Key.Delete => {
+            let h = &mut e.hierarchy
+            let field = if form != 0 { &mut h.values[h.input] } else { &mut h.query }
+            if h.replace { field.clear() } else {
+                while let Some(ch) = field.pop() { if ch & 0xC0 != 0x80 { break } }
+            }
+            h.replace = false
+            if form == 0 { hierarchy_filter(e) }
+        }
+        _ => if form == 0 {
+            match key {
+                Key.Up => scroll_menu(e, false),
+                Key.Down => scroll_menu(e, true),
+                Key.PageUp => { e.row = e.row.max(PROJECT_ROWS) - PROJECT_ROWS }
+                Key.PageDown => { e.row = (e.row + PROJECT_ROWS).min(last) }
+                Key.Home => { e.row = 0 }
+                Key.End => { e.row = last }
+                Key.Left => return hierarchy_tab(e, if tab == TARGETS_TAB { NETS_TAB } else { (tab + 4) % 5 }),
+                Key.Right => return hierarchy_tab(e, (tab + 1) % 5),
+                _ => {}
+            }
+        },
+    }
+    0
+}

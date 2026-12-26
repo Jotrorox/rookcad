@@ -1,0 +1,177 @@
+use editor as ed
+use editor.Editor
+use gfx
+use os.path
+use fmt
+
+const PROJECT_ACTIONS: [u8; 6] = [
+    ed.PROJECT_OPEN, ed.PROJECT_NEW, ed.PROJECT_ADD, ed.PROJECT_BLANK, ed.PROJECT_BIND, ed.PROJECT_EXPORT,
+]
+const PROJECT_HEIGHT: f32 = 530.0
+const PROJECT_LIST: f32 = 125.0
+const PROJECT_STEP: f32 = 36.0
+const PROJECT_BUTTONS: f32 = 483.0
+
+fn project_width(e: &Editor) -> f32 { (e.w - 24.0).max(340.0).min(824.0) }
+fn project_left(e: &Editor) -> f32 { (e.w - project_width(e)) * 0.5 }
+fn project_top(e: &Editor) -> f32 { (e.h - PROJECT_HEIGHT) * 0.5 }
+fn project_page(e: &Editor) -> usize { e.row / ed.PROJECT_ROWS * ed.PROJECT_ROWS }
+
+fn hierarchy_click(e: &mut Editor) -> u8 {
+    let x = e.mx - project_left(e)
+    let y = e.my - project_top(e)
+    let w = project_width(e)
+    if x < 0.0 || x >= w || y < 0.0 || y >= PROJECT_HEIGHT || (x >= w - 45.0 && y < 40.0) {
+        e.menu = 0
+        return 0
+    }
+    let h = &e.hierarchy
+    if h.form != 0 {
+        if y >= PROJECT_BUTTONS && y < PROJECT_BUTTONS + 32.0 {
+            if x >= w - 144.0 { return ed.PROJECT_SUBMIT }
+            if x >= w - 270.0 { return ed.hierarchy_tab(e, h.tab) }
+        }
+        if y > 94.0 {
+            let i = ((y - 94.0) / 78.0) as usize
+            if i < ed.hierarchy_fields(h.form) { ed.hierarchy_input(e, i) }
+        }
+        return 0
+    }
+    if x < 14.0 || x >= w - 14.0 { return 0 }
+    let pct = (x - 14.0) / (w - 28.0)
+    if y >= 42.0 && y < 74.0 {
+        let tab = ((pct * 5.0) as u8).min(4)
+        return ed.hierarchy_tab(e, tab)
+    }
+    if y >= 80.0 && y < 117.0 { e.hierarchy.replace = false }
+    if y >= PROJECT_LIST && y < PROJECT_LIST + PROJECT_STEP * ed.PROJECT_ROWS as f32 {
+        let i = project_page(e) + ((y - PROJECT_LIST) / PROJECT_STEP) as usize
+        if i < h.matches.len() {
+            e.row = i
+            return ed.PROJECT_CHOOSE
+        }
+    }
+    if y >= PROJECT_BUTTONS && y < PROJECT_BUTTONS + 32.0 {
+        return PROJECT_ACTIONS[((pct * 6.0) as usize).min(5)]
+    }
+    0
+}
+
+fn project_text(d: &mut Draw, x: f32, y: f32, w: f32, size: f32, s: &[u8], color: u32) {
+    if w < 1.0 { return }
+    let a = d.scale
+    gfx.push_clip(d.r, x * a, (y - 20.0) * a, w * a, 28.0 * a)
+    text(d, x, y, size, s, color)
+    gfx.pop_clip(d.r)
+}
+
+fn project_button(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, name: &[u8], active: bool) {
+    let hot = e.mx >= x && e.mx < x + w && e.my >= y && e.my < y + 32.0
+    let color = if active { MINT } else if hot { FG } else { BLUE }
+    rect(d, x, y, w, 32.0, 6.0, if active { ACTIVE } else if hot { EDGE } else { HOVER })
+    let label = run_width(d.face, (13.0 * d.scale).round(), name) / d.scale
+    let dx = ((w - label) * 0.5).max(3.0)
+    project_text(d, x + dx, y + 21.0, w - dx - 2.0, 13.0, name, color)
+}
+
+fn project_input(d: &mut Draw, x: f32, y: f32, w: f32, value: &[u8], hint: &[u8], active: bool, selected: bool) {
+    let a = d.scale
+    rect(d, x, y, w, 34.0, 6.0, if active { 0x4C837C } else { EDGE })
+    rect(d, x + 1.0, y + 1.0, w - 2.0, 32.0, 5.0, if selected && active { 0x254652 } else { 0x161D26 })
+    if value.len() == 0 { project_text(d, x + 12.0, y + 22.0, w - 22.0, 13.0, hint, MUTED) }
+    let len = run_width(d.mono, (13.0 * a).round(), value) / a
+    let u = (x + 12.0).min(x + w - 14.0 - len)
+    gfx.push_clip(d.r, (x + 9.0) * a, y * a, (w - 18.0) * a, 34.0 * a)
+    mono(d, u, y + 22.0, 13.0, value, FG, false)
+    if active { rect(d, u + len + 1.0, y + 9.0, 1.0, 16.0, 0.0, MINT) }
+    gfx.pop_clip(d.r)
+}
+
+fn hierarchy_form(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32) {
+    let h = &e.hierarchy
+    let binding = h.form == ed.PROJECT_BIND
+    project_text(d, x + 20.0, y + 70.0, w - 40.0, 14.0,
+        if binding { "Use ordered labels, D[0..7], {CLK DATA}, or a project alias such as @SPI." } else { path.basename(&h.source) }, FG)
+    let fields: [&[u8]; 4] = ["Child sheet path", "Local signal or bus", "Parent signal or bus", "Direction from child perspective"]
+    let hints: [&[u8]; 4] = ["root/channel1", "INPUT", "SENSOR1", "in, out, inout, passive"]
+    for i in 0..ed.hierarchy_fields(h.form) {
+        let ty = y + 114.0 + i as f32 * 78.0
+        let title: &[u8] = if binding { fields[i] } else if i == 0 { "Sheet path" } else { "Reference number offset" }
+        let hint: &[u8] = if binding { hints[i] } else if i == 0 { "root/sensor or sensor" } else { "0" }
+        text(d, x + 21.0, ty, 13.0, title, MUTED)
+        project_input(d, x + 20.0, ty + 10.0, w - 40.0, &h.values[i], hint, h.input == i, h.replace)
+    }
+    if !binding {
+        project_text(d, x + 20.0, y + 288.0, w - 40.0, 13.5, "Use a slash for a child sheet. A single name adds an independent top-level sheet.", FG)
+        project_text(d, x + 20.0, y + 314.0, w - 40.0, 13.5, "Reuse one drawing for several channels. An offset of 100 turns R1 into R101.", FG)
+    }
+    project_text(d, x + 20.0, y + 444.0, w - 40.0, 13.5, &h.status, WARM)
+    project_text(d, x + 20.0, y + 503.0, w - 300.0, 12.5, "Tab moves between fields. Enter saves the manifest.", MUTED)
+    project_button(d, e, x + w - 268.0, y + PROJECT_BUTTONS, 116.0, "Cancel", false)
+    project_button(d, e, x + w - 144.0, y + PROJECT_BUTTONS, 124.0, if binding { "Connect" } else { "Add sheet" }, true)
+}
+
+fn hierarchy_draw(d: &mut Draw, e: &Editor) {
+    let x = project_left(e)
+    let y = project_top(e)
+    let w = project_width(e)
+    let h = &e.hierarchy
+    let n = h.matches.len()
+    let a = project_page(e).min(n)
+    let b = (a + ed.PROJECT_ROWS).min(n)
+    rect(d, x - 1.0, y - 1.0, w + 2.0, PROJECT_HEIGHT + 2.0, 12.0, 0x485569)
+    rect(d, x, y, w, PROJECT_HEIGHT, 11.0, BAR)
+    let title: &[u8] = if h.form != 0 { ed.hierarchy_title(h.form) } else if h.manifest.len() > 0 { path.basename(&h.manifest) } else { "Project navigator" }
+    project_text(d, x + 19.0, y + 27.0, w - 328.0, 16.0, title, MINT)
+    text(d, x + w - 32.0, y + 28.0, 20.0, "×", MUTED)
+    if h.form != 0 {
+        hierarchy_form(d, e, x, y, w)
+        return
+    }
+    var buf: [u8; 160] = undefined
+    let summary = fmt.write(&mut buf, "{} sheets     {} errors     {} warnings", h.pages, h.errors, h.warnings).unwrap()
+    project_text(d, x + w - 291.0, y + 26.0, 245.0, 12.5, &buf[0..summary], if h.errors > 0 { 0xFFABA0 } else { MUTED })
+    let names: [&[u8]; 5] = ["Sheets", "Nets", "Components", "Ports", "Checks"]
+    let section = (w - 28.0) * 0.2
+    for i in 0..5 {
+        let active = h.tab == i as u8 || h.tab == ed.TARGETS_TAB && i == 1
+        project_button(d, e, x + 14.0 + i as f32 * section, y + 42.0, section - 3.0, names[i], active)
+    }
+    let count = fmt.write(&mut buf, "{} / {}", (e.row + 1).min(n), n).unwrap()
+    project_input(d, x + 14.0, y + 82.0, w - 149.0, &h.query, "Type to filter…", true, h.replace)
+    mono(d, x + w - 75.0, y + 103.0, 12.5, &buf[0..count], MUTED, true)
+    if n == 0 {
+        let hint: &[u8] = if h.manifest.len() == 0 { "Open a project or save a sheet and create a project from it." }
+            else if h.query.len() > 0 { "No matches" } else if h.status.len() > 0 { "No results" }
+            else if h.tab == ed.ISSUES_TAB { "No electrical issues found" }
+            else if h.tab == ed.PORTS_TAB { "Use Connect to bind a child sheet to its parent." } else { "No entries" }
+        project_text(d, x + 22.0, y + 165.0, w - 44.0, 14.0, hint, FG)
+    }
+    for i in a..b {
+        let row = &h.rows[h.matches[i]]
+        let t = y + PROJECT_LIST + (i - a) as f32 * PROJECT_STEP
+        let hot = e.mx >= x + 14.0 && e.mx < x + w - 14.0 && e.my >= t && e.my < t + PROJECT_STEP
+        if hot || i == e.row { rect(d, x + 13.0, t, w - 26.0, PROJECT_STEP - 1.0, 5.0, if i == e.row { ACTIVE } else { HOVER }) }
+        let color = if row.accent == 1 { MINT } else if row.accent == 2 { 0xFFABA0 } else if row.accent == 3 { WARM } else { FG }
+        let indent = row.indent.min(9) as f32 * 16.0
+        if indent > 0.0 {
+            ln(d, x + 11.0 + indent, t + 6.0, x + 11.0 + indent, t + 18.0, 1.0, MUTED)
+            ln(d, x + 11.0 + indent, t + 18.0, x + 19.0 + indent, t + 18.0, 1.0, MUTED)
+        }
+        let first: f32 = if h.tab == ed.ISSUES_TAB { 0.63 } else if h.tab == ed.PARTS_TAB { 0.20 } else { 0.4 }
+        let right: f32 = if h.tab == ed.SHEETS_TAB || h.tab == ed.NETS_TAB { 0.96 } else { 0.72 }
+        project_text(d, x + 24.0 + indent, t + 23.0, w * first - 32.0 - indent, 13.5, &row.name, color)
+        project_text(d, x + w * first, t + 23.0, w * (right - first) - 7.0, 13.0, &row.detail, MUTED)
+        if right < 0.9 { project_text(d, x + w * right, t + 23.0, w * (1.0 - right) - 22.0, 12.5, &row.scope, BLUE) }
+    }
+    let fy = y + 469.0
+    if h.status.len() > 0 { project_text(d, x + 18.0, fy, w - 36.0, 12.5, &h.status, WARM) }
+    else if h.tab == ed.TARGETS_TAB { project_text(d, x + 18.0, fy, w - 36.0, 13.0, &h.signal, MINT) }
+    else if h.tab == ed.NETS_TAB { project_text(d, x + 18.0, fy, w - 36.0, 12.5, "Select a net to inspect its pins and labels on every sheet.", MUTED) }
+    else if n > 0 && e.row < n { project_text(d, x + 18.0, fy, w - 36.0, 12.5, &h.rows[h.matches[e.row]].name, MUTED) }
+    let buttons: [&[u8]; 6] = ["Open project", "New project", "Add existing", "New sheet", "Connect", "Export KiCad"]
+    let width = (w - 28.0) / 6.0
+    for i in 0..6 {
+        project_button(d, e, x + 14.0 + width * i as f32, y + PROJECT_BUTTONS, width - 4.0, buttons[i], false)
+    }
+}
