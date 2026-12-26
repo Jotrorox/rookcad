@@ -41,7 +41,7 @@ fn arrays(v: json.Value, names: &[u8]) -> bool {
     true
 }
 
-struct Entry { id: Id, file: Path, offset: Option<u32>, repeat: Option<u32>, channel: Option<u32> }
+struct Entry { id: Id, file: Path, kicad_uuid: Option<[u8; ..36]>, offset: Option<u32>, repeat: Option<u32>, channel: Option<u32> }
 struct Binding { local: Expression, parent: Expression, direction: Option<[u8; ..12]> }
 struct Mapping { #[name("from")] old: Reference, #[name("to")] replacement: Reference }
 struct Parameter { reference: Reference, field: [u8; ..64], value: [u8; ..512] }
@@ -75,7 +75,7 @@ fn read_members(p: &mut Project, row: json.Value, sheet: usize, channel: u32) ->
 }
 
 fn read_instances(p: &mut Project, row: json.Value) -> bool {
-    if !keys(row, "id file repeat offset channel ports refs overrides") || !arrays(row, "ports refs overrides") {
+    if !keys(row, "id file repeat offset channel ports refs overrides kicad_uuid") || !arrays(row, "ports refs overrides") {
         return fail(p, "Invalid sheet instance fields")
     }
     let entry = match json.decode<Entry>(row) {
@@ -98,6 +98,10 @@ fn read_instances(p: &mut Project, row: json.Value) -> bool {
         }
         let index = p.sheets.len()
         if !insert_sheet(p, &id, file_name, offset as u32, entry.channel.unwrap_or(channel)) { return false }
+        if let Some(uuid) = entry.kicad_uuid {
+            if times != 1 || uuid.len() == 0 || !c.valid_kiid(&uuid) { return problem(p, "Invalid KiCad sheet identity on ", &id) }
+            p.sheets[index].kiid = uuid
+        }
         if !read_members(p, row, index, channel) { return problem(p, "Invalid port, reference or parameter on ", &id) }
     }
     true
@@ -140,6 +144,7 @@ fn decode(p: &mut Project, root: json.Value) -> bool {
     while let Some(row) = json.next(&mut rows) { if !read_instances(p, row) { return false } }
     if p.sheets.len() == 0 { return fail(p, "A project must contain a sheet") }
     for i in 0..p.sheets.len() { if !find_parent(p, i) { return false } }
+    if !check_sheet_ids(p) { return false }
     var aliases = json.iter(json.get(root, "aliases"))
     while let Some(row) = json.next(&mut aliases) {
         if !keys(row, "name members") || p.aliases.len() >= MAX_SHEETS { return fail(p, "Invalid signal alias") }

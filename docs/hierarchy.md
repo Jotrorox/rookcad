@@ -211,7 +211,10 @@ the placement form.
 `repeat` expands instances in one-based order. `${i}` substitutes the
 channel number in IDs, binding names, reference destinations and override
 values. Without a placeholder, a repeated ID gets the channel number
-appended. A repeated `offset` multiplies by the channel number. A single
+appended. A repeated `offset` multiplies by the channel number.
+An imported instance can also store `kicad_uuid`. On the root this is the
+original document ID. On a child it identifies the sheet symbol within its
+parent and keeps the PCB path stable across reference edits. A single
 instance uses the given offset directly.
 
 The optional per-instance `refs` array maps original drawing references to

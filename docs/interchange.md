@@ -31,7 +31,9 @@ All three packages match. The engineering change order (ECO) has four rows.
 The PCB path still points to the second resistor's symbol UUID. Probing
 `R17.1` therefore locates schematic pin `R2.1` and the pad at 103.8, 50 mm
 on the board. The command also accepts the schematic reference, footprint
-UUID or linked symbol UUID, with an optional pad suffix. Sheet positions
+UUID, linked symbol UUID or full KiCad sheet and symbol path, with an
+optional pad suffix. A symbol shared by two imported channels needs the full
+path or a unique reference. Sheet positions
 are in the native coordinate system. Board coordinates use the PCB origin.
 
 Write one copy with all four schematic changes and another with just the
@@ -198,6 +200,11 @@ If a block layout cannot be reconstructed, the import reports it and
 keeps the pin anchors and their electrical bindings. An anonymous parent
 conductor receives a stable local label. Inspect the project diagnostics
 after import.
+
+The importer retains the KiCad document UUID, child sheet-symbol paths and
+component UUIDs. A board can be compared against the imported project using
+the same links even after reannotation. A duplicate child UUID within the
+same parent is rejected.
 
 Child paths resolve relative to their parent file or to `${KIPRJMOD}`.
 Recursive links, missing files, paths outside the source project folder and

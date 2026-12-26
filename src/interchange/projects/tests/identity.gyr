@@ -1,0 +1,86 @@
+use hierarchy as h
+use circuit as c
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use os.process
+use encoding.json
+use str
+use fmt
+
+fn local_channels(root: &[u8]) {
+    dir.create(&import_path(root, "Example.pretty")).unwrap()
+    for rel in ["fp-lib-table", "Example.pretty/InputTerminal.kicad_mod", "Example.pretty/Resistor_0805.kicad_mod", "Example.kicad_sym", "sym-lib-table"] {
+        var data: [u8; >..] = []
+        let _ = file.read_to(&import_path("examples/exchange", rel), &mut data).unwrap()
+        file.write_all(&import_path(root, rel), &data).unwrap()
+    }
+    for rel in ["main.kicad_pro", "main.kicad_sch", "channel.kicad_sch"] {
+        var data: [u8; >..] = []
+        let _ = file.read_to(&import_path("examples/exchange/channels", rel), &mut data).unwrap()
+        file.write_all(&import_path(root, rel), &data).unwrap()
+    }
+}
+
+fn verify_board_pair(folder: &[u8], name: &[u8]) {
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) { return }
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, folder)
+    process.args(&mut cmd, &["pcb", "drc", "--schematic-parity", "--format", "json", "-o", "match.json"])
+    process.arg(&mut cmd, name)
+    var output: [u8; >..] = []
+    var err: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut output, &mut err).unwrap()
+    if result.code != 0 { fmt.println("KiCad DRC failed {} {} {}", folder, &output, &err) }
+    assert(result.code == 0)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&import_path(folder, "match.json"), &mut data).unwrap()
+    var tape: [json.Node; 4096] = [json.NODE; 4096]
+    let obj = json.parse(&data, &mut tape).unwrap()
+    let parity = json.get(obj, "schematic_parity")
+    if json.len(parity) != 0 { fmt.println("KiCad project mismatch {} {}", folder, &output) }
+    assert(json.is_array(parity) && json.len(parity) == 0 && json.len(json.get(obj, "unconnected_items")) > 0)
+}
+
+#[test]
+fn shared_symbol_links_resolve_only_in_the_correct_instance() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-shared-", &mut root).unwrap()
+    local_channels(&root)
+    let native = import_path(&root, "native")
+    let original = import_path(&root, "main.kicad_pcb")
+    let rebuilt = import_path(&root, "export")
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &import_path(&root, "main.kicad_pro"), &native))
+    var s = c.empty()
+    var plan = ix.plan()
+    assert(ix.project_plan(&mut plan, &mut s, &result.manifest, ""))
+    assert(plan.conflicts == 0 && plan.changes.len() == 3)
+    assert(ix.forward(&plan, &s, &original))
+    assert(ix.project_plan(&mut plan, &mut s, &result.manifest, &original))
+    assert(plan.matched == 3 && plan.conflicts == 0 && plan.changes.len() == 0)
+    let first = ix.probe(&plan, &s, "R1.1").unwrap()
+    let other = ix.probe(&plan, &s, "R2.1").unwrap()
+    assert(str.eq(&first.net, "/SENSOR_A") && str.eq(&other.net, "/SENSOR_B"))
+    assert(ix.probe(&plan, &s, "10000000-0000-4000-8000-000000000040.1").is_none())
+    let scoped = ix.probe(&plan, &s, "/10000000-0000-4000-8000-000000000020/10000000-0000-4000-8000-000000000040.1").unwrap()
+    assert(scoped.part == other.part && first.part != other.part)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.bundle(&mut p, &rebuilt))
+    let copy = import_path(&rebuilt, "RookCAD.kicad_pcb")
+    var data: [u8; >..] = []
+    let _ = file.read_to(&original, &mut data).unwrap()
+    file.write_all(&copy, &data).unwrap()
+    assert(h.set_ref(&mut p, 2, "R1", "R5"))
+    let updated = import_path(&native, "changed.rookpro")
+    assert(h.write(&p, &updated))
+    assert(ix.project_plan(&mut plan, &mut s, &updated, &original))
+    assert(plan.matched == 3 && plan.changes.len() == 1)
+    assert(plan.changes[0].kind == ix.REFERENCE && str.eq(&plan.changes[0].reference, "R5"))
+    verify_board_pair(&root, "main.kicad_pcb")
+    verify_board_pair(&rebuilt, "RookCAD.kicad_pcb")
+    dir.remove_all(&root).unwrap()
+}
