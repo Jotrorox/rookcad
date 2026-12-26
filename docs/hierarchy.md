@@ -289,7 +289,10 @@ reserves that number. The navigator shows unit letters. Probe `J7` for
 all occurrences, `J7A` for its first unit, or `J7.2` for pad 2. A scoped
 probe such as `main/logic:J22B` uses that drawing's local reference.
 The JSON netlist keeps the source page of each unit and identifies the
-first page of its package with `package_sheet`.
+first page of its package with `package_sheet`. KiCad handoff embeds the
+same complete symbol definition on every page that uses the package. The
+BOM and PCB use one physical part. Probing a pad returns to its unit on
+the correct drawing.
 
 ## Rules and checks
 

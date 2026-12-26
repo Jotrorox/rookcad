@@ -70,8 +70,8 @@ fn field(w: &mut Writer, key: &[u8], val: &[u8], at: Point, hide: bool) {
 
 // A library symbol stores all the gates of a physical package. Each placed
 // gate still has its own identity, orientation and selected pin functions.
-struct Gate { first: usize, next: usize }
-fn definitions(w: &mut Writer, s: &Sheet, embedded: bool, gates: &mut [Gate; >..<]) {
+struct Gate { first: usize, next: usize, symbol: u64 }
+fn link_units(s: &Sheet, gates: &mut [Gate; >..<]) {
     var packages: [map.Slot<u64, usize>; >..] = []
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
@@ -84,39 +84,67 @@ fn definitions(w: &mut Writer, s: &Sheet, embedded: bool, gates: &mut [Gate; >..
                 gates[j].next = i
             } else { let _ = map.insert(&mut packages, p.package, i) }
         }
-        gates.push(Gate { first: first, next: next })
+        gates.push(Gate { first: first, next: next, symbol: p.uid })
     }
+}
+
+// The library file comes from the assembled sheet. Use exactly the same
+// symbol and all of its units in every page cache, while leaving instances
+// and their UUID paths on their original pages.
+pub struct PackageIndex {
+    positions: [map.Slot<u64, usize>; >..], gates: [Gate; >..<],
+}
+
+pub fn package_index() -> PackageIndex { PackageIndex { positions: [], gates: [] } }
+
+pub fn index_packages(s: &Sheet, book: &mut PackageIndex) {
+    link_units(s, &mut book.gates)
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if v.units > 1 { let _ = map.insert(&mut book.positions, v.uid, book.gates[i].first) }
+    }
+}
+
+fn definition(w: &mut Writer, s: &Sheet, embedded: bool, gates: &[Gate], i: usize, model: &mut sy.Symbol) {
+    let p = &s.parts[i]
+    assert(c.extract(model, &s.library, p.symbol))
+    var buf: [u8; 64] = undefined
+    let n = fmt.write(&mut buf, "{}S{}", if embedded { "RookCAD:" } else { "" }, p.uid).unwrap()
+    model.style = 1
+    model.styles = 1
+    model.name.clear()
+    model.name.extend(&buf[0..n])
+    add_str(w, "\n ")
+    sy.cache_header(w, model)
+    var j = i
+    var last: u16 = 0
+    while j != c.NONE {
+        let v = &s.parts[j]
+        if j != i && v.symbol != 0 { assert(c.extract(model, &s.library, v.symbol)) }
+        emit(w, "\n  (symbol \"S{}_{}_1\"", p.uid, v.unit)
+        sy.cache_body(w, model)
+        add_str(w, ")")
+        last = last.max(v.unit)
+        j = gates[j].next
+    }
+    // Keep the correct gate count even in a partially placed package.
+    if last < p.units { emit(w, "\n  (symbol \"S{}_{}_1\")", p.uid, p.units) }
+    add_str(w, ")")
+}
+
+fn definitions(w: &mut Writer, s: &Sheet, embedded: bool, gates: &mut [Gate; >..<],
+    assembled: &Sheet, book: &PackageIndex) {
+    link_units(s, gates)
     var model = sy.empty()
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
         if gates[i].first != i || (!c.physical(p.kind) && p.kind != c.POWER_FLAG) { continue }
         if p.symbol == 0 {
             legacy_definition(w, p, embedded)
-            continue
-        }
-        assert(c.extract(&mut model, &s.library, p.symbol))
-        var buf: [u8; 64] = undefined
-        let n = fmt.write(&mut buf, "{}S{}", if embedded { "RookCAD:" } else { "" }, p.uid).unwrap()
-        model.style = 1
-        model.styles = 1
-        model.name.clear()
-        model.name.extend(&buf[0..n])
-        add_str(w, "\n ")
-        sy.cache_header(w, &model)
-        var j = i
-        var last: u16 = 0
-        while j != c.NONE {
-            let v = &s.parts[j]
-            if j != i && v.symbol != 0 { assert(c.extract(&mut model, &s.library, v.symbol)) }
-            emit(w, "\n  (symbol \"S{}_{}_1\"", p.uid, v.unit)
-            sy.cache_body(w, &model)
-            add_str(w, ")")
-            last = last.max(v.unit)
-            j = gates[j].next
-        }
-        // Keep the correct gate count even in a partially placed package.
-        if last < p.units { emit(w, "\n  (symbol \"S{}_{}_1\")", p.uid, p.units) }
-        add_str(w, ")")
+        } else if let Some(first) = map.get(&book.positions, p.uid) {
+            gates[i].symbol = assembled.parts[first].uid
+            definition(w, assembled, embedded, &book.gates, first, &mut model)
+        } else { definition(w, s, embedded, gates, i, &mut model) }
     }
 }
 
@@ -278,14 +306,14 @@ fn junction(w: &mut Writer, graph: &mut c.Graph, project: u64, q: Point) {
     add_str(w, ")")
 }
 
-fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph, labels: bool) {
+fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph, labels: bool, assembled: &Sheet, book: &PackageIndex) {
     add_str(w, "(kicad_sch (version 20250114) (generator \"rookcad\")")
     add_str(w, " (uuid \"")
     root_id(w, s)
     add_str(w, "\")")
     add_str(w, " (paper \"A4\")\n (lib_symbols")
     var gates: [Gate; >..<] = []
-    definitions(w, s, true, &mut gates)
+    definitions(w, s, true, &mut gates, assembled, book)
     add_str(w, ")")
     for i in 0..s.wires.len() {
         let line = s.wires[i]
@@ -300,7 +328,7 @@ fn schematic(w: &mut Writer, s: &Sheet, graph: &mut c.Graph, labels: bool) {
         junction(w, graph, s.project, line.b)
     }
     for i in 0..s.parts.len() {
-        if labels || !c.named(s.parts[i].kind) { instance(w, s, &s.parts[i], s.parts[gates[i].first].uid) }
+        if labels || !c.named(s.parts[i].kind) { instance(w, s, &s.parts[i], gates[gates[i].first].symbol) }
     }
     add_str(w, "\n (sheet_instances (path \"/\" (page \"1\"))))\n")
 }

@@ -1,0 +1,105 @@
+use hierarchy as h
+use circuit as c
+use project
+use interchange as ix
+use interchange.projects as kp
+use os.temp
+use os.dir
+use os.file
+use os.process
+use encoding.json
+use str
+use fmt
+
+fn split_project_on_disk(root: &[u8], manifest: &[u8], output: &[u8]) {
+    var p = h.empty()
+    make_split_project(&mut p, root, false)
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    hierarch_resistor(&mut s, 1, 15, "SENSOR", "RETURN")
+    assert(project.write(&s, &p.sheets[0].file))
+    assert(h.add_global(&mut p, "SENSOR") && h.write(&p, manifest))
+    let ok = h.bundle(&mut p, output)
+    if !ok { fmt.println("Split package export failed {} {}", root, &p.error) }
+    assert(ok && p.components.len() == 3 && p.nets.len() == 2)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(output, "BOM.csv"), &mut data).unwrap()
+    var chunks = str.split_str(&data, "J7")
+    assert(chunks.next().is_some() && chunks.next().is_some() && chunks.next().is_none())
+    var cli: [u8; >..] = []
+    if process.find("kicad-cli", &mut cli) {
+        hierarch_kicad_cli(output, false)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(output, "nets.xml"), &mut xml).unwrap()
+        hierarch_partition(&p, &xml)
+        hierarch_kicad_cli(output, true)
+    }
+}
+
+fn verify_unit_cache(output: &[u8], page: &[u8]) -> [u8; ..64] {
+    var data: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(output, page), &mut data).unwrap()
+    let start = str.find_str(&data, "(lib_id \"RookCAD:S").unwrap() + 9
+    let body = &data[start..data.len()]
+    var name: [u8; ..64] = []
+    name.extend(&body[0..str.find(body, b'"').unwrap()])
+    for unit in ["1", "2"] {
+        var key: [u8; 100] = undefined
+        let n = fmt.write(&mut key, "(symbol \"{}_{}_1\"", &name[8..name.len()], unit).unwrap()
+        assert(str.contains(&data, &key[0..n]))
+    }
+    name
+}
+
+fn verify_split_board(output: &[u8], manifest: &[u8]) {
+    let board = hierarch_location(output, "RookCAD.kicad_pcb")
+    var plan = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.project_plan(&mut plan, &mut s, manifest, "") && plan.changes.len() == 2 && plan.conflicts == 0)
+    assert(ix.forward_report(&plan, &s, &board, &mut r))
+    assert(ix.project_plan(&mut plan, &mut s, manifest, &board))
+    assert(plan.matched == 2 && plan.changes.len() == 0 && plan.conflicts == 0)
+    let a = ix.probe(&plan, &s, "J7.1").unwrap()
+    let b = ix.probe(&plan, &s, "J7.2").unwrap()
+    assert(a.part != b.part && c.same_package(&s.parts[a.part], &s.parts[b.part]))
+    assert(h.board_origin(&plan.sources, a.part).unwrap().sheet == 1 && h.board_origin(&plan.sources, b.part).unwrap().sheet == 0)
+    var cli: [u8; >..] = []
+    if !process.find("kicad-cli", &mut cli) { return }
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, output)
+    process.args(&mut cmd, &["pcb", "drc", "--schematic-parity", "--format", "json", "-o", "match.json", "RookCAD.kicad_pcb"])
+    var out: [u8; >..] = []
+    var err: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut out, &mut err).unwrap()
+    assert(result.code == 0)
+    var data: [u8; >..] = []
+    let _ = file.read_to(&hierarch_location(output, "match.json"), &mut data).unwrap()
+    var tape: [json.Node; 4096] = [json.NODE; 4096]
+    let obj = json.parse(&data, &mut tape).unwrap()
+    let parity = json.get(obj, "schematic_parity")
+    if json.len(parity) != 0 { fmt.println("KiCad split board mismatch {} {}", output, &out) }
+    assert(json.is_array(parity) && json.len(parity) == 0)
+}
+
+#[test]
+fn split_packages_have_one_cache_definition_one_footprint_and_two_probe_paths() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-gate-handoff-", &mut root).unwrap()
+    let project_name = hierarch_location(&root, "split.rookpro")
+    let target = hierarch_location(&root, "board")
+    split_project_on_disk(&root, &project_name, &target)
+    let a = verify_unit_cache(&target, "RookCAD.kicad_sch")
+    let b = verify_unit_cache(&target, "Sheet-2.kicad_sch")
+    assert(str.eq(&a, &b))
+    verify_split_board(&target, &project_name)
+    var r = kp.empty()
+    assert(kp.convert(&mut r, &hierarch_location(&target, "RookCAD.kicad_pro"), &hierarch_location(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &r.manifest) && h.compile(&mut p))
+    assert(p.errors == 0 && p.warnings == 0 && p.components.len() == 3)
+    assert(p.components[2].package == 0 && p.components[2].unit == 1 && p.components[0].unit == 2)
+    assert(h.find_net(&p, "J7.1").unwrap() == h.find_net(&p, "R1.1").unwrap())
+    assert(h.find_net(&p, "J7.2").unwrap() == h.find_net(&p, "R1.2").unwrap())
+    dir.remove_all(&root).unwrap()
+}
