@@ -221,7 +221,17 @@ fn junction(d: &mut Document, graph: &mut c.Graph, q: c.Point) {
     }
 }
 
-fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8], page: &PrintedPage) -> bool {
+// Link equivalent labels in a cycle. Every entry remains reachable even
+// when three or more drawings share the same port.
+fn link_label(captions: &mut [Caption; >..], labels: &mut [map.Slot<usize,usize>; >..], net: usize, id: usize) {
+    if let Some(first) = map.get(labels, net) {
+        let old = captions[first].target
+        captions[id].target = if old == END { first } else { old }
+        captions[first].target = id
+    } else { let _ = map.insert(labels, net, id) }
+}
+
+fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8], page: &PrintedPage, routes: &[Route]) -> bool {
     var bounds = INITIAL
     for w in &s.wires {
         let x = c.units(w.a.x)
@@ -268,7 +278,12 @@ fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, na
     }
     var grid = coverage()
     occupy(&mut grid, bounds, s, &shapes)
-    var labels: [map.Slot<u32, usize>; >..] = []
+    var labels: [map.Slot<usize, usize>; >..] = []
+    var scoped: [map.Slot<u64, usize>; >..] = []
+    for r in routes {
+        let previous = map.get(&scoped, r.uid).unwrap_or(r.net)
+        let _ = map.insert(&mut scoped, r.uid, if previous == r.net { r.net } else { END })
+    }
     for i in 0..s.parts.len() {
         let p = &s.parts[i]
         if p.kind == c.NOTE {
@@ -278,15 +293,11 @@ fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, na
         } else if c.named(p.kind) || p.kind == c.POWER_FLAG {
             let id = marker(d, p)
             if id == END { continue }
-            let net = c.graph_net(graph, p.at)
-            if net != 0 {
-                // A circular list makes repeated labels clickable in both
-                // outputs without guessing a destination from their text.
-                if let Some(first) = map.get(&labels, net) {
-                    let old = d.captions[first].target
-                    d.captions[id].target = if old == END { first } else { old }
-                    d.captions[first].target = id
-                } else { let _ = map.insert(&mut labels, net, id) }
+            if let Some(group) = map.get(&scoped, p.uid) {
+                if group != END { link_label(&mut d.captions, &mut d.routes, group, id) }
+            } else {
+                let net = c.graph_net(graph, p.at)
+                if net != 0 { link_label(&mut d.captions, &mut labels, net as usize, id) }
             }
         }
     }
@@ -299,7 +310,7 @@ fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, na
     !d.failed
 }
 
-fn plot(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8]) -> bool {
+fn plot(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8], routes: &[Route]) -> bool {
     if d.failed || !valid_page(&opt.page) || !text_ok(name) || name.len() > 256 || !d.pages.try_reserve(1) { return false }
     let (w,h) = dimensions(&opt.page)
     var buf: [u8; 8192] = undefined
@@ -307,7 +318,7 @@ fn plot(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: 
     let title = store(d, &buf[0..n])
     let author = store(d, &opt.page.author)
     let page = PrintedPage { width: w, height: h, first_line: d.lines.len(), first_text: d.captions.len(), title: title, author: author, name: store(d, name) }
-    if !contents(d, s, graph, opt, name, &page) {
+    if !contents(d, s, graph, opt, name, &page, routes) {
         d.failed = true
         return false
     }
@@ -323,8 +334,12 @@ fn plot(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: 
 // Project assembly resolves channels one at a time. The display list copies
 // the visible data, so the caller can reuse a single sheet for every page.
 pub fn append(d: &mut Document, s: &Sheet, opt: &Settings, name: &[u8]) -> bool {
+    append_scoped(d, s, opt, name, &[])
+}
+
+pub fn append_scoped(d: &mut Document, s: &Sheet, opt: &Settings, name: &[u8], routes: &[Route]) -> bool {
     if !c.valid(s) { return false }
     var graph = c.graph()
     let _ = c.analyze(&mut graph, s)
-    plot(d, s, &mut graph, opt, name)
+    plot(d, s, &mut graph, opt, name, routes)
 }

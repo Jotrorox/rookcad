@@ -1,0 +1,69 @@
+use circuit as c
+use encoding.json
+use fmt
+use os.file
+use os.dir
+
+const FILES: [&[u8]; 6] = ["Schematic.pdf", "Schematic.svg", "BOM.csv", "Netlist.json", "Pins.csv", "Release.json"]
+
+fn manifest(s: &c.Sheet, opt: &Settings, graph: &c.Graph, warnings: usize, l: &List, d: &Document, out: &mut [u8]) -> usize {
+    let meta = &opt.page
+    var w = json.writer(out)
+    w.begin_object().key("format").str("RookCAD release").key("version").uint(1)
+    w.key("project_id").str(&object_id(s.project)).key("project").str(&meta.project)
+    w.key("title").str(bytes(d, d.pages[0].title)).key("company").str(&meta.company)
+    w.key("author").str(&meta.author).key("revision").str(&meta.revision).key("date").str(&meta.date)
+    w.key("variant").str(variant(opt)).key("paper").str(&meta.paper).key("orientation").str(&meta.orientation)
+    w.key("page").uint(meta.page as u64).key("pages").uint(meta.pages as u64)
+    w.key("packages").uint(l.packages.len() as u64).key("nets").uint(l.nets.len() as u64)
+    w.key("pins").uint(l.connections.len() as u64).key("dnp").begin_array()
+    for i in &l.packages {
+        if s.parts[i].dnp { w.str(&designator(&s.parts[i])) }
+    }
+    w.end().key("files").begin_array()
+    for i in 0..FILES.len() - 1 { w.str(FILES[i]) }
+    w.end().key("erc_errors").uint(0).key("erc_warnings").begin_array()
+    for i in 0..warnings {
+        let v = c.graph_issue(graph, i)
+        w.begin_object().key("code").uint(v.code as u64).key("message").str(c.rule(v.code))
+        w.key("id").str(&object_id(v.uid))
+        if v.id < s.parts.len() {
+            let p = &s.parts[v.id]
+            if c.physical(p.kind) { w.key("reference").str(&designator(p)) }
+            if v.pin_index < c.count(p) { w.key("pin").str(c.terminal_number(s, p, v.pin_index)) }
+        }
+        w.end()
+    }
+    w.end().end()
+    match w.finish() { Ok(n) => n, Err(e) => e.needed }
+}
+
+// Every artifact sees the same populated sheet, analyzed graph and display
+// list. The last file acts as the completion marker for release automation.
+fn release(s: &c.Sheet, path: &[u8], opt: &Settings, graph: &mut c.Graph, warnings: usize, l: &List) -> bool {
+    var d = document()
+    if !plot(&mut d, s, graph, opt, "", &[]) || dir.create(path).is_err() { return false }
+    var buf: [u8; 2100] = undefined
+    for i in 0..FILES.len() {
+        let n = fmt.write(&mut buf, "{}/{}", path, FILES[i]).unwrap()
+        let dest = &buf[0..n]
+        let ok = match i {
+            0 => write_pdf(&d, dest),
+            1 => write_svg(&d, dest),
+            2 => parts_list(s, dest, opt),
+            3 => save(dest, fn(data: &mut [u8]) -> usize { netlist(s, l, variant(opt), data) }),
+            4 => save(dest, fn(data: &mut [u8]) -> usize { pin_list(s, l, data) }),
+            _ => save(dest, fn(data: &mut [u8]) -> usize { manifest(s, opt, graph, warnings, l, &d, data) }),
+        }
+        if ok { continue }
+        // Never recursively remove a destination that might now include a
+        // third-party file. Only the files we created belong to the job.
+        for j in 0..i {
+            let m = fmt.write(&mut buf, "{}/{}", path, FILES[j]).unwrap()
+            let _ = file.remove(&buf[0..m])
+        }
+        let _ = dir.remove(path)
+        return false
+    }
+    true
+}

@@ -1,0 +1,147 @@
+use circuit as c
+use publish
+use project
+use hierarchy as h
+use footprints as fp
+use fmt
+use os.env
+use os.file
+use str
+
+fn publishing_help() {
+    fmt.println("rookcad --pdf | --svg | --parts-list | --netlist | --pin-list INPUT NEW_FILE [SETTINGS_JSON [VARIANT]]")
+    fmt.println("rookcad --release INPUT NEW_DIRECTORY [SETTINGS_JSON [VARIANT]]")
+    fmt.println("rookcad --project-pdf DESIGN.rookpro NEW_PDF [SETTINGS_JSON [VARIANT]]")
+}
+
+fn publishing_arg(i: usize) -> [u8; ..2048] {
+    var buf: [u8; 2048] = undefined
+    let n = env.arg(i, &mut buf).unwrap_or(0)
+    var arg: [u8; ..2048] = []
+    arg.extend(&buf[0..n])
+    arg
+}
+
+// Recheck the compiled source stamps while rendering. References, local
+// labels and channel parameters must all come from the same project graph.
+fn publishing_book(source: &[u8], dest: &[u8], opt: &mut publish.Settings) -> [u8; ..640] {
+    var p = h.empty()
+    if !h.load(&mut p, source) || !h.compile(&mut p) { return p.error }
+    var book = publish.document()
+    var pop = publish.population()
+    var s = c.empty()
+    var selected = c.empty()
+    var links: [publish.Route; >..<] = []
+    var cursor: usize = 0
+    opt.page.pages = p.sheets.len() as u16
+    for i in 0..p.sheets.len() {
+        if !h.checked_instance(&mut p, i, &mut s) { return p.error }
+        if !publish.effective_page(&mut selected, &s, opt, &mut pop) {
+            return "A variant override is ambiguous or invalid on this project."
+        }
+        links.clear()
+        while cursor < p.labels.len() && p.labels[cursor].sheet == i {
+            let item = &p.labels[cursor]
+            links.push(publish.Route { uid: item.uid, net: item.net })
+            cursor += 1
+        }
+        opt.page.page = i as u16 + 1
+        if !publish.append_scoped(&mut book, &selected, opt, &p.sheets[i].id, &links) {
+            return "Could not render a project sheet. Check its fields and page settings."
+        }
+    }
+    if !publish.complete(&pop, opt) { return "A variant override refers to a part missing in the project." }
+    if !h.current_project(&p) || cursor != p.labels.len() { return "The project changed. Reload it before publishing." }
+    if !publish.write_pdf(&book, dest) {
+        return "Cannot create PDF. Choose a new path and check ROOKCAD_PDF_FONT for missing glyphs."
+    }
+    []
+}
+
+fn publishing_checks(s: &c.Sheet) -> bool {
+    var graph = c.graph()
+    let erc = c.analyze(&mut graph, s)
+    if erc.errors != 0 {
+        fmt.println("Publishing stopped on {} electrical errors. Run --check to inspect the sheet.", erc.errors)
+        return false
+    }
+    let roots = fp.discover()
+    if !fp.ready(&roots) {
+        fmt.println("No footprint library found. Package and pad verification skipped.")
+        return true
+    }
+    var report = fp.report()
+    if fp.check(&mut report, s, &roots) { return true }
+    for v in &report.issues {
+        let p = &s.parts[v.id]
+        fmt.println("{}{}  {}  {} {}", c.ref_prefix(p), p.number, &p.footprint, fp.message(v.code), &v.number)
+    }
+    false
+}
+
+fn publishing_cli(op: &[u8]) -> Option<u8> {
+    let kind = match op {
+        "--pdf" | "--project-pdf" => publish.PDF,
+        "--svg" => publish.SVG,
+        "--netlist" => publish.NETLIST,
+        "--pin-list" => publish.PINS,
+        "--parts-list" => publish.BOM,
+        "--release" => publish.PACKAGE,
+        _ => return None,
+    }
+    if env.count() < 4 || env.count() > 6 {
+        publishing_help()
+        return Some(2)
+    }
+    for i in 2..env.count() {
+        let n = env.arg_len(i).unwrap_or(0)
+        if n > 2048 || (n == 0 && i < 5) { publishing_help()
+            return Some(2) }
+    }
+    let src = publishing_arg(2)
+    let dest = publishing_arg(3)
+    if file.exists(&dest) {
+        fmt.println("Choose a new output path. {} already exists.", &dest)
+        return Some(1)
+    }
+    var opt = publish.settings()
+    if env.count() >= 5 && !publish.read_settings(&mut opt, &publishing_arg(4)) {
+        fmt.println("Could not read publishing settings. Check the JSON keys, columns and page details.")
+        return Some(2)
+    }
+    if env.count() >= 6 && !publish.select_variant(&mut opt, &publishing_arg(5)) {
+        fmt.println("Unknown assembly variant. Available variants")
+        for i in 0..publish.variant_count(&opt) { fmt.println("  {}", publish.variant_name(&opt, i)) }
+        return Some(2)
+    }
+    if str.eq(op, "--project-pdf") {
+        let problem = publishing_book(&src, &dest, &mut opt)
+        if problem.len() != 0 {
+            fmt.println("{}", &problem)
+            return Some(1)
+        }
+    } else {
+        var s = c.empty()
+        if str.eq(&src, "--demo") { c.demo(&mut s) } else if !project.load(&mut s, &src) {
+            fmt.println("Expected a readable .rooksch file or --demo.")
+            return Some(2)
+        }
+        var effective = c.empty()
+        if !publish.effective_sheet(&mut effective, &s, &opt) {
+            fmt.println("The variant has missing or ambiguous references, or invalid component fields.")
+            return Some(2)
+        }
+        if (kind == publish.PACKAGE || kind == publish.NETLIST || kind == publish.PINS) && !publishing_checks(&effective) {
+            return Some(1)
+        }
+        if !publish.write_effective(&effective, &dest, kind, &opt) {
+            fmt.println("Publishing failed. Check output access and document size.")
+            if kind == publish.PDF || kind == publish.PACKAGE {
+                fmt.println("For missing Unicode glyphs, set ROOKCAD_PDF_FONT to a compatible TrueType font.")
+            }
+            return Some(1)
+        }
+    }
+    fmt.println("Created {}", &dest)
+    Some(0)
+}

@@ -271,3 +271,76 @@ fn vector_pdf_handles_mixed_page_sizes_and_searchable_links() {
     check_xref(&pdf)
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn release_writes_consistent_variant_outputs_only_after_clean_erc() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-release-", &mut root).unwrap()
+    let destination = printed_path(&root, "build")
+    var s = c.empty()
+    c.demo(&mut s)
+    var opt = publish.settings()
+    assert(publish.parse_settings(&mut opt,"{\"variant\":\"Dark\",\"revision\":\"2\",\"variants\":{\"Dark\":{\"R1\":{\"value\":\"4k7\"},\"D1\":{\"dnp\":true}}}}"))
+    s.parts[2].footprint.clear()
+    assert(!publish.write(&s, &destination, publish.PACKAGE, &opt) && !file.exists(&destination))
+    c.demo(&mut s)
+    assert(publish.write(&s, &destination, publish.PACKAGE, &opt))
+    assert(!publish.write(&s, &destination, publish.PACKAGE, &opt))
+    assert(!s.parts[5].dnp && str.eq(&s.parts[4].value, "1k"))
+    for name in ["Schematic.pdf", "Schematic.svg", "BOM.csv", "Netlist.json", "Pins.csv", "Release.json"] {
+        var data: [u8; >..] = []
+        let _ = file.read_to(&printed_path(&destination, name), &mut data).unwrap()
+        match name {
+            "Schematic.pdf" => { check_xref(&data)
+                assert(str.contains(&data, "(D1  DNP)") && str.contains(&data, "(4k7)")) }
+            "Schematic.svg" => assert(str.contains(&data, ">D1  DNP<") && str.contains(&data, ">4k7<")),
+            "BOM.csv" => assert(!str.contains(&data, "D1") && str.contains(&data, "\"4k7\"")),
+            "Netlist.json" => assert(str.contains(&data, "\"value\":\"4k7\"") && str.contains(&data, "\"variant\":\"Dark\"")),
+            "Pins.csv" => assert(str.contains(&data, "\"D1\",1") && str.contains(&data, ",true\r\n")),
+            _ => {
+                var tape: [json.Node; 512] = [json.NODE; 512]
+                let v = json.parse(&data, &mut tape).unwrap()
+                assert(json.eq(json.get(v,"variant"),"Dark") && json.eq(json.at(json.get(v,"dnp"),0),"D1"))
+                assert(json.len(json.get(v,"files")) == 5)
+            }
+        }
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn project_book_connects_only_scoped_labels_and_checks_every_override() {
+    var opt = publish.settings()
+    assert(publish.parse_settings(&mut opt,"{\"variant\":\"Lab\",\"variants\":{\"Lab\":{\"R2\":{\"value\":\"2k\"}}}}"))
+    var book = publish.document()
+    var pop = publish.population()
+    var selected = c.empty()
+    opt.page.pages = 3
+    for i in 1..4 {
+        var s = c.empty()
+        var label = c.part(c.LABEL, 1, c.pt(0, 0))
+        label.value.clear()
+        label.value.extend("VCC")
+        assert(c.place(&mut s,label))
+        assert(c.place(&mut s,c.part(c.RES,i as u32,c.pt(4,0))))
+        assert(publish.effective_page(&mut selected, &s, &opt, &mut pop))
+        assert(publish.complete(&pop, &opt) == (i >= 2))
+        if i == 2 {
+            assert(str.eq(&selected.parts[1].value,"2k"))
+            assert(!publish.effective_page(&mut selected, &s, &opt, &mut pop))
+        } else { assert(str.eq(&selected.parts[1].value,"1k")) }
+        let links = [publish.Route { uid:label.uid,net:if i == 2 { 1 } else { 0 } }]
+        opt.page.page = i as u16
+        assert(publish.append_scoped(&mut book, &selected, &opt, "Supply", &links))
+    }
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-book-", &mut root).unwrap()
+    let path = printed_path(&root,"project.pdf")
+    assert(publish.write_pdf(&book,&path))
+    var pdf: [u8; >..] = []
+    let _ = file.read_to(&path,&mut pdf).unwrap()
+    check_xref(&pdf)
+    assert(str.contains(&pdf,"/Dest [6 0 R /FitR") && str.contains(&pdf,"/Dest [12 0 R /FitR"))
+    assert(!str.contains(&pdf,"/Dest [9 0 R /FitR"))
+    dir.remove_all(&root).unwrap()
+}

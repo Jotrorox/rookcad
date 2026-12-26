@@ -251,9 +251,38 @@ fn designator(p: &c.Part) -> Key {
     out
 }
 
-// Resolve designators against the current sheet, including every unit of a
-// package. Reject a stale override instead of silently buying the base part.
+// Single sheets require every override immediately. A project may place a
+// designator on a later page. Track matches across the entire book instead.
+pub struct Population { seen: [bool; >..], variant: usize, source: u64 }
+
+pub fn population() -> Population {
+    Population { seen: [], variant: END, source: 0 }
+}
+
+pub fn complete(pop: &Population, opt: &Settings) -> bool {
+    if pop.variant != opt.active || pop.source != opt.source { return false }
+    if opt.active == 0 { return true }
+    let v = &opt.variants[opt.active - 1]
+    if pop.seen.len() != v.end - v.start { return false }
+    for found in &pop.seen { if !found { return false } }
+    true
+}
+
 pub fn effective_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings) -> bool {
+    var pop = population()
+    resolve_sheet(out, s, opt, &mut pop, false)
+}
+
+pub fn effective_page(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings, pop: &mut Population) -> bool {
+    resolve_sheet(out, s, opt, pop, true)
+}
+
+fn resolve_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings, pop: &mut Population, partial: bool) -> bool {
+    if pop.variant == END {
+        pop.variant = opt.active
+        pop.source = opt.source
+    }
+    if pop.variant != opt.active || pop.source != opt.source { return false }
     if opt.active == 0 {
         c.copy(out, s)
         return true
@@ -283,7 +312,16 @@ pub fn effective_sheet(out: &mut c.Sheet, s: &c.Sheet, opt: &Settings) -> bool {
         }
         edits.push(edit)
     }
-    for i in &hits { if i == c.NONE { return false } }
+    if pop.seen.len() == 0 {
+        if !pop.seen.try_reserve(hits.len()) { return false }
+        for _i in &hits { pop.seen.push(false) }
+    }
+    for i in 0..hits.len() {
+        if hits[i] == c.NONE {
+            if !partial { return false }
+        } else if pop.seen[i] { return false }
+    }
+    for i in 0..hits.len() { if hits[i] != c.NONE { pop.seen[i] = true } }
     c.copy(out, s)
     for i in 0..edits.len() {
         if edits[i] == 0 { continue }
