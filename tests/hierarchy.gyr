@@ -458,3 +458,73 @@ fn hierarch_check_forms(manifest: &[u8], source: &[u8]) {
     assert(!h.attach(&mut p, "main/another", source, 0, true))
     assert(p.sheets.len() == 4 && file.is_file(source))
 }
+
+use encoding.json
+
+#[test]
+fn hierarchy_netlist_and_checked_instances() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rooknetlist-", &mut root).unwrap()
+    hierarch_channels(&root, &mut p)
+    let name = hierarch_location(&root, "connections.json")
+    assert(h.write_netlist(&mut p, &name))
+    assert(!h.write_netlist(&mut p, &name))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&name, &mut bytes).unwrap()
+    var tape: [json.Node; 2048] = [json.NODE; 2048]
+    let obj = json.parse(&bytes, &mut tape).unwrap()
+    assert(json.len(json.get(obj, "components")) == 8)
+    assert(json.len(json.get(obj, "connections")) == 4)
+    assert(json.len(json.get(obj, "classes")) == 1)
+    let nets = json.get(obj, "nets")
+    assert(json.len(nets) == 6)
+    var it = json.iter(nets)
+    var nodes: usize = 0
+    var buses: usize = 0
+    while let Some(net) = json.next(&mut it) {
+        let pins = json.get(net, "pins")
+        nodes += json.len(pins)
+        if json.eq(json.get(net, "class"), "Signal") {
+            assert(json.eq(json.get(net, "pair"), "DATA") && json.len(pins) == 2)
+            buses += 1
+        }
+    }
+    assert(nodes == 16 && buses == 2)
+    var out = c.empty()
+    assert(h.current_project(&p) && h.checked_instance(&mut p, 2, &mut out))
+    assert(out.parts[0].number == 201)
+    file.write_all(&p.sheets[2].file, "edited").unwrap()
+    assert(!h.current_project(&p))
+    assert(!h.checked_instance(&mut p, 2, &mut out) && out.parts[0].number == 201)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn hierarchy_annotation_repairs_conflicts_preserving_unique_packages() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookannotate-", &mut root).unwrap()
+    hierarch_channels(&root, &mut p)
+    p.sheets[1].offset = 0
+    assert(h.compile(&mut p) && p.errors == 2)
+    let repaired = hierarch_location(&root, "unique.rookpro")
+    let fresh = hierarch_location(&root, "reset.rookpro")
+    assert(h.annotate(&mut p, &repaired, false))
+    assert(h.annotate(&mut p, &fresh, true))
+    assert(!h.annotate(&mut p, &fresh, true))
+    assert(h.load(&mut p, &repaired) && h.compile(&mut p) && p.errors == 0)
+    assert(p.refs.len() == 2 && p.components[0].number == 1 && p.components[2].number == 4 && p.components[5].number == 201)
+    assert(h.load(&mut p, &fresh) && h.compile(&mut p) && p.errors == 0)
+    for i in 0..p.components.len() { assert(p.components[i].number == i as u32 + 1) }
+    var source_sheet = c.empty()
+    assert(project.load(&mut source_sheet, &p.sheets[2].file) && source_sheet.parts[0].number == 1)
+    source_sheet.parts[0].locked = true
+    assert(project.write(&source_sheet, &p.sheets[2].file))
+    p.sheets[1].offset = 0
+    p.sheets[2].offset = 0
+    p.refs.clear()
+    assert(!h.annotate(&mut p, &hierarch_location(&root, "conflict.rookpro"), true))
+    assert(str.starts_with(&p.error, "Conflicting locked references"))
+    dir.remove_all(&root).unwrap()
+}

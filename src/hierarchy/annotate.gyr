@@ -1,0 +1,73 @@
+use fmt
+use str
+use collections.map
+use collections.intern
+
+struct Package {
+    item: usize, prefix: u32, length: usize, locked: bool, assigned: u32,
+}
+
+fn assign_references(p: &mut Project, reset: bool) -> bool {
+    var pool = intern.new()
+    var packages: [Package; >..] = []
+    var lookup: [map.Slot<(usize, u32), usize>; >..] = []
+    var used: [map.Slot<(u32, u32), bool>; >..] = []
+    var cursors: [map.Slot<u32, u32>; >..] = []
+    for i in 0..p.components.len() {
+        let v = &p.components[i]
+        let key = (v.sheet, intern.intern(&mut pool, &v.local))
+        if let Some(j) = map.get(&lookup, key) {
+            if v.locked { packages[j].locked = true }
+            continue
+        }
+        let (n, _) = match split_ref(&v.local) { Some(pair) => pair, None => return problem(p, "Invalid reference ", &v.local) }
+        let prefix = intern.intern(&mut pool, &v.local[0..n])
+        let _ = map.insert(&mut lookup, key, packages.len())
+        packages.push(Package { item: i, prefix: prefix, length: n, locked: v.locked, assigned: 0 })
+    }
+    // Reserve every retained number before filling holes. This prevents
+    // an early collision from renumbering an unrelated later component.
+    for locked in [true, false] {
+        for j in 0..packages.len() {
+            let item = &mut packages[j]
+            if item.locked != locked || (!locked && reset) { continue }
+            let v = &p.components[item.item]
+            if map.insert(&mut used, (item.prefix, v.number), true).is_none() {
+                item.assigned = v.number
+            } else if locked { return problem(p, "Conflicting locked references ", &v.reference) }
+        }
+    }
+    p.refs.clear()
+    for item in &packages {
+        let v = &p.components[item.item]
+        var number = item.assigned
+        if number == 0 {
+            number = map.get(&cursors, item.prefix).unwrap_or(1)
+            while map.contains(&used, (item.prefix, number)) { number += 1 }
+            if number > 999999 { return fail(p, "No available reference numbers") }
+            let _ = map.insert(&mut used, (item.prefix, number), true)
+            let _ = map.insert(&mut cursors, item.prefix, number + 1)
+        }
+        let (_, local) = split_ref(&v.local).unwrap()
+        if number == local + p.sheets[v.sheet].offset { continue }
+        var buf: [u8; 64] = undefined
+        let n = fmt.write(&mut buf, "{}{}", &v.local[0..item.length], number).unwrap_or(0)
+        if !remap(p, v.sheet, &v.local, &buf[0..n]) { return fail(p, "Cannot store reference mapping") }
+    }
+    invalidate(p)
+    true
+}
+
+// Allocate numbers to physical packages. Repeated channels retain the same
+// source drawing and parameters. All changes live in a new manifest.
+pub fn annotate(p: &mut Project, destination: &[u8], reset: bool) -> bool {
+    if p.overlay { return fail(p, "Save the active sheet before annotation") }
+    if !compile(p) { return false }
+    var staged = empty()
+    copy_manifest(&mut staged, p)
+    if !compile(&mut staged) || !assign_references(&mut staged, reset) || !compile(&mut staged) {
+        return fail(p, &staged.error)
+    }
+    if !current_project(p) { return fail(p, "Project changed during annotation") }
+    write(&staged, destination) || fail(p, "Choose a new project file for annotated references")
+}
