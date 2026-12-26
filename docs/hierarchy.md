@@ -533,6 +533,11 @@ snapshot in `RookCAD.net.json`. Save open sheets first. Review copies can
 contain electrical errors and unresolved footprint links. They omit the
 BOM and footprint libraries. Use `--project-bundle` for the checked handoff.
 
+For a project imported from KiCad, **Actions → Update KiCad project in a copy**
+keeps source records and the original file layout. [Project updates](interchange.md#update-a-kicad-project-in-a-copy)
+can keep repeated channels shared or split out a channel with different
+component values. Select the same source revision used for import.
+
 Driver conflicts, pin compatibility, input drive and power checks use the
 complete project net. Each diagnostic follows the rule severity, pin-pair
 matrix and exclusions on the drawing that owns the reported terminal.

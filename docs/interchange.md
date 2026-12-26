@@ -229,8 +229,8 @@ projects' path annotations intact.
 
 Child paths resolve relative to their parent file or to `${KIPRJMOD}`.
 Recursive links, missing files, paths outside the source project folder and
-unresolved port bindings stop conversion. Updating a copy of the original
-KiCad schematic operates on one sheet at a time.
+unresolved port bindings stop conversion. To preserve the original KiCad
+files when editing a hierarchy, use a [project update](#update-a-kicad-project-in-a-copy).
 
 When a sibling `.kicad_pro` is available, import reads the net classes and
 their dimensions. Wire and bus widths are converted from mils, board
@@ -284,6 +284,56 @@ ROOKCAD_FOOTPRINT_PATH="$PWD/examples/exchange/fp-lib-table" \
 cp -R examples/exchange/Example.pretty examples/exchange/fp-lib-table "$work/rebuilt/"
 kicad-cli sch erc -o "$work/channels.rpt" "$work/rebuilt/RookCAD.kicad_sch"
 ```
+
+## Update a KiCad project in a copy
+
+Open the imported `.rookpro`, save the active sheet, then choose **Actions →
+Update KiCad project in a copy** on any navigator tab. The same action is
+in the command palette and can be assigned a keyboard shortcut. Select the
+original `.kicad_pro` or root `.kicad_sch`, then name an unused directory.
+
+Try a per-channel value change in the [two-channel example](../examples/exchange/channels).
+The right channel's drawing reference is `R1`. Its original project reference
+is `R2`. These commands change the native manifest and produce a KiCad copy.
+
+```sh
+work=$(mktemp -d)
+original=examples/exchange/channels/main.kicad_pro
+./rookcad --import-kicad-project "$original" "$work/native"
+design="$work/native/project.rookpro"
+./rookcad --project-field "$design" root/Right R1 Value 22k
+./rookcad --project-ref "$design" root/Right R1 R35
+./rookcad --update-kicad-project "$design" "$original" "$work/updated"
+./rookcad --import-kicad-project "$work/updated/main.kicad_pro" "$work/reopened"
+./rookcad --project-probe "$work/reopened/project.rookpro" R35.1
+```
+
+Open `updated/main.kicad_sch` in KiCad. The left resistor remains R1 at
+10k. R35 is 22k and its first pin connects to J1.2 on SENSOR_B. To check
+the board against these changes, use the edited native project for the ECO.
+
+- A reference edit changes the annotation on its instance path. The file
+  stays shared. A channel-specific value, custom field, footprint or
+  assembly override needs its own file. The updater writes a sibling such
+  as `channel.rookcad-1.kicad_sch` and redirects the affected parent.
+  Nested channels also split any shared parent that needs a different link.
+- The copy keeps the folder layout, untouched KiCad records and settings
+  file. Portable child paths retain their original spelling. Absolute or
+  redirected links are made relative to the copied drawing. An intact
+  imported sheet rectangle can move with its title, pins and wiring.
+- The manifest keeps a `kicad_revision` for each imported drawing. If
+  a source has changed since import, select the exact original or import
+  the new revision. Older manifests without this field produce a warning.
+  A failed update removes only files and folders it created.
+- RookCAD reopens the saved drawings and compares pin identities, net
+  membership, labels, wire geometry, component values and assembly flags.
+  It can update a project with existing electrical findings. Run
+  `--project-check` before release. Read `update-report.json` when present.
+- The copy covers the schematics, original project settings and available
+  referenced local footprints. Board layout, unrelated files and external
+  libraries remain with the source. Use a fresh project export for changed
+  sheet structure, port definitions, bus groups, or library geometry.
+  Use `--update-kicad` for a standalone sheet.
 
 ## Inspect the import report
 
@@ -458,7 +508,13 @@ the command. Net numbers and ordering can differ.
   These last two details are absent from KiCad's XML.
 - `--reimport` reads the exported project into a second native directory
   and compares the new report with the original KiCad XML. Combine it with
-  `--review-copy` or `--round-trip`.
+  `--review-copy`, `--round-trip` or `--source-update`.
+- `--source-update` checks that all linked drawings and the project settings
+  match byte for byte without edits, then adds a text note to every distinct
+  native drawing and updates the KiCad project again. The checker verifies
+  that each updated drawing has exactly one new note and asks KiCad to
+  export the resulting connectivity. Use portable relative source paths
+  for the byte comparison. Unlinked sheets are outside this check.
 - `python3 -B tools/test_check_kicad.py` tests the comparator with
   deliberately changed pin sets, names, class priorities, units and assembly flags.
 
@@ -480,6 +536,10 @@ and on importing that export back into RookCAD. This covers 18,777
 physical pins on 5,360 nets across 153 sheet instances. All 2,766 named
 nets and the ordered class lists matched. The comparison also matched
 KiCad's generated names on the remaining 2,594 nets after export.
+The source update check also preserved every byte of the 112 linked
+schematics and 35 settings files on the first pass. All 112 drawings then
+received a note, and the edited projects matched the same connectivity,
+class and assembly checks after reopening in both editors.
 The microwave example is board-only. The two supplied exchange projects
 passed the same checks with full bundles. The demo files are external and
 are not needed to build RookCAD.
