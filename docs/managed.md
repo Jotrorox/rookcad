@@ -253,3 +253,23 @@ the catalog, reviews, variants, other sheets and project settings in
 version control alongside it. The checksum detects accidental damage.
 Access control and protection against deliberate changes are handled
 by your storage or version control system.
+
+## Combine offline review branches
+
+Two reviewers can start from the same discussion file, save independently
+and combine their comments without sharing a network service.
+
+```sh
+./rookcad --annotate --demo discussion.json examples/managed/reply.json left.json
+./rookcad --annotate --demo discussion.json examples/managed/note.json right.json
+./rookcad --merge-review --demo discussion.json left.json right.json combined.json
+./rookcad --review --demo combined.json combined.html
+```
+
+The merge verifies that both branches preserve every event in the base.
+Use `-` for the base when both reviews began empty. Identical initial
+events appear once. New threads on the right receive fresh numbers, with
+all their replies and state changes remapped. Concurrent replies on the
+same open thread are retained in branch order. A resolution or reopening
+that overlaps an edit on the other branch stops the merge and identifies
+the thread. Inspect both histories before reconciling that decision.

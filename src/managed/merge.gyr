@@ -1,0 +1,57 @@
+use circuit as c
+use str
+
+fn same_event(a: &Event, b: &Event) -> bool {
+    a.thread == b.thread && str.eq(&a.action, &b.action) && str.eq(&a.object, &b.object) &&
+        str.eq(&a.pin, &b.pin) && str.eq(&a.author, &b.author) && str.eq(&a.text, &b.text) && str.eq(&a.at, &b.at)
+}
+
+fn common_events(a: &Review, b: &Review) -> usize {
+    let n = a.events.len().min(b.events.len())
+    for i in 0..n { if !same_event(&a.events[i], &b.events[i]) { return i } }
+    n
+}
+
+// Both reviewers started with a known file. Keep its exact prefix plus
+// any identical follow-up events. Concurrent replies commute, but resolving
+// a thread while a colleague is commenting on it needs human review.
+// A positive error identifies the conflicting thread. Zero signals bad
+// input, a divergent base, a size limit or an unavailable destination.
+pub fn merge_reviews(s: &c.Sheet, base: &[u8], left: &[u8], right: &[u8], dest: &[u8]) -> Result<usize, u32> {
+    var a = notes()
+    var b = notes()
+    if !read_notes(&mut a, s, left) || !read_notes(&mut b, s, right) { return Err(0) }
+    let common = common_events(&a, &b)
+    if !str.eq(base, "-") {
+        var ancestor = notes()
+        if !read_notes(&mut ancestor, s, base) || ancestor.events.len() > common ||
+            common_events(&ancestor, &a) != ancestor.events.len() { return Err(0) }
+    }
+    var touched: [u8; >..] = []
+    for i in 0..common {
+        if str.eq(&a.events[i].action, "open") { touched.push(0) }
+    }
+    let first_unique = touched.len() as u32 + 1
+    let extra = (a.topics.len() - touched.len()) as u32
+    for i in common..a.events.len() {
+        let v = &a.events[i]
+        if v.thread >= first_unique { continue }
+        let k = v.thread as usize - 1
+        if !str.eq(&v.action, "reply") { touched[k] = 2 }
+        else if touched[k] == 0 { touched[k] = 1 }
+    }
+    for i in common..b.events.len() {
+        var v = b.events[i]
+        if v.thread < first_unique {
+            let code = touched[v.thread as usize - 1]
+            if code == 2 || (code == 1 && !str.eq(&v.action, "reply")) { return Err(v.thread) }
+        } else {
+            // Each branch numbers its first new thread independently.
+            // Every later reference to that thread moves by the same amount.
+            v.thread += extra
+        }
+        if !add_event(&mut a, s, v, false) { return Err(0) }
+    }
+    if !save_notes(&a, dest) { return Err(0) }
+    Ok(a.events.len())
+}
