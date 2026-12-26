@@ -1,0 +1,120 @@
+use circuit as c
+use publish as books
+
+pub const MOVE_REFERENCE: u8 = 89
+pub const MOVE_VALUE: u8 = 90
+pub const SHOW_REFERENCE: u8 = 91
+pub const SHOW_VALUE: u8 = 92
+pub const ARRANGE_FIELDS: u8 = 93
+pub const RESET_FIELDS: u8 = 94
+
+pub fn moving_caption(e: &Editor) -> bool { e.tool == MOVE_REFERENCE || e.tool == MOVE_VALUE }
+
+fn caption_action(e: &mut Editor, code: u8) {
+    if code == MOVE_REFERENCE || code == MOVE_VALUE {
+        if e.selected >= e.sheet.parts.len() || !c.physical(e.sheet.parts[e.selected].kind) {
+            note(e, "Select a component to move its field")
+            return
+        }
+        if e.sheet.parts[e.selected].locked { lock_warning(e)
+            return }
+        clear_group(e)
+        e.tool = code
+        return
+    }
+    let all = code == ARRANGE_FIELDS && e.selected == c.NONE && e.grouped == 0
+    var mask: [bool; >..] = []
+    var result: [c.Captions; >..<] = []
+    var count: usize = 0
+    var visible = false
+    for i in 0..e.sheet.parts.len() {
+        let p = &e.sheet.parts[i]
+        let use_part = (all || selected(e, i)) && !p.locked && c.physical(p.kind)
+        mask.push(use_part)
+        if use_part {
+            count += 1
+            if (code == SHOW_REFERENCE && !p.captions.reference.hidden) ||
+                (code == SHOW_VALUE && !p.captions.value.hidden) { visible = true }
+        }
+    }
+    if count == 0 {
+        note(e, "Select an unlocked component")
+        return
+    }
+    if code == ARRANGE_FIELDS && !books.arrange_fields(&e.sheet, &mask, &mut result) {
+        note(e, "Could not arrange component fields")
+        return
+    }
+    var changed: [usize; >..] = []
+    for i in 0..mask.len() {
+        if !mask[i] { continue }
+        var a = e.sheet.parts[i].captions
+        if code == ARRANGE_FIELDS { a = result[i] } else if code == RESET_FIELDS { a = c.AUTO_CAPTIONS } else if code == SHOW_REFERENCE { a.reference.hidden = visible } else if code == SHOW_VALUE { a.value.hidden = visible }
+        if c.same_captions(a, e.sheet.parts[i].captions) { continue }
+        e.sheet.parts[i].captions = a
+        changed.push(i)
+    }
+    if changed.len() > 0 { publish_records(e, &changed, &[]) }
+    if code == ARRANGE_FIELDS { note(e, if all { "Arranged fields on the sheet" } else { "Arranged selection fields" }) }
+}
+
+// Preserve the grab offset and original sub-grid position while dragging.
+// The command-palette form places the centre at the next click instead.
+pub fn caption_target(e: &Editor) -> c.Point {
+    let q = grid_snap(e)
+    if !e.caption_drag { return q }
+    c.nm(e.last_drag.x + q.x - e.grab.x, e.last_drag.y + q.y - e.grab.y)
+}
+
+fn begin_caption(e: &mut Editor, id: usize, code: u8) {
+    e.selected = id
+    let p = &e.sheet.parts[id]
+    if p.locked { lock_warning(e)
+        return }
+    let (a, b) = c.caption_centers(&e.sheet, p)
+    e.tool = if code == REF { MOVE_REFERENCE } else { MOVE_VALUE }
+    e.caption_drag = true
+    e.grab = grid_snap(e)
+    e.last_drag = if code == REF { a } else { b }
+}
+
+fn place_caption(e: &mut Editor) {
+    let id = e.selected
+    let ref = e.tool == MOVE_REFERENCE
+    let q = caption_target(e)
+    let moved = !e.caption_drag || !c.same(e.grab, grid_snap(e))
+    e.caption_drag = false
+    e.tool = SELECT
+    if !moved || !canvas(e) || !c.inside(q) || id >= e.sheet.parts.len() { return }
+    let p = &e.sheet.parts[id]
+    if !c.physical(p.kind) || p.locked { return }
+    var next = p.captions
+    let anchor = c.position_field(p, q)
+    if ref { next.reference = anchor } else { next.value = anchor }
+    if !c.same_captions(next, p.captions) {
+        e.sheet.parts[id].captions = next
+        publish(e, Changes.Property(id))
+    }
+}
+
+// Caption picking is independent of pin and wire targeting. Below the
+// normal label threshold, invisible text cannot steal a canvas click.
+fn field_hit(s: &c.Sheet, p: &c.Part, x: f64, y: f64, z: f64) -> u8 {
+    if z * 0.9 < 8.0 || !c.physical(p.kind) { return 0 }
+    let (a, b) = c.caption_centers(s, p)
+    for k in 0..2 {
+        let anchor = if k == 0 { p.captions.reference } else { p.captions.value }
+        if anchor.hidden || (k == 1 && p.value.len() == 0) { continue }
+        let q = if k == 0 { a } else { b }
+        let height = (0.9 * z).max(10.0).min(42.0) / z
+        if (y - c.units(q.y)).abs() > 0.56 * height { continue }
+        let radius = c.units(c.field_half_width(p, k == 0)) * height / 0.9
+        if (x - c.units(q.x)).abs() <= radius { return if k == 0 { REF } else { VALUE } }
+    }
+    0
+}
+
+fn caption_under_pointer(e: &Editor, id: usize) -> u8 {
+    if id >= e.sheet.parts.len() { return 0 }
+    field_hit(&e.sheet, &e.sheet.parts[id], (e.mx as f64 - e.ox) / e.zoom, (e.my as f64 - e.oy) / e.zoom, e.zoom)
+}

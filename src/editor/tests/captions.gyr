@@ -1,0 +1,104 @@
+use editor as ed
+use circuit as c
+
+fn label_pointer(e: &mut ed.Editor, q: c.Point) {
+    ed.motion(e, (e.ox + c.units(q.x) * e.zoom) as f32, (e.oy + c.units(q.y) * e.zoom) as f32)
+}
+
+fn caption_fixture(e: &mut ed.Editor) {
+    ed.start(e)
+    ed.resize(e, 1280.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    e.sheet.parts.push(c.part(c.RES, 1, c.pt(0, 0)))
+    e.sheet.parts.push(c.part(c.CAP, 1, c.pt(-10, -3)))
+    ed.reset(e)
+    e.zoom = 16.0
+    ed.focus(e, c.pt(0, 0))
+    e.selected = 0
+}
+
+#[test]
+fn command_move_and_direct_drag_are_independent_from_wiring_and_undoable() {
+    var e = ed.init()
+    caption_fixture(&mut e)
+    ed.action(&mut e, ed.MOVE_REFERENCE)
+    assert(ed.moving_caption(&e))
+    let start = c.pt(6, -6)
+    label_pointer(&mut e, start)
+    assert(c.same(ed.caption_target(&e), start))
+    ed.press(&mut e, 1, false)
+    ed.release(&mut e)
+    assert(e.tool == ed.SELECT && ed.patch_size(&e) == 1)
+    assert(c.same(c.field_center(&e.sheet.parts[0], e.sheet.parts[0].captions.reference), start))
+    assert(ed.pick(&e) == 0)
+    let stamp = e.current
+    ed.press(&mut e, 1, false)
+    ed.release(&mut e)
+    assert(stamp == e.current)
+    ed.press(&mut e, 1, false)
+    assert(e.caption_drag && !e.dragging && ed.moving_caption(&e))
+    let end = c.pt(10, -4)
+    label_pointer(&mut e, end)
+    assert(c.same(ed.caption_target(&e), end))
+    ed.cancel(&mut e)
+    assert(e.current == stamp && !e.caption_drag)
+    label_pointer(&mut e, start)
+    ed.press(&mut e, 1, false)
+    label_pointer(&mut e, end)
+    ed.release(&mut e)
+    assert(e.current == stamp + 1 && !ed.moving_caption(&e))
+    assert(c.same(c.field_center(&e.sheet.parts[0], e.sheet.parts[0].captions.reference), end))
+    assert(c.same(e.sheet.parts[0].at, c.pt(0, 0)) && e.sheet.wires.len() == 0)
+    assert(!e.sheet.parts[0].captions.value.fixed)
+    ed.press(&mut e, 2, false)
+    assert(e.edit && e.property == ed.REF)
+    ed.cancel(&mut e)
+    ed.undo(&mut e, false)
+    assert(c.same(c.field_center(&e.sheet.parts[0], e.sheet.parts[0].captions.reference), start))
+    ed.undo(&mut e, false)
+    assert(c.same_captions(e.sheet.parts[0].captions, c.AUTO_CAPTIONS))
+}
+
+#[test]
+fn field_layout_is_one_selection_transaction_and_hidden_text_does_not_pick() {
+    var e = ed.init()
+    caption_fixture(&mut e)
+    e.selected = c.NONE
+    ed.action(&mut e, ed.ARRANGE_FIELDS)
+    assert(ed.patch_size(&e) == 2 && e.sheet.parts[0].captions.value.fixed && e.sheet.parts[1].captions.reference.fixed)
+    ed.undo(&mut e, false)
+    assert(c.same_captions(e.sheet.parts[1].captions, c.AUTO_CAPTIONS))
+    e.selected = 0
+    ed.action(&mut e, ed.MOVE_VALUE)
+    label_pointer(&mut e, c.pt(12, 9))
+    ed.press(&mut e, 1, false)
+    assert(ed.pick(&e) == 0)
+    ed.action(&mut e, ed.SHOW_VALUE)
+    assert(e.sheet.parts[0].captions.value.hidden && ed.pick(&e) == c.NONE)
+    ed.action(&mut e, ed.SHOW_VALUE)
+    assert(!e.sheet.parts[0].captions.value.hidden && ed.pick(&e) == 0)
+    ed.action(&mut e, ed.RESET_FIELDS)
+    assert(c.same_captions(e.sheet.parts[0].captions, c.AUTO_CAPTIONS))
+    ed.action(&mut e, ed.ARRANGE_FIELDS)
+    assert(e.sheet.parts[0].captions.value.fixed && !e.sheet.parts[1].captions.value.fixed)
+}
+
+#[test]
+fn distant_field_is_visible_and_pickable_across_spatial_cells() {
+    var e = ed.init()
+    caption_fixture(&mut e)
+    let q = c.pt(360, -81)
+    ed.action(&mut e, ed.MOVE_VALUE)
+    ed.focus(&mut e, q)
+    label_pointer(&mut e, q)
+    ed.press(&mut e, 1, false)
+    assert(ed.pick(&e) == 0)
+    let visible = ed.text_candidates(&e)
+    assert(visible.len() == 1 && visible[0] == 0)
+    ed.undo(&mut e, false)
+    assert(ed.text_candidates(&e).len() == 0 && ed.pick(&e) == c.NONE)
+    ed.undo(&mut e, true)
+    assert(ed.pick(&e) == 0)
+    ed.action(&mut e, ed.FRAME)
+    assert(ed.screen_x(&e, q.x) < ed.width(&e) && ed.screen_x(&e, 0) > ed.left(&e))
+}
