@@ -29,6 +29,27 @@ fn art_pattern(bytes: &[u8]) -> Option<u8> {
     None
 }
 
+fn art_interior(t: &sx.Tree, k: usize, kind: u8, style: &mut dr.Style) -> bool {
+    if style.width < 0 && dr.interior(kind) {
+        style.outline = Some(false)
+        style.width = 0
+    }
+    let fill = sx.child(t, k, "fill")
+    let mode = attribute(t, fill, "type")
+    if mode.len() == 0 || str.eq(mode, "none") { return true }
+    if !dr.interior(kind) { return false }
+    if str.eq(mode, "outline") { style.fill = true
+        return true }
+    if !str.eq(mode, "color") { return false }
+    style.fill = true
+    if let Some(rgb) = art_color(t, fill) {
+        if rgb != style.color { style.fill_color = Some(rgb) }
+    }
+    // A zero alpha requests the application's default drawing color.
+    let opacity = sx.number(t, sx.child(t, fill, "color"), 4).unwrap_or(1.0)
+    opacity == 1.0 || opacity == 0.0
+}
+
 fn art_size(t: &sx.Tree, k: usize) -> c.Point {
     let v = sx.child(t, k, "size")
     c.nm(sx.nm(t, v, 1).unwrap_or(0), sx.nm(t, v, 2).unwrap_or(0))
@@ -65,14 +86,7 @@ fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, item: usize, r: &mut Report) -> Op
         if pattern.is_none() { simplified = true }
         spec.style.pattern = pattern.unwrap_or(dr.SOLID)
         spec.style.color = art_color(t, stroke).unwrap_or(dr.DEFAULT.color)
-        let fill = sx.child(t, k, "fill")
-        let mode = attribute(t, fill, "type")
-        if mode.len() > 0 && !str.eq(mode, "none") {
-            if (kind == dr.CIRCLE || kind == dr.RECT) && (str.eq(mode, "outline") ||
-                (str.eq(mode, "color") && art_color(t, fill) == Some(spec.style.color))) {
-                spec.style.fill = true
-            } else { simplified = true }
-        }
+        if !art_interior(t, k, kind, &mut spec.style) { simplified = true }
     }
     if kind == dr.TEXT || kind == dr.BOX {
         let value = sx.arg(t, k, 1)
@@ -123,6 +137,7 @@ fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
     var v = match dr.read(s, p) { Some(v) => v, None => return None }
     if v.kind == dr.BITMAP || v.kind == dr.ARROW { return None }
     var at = p.at
+    if !dr.outlined(&v.style) { v.style.width = 0 }
     var angle: u8 = 0
     if v.kind != dr.ARC && !dr.flag_kind(v.kind) && dr.bus_item(p) != dr.BUS_NAME { v.mid = c.nm(0, 0) }
     if v.kind == dr.TEXT { v.delta = c.nm(0, 0) }
@@ -162,10 +177,10 @@ fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
     let text = a.data.kind == dr.TEXT || a.data.kind == dr.BOX || flag
     DrawingChange { node: node, geometry: a.data.kind != b.data.kind || !c.same(a.at, b.at) || a.rotation != b.rotation ||
             !c.same(a.data.delta, b.data.delta) || !c.same(a.data.mid, b.data.mid),
-        text: text && !str.eq(&a.data.text, &b.data.text), width: pen && f.width != g.width,
+        text: text && !str.eq(&a.data.text, &b.data.text), width: pen && (f.width != g.width || dr.outlined(f) != dr.outlined(g)),
         pattern: pen && f.pattern != g.pattern, color: f.color != g.color,
         typography: text && !dr.same_type(&a.data.typeface, &b.data.typeface),
-        size: text && f.size != g.size, fill: a.data.hidden != b.data.hidden || f.fill != g.fill || (f.fill && f.color != g.color) }
+        size: text && f.size != g.size, fill: a.data.hidden != b.data.hidden || f.fill != g.fill || (f.fill && dr.brush(f) != dr.brush(g)) }
 }
 fn changed_art(v: DrawingChange) -> bool {
     v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill || v.typography
@@ -217,7 +232,15 @@ fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Doc
         }
     }
     if d.text { set_string(edits, t, sx.nth(t, k, 1), sx.arg(tree, item, 1)) }
-    if d.fill { art_copy(edits, t, k, generated, item, "fill") }
+    if d.fill {
+        let old_fill = sx.child(t, k, "fill")
+        let new_fill = sx.child(tree, item, "fill")
+        if old_fill == sx.NONE { art_copy(edits, t, k, generated, item, "fill") }
+        else {
+            type_option(edits, t, old_fill, generated, new_fill, "type")
+            type_option(edits, t, old_fill, generated, new_fill, "color")
+        }
+    }
     if d.color || d.pattern || d.width {
         let old = sx.child(t, k, "stroke")
         let pen = sx.child(tree, item, "stroke")

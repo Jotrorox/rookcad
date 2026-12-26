@@ -25,8 +25,9 @@ pub type Content = [u8; ..2048]
 
 pub struct Style {
     pub color: u32, pub width: i64, pub size: i64, pub pattern: u8, pub fill: bool,
+    pub fill_color: Option<u32>, pub outline: Option<bool>,
 }
-pub const DEFAULT: Style = Style { color: 0x486684, width: NORMAL, size: 1524000, pattern: SOLID, fill: false }
+pub const DEFAULT: Style = Style { color: 0x486684, width: NORMAL, size: 1524000, pattern: SOLID, fill: false, fill_color: None, outline: None }
 
 // Coordinates are local nanometres relative to the placement. Rotation,
 // mirror, locking and grouping are native instance properties, so changes
@@ -59,7 +60,9 @@ pub fn width(style: &Style) -> i64 { if style.width == 0 { NORMAL } else { style
 pub fn valid(v: &Spec) -> bool {
     let a = &v.style
     if a.color > 0xFFFFFF || a.pattern > DASH_DOT || a.width < 0 || a.width > 2550000 ||
-        a.size < 10000 || a.size > 20000000 || (a.fill && v.kind != CIRCLE && v.kind != RECT) ||
+        a.size < 10000 || a.size > 20000000 || a.fill_color.unwrap_or(0) > 0xFFFFFF ||
+        ((a.fill || a.fill_color.is_some() || !outlined(a)) && !interior(v.kind)) ||
+        (!outlined(a) && !a.fill && v.kind != BOX) ||
         !c.inside(v.delta) || !c.inside(v.mid) { return false }
     if v.kind == TEXT || v.kind == BOX {
         if !valid_type(&v.typeface) || (v.kind == TEXT && v.typeface.margins.is_some()) { return false }
@@ -119,10 +122,12 @@ fn describe(sym: &mut sy.Symbol, v: &Spec) -> bool {
     sym.prefix.extend("A")
     sym.description.clear()
     sym.description.extend(&buf[0..n])
+    let background = sym.keywords
     sym.keywords.clear()
     let paint = fmt.text(n = 6, "{:06x}", v.style.color)
     sym.keywords.extend(fmt.bytes(&paint))
     cache_type(sym, v)
+    if background.len() == 14 && v.style.fill { sym.keywords.extend(&background) }
     sym.in_bom = false
     sym.on_board = false
     sym.show_names = false
@@ -140,8 +145,10 @@ pub fn text_range(s: &c.Sheet, p: &c.Part) -> Option<(usize, usize)> {
     let id = &entry.meta.id
     if !str.starts_with(id, ID) { return None }
     let suffix = &id[ID.len()..id.len()]
-    let corners: usize = if str.eq(suffix, name(TEXT)) { 2 } else { 0 }
-    if corners == 0 && !str.eq(suffix, name(BOX)) { return None }
+    let box = str.eq(suffix, name(BOX))
+    if !box && !str.eq(suffix, name(TEXT)) { return None }
+    let (fills, _color) = fill_paint(&entry.meta.keywords)
+    let corners: usize = if !box || entry.strokes == fills { 2 } else { 0 }
     if entry.texts < corners || entry.text + entry.texts > s.library.texts.len() { return None }
     Some((entry.text, entry.text + entry.texts - corners))
 }
@@ -174,7 +181,7 @@ pub fn read(s: &c.Sheet, p: &c.Part) -> Option<Spec> {
         v.hidden = entry.texts == 0
         v.text.extend(&entry.meta.value)
     } else if v.kind == TEXT || v.kind == BOX {
-        let corners: usize = if v.kind == TEXT { 2 } else { 0 }
+        let corners: usize = if v.kind == TEXT || !outlined(&v.style) { 2 } else { 0 }
         if entry.texts < corners { return None }
         for i in 0..entry.texts - corners {
             let text = &s.library.texts[entry.text + i].value
@@ -191,7 +198,7 @@ pub fn read(s: &c.Sheet, p: &c.Part) -> Option<Spec> {
 pub fn color(s: &c.Sheet, p: &c.Part) -> u32 {
     if p.kind != c.ART || p.symbol == 0 { return DEFAULT.color }
     let ink = &c.entry(s, p).meta.keywords
-    if ink.len() != 6 && ink.len() != 23 { return DEFAULT.color }
+    if ink.len() != 6 && ink.len() != 23 && ink.len() != 20 && ink.len() != 37 { return DEFAULT.color }
     str.parse_hex(&ink[0..6]).unwrap_or(DEFAULT.color)
 }
 

@@ -333,6 +333,21 @@ fn link_label(captions: &mut [Caption; >..], labels: &mut [map.Slot<usize, usize
 
 fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, name: &[u8], page: &PrintedPage, routes: &[Route]) -> bool {
     var bounds = INITIAL
+    var skips: [usize; >..] = []
+    if !skips.try_reserve(s.parts.len()) { return false }
+    for p in &s.parts {
+        var count: usize = 0
+        if p.kind == c.ART {
+            if let Some(v) = art.read(s, &p) {
+                if v.style.fill {
+                    count = match background(d, s, &p, &v, &mut bounds, opt.page.monochrome) {
+                        Some(n) => n, None => return false,
+                    }
+                }
+            }
+        }
+        skips.push(count)
+    }
     for w in &s.wires {
         let x = c.units(w.a.x)
         let y = c.units(w.a.y)
@@ -351,29 +366,14 @@ fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, na
         c.draw_shape(s, p, &mut segments)
         let pen = if p.kind == c.ART { art.color(s, p) } else if c.named(p.kind) || p.kind == c.POWER_FLAG { SIGNAL } else { INK }
         if p.symbol != 0 { body_text(d, s, p, pen, opt, name) }
-        var bitmap = false
-        var first: usize = 0
-        if p.kind == c.ART {
-            if let Some(v) = art.read(s, p) {
-                bitmap = v.kind == art.BITMAP
-                first = art.filled_strokes(&v)
-                if first > segments.len() { return false }
-                let x = c.units(p.at.x)
-                let y = c.units(p.at.y)
-                if first != 0 && v.kind == art.CIRCLE {
-                    let r = math.hypot_f64(c.units(v.delta.x), c.units(v.delta.y))
-                    segment(d, x, y, x, y, 2.0 * r, pen)
-                    if d.failed { return false }
-                    d.lines[d.lines.len() - 1].exact = true
-                    include(&mut b, x - r, y - r)
-                    include(&mut b, x + r, y + r)
-                } else if first != 0 {
-                    let q = c.local_to_world(p, sy.Point { x: v.delta.x, y: v.delta.y })
-                    solid_box(d, x, y, c.units(q.x), c.units(q.y), pen)
-                    include(&mut b, c.units(q.x), c.units(q.y))
-                }
-            }
+        let bitmap = p.kind == c.ART && p.symbol != 0 && str.eq(&c.entry(s, p).meta.name, art.name(art.BITMAP))
+        let first = skips[i]
+        if p.kind == c.ART && p.symbol != 0 && first == segments.len() {
+            let (lo, hi) = c.symbol_bounds(s, p)
+            include(&mut b, c.units(lo.x), c.units(lo.y))
+            include(&mut b, c.units(hi.x), c.units(hi.y))
         }
+        if first > segments.len() { return false }
         for index in first..segments.len() {
             let l = segments[index]
             let width: f64 = if p.symbol == 0 { 0.115 } else {

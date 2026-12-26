@@ -1,0 +1,69 @@
+use drawing as art
+use circuit as c
+use symbols as sy
+use math.scalar64 as math
+
+const START_PATH: u8 = 1
+const EXTEND_PATH: u8 = 2
+const END_PATH: u8 = 3
+
+// Keep the proof on the same scanline geometry as the retained scene.
+// PDF and SVG store every control point in one even-odd vector path.
+fn solid_polygon(d: &mut Document, s: &c.Sheet, p: &c.Part, count: usize, color: u32, bounds: &mut Bounds) -> bool {
+    let entry = c.entry(s, p)
+    if entry.texts < 3 || count > entry.strokes { return false }
+    for i in 0..entry.texts {
+        let q = c.local_to_world(p, s.library.texts[entry.text + i].at)
+        let x = c.units(q.x)
+        let y = c.units(q.y)
+        include(bounds, x, y)
+        if d.proof { continue }
+        let mode = if i == 0 { START_PATH } else if i + 1 == entry.texts { END_PATH } else { EXTEND_PATH }
+        segment(d, x, y, x, y, 0.0, color)
+        if d.failed { return false }
+        let line = &mut d.lines[d.lines.len() - 1]
+        line.path = mode
+        line.exact = true
+    }
+    if d.proof {
+        for i in entry.stroke..entry.stroke + count {
+            let line = s.library.strokes[i]
+            let a = c.local_to_world(p, line.a)
+            let b = c.local_to_world(p, line.b)
+            segment(d, c.units(a.x), c.units(a.y), c.units(b.x), c.units(b.y), c.units(line.width), color)
+            if d.failed { return false }
+            d.lines[d.lines.len() - 1].exact = true
+        }
+    }
+    true
+}
+
+// Paint backgrounds before conductors, pins and text, even when the
+// annotation was inserted after the circuit. Return the number of scene
+// strokes replaced by exact vector geometry for the subsequent pass.
+fn background(d: &mut Document, s: &c.Sheet, p: &c.Part, v: &art.Spec, bounds: &mut Bounds, mono: bool) -> Option<usize> {
+    let e = c.entry(s, p)
+    let color = art.brush(&v.style)
+    if v.kind == art.POLYLINE {
+        let (count, _rgb) = art.fill_paint(&e.meta.keywords)
+        if !solid_polygon(d, s, p, count, color, bounds) { return None }
+        return Some(count)
+    }
+    let count = art.filled_strokes(v)
+    let x = c.units(p.at.x)
+    let y = c.units(p.at.y)
+    if count > e.strokes { return None }
+    if v.kind == art.CIRCLE {
+        let r = math.hypot_f64(c.units(v.delta.x), c.units(v.delta.y))
+        segment(d, x, y, x, y, 2.0 * r, color)
+        if d.failed { return None }
+        d.lines[d.lines.len() - 1].exact = true
+        include(bounds, x - r, y - r)
+        include(bounds, x + r, y + r)
+    } else {
+        let q = c.local_to_world(p, sy.Point { x: v.delta.x, y: v.delta.y })
+        if v.kind != art.BOX || !mono { solid_box(d, x, y, c.units(q.x), c.units(q.y), color) }
+        include(bounds, c.units(q.x), c.units(q.y))
+    }
+    Some(count)
+}

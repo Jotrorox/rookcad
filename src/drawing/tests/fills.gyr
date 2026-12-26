@@ -1,0 +1,67 @@
+use circuit as c
+use drawing as dr
+use os.temp
+use os.dir
+use os.file
+use project
+use publish
+use str
+
+#[test]
+fn colored_fills_keep_exact_even_odd_boundaries_separate_ink_and_no_contacts() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fill-", &mut root).unwrap()
+    var s = c.empty()
+    let paint = dr.Style { color: 0x145689, fill: true, fill_color: Some(0x87ca8b), outline: Some(false), ..dr.DEFAULT }
+    // A concave polygon with one ray through a vertex and an inner void.
+    let points = [c.pt(0, 0), c.pt(20, 0), c.pt(20, 5), c.pt(6, 5), c.pt(6, 15),
+        c.pt(20, 15), c.pt(20, 20), c.pt(0, 20), c.pt(0, 0)]
+    var part = dr.make_contour(&mut s, dr.POLYLINE, paint, c.fresh(), &points).unwrap()
+    assert(c.place(&mut s, part))
+    let entry = c.entry(&s, &part)
+    let (runs, rgb) = dr.fill_paint(&entry.meta.keywords)
+    assert(runs == entry.strokes && runs > 100 && rgb == 0x87ca8b)
+    assert(dr.hit(&s, &part, 2.0, 10.0) && !dr.hit(&s, &part, 10.0, 10.0))
+    let id = s.parts[0].uid
+    var style = dr.read(&s, &part).unwrap()
+    style.delta.x *= 2
+    assert(dr.replace(&mut s, 0, &style) && s.parts[0].uid == id)
+    s.parts[0].turn = 3
+    s.parts[0].mirror = true
+    var box = dr.spec(dr.BOX)
+    box.style = paint
+    box.style.fill_color = Some(0xffeebb)
+    box.typeface.horizontal = dr.START
+    box.typeface.ink = Some(0x381922)
+    box.text.extend("Test pad A")
+    box.delta = c.pt(23, 12)
+    let note = dr.make(&mut s, &box, c.fresh(), c.pt(30, 0)).unwrap()
+    assert(c.place(&mut s, note))
+    assert(dr.color(&s, &note) == paint.color && dr.text_paint(&s, &note).color == 0x381922)
+    box.style.fill = false
+    box.style.fill_color = None
+    let clear = dr.make(&mut s, &box, c.fresh(), c.pt(-22, 10)).unwrap()
+    assert(c.place(&mut s, clear))
+    let (lo, hi) = c.symbol_bounds(&s, &clear)
+    assert(c.same(lo, c.pt(-22, 10)) && c.same(hi, c.pt(1, 22)))
+    let (a, b) = dr.text_range(&s, &clear).unwrap()
+    assert(b - a == 1 && c.total_pins(&s) == 0 && c.valid(&s))
+    let native = artwork_path(&root, "paint.rooksch")
+    assert(project.write(&s, &native))
+    var reopened = c.empty()
+    assert(project.load(&mut reopened, &native) && reopened.parts.len() == 3)
+    let svg = artwork_path(&root, "paint.svg")
+    let pdf = artwork_path(&root, "paint.pdf")
+    var opt = publish.settings()
+    assert(publish.write(&reopened, &svg, publish.SVG, &opt))
+    assert(publish.write(&reopened, &pdf, publish.PDF, &opt))
+    var xml: [u8; >..] = []
+    let _ = file.read_to(&svg, &mut xml).unwrap()
+    assert(str.contains(&xml, "fill=\"#87ca8b\" fill-rule=\"evenodd\""))
+    assert(str.contains(&xml, "fill=\"#ffeebb\"") && str.contains(&xml, "fill=\"#381922\""))
+    assert(!str.contains(&xml, "stroke=\"#145689\""))
+    var content: [u8; >..] = []
+    let _ = file.read_to(&pdf, &mut content).unwrap()
+    assert(str.contains(&content, "h f*"))
+    dir.remove_all(&root).unwrap()
+}

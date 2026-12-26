@@ -1,0 +1,71 @@
+use symbols as sy
+use collections.vec
+use circuit as c
+use fmt
+use str
+
+pub fn interior(kind: u8) -> bool { kind == RECT || kind == CIRCLE || kind == BOX || kind == POLYLINE }
+pub fn brush(style: &Style) -> u32 { style.fill_color.unwrap_or(style.color) }
+pub fn outlined(style: &Style) -> bool { style.outline.unwrap_or(true) }
+
+// Editable dimensions live in the drawing record. Cache the number and
+// color of leading fill strokes alongside the pen and text paints. This
+// makes scene updates independent of the complexity of the polygon.
+fn cache_fill(sym: &mut sy.Symbol, v: &Spec) {
+    sym.keywords.clear()
+    if !v.style.fill { return }
+    let ink = fmt.text(n = 14, "{:06x}{:08x}", brush(&v.style), sym.strokes.len())
+    sym.keywords.extend(fmt.bytes(&ink))
+}
+
+pub fn fill_paint(cache: &[u8]) -> (usize, u32) {
+    if cache.len() != 14 && cache.len() != 20 && cache.len() != 37 { return (0, 0) }
+    let start = cache.len() - 14
+    let rgb = str.parse_hex(&cache[start..start + 6]).unwrap_or(0)
+    let count = str.parse_hex(&cache[start + 6..cache.len()]).unwrap_or(0)
+    (count as usize, rgb)
+}
+
+// Scan half-open edges so a row through a vertex counts the vertex
+// once. An even-odd rule also handles self-intersections and cutouts.
+// The renderer consumes horizontal runs. The exact path is kept for
+// vector output, transforms, KiCad exchange and future restyling.
+fn polygon_fill(sym: &mut sy.Symbol, points: &[c.Point]) -> bool {
+    if points.len() < 3 || points.len() > MAX_VERTICES { return false }
+    var top = points[0].y
+    var bottom = top
+    for v in points { top = top.min(v.y)
+        bottom = bottom.max(v.y) }
+    if top == bottom { return false }
+    let h = (bottom - top) as f64
+    let rows = (h / 40000.0).ceil().max(1.0).min(1536.0) as usize
+    let step = h / rows as f64
+    let weight = step.ceil().max(1.0) as i64
+    if weight > 2550000 { return false }
+    var cuts: [f64; >..<] = []
+    if !cuts.try_reserve(points.len()) { return false }
+    for k in 0..rows {
+        cuts.clear()
+        let y = top as f64 + (k as f64 + 0.5) * step
+        var prev = points[points.len() - 1]
+        for q in points {
+            if (prev.y as f64 <= y) != (q.y as f64 <= y) {
+                let t = (y - prev.y as f64) / (q.y - prev.y) as f64
+                cuts.push(prev.x as f64 + (q.x - prev.x) as f64 * t)
+            }
+            prev = q
+        }
+        if cuts.len() % 2 != 0 { return false }
+        vec.sort(&mut cuts, fn(a: f64, b: f64) -> bool { a < b })
+        for i in 0..cuts.len() / 2 {
+            let left = cuts[i * 2]
+            let right = cuts[i * 2 + 1]
+            if right - left < 0.5 { continue }
+            let inset = step.min(right - left) * 0.5
+            let a = point((left + inset).round() as i64, y.round() as i64)
+            let b = point((right - inset).round() as i64, a.y)
+            if !stroke(sym, a, b, weight) { return false }
+        }
+    }
+    sym.strokes.len() > 0
+}
