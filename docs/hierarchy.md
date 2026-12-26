@@ -349,6 +349,13 @@ The later terminal receives the most severe applicable conflict. Power
 flags count as sources in that same order. Repeated instances inherit the
 drawing's exclusions by persistent component ID and pad number.
 
+Each project net gets at most one undriven input and one missing power
+source result. These point to the first unwaived terminal with the highest
+severity. Excluding that terminal leaves the others checked. A local alias
+uses the drawing's conflicting-label policy. When a port itself joins two
+separate global rails, the stricter policy of its two sheets applies.
+Accidental bridges between distinct top-level nets are always errors.
+
 ## Terminal authoring
 
 These commands create a fresh project that reuses the example drawings.

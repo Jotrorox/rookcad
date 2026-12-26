@@ -9,7 +9,7 @@ use collections.map
 // uses private graphs and a separate union-find over sheet-local nets.
 struct Vertex {
     parent: usize, weight: usize, resolved: usize, sheet: usize, uid: u64,
-    power: bool, at: c.Point,
+    power: bool, global: bool, at: c.Point,
 }
 struct Network {
     nodes: [Vertex; >..<], names: intern.Interner,
@@ -43,6 +43,7 @@ fn join(g: &mut Network, x: usize, y: usize) {
     }
     g.nodes[a].weight += g.nodes[b].weight
     g.nodes[a].power = g.nodes[a].power || g.nodes[b].power
+    g.nodes[a].global = g.nodes[a].global || g.nodes[b].global
     g.nodes[b].parent = a
 }
 
@@ -53,7 +54,7 @@ fn vertex(g: &mut Network, index: &mut [map.Slot<u32, usize>; >..], local: u32,
     let i = g.nodes.len()
     if i >= 2000000 || !g.nodes.try_reserve(1) { return NONE }
     let _ = map.insert(index, local, i)
-    g.nodes.push(Vertex { parent: i, weight: 1, resolved: NONE, sheet: sheet, uid: uid, power: false, at: at })
+    g.nodes.push(Vertex { parent: i, weight: 1, resolved: NONE, sheet: sheet, uid: uid, power: false, global: false, at: at })
     i
 }
 
@@ -89,6 +90,7 @@ fn label(p: &mut Project, g: &mut Network, sheet: usize, part: &c.Part, node: us
         port: part.kind == c.PORT, shape: part.label_shape, angle: if implicit { 0 } else { (5 - part.turn as u16) % 4 * 90 },
         kiid: part.kiid, net: node, implicit: implicit, identity: uid })
     if global {
+        g.nodes[root(g, node)].global = true
         if let Some(prior) = map.insert(&mut g.globals, id, i) {
             if prior != NONE { join(g, node, p.labels[prior].net) }
         }
@@ -214,7 +216,16 @@ fn connect_member(p: &mut Project, g: &mut Network, i: usize, local: &[u8], remo
     }
     if !p.links.try_reserve(1) { return fail(p, "Project has too many port bindings") }
     p.links.push(Link { port: i, local: k, parent: j })
-    join(g, v.net, p.labels[j].net)
+    // The local checker has already diagnosed (or explicitly accepted)
+    // aliases on a single conductor. Only this join can introduce a
+    // new conflict between two previously independent global rails.
+    let x = root(g, v.net)
+    let y = root(g, p.labels[j].net)
+    if x != y && g.nodes[x].global && g.nodes[y].global {
+        let level = c.severity(&p.sheets[a].policy, c.SHORT).max(c.severity(&p.sheets[b].policy, c.SHORT))
+        if level > c.IGNORE { note(p, a, v.uid, v.at, level == c.ERROR, "Port shorts different global nets at ", local) }
+    }
+    join(g, x, y)
     true
 }
 
@@ -327,9 +338,6 @@ fn compact(p: &mut Project, g: &mut Network) -> bool {
         let k = g.nodes[v.net].resolved
         v.net = k
         let other = p.nets[k].label
-        if v.global && other != NONE && p.labels[other].global && !str.eq(&p.labels[other].name, &v.name) {
-            note(p, v.sheet, v.uid, v.at, true, "Port shorts different global nets at ", &v.name)
-        }
         if prefer(p, i, other) { p.nets[k].label = i }
         if v.global { p.nets[k].global = true }
     }
