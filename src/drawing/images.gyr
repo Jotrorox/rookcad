@@ -1,0 +1,179 @@
+use symbols as sy
+use circuit as c
+use str
+use img.png
+use img.common
+use img.ops
+use encoding.base64
+use encoding.flate
+
+// Images are centered at the insertion point. Store the physical extent
+// in delta and the pixel dimensions in mid. The symbol owns the compressed
+// bytes, so undo, clipboard, workers and portable files share one definition.
+pub const IMAGE: u8 = 15
+pub const IMAGE_LIMIT: usize = MAX_BYTES
+const PNG: &[u8] = "RookCAD:PNG"
+const IMAGE_TAG: &[u8] = "RookCAD:image"
+const INCH: f64 = 25400000.0
+
+pub fn embedded(p: &c.Part) -> bool { p.kind == c.ART && str.eq(&p.value, IMAGE_TAG) }
+
+pub fn resolution(data: &[u8]) -> u32 {
+    if !png.sniff(data) { return 300 }
+    var i: usize = 8
+    while i + 12 <= data.len() {
+        let n = common.be32(data, i) as usize
+        if n > data.len() - i - 12 { break }
+        let tag = &data[i + 4..i + 8]
+        if str.eq(tag, "IDAT") { break }
+        if n == 9 && str.eq(tag, "pHYs") && data[i + 16] == 1 {
+            let ppi = (common.be32(data, i + 8) as f64 * 0.0254).round()
+            if ppi >= 1.0 && ppi <= 1000000.0 { return ppi as u32 }
+        }
+        i += n + 12
+    }
+    300
+}
+
+fn valid_image(v: &Spec) -> bool {
+    if v.delta.x <= 0 || v.delta.y <= 0 || v.mid.x <= 0 || v.mid.y <= 0 ||
+        !dimensions(v.mid.x as usize, v.mid.y as usize) { return false }
+    // Both extents were rounded to whole nanometres.
+    (v.delta.x * v.mid.y - v.delta.y * v.mid.x).abs() * 2 <= v.mid.x + v.mid.y
+}
+
+pub fn image_size(v: &mut Spec, length: i64, height: bool) -> bool {
+    if v.kind != IMAGE || length < 1 || length > c.LIMIT || v.mid.x <= 0 || v.mid.y <= 0 ||
+        !dimensions(v.mid.x as usize, v.mid.y as usize) { return false }
+    let pixels = if height { v.mid.y } else { v.mid.x }
+    let w = (length * v.mid.x + pixels / 2) / pixels
+    let h = (length * v.mid.y + pixels / 2) / pixels
+    if w < 1 || h < 1 || w > c.LIMIT || h > c.LIMIT { return false }
+    v.delta = c.nm(w, h)
+    true
+}
+
+pub fn image_extent(p: &c.Part, v: &Spec) -> c.Point {
+    if p.turn % 2 == 0 { v.delta } else { c.nm(v.delta.y, v.delta.x) }
+}
+
+// Choose a scale inside the round-to-nearest interval for both axes.
+// This also preserves dimensions when the original scale has more than
+// six decimals or an edited image was turned and written as a fresh PNG.
+pub fn image_scale(v: &Spec, ppi: u32) -> f64 {
+    let a = v.delta.x as f64
+    let b = v.delta.y as f64
+    let w = v.mid.x as f64
+    let h = v.mid.y as f64
+    let lower = ((a - 0.5) / w).max((b - 0.5) / h)
+    let upper = ((a + 0.5) / w).min((b + 0.5) / h)
+    (lower + upper) * 0.5 * ppi as f64 / INCH
+}
+
+fn image_corners(sym: &mut sy.Symbol, v: &Spec) -> bool {
+    let x = v.delta.x / 2
+    let y = v.delta.y / 2
+    text_line(sym, "", -x, -y, 10000) &&
+        text_line(sym, "", v.delta.x - x, v.delta.y - y, 10000)
+}
+
+fn image_fields(sym: &mut sy.Symbol, data: &[u8]) -> bool {
+    if data.len() == 0 || data.len() > IMAGE_LIMIT || !sym.fields.try_reserve((data.len() + 383) / 384) { return false }
+    var i: usize = 0
+    var buffer: [u8; 512] = undefined
+    while i < data.len() {
+        let end = (i + 384).min(data.len())
+        let n = match base64.encode(&data[i..end], &mut buffer) { Ok(k) => k, Err(_) => return false }
+        var chunk = sy.Property { name: [], value: [] }
+        chunk.name.extend(PNG)
+        chunk.value.extend(&buffer[0..n])
+        sym.fields.push(chunk)
+        i = end
+    }
+    true
+}
+
+pub fn encode_pixels(w: usize, h: usize, rgba: &[u8], data: &mut [u8; >..]) -> bool {
+    if !dimensions(w, h) || rgba.len() != w * h * 4 || data.len() != 0 { return false }
+    var z: flate.Deflater<8192> = flate.Deflater.new()
+    png.encode(&mut z, w as u32, h as u32, rgba, data, 4).is_ok() && data.len() <= IMAGE_LIMIT
+}
+
+// Keep the original PNG byte-for-byte, including its density information.
+// Convert other supported formats once so every writer sees the same pixels.
+pub fn prepare_image(data: &[u8], scale: f64, encoded: &mut [u8; >..]) -> Option<Spec> {
+    if encoded.len() != 0 || !(scale > 0.0) { return None }
+    var rgba: [u8; >..] = []
+    let (w, h) = match decode(data, &mut rgba) { Some(size) => size, None => return None }
+    let pitch = INCH * scale / resolution(data) as f64
+    let x = (w as f64 * pitch).round()
+    let y = (h as f64 * pitch).round()
+    if !(x >= 1.0 && y >= 1.0 && x <= c.LIMIT as f64 && y <= c.LIMIT as f64) { return None }
+    var v = spec(IMAGE)
+    v.delta = c.nm(x as i64, y as i64)
+    v.mid = c.nm(w as i64, h as i64)
+    if png.sniff(data) {
+        if !encoded.try_reserve(data.len()) { return None }
+        encoded.extend(data)
+    } else if !encode_pixels(w, h, &rgba, encoded) { return None }
+    Some(v)
+}
+
+pub fn place_image(s: &mut c.Sheet, uid: u64, at: c.Point, v: &Spec, encoded: &[u8]) -> Option<c.Part> {
+    if v.kind != IMAGE || !valid(v) || !png.sniff(encoded) { return None }
+    let header = match png.info(encoded) { Ok(d) => d, Err(_) => return None }
+    if header.width as i64 != v.mid.x || header.height as i64 != v.mid.y { return None }
+    var sym = sy.empty()
+    if !image_corners(&mut sym, v) || !image_fields(&mut sym, encoded) { return None }
+    instance(s, &mut sym, v, uid, at)
+}
+
+pub fn image(s: &mut c.Sheet, uid: u64, at: c.Point, data: &[u8], scale: f64) -> Option<c.Part> {
+    var encoded: [u8; >..] = []
+    let v = match prepare_image(data, scale, &mut encoded) { Some(v) => v, None => return None }
+    place_image(s, uid, at, &v, &encoded)
+}
+
+fn rescale_image(sym: &mut sy.Symbol, s: &c.Sheet, p: &c.Part, v: &Spec) -> bool {
+    if !embedded(p) { return false }
+    let old = match read(s, p) { Some(spec) => spec, None => return false }
+    if old.kind != IMAGE || !c.same(v.mid, old.mid) || !image_corners(sym, v) { return false }
+    let e = c.entry(s, p)
+    if !sym.fields.try_reserve(e.fields) { return false }
+    for i in e.field..e.field + e.fields { sym.fields.push(s.library.fields[i]) }
+    true
+}
+
+fn stored_png(s: &c.Sheet, p: &c.Part, data: &mut [u8; >..]) -> bool {
+    if !embedded(p) || data.len() != 0 || !c.valid_symbol(s, p) { return false }
+    let e = c.entry(s, p)
+    if e.fields == 0 || e.fields > (IMAGE_LIMIT + 383) / 384 || e.field + e.fields > s.library.fields.len() ||
+        !data.try_reserve(e.fields * 384) { return false }
+    var chunk: [u8; 384] = undefined
+    for i in 0..e.fields {
+        let f = &s.library.fields[e.field + i]
+        if !str.eq(&f.name, PNG) { return false }
+        let n = match base64.decode(&f.value, &mut chunk) { Ok(n) => n, Err(_) => return false }
+        if n == 0 || (n < 384 && i + 1 < e.fields) || data.len() + n > IMAGE_LIMIT { return false }
+        data.extend(&chunk[0..n])
+    }
+    png.sniff(data)
+}
+
+pub fn image_pixels(s: &c.Sheet, p: &c.Part, rgba: &mut [u8; >..]) -> Option<(usize, usize)> {
+    var data: [u8; >..] = []
+    if !stored_png(s, p, &mut data) { return None }
+    decode(&data, rgba)
+}
+
+// KiCad images have no angle or mirror fields. Bake the transform solely
+// in the exported copy, so repeated native edits never resample pixels.
+pub fn oriented_png(s: &c.Sheet, p: &c.Part, data: &mut [u8; >..]) -> bool {
+    if p.turn == 0 && !p.mirror { return stored_png(s, p, data) }
+    var rgba: [u8; >..] = []
+    let (w, h) = match image_pixels(s, p, &mut rgba) { Some(size) => size, None => return false }
+    if p.mirror { ops.orient_rgba(w as u32, h as u32, &mut rgba, 2) }
+    let orientation: u8 = match p.turn { 1 => 6, 2 => 3, 3 => 8, _ => 1 }
+    ops.orient_rgba(w as u32, h as u32, &mut rgba, orientation)
+    if p.turn % 2 == 0 { encode_pixels(w, h, &rgba, data) } else { encode_pixels(h, w, &rgba, data) }
+}

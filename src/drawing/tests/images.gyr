@@ -1,0 +1,83 @@
+use drawing as dr
+use project
+use circuit as c
+use str
+use os.file
+use os.dir
+use os.temp
+use img.png
+
+#[test]
+fn exact_image_bodies_share_storage_and_round_trip_without_the_original_file() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-embedded-", &mut root).unwrap()
+    let path = artwork_path(&root, "image.rooksch")
+    let png_path = artwork_path(&root, "pixels.png")
+    var rgba: [u8; >..] = []
+    for y in 0..96 {
+        for x in 0..128 {
+            rgba.extend(&[x as u8, y as u8, (x * y % 255) as u8, (x * 2) as u8])
+        }
+    }
+    var data: [u8; >..] = []
+    assert(dr.encode_pixels(128, 96, &rgba, &mut data) && data.len() > 512)
+    file.write_all(&png_path, &data).unwrap()
+    var s = c.empty()
+    var issue = dr.NO_ISSUE
+    let plan = "[{\"kind\":\"image\",\"image\":\"pixels.png\",\"at\":[12,12],\"width\":20,\"group\":1},{\"kind\":\"image\",\"image\":\"pixels.png\",\"at\":[44,12],\"width\":20,\"group\":1}]"
+    assert(dr.apply_plan(&mut s, plan, &root, &mut issue))
+    assert(s.parts.len() == 2 && s.parts[0].symbol == s.parts[1].symbol && s.library.entries.len() == 1)
+    assert(dr.embedded(&s.parts[0]) && c.count(&s.parts[0]) == 0 && c.valid(&s))
+    file.remove(&png_path).unwrap()
+    assert(project.write(&s, &path))
+    var reopened = c.empty()
+    assert(project.load(&mut reopened, &path))
+    let p = reopened.parts[1]
+    var box = dr.read(&reopened, &p).unwrap()
+    assert(box.kind == dr.IMAGE && box.delta.x == 20000000 && box.delta.y == 15000000)
+    assert(box.mid.x == 128 && box.mid.y == 96 && dr.hit(&reopened, &p, c.units(p.at.x), c.units(p.at.y)))
+    assert(dr.image_size(&mut box, 12000000, true) && box.delta.x == 16000000)
+    assert(dr.replace(&mut reopened, 1, &box))
+    assert(reopened.parts[1].uid == p.uid && reopened.parts[0].symbol != reopened.parts[1].symbol)
+    var copy: [u8; >..] = []
+    assert(dr.oriented_png(&reopened, &reopened.parts[1], &mut copy) && str.eq(&copy, &data))
+    assert(!dr.apply_plan(&mut reopened, plan, &root, &mut issue) && reopened.parts.len() == 2)
+    assert(!dr.image_size(&mut box, 0, true))
+    box.delta.y += 8
+    assert(!dr.valid(&box) && !dr.replace(&mut reopened, 1, &box))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn image_mirror_rotation_and_alpha_are_lossless_for_all_orientations() {
+    var s = c.empty()
+    let rgba: [u8; 24] = [1, 0, 1, 0, 2, 10, 20, 255, 3, 35, 0, 7, 4, 0, 0, 127, 5, 0, 0, 64, 6, 0, 0, 250]
+    var data: [u8; >..] = []
+    assert(dr.encode_pixels(3, 2, &rgba, &mut data))
+    var p = dr.image(&mut s, c.fresh(), c.pt(0, 0), &data, 2.5).unwrap()
+    var v = dr.read(&s, &p).unwrap()
+    assert(dr.resolution(&data) == 300 && v.delta.x == 635000 && v.delta.y == 423333)
+    assert((dr.image_scale(&v, 300) - 2.5).abs() < 0.00001)
+    let top: [u8; 8] = [1, 4, 6, 3, 3, 6, 4, 1]
+    for i in 0..8 {
+        p.turn = (i % 4) as u8
+        p.mirror = i > 3
+        var encoded: [u8; >..] = []
+        assert(dr.oriented_png(&s, &p, &mut encoded))
+        var pixels: [u8; >..] = []
+        let actual = png.decode(&encoded, &mut pixels).unwrap()
+        assert(actual.width == (if i % 2 == 0 { 3 } else { 2 }))
+        assert(actual.height == (if i % 2 == 0 { 2 } else { 3 }))
+        assert(pixels[0] == top[i])
+        for j in 0..6 {
+            let q = (pixels[4 * j] as usize - 1) * 4
+            assert(str.eq(&pixels[4 * j..4 * j + 4], &rgba[q..q + 4]))
+        }
+    }
+    assert(dr.image(&mut s, c.fresh(), p.at, &data, -1.0).is_none())
+    assert(dr.image(&mut s, c.fresh(), p.at, &data[0..data.len() - 2], 1.0).is_none())
+    let converted = dr.image(&mut s, c.fresh(), p.at, "P3 1 1 255 48 132 255", 1.0).unwrap()
+    var pixels: [u8; >..] = []
+    assert(dr.image_pixels(&s, &converted, &mut pixels).is_some())
+    assert(str.eq(&pixels, &[48, 132, 255, 255]))
+}

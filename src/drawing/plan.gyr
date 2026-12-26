@@ -112,19 +112,19 @@ fn plan_contour(s: &mut c.Sheet, v: &Spec, id: u64, at: c.Point, path_points: js
 fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], group: u64, issue: &mut Issue) -> bool {
     let kind = match &o.kind[0..o.kind.len()] {
         "line" => LINE, "arrow" => ARROW, "rectangle" => RECT, "circle" => CIRCLE,
-        "arc" => ARC, "text" => TEXT, "text_box" => BOX, "bitmap" => BITMAP,
+        "arc" => ARC, "text" => TEXT, "text_box" => BOX, "bitmap" => BITMAP, "image" => IMAGE,
         "net_class" => FLAG_DOT, "rule_area" => RULE_AREA, "polyline" => POLYLINE,
         _ => return fail(issue, "Unknown drawing kind."),
     }
     let flag = kind == FLAG_DOT
     let path_given = json.exists(vertices)
     let label = kind == TEXT || kind == BOX || flag
-    let image = kind == BITMAP
+    let image = kind == BITMAP || kind == IMAGE
     if (kind != TEXT && !image && !flag && !path_given) != o.end.is_some() || (kind == ARC) != o.through.is_some() ||
         (!flag && (o.shape.is_some() || o.stem.is_some() || o.hidden.is_some())) ||
         (path_given && !contour_kind(kind)) || (!path_given && kind == POLYLINE) ||
         label != o.text.is_some() || image != o.image.is_some() ||
-        (!image && (o.threshold.is_some() || o.invert.is_some())) ||
+        (kind != BITMAP && (o.threshold.is_some() || o.invert.is_some())) || (kind == IMAGE && o.color.is_some()) ||
         (!label && o.size.is_some()) || ((o.fill.is_some() || o.fill_color.is_some() || o.outline.is_some()) && !interior(kind)) ||
         (o.style.is_some() && (image || flag || kind == TEXT)) || (o.width.is_some() && kind == TEXT) {
         return fail(issue, "Missing or incompatible geometry, image, text or pen setting for this kind.")
@@ -179,8 +179,10 @@ fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], grou
     if v.kind == BOX && v.style.fill && v.typeface.ink.unwrap_or(v.style.color) == brush(&v.style) {
         return fail(issue, "Choose different text and fill colors.")
     }
-    if image { v.style.width = PITCH }
-    if let Some(pen) = o.width { v.style.width = metric(pen).unwrap_or(-1) }
+    if kind == BITMAP { v.style.width = PITCH }
+    if let Some(pen) = o.width {
+        if kind != IMAGE { v.style.width = metric(pen).unwrap_or(-1) }
+    }
     if v.style.width < 10000 || v.style.width > 2550000 || v.style.color > 0xFFFFFF {
         return fail(issue, "Use a #RRGGBB color and a width between 0.01 and 2.55 mm.")
     }
@@ -193,10 +195,25 @@ fn append_item(s: &mut c.Sheet, o: &Item, vertices: json.Value, dir: &[u8], grou
         if image_path.len() == 0 || str.find(&image_path, 0).is_some() { return fail(issue, "Expected an image path.") }
         var joined: [u8; >..] = []
         path.join(&mut joined, dir, &image_path)
-        let threshold = o.threshold.unwrap_or(128)
-        if threshold == 0 { return fail(issue, "Image threshold must be between 1 and 255.") }
-        match import_bitmap(s, v.style, id, at, &joined, threshold, o.invert.unwrap_or(false)) {
-            Some(p) => p, None => return fail(issue, "Cannot trace the image. Check the path, dimensions and ink threshold."),
+        if kind == IMAGE {
+            var data: [u8; >..] = []
+            var encoded: [u8; >..] = []
+            if !load_bitmap(&joined, &mut data) { return fail(issue, "Cannot read image. Check the path and the 16 MiB file limit.") }
+            var pic = match prepare_image(&data, 1.0, &mut encoded) {
+                Some(q) => q, None => return fail(issue, "Unsupported image. Use PNG, JPEG, BMP or PPM up to 4096 pixels per side and 8 megapixels."),
+            }
+            if let Some(width) = o.width {
+                if !image_size(&mut pic, metric(width).unwrap_or(0), false) { return fail(issue, "Enter a positive image width in millimetres.") }
+            }
+            match place_image(s, id, at, &pic, &encoded) {
+                Some(p) => p, None => return fail(issue, "Image exceeds the schematic area or size limit."),
+            }
+        } else {
+            let threshold = o.threshold.unwrap_or(128)
+            if threshold == 0 { return fail(issue, "Image threshold must be between 1 and 255.") }
+            match import_bitmap(s, v.style, id, at, &joined, threshold, o.invert.unwrap_or(false)) {
+                Some(p) => p, None => return fail(issue, "Cannot trace the image. Check the path, dimensions and ink threshold."),
+            }
         }
     } else {
         match make(s, &v, id, at) {
