@@ -14,3 +14,100 @@ fn open_project(e: &mut ed.Editor, r: &mut project.Recovery, name: &[u8]) -> boo
 fn hierarchy_tick(e: &mut ed.Editor, r: &mut project.Recovery) {
     h.finish_jump(e, r)
 }
+
+fn project_notice(e: &mut ed.Editor, text: &[u8]) {
+    ed.note(e, text)
+    if e.menu == ed.PROJECT {
+        e.hierarchy.status.clear()
+        for b in text { if e.hierarchy.status.push(b).is_none() { break } }
+    }
+}
+
+fn project_generate(p: &mut h.Project, code: u8, name: &[u8]) -> bool {
+    match code {
+        ed.PROJECT_EXPORT => h.bundle(p, name),
+        ed.PROJECT_ANNOTATE => h.annotate(p, name, false),
+        ed.PROJECT_FLATTEN => h.write_flat(p, name),
+        ed.PROJECT_NETLIST => h.write_netlist(p, name),
+        _ => false,
+    }
+}
+
+fn project_export_dialog(e: &mut ed.Editor, code: u8) {
+    if ed.dirty(e) { project_notice(e, "Save the active sheet before project export.")
+        return }
+    let suggested: &[u8] = match code {
+        ed.PROJECT_EXPORT => "RookCAD",
+        ed.PROJECT_ANNOTATE => "Annotated.rookpro",
+        ed.PROJECT_FLATTEN => "Combined.rooksch",
+        _ => "Netlist.json",
+    }
+    var buf: [u8; 2048] = undefined
+    let n = win.save_file_dialog(ed.hierarchy_title(code), suggested, &mut buf)
+    if n == 0 { return }
+    var p = h.empty()
+    if h.load(&mut p, &e.hierarchy.manifest) && project_generate(&mut p, code, &buf[0..n]) {
+        e.menu = 0
+        ed.note(e, if code == ed.PROJECT_ANNOTATE { "Saved a project copy with unique references." } else { "Project export complete." })
+    } else { project_notice(e, &p.error) }
+}
+
+fn hierarchy_command(e: &mut ed.Editor, r: &mut project.Recovery, code: u8) {
+    if e.blocked || e.verifying { return }
+    if r.writing || e.hierarchy.pending {
+        project_notice(e, "A file operation is in progress. Try again when it finishes.")
+        return
+    }
+    let probe = code == ed.PROJECT_PROBE
+    if e.menu != ed.PROJECT {
+        let highlight = e.highlight
+        ed.cancel(e)
+        if probe { e.highlight = highlight }
+    }
+    var buf: [u8; 2048] = undefined
+    if code == ed.PROJECT_OPEN {
+        let n = win.open_file_dialog("Open RookCAD project", &mut buf)
+        if n > 0 { let _ = open_project(e, r, &buf[0..n]) }
+        return
+    }
+    if code == ed.PROJECT_NEW {
+        if e.path.len() == 0 || ed.dirty(e) {
+            project_notice(e, "Save the current sheet before creating a project.")
+            return
+        }
+        let n = win.save_file_dialog("Create project", "Project.rookpro", &mut buf)
+        if n == 0 { return }
+        if !h.create(&buf[0..n], &e.path) {
+            project_notice(e, "Choose a new writable .rookpro file.")
+            return
+        }
+        if open_project(e, r, &buf[0..n]) && !e.hierarchy.pending {
+            let _ = ed.hierarchy_tab(e, ed.SHEETS_TAB)
+            let _ = h.refresh_view(e, false)
+        }
+        return
+    }
+    if code == ed.PROJECT || code == ed.PROJECT_CHECK || code == ed.PROJECT_PROBE {
+        let tab = if probe { ed.TARGETS_TAB } else if code == ed.PROJECT_CHECK { ed.ISSUES_TAB } else { ed.SHEETS_TAB }
+        let _ = ed.hierarchy_tab(e, tab)
+        let _ = h.refresh_view(e, probe)
+        return
+    }
+    if e.hierarchy.manifest.len() == 0 {
+        project_notice(e, "Open or create a project first.")
+        return
+    }
+    match code {
+        ed.PROJECT_CHOOSE => { let _ = h.choose_row(e, r) }
+        ed.PROJECT_REFRESH => { let _ = h.refresh_view(e, false) }
+        ed.PROJECT_SUBMIT => { let _ = h.submit_form(e) }
+        ed.PROJECT_BIND => { let _ = h.start_form(e, code, "") }
+        ed.PROJECT_ADD | ed.PROJECT_BLANK => {
+            let n = if code == ed.PROJECT_ADD { win.open_file_dialog("Add an existing sheet or channel", &mut buf) }
+                else { win.save_file_dialog("Create project sheet", "Channel.rooksch", &mut buf) }
+            if n > 0 { let _ = h.start_form(e, code, &buf[0..n]) }
+        }
+        ed.PROJECT_EXPORT | ed.PROJECT_ANNOTATE | ed.PROJECT_FLATTEN | ed.PROJECT_NETLIST => project_export_dialog(e, code),
+        _ => {}
+    }
+}

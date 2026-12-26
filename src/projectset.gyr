@@ -1,0 +1,202 @@
+use hierarchy as h
+use editor as ed
+use project
+use circuit as c
+use os.path
+use os.env
+use str
+use fmt
+
+fn project_help() {
+    fmt.println("rookcad DESIGN.rookpro")
+    fmt.println("rookcad --project-init NEW.rookpro ROOT.rooksch [SHEET.rooksch ...]")
+    fmt.println("rookcad --project-add | --project-blank DESIGN ID SHEET.rooksch [OFFSET]")
+    fmt.println("rookcad --project-connect DESIGN CHILD LOCAL PARENT [in|out|inout|passive]")
+    fmt.println("rookcad --project-disconnect DESIGN CHILD LOCAL")
+    fmt.println("rookcad --project-global DESIGN SIGNAL")
+    fmt.println("rookcad --project-alias DESIGN NAME MEMBERS")
+    fmt.println("rookcad --project-ref DESIGN ID OLD NEW")
+    fmt.println("rookcad --project-field DESIGN ID REF FIELD VALUE")
+    fmt.println("rookcad --project-check DESIGN")
+    fmt.println("rookcad --project-probe DESIGN SIGNAL_OR_REFERENCE")
+    fmt.println("rookcad --project-annotate DESIGN NEW.rookpro [--reset]")
+    fmt.println("rookcad --project-netlist DESIGN NEW.json")
+    fmt.println("rookcad --project-flatten DESIGN NEW.rooksch")
+    fmt.println("rookcad --project-bundle DESIGN NEW_DIRECTORY")
+}
+
+fn project_bad_args() -> u8 {
+    fmt.println("Invalid project arguments. DESIGN is a .rookpro file.")
+    project_help()
+    2
+}
+
+fn project_failed(p: &h.Project) -> u8 {
+    if p.error.len() > 0 { fmt.println("Project failed. {}", &p.error) }
+    else { fmt.println("Project operation failed. Check sheet names, inputs and destination.") }
+    1
+}
+
+fn project_begin(p: &mut h.Project, args: &[h.Path]) -> u8 {
+    var sheet = c.empty()
+    for i in 1..args.len() {
+        let name = &args[i]
+        if !project.load(&mut sheet, name) { fmt.println("Cannot read sheet {}", name)
+            return 1 }
+        let ok = if i == 1 { h.add_sheet(p, "root", name, 0) } else { h.add_sheet(p, path.stem(name), name, 0) }
+        if !ok { return project_failed(p) }
+    }
+    if !h.write(p, &args[0]) { fmt.println("Choose a new writable .rookpro file.")
+        return 1 }
+    fmt.println("Created {} with {} sheets.", &args[0], p.sheets.len())
+    0
+}
+
+fn project_check(p: &mut h.Project) -> u8 {
+    if !h.compile(p) { return project_failed(p) }
+    for x in &p.issues {
+        fmt.println("{} {} ({:.3}, {:.3} mm)  {}", if x.error { "ERROR" } else { "WARN" },
+            &p.sheets[x.sheet].id, x.at.x as f64 / 1000000.0, x.at.y as f64 / 1000000.0, &x.message)
+    }
+    if p.errors + p.warnings > p.issues.len() { fmt.println("Diagnostic list truncated.") }
+    fmt.println("{} sheets, {} units, {} nets, {} pins, {} port connections, {} errors, {} warnings",
+        p.sheets.len(), p.components.len(), p.nets.len(), p.pins.len(), p.links.len(), p.errors, p.warnings)
+    if p.errors == 0 { 0 } else { 1 }
+}
+
+fn project_probe(p: &mut h.Project, query: &[u8]) -> u8 {
+    if !h.compile(p) { return project_failed(p) }
+    if let Some(i) = h.find_net(p, query) {
+        let net = &p.nets[i]
+        fmt.println("Net {}    {} physical pins", &net.name, net.pins)
+        if net.class != h.NONE { fmt.println("Class {}", &p.classes[net.class].name) }
+        if net.pair != h.NONE { fmt.println("Differential pair {}", &p.pairs[net.pair].name) }
+        for pin in &p.pins {
+            if pin.net != i { continue }
+            let v = &p.components[pin.component]
+            fmt.println("{}  {}.{}  source {}.{}  {}  ({:.6}, {:.6} mm)", &p.sheets[v.sheet].id,
+                &v.reference, &pin.number, &v.local, &pin.number, c.role_name(pin.role),
+                pin.at.x as f64 / 1000000.0, pin.at.y as f64 / 1000000.0)
+        }
+        for l in &p.labels {
+            if l.net == i {
+                fmt.println("{}  label {}  ({:.6}, {:.6} mm)", &p.sheets[l.sheet].id, &l.name,
+                    l.at.x as f64 / 1000000.0, l.at.y as f64 / 1000000.0)
+            }
+        }
+        if net.pins == 0 && net.label == h.NONE {
+            for w in &p.wires {
+                if w.net == i {
+                    fmt.println("{}  wire  ({:.6}, {:.6} mm)", &p.sheets[w.sheet].id,
+                        w.wire.a.x as f64 / 1000000.0, w.wire.a.y as f64 / 1000000.0)
+                }
+            }
+        }
+        return 0
+    }
+    var targets: [h.Target; >..<] = []
+    if !h.probe(p, query, &mut targets) {
+        fmt.println("No unique match for {}. Try sheet/path:label or R101.1.", query)
+        return 1
+    }
+    for t in &targets {
+        fmt.println("{}  {}  ({:.6}, {:.6} mm)", &p.sheets[t.sheet].id, query,
+            t.at.x as f64 / 1000000.0, t.at.y as f64 / 1000000.0)
+    }
+    0
+}
+
+fn project_edit(p: &mut h.Project, op: &[u8], args: &[h.Path]) -> u8 {
+    let n = args.len()
+    if str.eq(op, "--project-add") || str.eq(op, "--project-blank") {
+        if n != 3 && n != 4 { return project_bad_args() }
+        var offset: u32 = 0
+        if n == 4 {
+            offset = match str.parse_u32(&args[3]) { Some(k) => k, None => return project_bad_args() }
+        }
+        if !h.attach(p, &args[1], &args[2], offset, str.eq(op, "--project-blank")) { return project_failed(p) }
+        return 0
+    }
+    var ok = false
+    if str.eq(op, "--project-global") && n == 2 { ok = h.add_global(p, &args[1]) }
+    else if str.eq(op, "--project-alias") && n == 3 { ok = h.add_alias(p, &args[1], &args[2]) }
+    else if n >= 3 {
+        let i = match h.sheet_id(p, &args[1]) {
+            Some(i) => i, None => { fmt.println("No project sheet named {}", &args[1])
+                return 1 }
+        }
+        if str.eq(op, "--project-disconnect") && n == 3 {
+            ok = h.disconnect(p, i, &args[2])
+        } else if str.eq(op, "--project-connect") && (n == 4 || n == 5) {
+            if n == 5 { ok = h.set_port(p, i, &args[2], &args[3], &args[4]) }
+            else { ok = h.set_port(p, i, &args[2], &args[3], "passive") }
+        } else if str.eq(op, "--project-ref") && n == 4 {
+            ok = h.set_ref(p, i, &args[2], &args[3])
+        } else if str.eq(op, "--project-field") && n == 5 {
+            ok = h.set_field(p, i, &args[2], &args[3], &args[4])
+        } else { return project_bad_args() }
+        if ok && (str.eq(op, "--project-ref") || str.eq(op, "--project-field")) {
+            var sheet = c.empty()
+            if !h.read_instance(p, i, &mut sheet) { return project_failed(p) }
+            if !c.valid(&sheet) {
+                fmt.println("The edit would make the referenced sheet invalid.")
+                return 1
+            }
+        }
+    } else { return project_bad_args() }
+    if !ok || !h.save(p) { return project_failed(p) }
+    0
+}
+
+fn project_run(op: &[u8], args: &[h.Path]) -> u8 {
+    let n = args.len()
+    if n == 0 { return project_bad_args() }
+    var p = h.empty()
+    if str.eq(op, "--project-init") {
+        if n < 2 { return project_bad_args() }
+        return project_begin(&mut p, args)
+    }
+    if !h.load(&mut p, &args[0]) { return project_failed(&p) }
+    if str.eq(op, "--project-check") {
+        if n != 1 { return project_bad_args() }
+        return project_check(&mut p)
+    }
+    if str.eq(op, "--project-probe") {
+        if n != 2 { return project_bad_args() }
+        return project_probe(&mut p, &args[1])
+    }
+    var code: u8 = 0
+    if str.eq(op, "--project-bundle") { code = ed.PROJECT_EXPORT }
+    if str.eq(op, "--project-netlist") { code = ed.PROJECT_NETLIST }
+    if str.eq(op, "--project-annotate") { code = ed.PROJECT_ANNOTATE }
+    if str.eq(op, "--project-flatten") { code = ed.PROJECT_FLATTEN }
+    if code == 0 { return project_edit(&mut p, op, args) }
+    let reset = code == ed.PROJECT_ANNOTATE && n == 3 && str.eq(&args[2], "--reset")
+    if n != 2 && !reset { return project_bad_args() }
+    let ok = if reset { h.annotate(&mut p, &args[1], true) } else { project_generate(&mut p, code, &args[1]) }
+    if !ok { return project_failed(&p) }
+    fmt.println("Created {}", &args[1])
+    0
+}
+
+fn project_command(op: &[u8]) -> Option<u8> {
+    let commands: [&[u8]; 15] = ["--project-init", "--project-add", "--project-blank", "--project-connect",
+        "--project-disconnect", "--project-global", "--project-alias", "--project-ref", "--project-field",
+        "--project-check", "--project-probe", "--project-annotate", "--project-netlist", "--project-flatten", "--project-bundle"]
+    var recognized = false
+    for cmd in commands { if str.eq(op, cmd) { recognized = true
+        break } }
+    if !recognized { return None }
+    if env.count() > h.MAX_SHEETS + 3 { return Some(project_bad_args()) }
+    var args: [h.Path; >..] = []
+    var buf: [u8; 2048] = undefined
+    for i in 2..env.count() {
+        if env.arg_len(i).unwrap_or(0) > 2048 { fmt.println("Project argument exceeds 2048 bytes.")
+            return Some(2) }
+        let n = env.arg(i, &mut buf).unwrap_or(0)
+        var arg: h.Path = []
+        arg.extend(&buf[0..n])
+        args.push(arg)
+    }
+    Some(project_run(op, &args))
+}
