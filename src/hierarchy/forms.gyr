@@ -1,0 +1,155 @@
+use editor as ed
+use circuit as c
+use str
+use fmt
+use os.path
+use os.file
+use project
+
+pub fn attach(p: &mut Project, id: &[u8], name: &[u8], offset: u32, blank: bool) -> bool {
+    if !add_sheet(p, id, name, offset) { return false }
+    var sheet = c.empty()
+    let destination = p.sheets[p.sheets.len() - 1].file
+    if blank {
+        c.clear(&mut sheet)
+        if !new_sheet(&sheet, &destination) {
+            let _ = p.sheets.pop()
+            return fail(p, "Choose a new writable .rooksch file")
+        }
+    } else if !project.load(&mut sheet, &destination) {
+        let _ = p.sheets.pop()
+        return fail(p, "Cannot read that native sheet")
+    }
+    let stamp = file.stat(&destination)
+    if save(p) { return true }
+    let _ = p.sheets.pop()
+    if blank {
+        if let Ok(stat) = stamp {
+            if current(&destination, stat.mtime, stat.size) { let _ = file.remove(&destination) }
+        }
+    }
+    false
+}
+
+pub fn disconnect(p: &mut Project, sheet: usize, local: &[u8]) -> bool {
+    for i in 0..p.ports.len() {
+        let port = &p.ports[i]
+        if port.sheet == sheet && str.eq(&port.local, local) {
+            for j in i + 1..p.ports.len() { p.ports[j - 1] = p.ports[j] }
+            let _ = p.ports.pop()
+            invalidate(p)
+            return true
+        }
+    }
+    problem(p, "No port binding for ", local)
+}
+
+pub fn set_port(p: &mut Project, child: usize, local: &[u8], parent: &[u8], direction: &[u8]) -> bool {
+    if !connect(p, child, local, parent, direction) { return false }
+    let last = p.ports.len() - 1
+    for i in 0..last {
+        if p.ports[i].sheet == child && str.eq(&p.ports[i].local, local) {
+            p.ports[i] = p.ports[last]
+            let _ = p.ports.pop()
+            break
+        }
+    }
+    true
+}
+
+pub fn start_form(e: &mut ed.Editor, code: u8, file_name: &[u8]) -> bool {
+    let v = &mut e.hierarchy
+    if v.manifest.len() == 0 { return show_status(e, "Open or create a project first.") }
+    var p = empty()
+    if !load(&mut p, &v.manifest) { return show_status(e, &p.error) }
+    let active = active_page(&p, &e.path, &v.active)
+    var base = if active != NONE { active } else { 0 }
+    var chosen = NONE
+    if e.menu == ed.PROJECT && e.row < v.matches.len() {
+        let item = v.rows[v.matches[e.row]]
+        if v.tab == ed.SHEETS_TAB { base = sheet_id(&p, &item.scope).unwrap_or(base) }
+        if v.tab == ed.PORTS_TAB && item.index < p.ports.len() { chosen = item.index }
+    }
+    if !assign(&mut v.source, file_name) { return show_status(e, "Path too long.") }
+    v.form = code
+    v.status.clear()
+    v.values = [[], [], [], []]
+    e.menu = ed.PROJECT
+    var focus: usize = 0
+    if code == ed.PROJECT_BIND {
+        if chosen != NONE {
+            let port = &p.ports[chosen]
+            v.values[0].extend(&p.sheets[port.sheet].id)
+            v.values[1] = port.local
+            v.values[2] = port.parent
+            v.values[3].extend(direction_name(port.direction))
+            focus = 2
+        } else {
+            if p.sheets[base].parent == NONE {
+                for i in 0..p.sheets.len() {
+                    if p.sheets[i].parent == base { base = i
+                        break }
+                }
+            }
+            if p.sheets[base].parent != NONE {
+                v.values[0].extend(&p.sheets[base].id)
+                focus = 1
+            }
+            v.values[3].extend("passive")
+            if e.selected < e.sheet.parts.len() && active == base && c.named(e.sheet.parts[e.selected].kind) {
+                v.values[1].extend(&e.sheet.parts[e.selected].value)
+                focus = 2
+            }
+        }
+    } else {
+        let stem = path.stem(file_name)
+        if p.sheets[base].id.len() + stem.len() < 256 {
+            v.values[0].extend(&p.sheets[base].id)
+            v.values[0].push(47).unwrap()
+            v.values[0].extend(stem)
+        }
+        var offset: u32 = 0
+        for item in &p.sheets {
+            if str.eq(&item.file, file_name) { offset = offset.max(item.offset + 100) }
+        }
+        var tmp: [u8; 12] = undefined
+        let n = fmt.write(&mut tmp, "{}", offset).unwrap()
+        v.values[1].extend(&tmp[0..n])
+    }
+    ed.hierarchy_input(e, focus)
+    true
+}
+
+pub fn submit_form(e: &mut ed.Editor) -> bool {
+    let v = &mut e.hierarchy
+    if e.menu != ed.PROJECT || v.form == 0 { return false }
+    var p = empty()
+    if !load(&mut p, &v.manifest) { return show_status(e, &p.error) }
+    let values = v.values
+    if v.form == ed.PROJECT_BIND {
+        let i = match sheet_id(&p, str.trim(&values[0])) {
+            Some(i) => i, None => return show_status(e, "Unknown child sheet path")
+        }
+        if p.sheets[i].parent == NONE { return show_status(e, "Choose a sheet with a parent, such as root/channel1") }
+        if !set_port(&mut p, i, str.trim(&values[1]), str.trim(&values[2]), str.trim(&values[3])) || !save(&mut p) {
+            return show_status(e, &p.error)
+        }
+        let _ = ed.hierarchy_tab(e, ed.PORTS_TAB)
+        let _ = refresh_view(e, false)
+        if v.errors > 0 { let _ = ed.hierarchy_tab(e, ed.ISSUES_TAB)
+            let _ = refresh_view(e, false) }
+    } else if v.form == ed.PROJECT_ADD || v.form == ed.PROJECT_BLANK {
+        let offset = match str.parse_u32(str.trim(&values[1])) {
+            Some(n) => n, None => return show_status(e, "Enter a number from 0 to 999998")
+        }
+        if !attach(&mut p, str.trim(&values[0]), &v.source, offset, v.form == ed.PROJECT_BLANK) {
+            return show_status(e, &p.error)
+        }
+        let _ = ed.hierarchy_tab(e, ed.SHEETS_TAB)
+        let _ = refresh_view(e, false)
+        for i in 0..v.rows.len() {
+            if v.rows[i].sheet == p.sheets.len() - 1 { e.row = i }
+        }
+    } else { return false }
+    true
+}

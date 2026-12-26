@@ -1,0 +1,323 @@
+use editor as ed
+use circuit as c
+use str
+use fmt
+use os.path
+use project
+
+// Lookup keeps the selected instance when several channels share the
+// current source. Editing any one of them edits that shared drawing.
+fn active_page(p: &Project, current_path: &[u8], current_id: &[u8]) -> usize {
+    if current_path.len() == 0 { return NONE }
+    let file_name = match resolve("", current_path) { Some(name) => name, None => return NONE }
+    var first = NONE
+    for i in 0..p.sheets.len() {
+        let v = &p.sheets[i]
+        if !str.eq(&file_name, &v.file) { continue }
+        if str.eq(&v.id, current_id) { return i }
+        if first == NONE { first = i }
+    }
+    first
+}
+
+fn show_status(e: &mut ed.Editor, text: &[u8]) -> bool {
+    if e.menu == ed.PROJECT {
+        e.hierarchy.status.clear()
+        for b in text { if e.hierarchy.status.push(b).is_none() { break } }
+    }
+    ed.note(e, text)
+    false
+}
+
+fn activate(e: &mut ed.Editor) {
+    let v = &mut e.hierarchy
+    v.pending = false
+    if !str.eq(&v.pending_path, &e.path) {
+        let actual = match resolve("", &e.path) { Some(name) => name, None => return }
+        if !str.eq(&actual, &v.pending_path) { return }
+    }
+    v.manifest = v.pending_manifest
+    v.active = v.target.scope
+    let r = v.target
+    e.menu = 0
+    var buf: [u8; 1024] = undefined
+    if r.uid == 0 {
+        let n = fmt.write(&mut buf, "Project sheet  {}", &r.scope).unwrap_or(0)
+        ed.note(e, &buf[0..n])
+        return
+    }
+    ed.clear_group(e)
+    e.selected = c.NONE
+    for i in 0..e.sheet.parts.len() {
+        if e.sheet.parts[i].uid == r.uid { e.selected = i
+            break }
+    }
+    if e.selected == c.NONE {
+        for i in 0..e.sheet.wires.len() {
+            if e.sheet.wires[i].uid == r.uid { e.selected = c.PARTS + i
+                break }
+        }
+    }
+    if e.selected == c.NONE {
+        ed.note(e, "Object changed. Reopen the project navigator.")
+        return
+    }
+    ed.focus(e, r.at)
+    e.highlight = Some(r.at)
+    let n = fmt.write(&mut buf, "{}    {}", &r.scope, &r.name).unwrap_or(0)
+    ed.note(e, &buf[0..n])
+}
+
+pub fn finish_jump(e: &mut ed.Editor, r: &project.Recovery) {
+    if e.hierarchy.pending && !r.writing { activate(e) }
+}
+
+fn jump(e: &mut ed.Editor, recovery: &mut project.Recovery, manifest: Path, destination: Path, row: ed.ProjectRow) -> bool {
+    if recovery.writing || e.hierarchy.pending { return show_status(e, "File operation in progress. Try again when it finishes.") }
+    let v = &mut e.hierarchy
+    v.target = row
+    v.pending_path = destination
+    v.pending_manifest = manifest
+    v.pending = true
+    if str.eq(&resolve("", &e.path).unwrap_or([]), &destination) {
+        ed.cancel(e)
+        activate(e)
+        return true
+    }
+    project.open_async(recovery, e, &destination)
+    finish_jump(e, recovery)
+    v.pending || (str.eq(&v.active, &row.scope) && str.eq(&v.manifest, &manifest) && str.eq(&e.path, &destination))
+}
+
+fn entry(p: &Project, sheet: usize, uid: u64, at: c.Point) -> ed.ProjectRow {
+    var row = ed.project_row()
+    row.sheet = sheet
+    row.scope = p.sheets[sheet].id
+    row.uid = uid
+    row.at = at
+    row
+}
+
+pub fn open_in_editor(e: &mut ed.Editor, recovery: &mut project.Recovery, name: &[u8]) -> bool {
+    var p = empty()
+    if !load(&mut p, name) { return show_status(e, &p.error) }
+    for i in 0..p.sheets.len() {
+        if p.sheets[i].parent == NONE {
+            return jump(e, recovery, p.manifest, p.sheets[i].file, entry(&p, i, 0, c.nm(0, 0)))
+        }
+    }
+    show_status(e, "Project has no top-level sheet")
+}
+
+fn add_row(v: &mut ed.Hierarchy, row: ed.ProjectRow) -> bool {
+    if v.rows.len() >= 65536 || !v.rows.try_reserve(1) {
+        v.status.clear()
+        v.status.extend("Navigator truncated. Use the project netlist for a full listing.")
+        return false
+    }
+    v.rows.push(row)
+    true
+}
+
+fn show_tree(p: &Project, v: &mut ed.Hierarchy, active: usize) {
+    // Pre-order traversal without recursion, including a child that appears
+    // earlier than its parent in the manifest.
+    var stack: [usize; >..<] = []
+    var children: [usize; >..] = []
+    var sibling: [usize; >..] = []
+    for _i in 0..p.sheets.len() { children.push(NONE)
+        sibling.push(NONE) }
+    for k in 0..p.sheets.len() {
+        let i = p.sheets.len() - 1 - k
+        let up = p.sheets[i].parent
+        if up == NONE { stack.push(i) } else {
+            sibling[i] = children[up]
+            children[up] = i
+        }
+    }
+    var tmp: [usize; >..<] = []
+    var buf: [u8; 2304] = undefined
+    while let Some(i) = stack.pop() {
+        let sheet = &p.sheets[i]
+        var row = entry(p, i, 0, c.nm(0, 0))
+        row.indent = sheet.depth
+        row.name.extend(path.basename(&sheet.id))
+        if i == active { row.accent = 1 }
+        let base = path.basename(&sheet.file)
+        let n = if sheet.offset > 0 {
+            fmt.write(&mut buf, "{}    +{} refs", base, sheet.offset).unwrap()
+        } else { fmt.write(&mut buf, "{}", base).unwrap() }
+        row.detail.extend(&buf[0..n.min(640)])
+        if !add_row(v, row) { return }
+        var k = children[i]
+        while k != NONE { tmp.push(k)
+            k = sibling[k] }
+        while let Some(j) = tmp.pop() { stack.push(j) }
+    }
+}
+
+fn show_nets(p: &Project, v: &mut ed.Hierarchy) {
+    var buf: [u8; 640] = undefined
+    for i in 0..p.nets.len() {
+        let net = &p.nets[i]
+        var row = ed.project_row()
+        row.name.extend(&net.name)
+        row.index = i
+        let class: Name = if net.class == NONE { [] } else { p.classes[net.class].name }
+        let pair: Name = if net.pair == NONE { [] } else { p.pairs[net.pair].name }
+        let n = fmt.write(&mut buf, "{} pins     {}     {}", net.pins, &class, &pair).unwrap()
+        row.detail.extend(&buf[0..n])
+        if net.global { row.accent = 1 }
+        if !add_row(v, row) { return }
+    }
+}
+
+fn show_parts(p: &Project, v: &mut ed.Hierarchy) {
+    var buf: [u8; 1024] = undefined
+    for item in &p.components {
+        var row = entry(p, item.sheet, item.uid, item.at)
+        row.name.extend(&item.reference)
+        let n = fmt.write(&mut buf, "{}    {}    {}    {}", &item.value, &item.local, &item.footprint, &item.mpn).unwrap()
+        row.detail.extend(&buf[0..n.min(640)])
+        if item.dnp { row.accent = 3 }
+        if !add_row(v, row) { return }
+    }
+}
+
+fn show_ports(p: &Project, v: &mut ed.Hierarchy) {
+    var buf: [u8; 640] = undefined
+    for link in &p.links {
+        let port = &p.ports[link.port]
+        let label = &p.labels[link.local]
+        let remote = &p.labels[link.parent]
+        var row = entry(p, label.sheet, label.uid, label.at)
+        row.name.extend(&label.name)
+        let n = fmt.write(&mut buf, "{}    {}", direction_name(port.direction), &remote.name).unwrap()
+        row.detail.extend(&buf[0..n])
+        row.index = link.port
+        if !add_row(v, row) { return }
+    }
+}
+
+fn show_issues(p: &Project, v: &mut ed.Hierarchy) {
+    for error in [true, false] {
+        for x in &p.issues {
+            if x.error != error { continue }
+            var row = entry(p, x.sheet, x.uid, x.at)
+            row.name = x.message
+            row.detail.extend(if error { "Error" } else { "Warn" })
+            row.accent = if error { 2 } else { 3 }
+            if !add_row(v, row) { return }
+        }
+    }
+    if p.errors + p.warnings > p.issues.len() { v.status.clear()
+        v.status.extend("Issue list truncated. Total counts include all issues.") }
+}
+
+fn show_targets(p: &Project, v: &mut ed.Hierarchy, net: usize) {
+    v.signal = p.nets[net].name
+    var buf: [u8; 640] = undefined
+    for pin in &p.pins {
+        if pin.net != net { continue }
+        let owner = &p.components[pin.component]
+        var row = entry(p, owner.sheet, owner.uid, pin.at)
+        let n = fmt.write(&mut buf, "{}.{}", &owner.reference, &pin.number).unwrap()
+        row.name.extend(&buf[0..n])
+        let m = fmt.write(&mut buf, "{}    {}", c.role_name(pin.role), &owner.value).unwrap()
+        row.detail.extend(&buf[0..m])
+        if !add_row(v, row) { return }
+    }
+    for label in &p.labels {
+        if label.net != net { continue }
+        var row = entry(p, label.sheet, label.uid, label.at)
+        row.name.extend(&label.name)
+        row.detail.extend(if label.port { "Sheet port" } else if label.global { "Global label" } else { "Local label" })
+        row.accent = 1
+        if !add_row(v, row) { return }
+    }
+    if v.rows.len() == 0 {
+        for line in &p.wires {
+            if line.net != net { continue }
+            var row = entry(p, line.sheet, line.wire.uid, line.wire.a)
+            row.name.extend(&v.signal)
+            row.detail.extend("Wire")
+            if !add_row(v, row) { return }
+        }
+    }
+}
+
+fn highlighted_net(p: &Project, active: usize, sheet: &c.Sheet, selected: usize, highlight: Option<c.Point>) -> Option<usize> {
+    if active == NONE { return None }
+    if let Some(q) = highlight { return net_at(p, active, q) }
+    if selected < sheet.parts.len() {
+        let item = &sheet.parts[selected]
+        if c.named(item.kind) { return net_at(p, active, item.at) }
+    } else if selected >= c.PARTS && selected - c.PARTS < sheet.wires.len() {
+        let wire = &sheet.wires[selected - c.PARTS]
+        for line in &p.wires {
+            if line.sheet == active && line.wire.uid == wire.uid { return Some(line.net) }
+        }
+    }
+    None
+}
+
+pub fn refresh_view(e: &mut ed.Editor, probe_selection: bool) -> bool {
+    e.menu = ed.PROJECT
+    let v = &mut e.hierarchy
+    v.form = 0
+    v.status.clear()
+    v.rows.clear()
+    v.matches.clear()
+    v.pages = 0
+    v.errors = 0
+    v.warnings = 0
+    e.row = 0
+    if v.manifest.len() == 0 { return true }
+    var p = empty()
+    if !load(&mut p, &v.manifest) { return show_status(e, &p.error) }
+    v.pages = p.sheets.len()
+    let active = active_page(&p, &e.path, &v.active)
+    if active != NONE { v.active = p.sheets[active].id } else { v.active.clear() }
+    let ok = if active == NONE { compile(&mut p) } else { compile_active(&mut p, active, ed.committed(e)) }
+    if ok {
+        v.errors = p.errors
+        v.warnings = p.warnings
+        if v.tab == ed.TARGETS_TAB {
+            let net = if probe_selection { highlighted_net(&p, active, &e.sheet, e.selected, e.highlight) } else { find_net(&p, &v.signal) }
+            if let Some(i) = net { show_targets(&p, v, i) } else {
+                v.tab = ed.NETS_TAB
+                v.status.extend("Select a net or highlight a wire on a project sheet.")
+            }
+        }
+        match v.tab {
+            ed.NETS_TAB => show_nets(&p, v),
+            ed.PARTS_TAB => show_parts(&p, v),
+            ed.PORTS_TAB => show_ports(&p, v),
+            ed.ISSUES_TAB => show_issues(&p, v),
+            _ => {}
+        }
+    } else { v.status = p.error }
+    if v.tab == ed.SHEETS_TAB { show_tree(&p, v, active) }
+    ed.hierarchy_filter(e)
+    if v.tab == ed.SHEETS_TAB && v.query.len() == 0 {
+        for i in 0..v.rows.len() { if v.rows[i].sheet == active { e.row = i } }
+    }
+    ok
+}
+
+pub fn choose_row(e: &mut ed.Editor, r: &mut project.Recovery) -> bool {
+    let v = &mut e.hierarchy
+    if e.row >= v.matches.len() { return false }
+    let row = v.rows[v.matches[e.row]]
+    if v.tab == ed.NETS_TAB {
+        if !assign(&mut v.signal, &row.name) { return false }
+        let _ = ed.hierarchy_tab(e, ed.TARGETS_TAB)
+        return refresh_view(e, false)
+    }
+    var p = empty()
+    if !load(&mut p, &v.manifest) { return show_status(e, &p.error) }
+    let i = match sheet_id(&p, &row.scope) {
+        Some(i) => i, None => return show_status(e, "Sheet changed. Refresh the project navigator.")
+    }
+    jump(e, r, p.manifest, p.sheets[i].file, row)
+}
