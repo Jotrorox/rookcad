@@ -1,0 +1,90 @@
+// Keep a compact summary for the chooser. The pin mapper requests the
+// complete port order only for the selected definition.
+use encoding.json
+use str
+
+pub const MODEL_LIMIT: usize = 1280
+pub struct ModelInfo {
+    pub id: [u8; ..64], pub family: [u8; ..16], pub kind: u8,
+    pub order: [u8; ..240], pub pins: usize,
+}
+
+fn basic_ports(kind: u8, substrate: bool) -> &[u8] {
+    match kind {
+        b'D' => "Anode Cathode",
+        b'Q' => if substrate { "Collector Base Emitter Substrate" } else { "Collector Base Emitter" },
+        b'J' => "Drain Gate Source",
+        b'M' => "Drain Gate Source Bulk",
+        b'V' | b'I' => "Positive Negative",
+        b'R' | b'C' | b'L' => "First Second",
+        b'E' | b'G' => "Output+ Output- Control+ Control-",
+        _ => "",
+    }
+}
+
+fn describe_library(cfg: json.Value, table: &[u8], out: &mut [ModelInfo; ..MODEL_LIMIT]) {
+    var it = json.iter(json.get(cfg, table))
+    while let Some(item) = json.next(&mut it) {
+        let id = name(json.as_str(json.key(item)).unwrap_or(""))
+        var model = ModelInfo { id: id, family: [], kind: b'X', order: [], pins: 0 }
+        if str.eq(table, "models") {
+            let typ = json.as_str(json.get(item, "type")).unwrap_or("")
+            for ch in typ { model.family.push(str.upper(ch)).unwrap() }
+            model.kind = semiconductor(typ)
+            model.order.extend(basic_ports(model.kind, false))
+            var terms = str.fields(&model.order)
+            while let Some(_term) = terms.next() { model.pins += 1 }
+            if model.kind == b'Q' { model.order.extend(" [Substrate]") }
+        } else {
+            model.family.extend("Subcircuit")
+            let ports = json.get(item, "ports")
+            model.pins = json.len(ports)
+            var terms = json.iter(ports)
+            while let Some(term) = json.next(&mut terms) {
+                let key = json.as_str(term).unwrap_or("")
+                if model.order.len() + key.len() + 1 > 236 { model.order.extend(" ...")
+                    break }
+                if model.order.len() > 0 { model.order.push(32).unwrap() }
+                model.order.extend(key)
+            }
+        }
+        out.push(model).unwrap()
+    }
+}
+
+pub fn inventory(data: &[u8], out: &mut [ModelInfo; ..MODEL_LIMIT]) -> Status {
+    var tape: [json.Node; >..] = []
+    let cfg = match form_tape(data, &mut tape) { Ok(v) => v, Err(e) => return e }
+    if !form_keys(cfg) { return fail("Expected version 1 simulation settings.") }
+    var p = plan()
+    if let Err(e) = read_models(&mut p, cfg) { return e }
+    if let Err(e) = read_subcircuits(&mut p, cfg) { return e }
+    out.clear()
+    describe_library(cfg, "models", out)
+    describe_library(cfg, "subcircuits", out)
+    OK
+}
+
+pub fn port_order(data: &[u8], kind: u8, id: &[u8], substrate: bool, out: &mut [[u8; ..64]; ..256]) -> Status {
+    out.clear()
+    if kind != b'X' {
+        var words = str.fields(basic_ports(kind, substrate))
+        while let Some(port) = words.next() { out.push(name(port)).unwrap() }
+        if out.len() == 0 { return fail("Choose a device before mapping package pins.") }
+        return OK
+    }
+    var tape: [json.Node; >..] = []
+    let cfg = match form_tape(data, &mut tape) { Ok(v) => v, Err(e) => return e }
+    let sub = named_definition(json.get(cfg, "subcircuits"), id)
+    let ports = json.get(sub, "ports")
+    if !json.is_array(ports) || !valid_count(kind, json.len(ports)) {
+        return fail("Choose a subcircuit from the model library before mapping pins.")
+    }
+    var terms = json.iter(ports)
+    while let Some(term) = json.next(&mut terms) {
+        let key = json.as_str(term).unwrap_or("")
+        if !node_id(key) || str.eq(key, "0") { return fail("Invalid subcircuit port.") }
+        out.push(name(key)).unwrap()
+    }
+    OK
+}

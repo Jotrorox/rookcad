@@ -1,0 +1,162 @@
+use editor as ed
+use editor.Editor
+use circuit as c
+use str
+use fmt
+
+const SIM_CHOOSE: u8 = 14
+pub const SIM_IMPORT_MODELS: u8 = 15
+const SIM_BACK: u8 = 16
+const SIM_MAP: u8 = 17
+const SIM_CHOOSE_ROW: u8 = 18
+const SIM_PICK_PAGE: u8 = 19
+const SIM_PORT: u8 = 20
+const SIM_CLEAR_MAP: u8 = 21
+const SIM_SUBSTRATE: u8 = 22
+const SIM_USE_MAP: u8 = 23
+
+fn sim_row(d: &mut Draw, e: &Editor, q: SimBox, active: bool, code: u8, i: usize) -> u32 {
+    let hot = sim_over(e, q)
+    if active || hot { rect(d, q.x, q.y, q.w, q.h, 6.0, if active { ACTIVE } else { HOVER }) }
+    sim_register(q, code, i)
+    if active { MINT } else { FG }
+}
+
+fn sim_search(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, hint: &[u8]) {
+    let state = ed.sim_picker()
+    let width = w - if state.count > ed.SIM_VISIBLE { 90.0 } else { 0.0 }
+    rect(d, x, y, width, 34.0, 6.0, MINT)
+    rect(d, x + 1.0, y + 1.0, width - 2.0, 32.0, 5.0, SIM_DARK)
+    let query = &state.query
+    if query.len() == 0 { sim_label(d, x + 14.0, y + 22.0, width - 26.0, hint, MUTED) } else {
+        let fit = ((width - 30.0) / 8.0) as usize
+        let first = query.len().max(fit) - fit
+        mono(d, x + 11.0, y + 22.0, 13.0, &query[first..query.len()], FG, false)
+    }
+    let cx = x + 11.0 + (query.len() as f32 * 7.8).min(width - 25.0)
+    rect(d, cx, y + 7.0, 1.0, 20.0, 0.0, MINT)
+    if state.count > ed.SIM_VISIBLE {
+        sim_cmd(d, e, x + w - 80.0, y + 1.0, 36.0, "−", SIM_PICK_PAGE, 0)
+        sim_cmd(d, e, x + w - 36.0, y + 1.0, 36.0, "+", SIM_PICK_PAGE, 1)
+    }
+}
+
+fn sim_catalogue(d: &mut Draw, e: &Editor, b: SimBox, step: f32) {
+    let state = ed.sim_picker()
+    sim_search(d, e, b.x, b.y, b.w, "Type to filter by name, type or terminal")
+    let x = b.x + 14.0
+    let y = b.y + 67.0
+    let family = b.x + b.w * 0.34
+    let pins = b.x + b.w * 0.51
+    text(d, x, y, 13.0, "Model", MUTED)
+    text(d, family, y, 13.0, "Type", MUTED)
+    text(d, pins, y, 13.0, "Model terminal order", MUTED)
+    rect(d, b.x, y + 10.0, b.w, 1.0, 0.0, EDGE)
+    if state.count == 0 {
+        let empty = state.query.len() == 0
+        text(d, x, y + 53.0, 16.0, if empty { "No models in this setup" } else { "No models match your search" }, FG)
+        text(d, x, y + 80.0, 14.0, if empty { "Import a SPICE library here or define a semiconductor in Models." } else { "Use Backspace to shorten the search." }, MUTED)
+    }
+    for i in state.first..(state.first + ed.SIM_VISIBLE).min(state.count) {
+        let q = SimBox { x: b.x, y: y + 16.0 + (i - state.first) as f32 * step, w: b.w, h: step - 3.0 }
+        let v = ed.sim_model_at(i)
+        let ink = sim_row(d, e, q, i == state.selected, SIM_CHOOSE_ROW, i)
+        let base = q.y + q.h * 0.5 + 5.0
+        sim_label(d, x, base, family - x - 12.0, &v.id, ink)
+        sim_label(d, family, base, pins - family - 10.0, &v.family, BLUE)
+        sim_label(d, pins, base, b.x + b.w - pins - 14.0, &v.order, FG)
+    }
+}
+
+// Show the physical identity next to the terminal name. The same pin can
+// appear on multiple symbol units and an alternate function can rename it.
+fn sim_pin_label(d: &mut Draw, e: &Editor, v: &ed.SimTerminal, x: f32, y: f32, w: f32) {
+    let p = &e.sheet.parts[v.part]
+    let name = c.terminal_name(&e.sheet, p, v.pin)
+    var buf: [u8; 216] = undefined
+    let shown: &[u8] = if str.eq(name, "~") { "" } else { name }
+    let n = if p.units > 1 { fmt.write(&mut buf, "{}    {}    Unit {}", &v.number, shown, p.unit).unwrap() } else { fmt.write(&mut buf, "{}    {}", &v.number, shown).unwrap() }
+    sim_label(d, x, y, w, &buf[0..n], FG)
+}
+
+fn sim_terminals(d: &mut Draw, e: &Editor, b: SimBox, step: f32) {
+    let m = ed.sim_mapping()
+    let x = b.x + 12.0
+    let end = b.x + b.w
+    let pins = b.x + b.w * 0.56
+    let y = b.y + 67.0
+    sim_cmd(d, e, b.x, b.y + 1.0, 110.0, "Clear pins", SIM_CLEAR_MAP, 0)
+    if m.kind == b'Q' { sim_cmd(d, e, b.x + 120.0, b.y + 1.0, 142.0, if m.order.len() == 3 { "Add substrate" } else { "Omit substrate" }, SIM_SUBSTRATE, 0) }
+    if m.order.len() > ed.SIM_VISIBLE {
+        sim_cmd(d, e, end - 80.0, b.y + 1.0, 36.0, "−", SIM_PORT, m.port.max(ed.SIM_VISIBLE) - ed.SIM_VISIBLE)
+        sim_cmd(d, e, end - 36.0, b.y + 1.0, 36.0, "+", SIM_PORT, (m.port + ed.SIM_VISIBLE).min(m.order.len() - 1))
+    }
+    text(d, x, y, 13.0, "#", MUTED)
+    text(d, x + 37.0, y, 13.0, "Model terminal", MUTED)
+    text(d, pins, y, 13.0, "Assigned pin", MUTED)
+    rect(d, b.x, y + 10.0, b.w, 1.0, 0.0, EDGE)
+    for i in m.first..(m.first + ed.SIM_VISIBLE).min(m.order.len()) {
+        let q = SimBox { x: b.x, y: y + 16.0 + (i - m.first) as f32 * step, w: b.w, h: step - 3.0 }
+        let ink = sim_row(d, e, q, i == m.port, SIM_PORT, i)
+        let base = q.y + q.h * 0.5 + 5.0
+        var buf: [u8; 16] = undefined
+        let n = fmt.write(&mut buf, "{}", i + 1).unwrap()
+        mono(d, x, base, 13.0, &buf[0..n], MUTED, false)
+        sim_label(d, x + 37.0, base, pins - x - 51.0, &m.order[i], ink)
+        if m.mapped[i] == c.NONE { text(d, pins, base, 14.0, "Choose pin", WARM) } else { sim_pin_label(d, e, ed.sim_mapped_pin(i), pins, base, end - pins - 10.0) }
+    }
+}
+
+fn sim_candidates(d: &mut Draw, e: &Editor, b: SimBox, step: f32) {
+    let state = ed.sim_picker()
+    sim_search(d, e, b.x, b.y, b.w, "Type a package pin number")
+    let x = b.x + 12.0
+    let y = b.y + 67.0
+    text(d, x, y, 13.0, "Package pins", MUTED)
+    rect(d, b.x, y + 10.0, b.w, 1.0, 0.0, EDGE)
+    if state.count == 0 { text(d, x, y + 51.0, 14.0, "No matching pin numbers", MUTED) }
+    for i in state.first..(state.first + ed.SIM_VISIBLE).min(state.count) {
+        let q = SimBox { x: b.x, y: y + 16.0 + (i - state.first) as f32 * step, w: b.w, h: step - 3.0 }
+        let _ = sim_row(d, e, q, i == state.selected, SIM_CHOOSE_ROW, i)
+        let base = q.y + q.h * 0.5 + 5.0
+        let v = ed.sim_pin_at(i)
+        let hidden = c.implicit_supply(&e.sheet, &e.sheet.parts[v.part], v.pin)
+        sim_pin_label(d, e, v, x, base, b.w - if hidden { 115.0 } else { 25.0 })
+        if hidden { text(d, b.x + b.w - 87.0, base, 12.0, "Power input", BLUE) }
+    }
+}
+
+fn sim_picker_panel(d: &mut Draw, e: &Editor, b: SimBox) {
+    let state = ed.sim_picker()
+    let models = state.mode == ed.SIM_LIBRARY
+    let form = ed.sim_form()
+    let x = b.x + 22.0
+    let y = b.y + 30.0
+    let r = b.x + b.w - 22.0
+    let foot = b.y + b.h - 75.0
+    let part = &e.sheet.parts[ed.sim_part(form.index)]
+    var buf: [u8; 400] = undefined
+    let n = if models || ed.sim_mapping().model.len() == 0 { fmt.write(&mut buf, "{}    {}", &form.key, &part.value).unwrap() } else { fmt.write(&mut buf, "{}    {}    •    {}", &form.key, &part.value, &ed.sim_mapping().model).unwrap() }
+    text(d, x, y, 18.0, if models { "Choose a model" } else { "Map package pins" }, FG)
+    sim_label(d, x, y + 23.0, b.w - 330.0, &buf[0..n], BLUE)
+    if models { sim_cmd(d, e, r - 256.0, y - 10.0, 128.0, "Import library", SIM_IMPORT_MODELS, 0) }
+    sim_cmd(d, e, r - 118.0, y - 10.0, 118.0, "Back to device", SIM_BACK, 0)
+    rect(d, b.x, y + 40.0, b.w, 1.0, 0.0, EDGE)
+    let w = r - x
+    let area = SimBox { x: x, y: y + 60.0, w: w, h: foot - y - 60.0 }
+    let step = (area.h - 96.0) / ed.SIM_VISIBLE as f32
+    if models { sim_catalogue(d, e, area, step) } else {
+        let left = w * 0.53
+        rect(d, x + left, area.y, 1.0, area.h - 18.0, 0.0, EDGE)
+        sim_terminals(d, e, SimBox { x: x, y: area.y, w: left - 18.0, h: area.h }, step)
+        sim_candidates(d, e, SimBox { x: x + left + 18.0, y: area.y, w: w - left - 18.0, h: area.h }, step)
+    }
+    rect(d, b.x, foot, b.w, 1.0, 0.0, EDGE)
+    let status = ed.sim_state()
+    sim_label(d, x, foot + 29.0, w - 160.0, &status.message, if status.ok { BLUE } else { WARM })
+    let k = fmt.write(&mut buf, "{} matches    •    {}", state.count,
+        if models { "Use ↑ and ↓ to browse, Enter to assign and Esc to return." } else { "Use ← and → for terminals, ↑ and ↓ for pins and Enter to assign." }).unwrap()
+    sim_label(d, x, foot + 53.0, w - 160.0, &buf[0..k], MUTED)
+    if models && state.count != 0 { sim_cmd(d, e, r - 135.0, foot + 21.0, 135.0, "Assign model", SIM_CHOOSE_ROW, state.selected) }
+    if !models { sim_cmd(d, e, r - 135.0, foot + 21.0, 135.0, "Use pin order", SIM_USE_MAP, 0) }
+}

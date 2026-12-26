@@ -42,13 +42,16 @@ output and compares three series resistors.
   values. **Use sheet** returns to the operating point using schematic fields.
 - **Devices** changes a package's model, pin order, value, initial condition
   or population for this simulation. Empty fields inherit schematic values.
-  Use **Clear override** to return a component to its schematic defaults.
+  **Choose model** lists the setup's semiconductor models and subcircuits.
+  Use **Map pins** to review each model terminal against the package.
+  **Clear override** returns a component to its schematic defaults.
 - **Sources** adds independent stimulus between two nets. Choose **New
   source**, give it a name beginning with `V` or `I`, and use **Pick on
   sheet** or enter labels or physical pins. The negative terminal defaults
   to simulation ground.
 - **Models** defines semiconductor models. Enter parameters as
-  `IS=1e-20 N=2 RS=8`, then use the model name in **Devices**.
+  `IS=1e-20 N=2 RS=8` or use **Import library** to read a local SPICE file.
+  You can assign the resulting models in **Devices**.
 - **Apply** keeps edits in the current setup. **Revert** discards the
   pending edits to that entry. Switching tabs, saving or running also
   applies pending edits. `Tab` and `Shift+Tab` move between fields.
@@ -163,12 +166,14 @@ A minimal setup is `{"version":1}`. All fields below are optional except
   field. A passive or source with no simulation value uses its displayed
   value. Set `enabled` to `true` or `false` to override DNP. Set `device`
   to `skip` to omit a component.
-- Names beginning with a letter may contain letters, numbers and
+- Source names begin with a letter and may contain letters, numbers and
   underscores, up to 48 characters. Match setup `parts` keys to the
   schematic references. Net selectors match labels first, then
   `reference.pin`. Ground defaults to the label `GND`, falling back to
   the label `0`. Use `ground` to select any other label or physical pin.
   The token `0` in a probe or source refers to the selected ground.
+  Named hidden power inputs also provide net names for sources, ground
+  and probes. Check the generated node map in the exported deck.
 - Use numeric values or engineering strings such as `4k7`, `2M2`, `100nF`,
   `10µF` and `1e-12`. RookCAD treats uppercase `M` as mega and lowercase
   `m` as milli. It emits unambiguous scientific notation in the deck.
@@ -213,6 +218,19 @@ to symbol pin order. The built-in LED defaults to `2 1` for anode and
 cathode. Multi-unit packages require an explicit map, which can use
 terminals across their placed units. A package contributes one device.
 
+In **Devices**, select the package and click **Choose model**. Type part
+of the name, type or terminal list to narrow the results. Click a row or
+use the arrow keys and press Enter. RookCAD sets the device type and
+model name together. Confirm the pin order against the datasheet.
+
+In **Map pins**, select a model terminal on the left, then a physical pin
+on the right. The next terminal becomes active. Type a package pin number
+to filter the list. You can reuse a physical pin, for example to tie a
+MOSFET's bulk to its source. For a BJT, **Add substrate** makes the fourth
+terminal visible. **Use pin order** copies the mapping into the pending
+device settings. Click **Apply** to keep it. Escape returns without using
+the mapping.
+
 | Device | Mapped terminals | Model or value |
 | --- | --- | --- |
 | `R`, `C`, `L` | Two pins | Positive resistance, capacitance or inductance |
@@ -251,18 +269,66 @@ on the built-in demo. The buffer is an ideal dependent source.
 }
 ```
 
-Subcircuit definitions are edited in JSON. Each element is a primitive
-reference, nodes, and one numeric argument or declared model. Nested
-subcircuits, vendor libraries, arbitrary expressions, file directives
-and simulator control scripts are unsupported. The deck generator accepts
-structured data, validates identifiers and quantities, and reconstructs
-each instruction. Sheet labels are mapped to generated node IDs.
+## Import a local SPICE library
+
+On the built-in demo, open [library-setup.json](../examples/simulation/library-setup.json).
+In **Models**, click **Import library** and select
+[example-models.lib](../examples/simulation/example-models.lib). The
+library supplies the named definitions for U1 and D1. The setup maps
+U1's model terminals 1, 2 and 3 to the package pins 3, 1 and 2. Run the
+DC sweep and compare the input and output voltages. This educational
+unity-gain buffer has a 1 mΩ output resistance and a reverse clamp.
+It illustrates nested subcircuits and a local diode model. It does
+not represent the regulator's actual behavior.
+
+The command line can merge a library into a copy of an existing setup.
+Omit the last argument to start with a blank operating point.
+
+```sh
+rookcad --sim-import examples/simulation/example-models.lib buffer.json examples/simulation/library-setup.json
+rookcad --simulate --demo buffer.json buffer-results
+```
+
+The importer converts the library into structured setup data. The merged
+JSON contains the definitions and can travel with the design. Later edits
+to the source library do not change the setup. Use **Save as** to keep
+interactively imported definitions. A failed import leaves the existing
+library intact.
+
+- Supported definitions are `.MODEL` for D, NPN, PNP, NMOS, PMOS, NJF and
+  PJF with numeric parameters, and `.SUBCKT` with named or numbered ports
+  closed by `.ENDS`. Models declared inside a subcircuit are local to it.
+  Nested calls to other definitions use `X`, including forward references.
+  Definitions may end with a final `.END`. Lines beginning with `+`
+  continue the preceding statement. A line beginning with `*` is a comment.
+- Primitive instances inside subcircuits may use R, C, L, D, Q, J, M, V, I,
+  E, G, F, H and K. Numeric arguments include DC and AC source values,
+  initial conditions on capacitors and inductors, and common instance
+  parameters such as `AREA`, `L` and `W`. Model names are case-insensitive,
+  up to 48 characters and begin with a letter or digit. Letters, digits,
+  underscores, periods and hyphens are accepted.
+- Library numbers follow SPICE conventions. Both `M` and `m` mean milli,
+  `Meg` means mega, `F` means femto and `mil` means 25.4 µm. Imported
+  numbers are stored in scientific notation. Engineering strings entered
+  directly in the editor or JSON use the schematic conventions above.
+- Subcircuit definitions can also be edited in JSON. Each entry has
+  `ports`, `elements` and an optional `models` object for local definitions.
+  The deck generator validates each element and reconstructs its tokens.
+  It maps sheet labels to generated node IDs.
+- The importer rejects duplicate definitions, recursive calls, expressions,
+  behavioral or parameterized devices outside this subset, file directives
+  such as `.include` and `.lib`, and simulator control scripts. A vendor file
+  containing these features needs a compatible simplified model. No library
+  text is run as a simulator script.
 
 ## Limits and troubleshooting
 
 - Each setup accepts up to 2 MiB, 96 probes, 32 sweep values, 256 added
   sources, 1024 models and 256 subcircuits. Inline fields hold 2048 bytes.
   Use JSON for longer entries. Large unedited entries are preserved.
+- Library files and converted setups each have a 2 MiB limit. One logical
+  library line can occupy 16 KiB. Subcircuits support up to 256 ports and
+  200,000 expanded primitives across the instantiated subcircuits.
 - Runs are bounded to 200,000 points per case and 2,000,000 measured
   values total. Each ngspice process gets 30 seconds, with a 120-second
   budget across the sweep, a 128 MiB raw file and a 2 MiB log.

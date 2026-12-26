@@ -1,0 +1,297 @@
+use simulation as sim
+use circuit as c
+use str
+use fmt
+use win.Key
+
+pub const SIM_LIBRARY: u8 = 1
+pub const SIM_MAPPING: u8 = 2
+pub const SIM_VISIBLE: usize = 9
+pub struct SimPicker {
+    pub mode: u8, pub query: [u8; ..64],
+    pub first: usize, pub selected: usize, pub count: usize,
+}
+pub struct SimTerminal { pub part: usize, pub pin: usize, pub number: [u8; ..32] }
+pub struct SimMapping {
+    pub order: [[u8; ..64]; ..256], pub mapped: [usize; 256],
+    pub first: usize, pub port: usize, pub kind: u8, pub model: [u8; ..64],
+}
+
+const SIM_PICKER: SimPicker = SimPicker { mode: 0, query: [], first: 0, selected: 0, count: 0 }
+const SIM_MAP: SimMapping = SimMapping { order: [], mapped: [c.NONE; 256], first: 0, port: 0, kind: 0, model: [] }
+static var sim_picker_state: SimPicker = SIM_PICKER
+static var sim_models: [sim.ModelInfo; ..sim.MODEL_LIMIT] = []
+static var sim_candidates: [SimTerminal; ..c.MAX_PINS] = []
+static var sim_match: [usize; ..c.MAX_PINS] = []
+static var sim_mapping_state: SimMapping = SIM_MAP
+
+pub fn sim_picker() -> &SimPicker { &sim_picker_state }
+pub fn sim_mapping() -> &SimMapping { &sim_mapping_state }
+pub fn sim_model_at(i: usize) -> &sim.ModelInfo { &sim_models[sim_match[i]] }
+pub fn sim_pin_at(i: usize) -> &SimTerminal { &sim_candidates[sim_match[i]] }
+pub fn sim_mapped_pin(port: usize) -> &SimTerminal { &sim_candidates[sim_mapping_state.mapped[port]] }
+
+pub fn sim_picker_close() {
+    sim_picker_state = SIM_PICKER
+    sim_models.clear()
+    sim_candidates.clear()
+    sim_match.clear()
+}
+
+fn sim_picker_filter() {
+    sim_match.clear()
+    let q = &sim_picker_state.query
+    if sim_picker_state.mode == SIM_LIBRARY {
+        for i in 0..sim_models.len() {
+            let item = &sim_models[i]
+            if matches(&item.id, q) || matches(&item.family, q) || matches(&item.order, q) { sim_match.push(i).unwrap() }
+        }
+    } else {
+        for i in 0..sim_candidates.len() {
+            if matches(&sim_candidates[i].number, q) { sim_match.push(i).unwrap() }
+        }
+    }
+    sim_picker_state.first = 0
+    sim_picker_state.selected = 0
+    sim_picker_state.count = sim_match.len()
+}
+
+pub fn sim_model_open() {
+    if form.tab != sim.DEVICES_TAB || simulation.running { return }
+    if form.fields[0].readonly || form.fields[3].readonly {
+        sim_notice(false, "Edit the device or model in the setup file before choosing a model.")
+        return
+    }
+    let status = sim.inventory(&setup_bytes, &mut sim_models)
+    if !status.ok { sim_notice(false, &status.message)
+        return }
+    sim_picker_state = SIM_PICKER
+    sim_picker_state.mode = SIM_LIBRARY
+    sim_picker_filter()
+    editing.field = SIM_BLUR
+    sim_notice(true, "Choose a model to set the device type and model name. Then check the pin order.")
+}
+
+pub fn sim_import(path: &[u8]) {
+    if simulation.running || path.len() == 0 { return }
+    let tab = form.tab
+    if tab != sim.MODELS_TAB && tab != sim.DEVICES_TAB { return }
+    // Stage a pending model edit together with the library. A failed
+    // conversion must preserve both the loaded setup and the editable form.
+    var pending: [u8; >..] = []
+    let edited = tab == sim.MODELS_TAB && sim.dirty_form(&form)
+    if edited {
+        let changes = sim.apply_form(&setup_bytes, &form, false, &mut pending)
+        if !changes.ok { sim_notice(false, &changes.message)
+            return }
+    }
+    let previous: &[u8] = if edited { &pending } else { &setup_bytes }
+    var next: [u8; >..] = []
+    let status = sim.import_models(previous, path, &mut next)
+    if !status.ok { sim_notice(false, &status.message)
+        return }
+    if tab == sim.MODELS_TAB {
+        // Select the first imported global model. Subcircuits are assigned
+        // via Devices and are never mistaken for editable .MODEL rows.
+        var staged = sim.NO_FORM
+        let first = form.names.len() + (if edited && !form.exists { 1 } else { 0 })
+        let result = sim.inspect_form(&next, tab, first, "", &mut staged)
+        if !result.ok { sim_notice(false, &result.message)
+            return }
+        if staged.index == sim.NEW_ENTRY && first != 0 {
+            let at = if edited && !form.exists { first - 1 } else { form.index }
+            let check = sim.inspect_form(&next, tab, at, "", &mut staged)
+            if !check.ok { sim_notice(false, &check.message)
+                return }
+        }
+        form = staged
+        editing.first = if form.index == sim.NEW_ENTRY { 0 } else { form.index / SIM_ROWS * SIM_ROWS }
+    }
+    setup_bytes.clear()
+    setup_bytes.extend(&next)
+    editing.field = SIM_BLUR
+    editing.changed = true
+    editing.stale = sim.result_cases() > 0
+    if sim_picker_state.mode == SIM_LIBRARY { sim_model_open() }
+    sim_notice(true, &status.message)
+}
+
+fn sim_select_model(i: usize) {
+    let v = sim_model_at(i)
+    let device: [u8; 1] = [v.kind]
+    sim_set(0, &device)
+    sim_set(3, &v.id)
+    var buf: [u8; 340] = undefined
+    let size = fmt.write(&mut buf, "Check the pin order for {}. {}", &v.id, &v.order).unwrap()
+    sim_picker_close()
+    sim_notice(true, &buf[0..size])
+}
+
+fn sim_preferred(i: usize, fallback: &[u8]) -> &[u8] {
+    let text = str.trim(&form.fields[i].text)
+    if text.len() == 0 { fallback } else { text }
+}
+
+fn sim_pin_candidates(s: &c.Sheet, i: usize) -> bool {
+    let own = &s.parts[i]
+    let begin = if own.package == 0 { i } else { 0 }
+    let end = if own.package == 0 { i + 1 } else { s.parts.len() }
+    sim_candidates.clear()
+    for part in begin..end {
+        let v = &s.parts[part]
+        if !c.same_package(own, v) { continue }
+        for j in 0..c.count(v) {
+            var terminal = SimTerminal { part: part, pin: j, number: [] }
+            let number = c.terminal_number(s, v, j)
+            if number.len() == 0 || number.len() > 32 { continue }
+            terminal.number.extend(number)
+            if sim_candidates.push(terminal).is_none() {
+                sim_notice(false, "This package has too many pins for the mapper. Enter physical numbers in Pin order.")
+                return false
+            }
+        }
+    }
+    if sim_candidates.len() == 0 { sim_notice(false, "This part has no numbered pins.")
+        return false }
+    true
+}
+
+pub fn sim_map_open(e: &Editor) {
+    if form.tab != sim.DEVICES_TAB || simulation.running { return }
+    if form.fields[1].readonly { sim_notice(false, "Edit this long pin mapping in the setup file.")
+        return }
+    let i = sim_part(form.index)
+    let s = &e.sheet
+    if i >= s.parts.len() || !sim_pin_candidates(s, i) { return }
+    let p = &s.parts[i]
+    let device = sim_preferred(0, sim.default_device(s, p))
+    let model = sim_preferred(3, sim.field(s, p, "Spice.Model"))
+    let order = sim_preferred(1, sim.field(s, p, "Spice.Pins"))
+    let chosen: &[u8] = if order.len() == 0 && p.kind == c.LED { "2 1" } else { order }
+    sim_mapping_state = SIM_MAP
+    let m = &mut sim_mapping_state
+    m.kind = if device.len() == 1 { str.upper(device[0]) } else { 0 }
+    if model.len() <= 64 && str.find("DQJMX", m.kind).is_some() { m.model.extend(model) }
+    var words = str.fields(chosen)
+    var k: usize = 0
+    while let Some(number) = words.next() {
+        if k >= 256 { break }
+        for j in 0..sim_candidates.len() {
+            if str.eq(&sim_candidates[j].number, number) { m.mapped[k] = j
+                break }
+        }
+        k += 1
+    }
+    let substrate = k == 4 || (k == 0 && sim_candidates.len() == 4)
+    let status = sim.port_order(&setup_bytes, m.kind, model, substrate, &mut m.order)
+    if !status.ok { sim_notice(false, &status.message)
+        return }
+    // Never guess a subset of a larger package. An existing order or a
+    // single-unit symbol with an exact number of pins is a useful starting point.
+    if k == 0 && p.units <= 1 && p.package == 0 && sim_candidates.len() == m.order.len() {
+        for j in 0..m.order.len() { m.mapped[j] = j }
+    }
+    sim_picker_state = SIM_PICKER
+    sim_picker_state.mode = SIM_MAPPING
+    sim_picker_filter()
+    sim_map_port(0)
+    editing.field = SIM_BLUR
+    sim_notice(true, "Select a model terminal, then a package pin. You can reuse the same pin for tied terminals.")
+}
+
+pub fn sim_map_port(i: usize) {
+    let m = &mut sim_mapping_state
+    if i >= m.order.len() { return }
+    m.port = i
+    if i < m.first { m.first = i }
+    if i >= m.first + SIM_VISIBLE { m.first = i + 1 - SIM_VISIBLE }
+    // With no filter the visible candidates are in physical pin order.
+    // Keep keyboard focus on the mapped pin as the user changes terminals.
+    if sim_picker_state.query.len() == 0 && m.mapped[i] < sim_match.len() {
+        sim_picker_state.selected = m.mapped[i]
+        sim_picker_step(true, 0)
+    }
+}
+
+pub fn sim_map_substrate() {
+    let m = &mut sim_mapping_state
+    if m.kind != b'Q' { return }
+    let add = m.order.len() == 3
+    let _ = sim.port_order(&setup_bytes, m.kind, "", add, &mut m.order)
+    if !add && m.port >= 3 { sim_map_port(2) }
+}
+
+pub fn sim_map_clear() {
+    sim_mapping_state.mapped = [c.NONE; 256]
+    sim_map_port(0)
+}
+
+pub fn sim_map_apply() {
+    if sim_picker_state.mode != SIM_MAPPING { return }
+    let m = &sim_mapping_state
+    var pins: [u8; ..sim.TEXT_LIMIT] = []
+    for i in 0..m.order.len() {
+        if m.mapped[i] >= sim_candidates.len() {
+            sim_map_port(i)
+            sim_notice(false, "Choose a physical pin for each model terminal.")
+            return
+        }
+        let number = &sim_candidates[m.mapped[i]].number
+        if pins.len() + number.len() + (if i != 0 { 1 } else { 0 }) > sim.TEXT_LIMIT {
+            sim_notice(false, "Mapping exceeds 2048 bytes. Enter the pins as a JSON list in the setup file.")
+            return
+        }
+        if i != 0 { pins.push(32).unwrap() }
+        pins.extend(number)
+    }
+    sim_set(1, &pins)
+    sim_picker_close()
+    sim_notice(true, "Pin order updated. Apply the device settings or choose Revert.")
+}
+
+pub fn sim_picker_choose(i: usize) {
+    if i >= sim_match.len() { return }
+    if sim_picker_state.mode == SIM_LIBRARY { sim_select_model(i)
+        return }
+    let m = &mut sim_mapping_state
+    m.mapped[m.port] = sim_match[i]
+    if sim_picker_state.query.len() > 0 {
+        sim_picker_state.query.clear()
+        sim_picker_filter()
+    }
+    sim_map_port((m.port + 1).min(m.order.len() - 1))
+}
+
+fn sim_picker_type(text: &[u8]) {
+    for ch in text {
+        if ch >= 32 && ch < 127 && sim_picker_state.query.push(ch).is_none() { break }
+    }
+    sim_picker_filter()
+}
+
+pub fn sim_picker_step(down: bool, distance: usize) {
+    let p = &mut sim_picker_state
+    if p.count == 0 { return }
+    p.selected = if down { (p.selected + distance).min(p.count - 1) } else { p.selected.max(distance) - distance }
+    if p.selected < p.first { p.first = p.selected }
+    if p.selected >= p.first + SIM_VISIBLE { p.first = p.selected + 1 - SIM_VISIBLE }
+}
+
+fn sim_picker_key(k: Key) {
+    match k {
+        Key.Escape => sim_picker_close(),
+        Key.Up | Key.Down => sim_picker_step(k == Key.Down, 1),
+        Key.PageUp | Key.PageDown => sim_picker_step(k == Key.PageDown, SIM_VISIBLE),
+        Key.Home | Key.End => sim_picker_step(k == Key.End, sim_picker_state.count),
+        Key.Left | Key.Right => {
+            if sim_picker_state.mode == SIM_MAPPING {
+                let i = sim_mapping_state.port
+                sim_map_port(if k == Key.Left { i.max(1) - 1 } else { i + 1 })
+            }
+        }
+        Key.Return | Key.PadEnter => sim_picker_choose(sim_picker_state.selected),
+        Key.Backspace | Key.Delete => { let _ = sim_picker_state.query.pop()
+            sim_picker_filter() }
+        _ => {}
+    }
+}
