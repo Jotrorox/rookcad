@@ -68,7 +68,9 @@ make a renumbered copy. This also works for a reversed connector pinout.
 2. Select a symbol pin on the left and click its physical pad on the right.
    The preview always displays the original pad numbers. Changing two
    assigned endpoints swaps them. Linking a free pin to an occupied pad
-   leaves its old owner open. **Unlink** clears one connection.
+   leaves its old owner open. **Unlink** clears one connection. For custom
+   pads, click the drawn copper or the anchor. All shapes belonging to the
+   same contact highlight together.
 3. **Reset** links identical numbers. **By order** pairs the two lists in
    natural order, so `A2` precedes `A10`. **Reverse** pairs pins in ascending
    order with pads in descending order. These commands do not infer polarity
@@ -81,7 +83,9 @@ make a renumbered copy. This also works for a reversed connector pinout.
 Use Up and Down for pins, Left and Right for source pads, Space to link,
 Delete to unlink, Tab for the next open pin and Ctrl+R to reset. Press N
 to edit the copy name. Enter finishes name editing, then Enter saves.
-Esc leaves the name field or returns to the browser.
+Esc leaves the name field or returns to the browser. When front and back
+pads overlap, move the pointer off the preview and use Left, Right and
+Space to select the intended source number.
 
 The mapper requires equal counts of distinct pins and electrical contacts,
 up to 4,096. All selected packages must use the same set of pin numbers.

@@ -1,0 +1,95 @@
+use math.scalar64 as math
+
+fn stroke_hit(q: XY, a: XY, b: XY, radius: f64) -> bool {
+    if q.x < a.x.min(b.x) - radius || q.x > a.x.max(b.x) + radius ||
+        q.y < a.y.min(b.y) - radius || q.y > a.y.max(b.y) + radius { return false }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length2 = dx * dx + dy * dy
+    let t: f64 = if length2 == 0.0 { 0.0 } else {
+        (((q.x - a.x) * dx + (q.y - a.y) * dy) / length2).max(0.0).min(1.0)
+    }
+    let x = q.x - a.x - t * dx
+    let y = q.y - a.y - t * dy
+    x * x + y * y <= radius * radius
+}
+
+fn crosses(q: XY, a: XY, b: XY) -> bool {
+    (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y)
+}
+
+fn anchor_hit(p: &Pad, q: XY) -> bool {
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let extent = (p.width + p.height + p.delta_x.abs() + p.delta_y.abs()) * 0.5
+    if dx.abs() > extent || dy.abs() > extent { return false }
+    let (sn, cs) = math.sincos_f64(-p.angle * math.DEG_TO_RAD_F64)
+    let local = XY { x: dx * cs + dy * sn, y: dy * cs - dx * sn }
+    if p.shape == TRAPEZOID {
+        let v = trapezoid(p)
+        var inside = false
+        var prev = XY { x: v[3].0, y: v[3].1 }
+        for point in v {
+            let next = XY { x: point.0, y: point.1 }
+            if stroke_hit(local, prev, next, 0.0000001) { return true }
+            if crosses(local, prev, next) { inside = !inside }
+            prev = next
+        }
+        return inside
+    }
+    let x = local.x.abs() - p.width * 0.5
+    let y = local.y.abs() - p.height * 0.5
+    let a = (x + p.radius).max(0.0)
+    let b = (y + p.radius).max(0.0)
+    x <= 0.0 && y <= 0.0 && a * a + b * b <= p.radius * p.radius
+}
+
+// Use the same transformed paths as the preview. Keeping primitive groups
+// separate preserves holes in an unfilled circle and overlapping solids.
+fn primitive_hit(lines: &[Line], q: XY) -> bool {
+    let fill = lines[0].fill
+    var inside = false
+    for v in lines {
+        let a = XY { x: v.x, y: v.y }
+        let b = XY { x: v.u, y: v.v }
+        if stroke_hit(q, a, b, (v.width * 0.5).max(0.0000001)) { return true }
+        if fill && crosses(q, a, b) { inside = !inside }
+    }
+    if !fill { return false }
+    let first = XY { x: lines[0].x, y: lines[0].y }
+    let last = XY { x: lines[lines.len() - 1].u, y: lines[lines.len() - 1].v }
+    inside != crosses(q, last, first)
+}
+
+// Millimetres in the footprint's local coordinate system. Prioritize a
+// numbered contact over paste apertures drawn above the same location.
+pub fn pick_pad(m: &Model, x: f64, y: f64) -> Option<usize> {
+    if !m.loaded { return None }
+    let q = XY { x: x, y: y }
+    var hit = m.pads.len()
+    var custom = false
+    for j in 0..m.pads.len() {
+        let i = m.pads.len() - 1 - j
+        let p = &m.pads[i]
+        if p.shape == CUSTOM { custom = true }
+        if anchor_hit(p, q) {
+            if p.electrical { return Some(i) }
+            if hit == m.pads.len() { hit = i }
+        }
+    }
+    if custom {
+        var end = m.lines.len()
+        while end != 0 {
+            let l = m.lines[end - 1]
+            var start = end - 1
+            while start > 0 && m.lines[start - 1].group == l.group { start -= 1 }
+            let i = l.pad as usize
+            if i < m.pads.len() && primitive_hit(&m.lines[start..end], q) {
+                if m.pads[i].electrical { return Some(i) }
+                if hit == m.pads.len() { hit = i }
+            }
+            end = start
+        }
+    }
+    if hit < m.pads.len() { Some(hit) } else { None }
+}

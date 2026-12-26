@@ -45,12 +45,31 @@ fn pad_grid(d: &mut Draw, v: PadView) {
     ln(d, v.x, v.y - 6.0, v.x, v.y + 6.0, 1.0, 0x60718A)
 }
 
-fn pad_lines(d: &mut Draw, m: &fp.Model, v: PadView) {
+fn pad_tint(e: &Editor, i: usize, hit: usize) -> u32 {
+    let m = &e.packages.model
+    let p = &m.pads[i]
+    if i == hit { return MINT }
+    if !p.electrical { return 0x68768A }
+    let over = hit < m.pads.len() && m.pads[hit].electrical
+    if over && str.eq(&p.number, &m.pads[hit].number) { return MINT }
+    if e.menu == ed.FP_MAP {
+        let k = fp.find(m, &p.number).unwrap_or(fp.UNBOUND)
+        if ed.mapping_cursor(e) == k { return if over { 0xA6D4FF } else { MINT } }
+        if fp.mapped_pin(&e.packages.mapper.draft, k) == fp.UNBOUND { return 0xFF9385 }
+    } else if e.packages.issue.code == fp.EXTRA_PAD && str.eq(&p.number, &e.packages.issue.number) {
+        return 0xFF9385
+    }
+    if p.back { FP_BACK } else if str.eq(&p.number, "1") { 0xFFCE8B } else { FP_COPPER }
+}
+
+fn pad_lines(d: &mut Draw, e: &Editor, v: PadView, hit: usize) {
+    let m = &e.packages.model
     var i: usize = 0
     while i < m.lines.len() {
         let start = i
         let first = m.lines[i]
-        let color = pad_ink(first.layer)
+        let owner = first.pad as usize
+        let color = if owner < m.pads.len() { pad_tint(e, owner, hit) } else { pad_ink(first.layer) }
         while i < m.lines.len() && m.lines[i].group == first.group { i += 1 }
         if gfx.quads(d.r) + (i - start) + 4224 >= gfx.capacity(d.r) { return }
         if first.fill {
@@ -79,35 +98,19 @@ fn pad_visible(v: PadView, x: f32, y: f32, w: f32, h: f32) -> bool {
 
 fn pad_at(e: &Editor, v: PadView) -> usize {
     let m = &e.packages.model
-    if e.mx < v.left || e.mx >= v.left + v.w || e.my < v.top || e.my >= v.top + v.h { return m.pads.len() }
-    var hit = m.pads.len()
-    for i in 0..m.pads.len() {
-        let p = &m.pads[i]
-        let dx = e.mx - pad_x(v, p.x)
-        let dy = e.my - pad_y(v, p.y)
-        let (sn, cs) = math.sincos(-p.angle as f32 * math.DEG_TO_RAD)
-        let x = (dx * cs + dy * sn).abs() - p.width as f32 * 0.5 * v.scale
-        let y = (dy * cs - dx * sn).abs() - p.height as f32 * 0.5 * v.scale
-        let r = p.radius as f32 * v.scale
-        let u = (x + r).max(0.0)
-        let w = (y + r).max(0.0)
-        if x <= 0.0 && y <= 0.0 && u * u + w * w <= r * r {
-            if p.electrical { return i }
-            hit = i
-        }
-    }
-    hit
+    if v.scale <= 0.0 || e.mx < v.left || e.mx >= v.left + v.w || e.my < v.top || e.my >= v.top + v.h { return m.pads.len() }
+    let x = (e.mx - v.x) as f64 / v.scale as f64
+    let y = (e.my - v.y) as f64 / v.scale as f64
+    fp.pick_pad(m, x, y).unwrap_or(m.pads.len())
 }
 
-fn pad_shape(d: &mut Draw, v: PadView, p: &fp.Pad, hot: bool, extra: bool) {
+fn pad_shape(d: &mut Draw, v: PadView, p: &fp.Pad, color: u32) {
     let a = d.scale
     let x = pad_x(v, p.x)
     let y = pad_y(v, p.y)
     let w = p.width as f32 * v.scale
     let h = p.height as f32 * v.scale
-    if !pad_visible(v, x, y, w, h) { return }
-    let color = if hot { MINT } else if extra { 0xFF9385 } else if !p.electrical { 0x68768A } else if p.back { FP_BACK }
-        else if str.eq(&p.number, "1") { 0xFFCE8B } else { FP_COPPER }
+    if !pad_visible(v, x, y, w + p.delta_y.abs() as f32 * v.scale, h + p.delta_x.abs() as f32 * v.scale) { return }
     let angle = -p.angle as f32 * math.DEG_TO_RAD
     if p.shape == fp.TRAPEZOID {
         var points: [(f32, f32); ..4] = []
@@ -174,21 +177,13 @@ fn footprint_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, w: f32, h: f32) -
     let a = d.scale
     gfx.push_clip(d.r, x * a, y * a, w * a, h * a)
     pad_grid(d, v)
-    pad_lines(d, m, v)
+    pad_lines(d, e, v, hit)
     for pass in 0..2 {
         for i in 0..m.pads.len() {
             if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { break }
             let p = &m.pads[i]
             if p.electrical != (pass == 1) { continue }
-            let linked = hit < m.pads.len() && p.electrical && m.pads[hit].electrical && str.eq(&p.number, &m.pads[hit].number)
-            if e.menu == ed.FP_MAP && p.electrical {
-                let k = fp.find(m, &p.number).unwrap_or(fp.UNBOUND)
-                let missing = fp.mapped_pin(&e.packages.mapper.draft, k) == fp.UNBOUND
-                pad_shape(d, v, p, hit == i || linked || ed.mapping_cursor(e) == k, missing)
-            } else {
-                let extra = p.electrical && e.packages.issue.code == fp.EXTRA_PAD && str.eq(&p.number, &e.packages.issue.number)
-                pad_shape(d, v, p, hit == i || linked, extra)
-            }
+            pad_shape(d, v, p, pad_tint(e, i, hit))
         }
     }
     for p in &m.pads {
