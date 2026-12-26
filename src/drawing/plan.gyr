@@ -1,0 +1,173 @@
+use circuit as c
+use str
+use encoding.json
+use os.path
+use os.file
+use storage
+use collections.map
+
+pub struct Issue { pub index:usize, pub message:[u8; ..256] }
+pub const NO_ISSUE: Issue = Issue { index:0, message:[] }
+const PLAN_LIMIT: usize = 4 * 1024 * 1024
+struct Item {
+    kind:[u8; ..24], at:[f64;2], end:Option<[f64;2]>, through:Option<[f64;2]>,
+    color:Option<[u8; ..7]>, width:Option<f64>, style:Option<[u8; ..16]>,
+    fill:Option<bool>, text:Option<Content>, size:Option<f64>, image:Option<[u8; ..2048]>,
+    threshold:Option<u8>, invert:Option<bool>, locked:Option<bool>, group:Option<u32>,
+}
+
+fn fail(issue:&mut Issue, msg:&[u8]) -> bool {
+    issue.message.clear()
+    issue.message.extend(msg)
+    false
+}
+
+fn recognized(v:json.Value) -> bool {
+    if !json.is_object(v) { return false }
+    var seen: u32 = 0
+    var props = json.iter(v)
+    while let Some(item) = json.next(&mut props) {
+        let key = json.key(item)
+        var bit: u32 = 1
+        var found = false
+        var names = str.split("kind at end through color width style fill text size image threshold invert locked group",32)
+        while let Some(name) = str.next(&mut names) {
+            if json.eq(key,name) {
+                if seen & bit != 0 || json.is_null(item) { return false }
+                seen |= bit
+                found = true
+                break
+            }
+            bit <<= 1
+        }
+        if !found { return false }
+    }
+    true
+}
+
+fn metric(value:f64) -> Option<i64> {
+    let n = (value * 1000000.0).round()
+    if !(n.abs() <= c.LIMIT as f64) { None } else { Some(n as i64) }
+}
+
+fn coordinate(pair:[f64;2], base:c.Point) -> Option<c.Point> {
+    let x = match metric(pair[0]) { Some(v) => v, None => return None }
+    let y = match metric(pair[1]) { Some(v) => v, None => return None }
+    Some(c.nm(x - base.x,y - base.y))
+}
+
+fn append_item(s:&mut c.Sheet, o:&Item, dir:&[u8], group:u64, issue:&mut Issue) -> bool {
+    let kind = match &o.kind[0..o.kind.len()] {
+        "line" => LINE, "arrow" => ARROW, "rectangle" => RECT, "circle" => CIRCLE,
+        "arc" => ARC, "text" => TEXT, "text_box" => BOX, "bitmap" => BITMAP,
+        _ => return fail(issue,"Unknown drawing kind."),
+    }
+    let label = kind == TEXT || kind == BOX
+    let image = kind == BITMAP
+    if (kind != TEXT && !image) != o.end.is_some() || (kind == ARC) != o.through.is_some() ||
+        label != o.text.is_some() || image != o.image.is_some() ||
+        (!image && (o.threshold.is_some() || o.invert.is_some())) ||
+        (!label && o.size.is_some()) || (o.fill.is_some() && kind != RECT && kind != CIRCLE) ||
+        (o.style.is_some() && (image || kind == TEXT)) || (o.width.is_some() && kind == TEXT) {
+        return fail(issue,"Missing or incompatible geometry, image, text or pen setting for this kind.")
+    }
+    let at = match coordinate(o.at,c.nm(0,0)) {
+        Some(q) => q, None => return fail(issue,"Start point exceeds the schematic area."),
+    }
+    var v = spec(kind)
+    if let Some(q) = o.end {
+        v.delta = match coordinate(q,at) { Some(p) => p, None => return fail(issue,"Invalid end point.") }
+    }
+    if let Some(q) = o.through {
+        v.mid = match coordinate(q,at) { Some(p) => p, None => return fail(issue,"Invalid arc point.") }
+    }
+    if let Some(t) = o.text { v.text = t }
+    if let Some(ink) = o.color {
+        if ink.len() != 7 || ink[0] != 35 { return fail(issue,"Expected a #RRGGBB color.") }
+        v.style.color = str.parse_hex(&ink[1..7]).unwrap_or(0xFFFFFFF)
+    }
+    if let Some(mode) = o.style {
+        let label: &[u8] = &mode
+        v.style.pattern = match label {
+            "solid" => SOLID, "dashed" => DASH, "dotted" => DOT, "dash_dot" => DASH_DOT,
+            _ => return fail(issue,"Unknown pen style."),
+        }
+    }
+    if let Some(size) = o.size { v.style.size = metric(size).unwrap_or(-1) }
+    if let Some(fill) = o.fill { v.style.fill = fill }
+    if image { v.style.width = PITCH }
+    if let Some(pen) = o.width { v.style.width = metric(pen).unwrap_or(-1) }
+    if v.style.width < 10000 || v.style.width > 2550000 || v.style.color > 0xFFFFFF {
+        return fail(issue,"Use a #RRGGBB color and a width between 0.01 and 2.55 mm.")
+    }
+    let id = c.fresh()
+    var part = if let Some(image_path) = o.image {
+        if image_path.len() == 0 || str.find(&image_path,0).is_some() { return fail(issue,"Expected an image path.") }
+        var joined: [u8; >..] = []
+        path.join(&mut joined,dir,&image_path)
+        let threshold = o.threshold.unwrap_or(128)
+        if threshold == 0 { return fail(issue,"Image threshold must be between 1 and 255.") }
+        match import_bitmap(s,v.style,id,at,&joined,threshold,o.invert.unwrap_or(false)) {
+            Some(p) => p, None => return fail(issue,"Cannot trace the image. Check the path, dimensions and ink threshold."),
+        }
+    } else {
+        match make(s,&v,id,at) {
+            Some(p) => p, None => return fail(issue,"Invalid shape dimensions, text, pen or point coordinates."),
+        }
+    }
+    part.locked = o.locked.unwrap_or(false)
+    part.group = group
+    if !c.place(s,part) { return fail(issue,"The sheet has reached its geometry or object limit.") }
+    true
+}
+
+// Apply the complete request to an isolated sheet. Missing image files,
+// invalid geometry and malformed JSON leave the caller's document untouched.
+pub fn apply_plan(s:&mut c.Sheet, bytes:&[u8], dir:&[u8], issue:&mut Issue) -> bool {
+    issue.index = 0
+    issue.message.clear()
+    if bytes.len() == 0 || bytes.len() > PLAN_LIMIT { return fail(issue,"The drawing plan must be between 1 byte and 4 MiB.") }
+    var nodes: [json.Node; >..] = []
+    let limit = bytes.len() / 2 + 2
+    if !nodes.try_reserve(limit) { return fail(issue,"Insufficient memory for the drawing plan.") }
+    while nodes.len() < limit { nodes.push(json.NODE) }
+    let plan = match json.parse(bytes,&mut nodes) {
+        Ok(v) => v, Err(_) => return fail(issue,"Invalid drawing plan JSON."),
+    }
+    if !json.is_array(plan) || json.len(plan) == 0 || json.len(plan) > 4096 {
+        return fail(issue,"Expected an array of 1 to 4096 graphics.")
+    }
+    var groups: [map.Slot<u32,u64>; >..] = []
+    var staged = c.empty()
+    c.copy(&mut staged,s)
+    var it = json.iter(plan)
+    while let Some(obj) = json.next(&mut it) {
+        issue.index += 1
+        if !recognized(obj) { return fail(issue,"Unknown, repeated or null drawing property.") }
+        let item = match json.decode<Item>(obj) {
+            Ok(v) => v, Err(_) => return fail(issue,"Check required fields, text length and numeric values."),
+        }
+        var group: u64 = 0
+        if let Some(token) = item.group {
+            if token == 0 { return fail(issue,"Group numbers start at 1.") }
+            if let Some(id) = map.get(&groups,token) { group = id }
+            else { group = c.fresh()
+                let _ = map.insert(&mut groups,token,group) }
+        }
+        if !append_item(&mut staged,&item,dir,group,issue) { return false }
+    }
+    if !c.valid(&staged) { return fail(issue,"The resulting sheet is invalid.") }
+    c.copy(s,&staged)
+    true
+}
+
+pub fn load_plan(s:&mut c.Sheet, file_name:&[u8], issue:&mut Issue) -> bool {
+    issue.index = 0
+    var data: [u8; >..] = []
+    let f = match file.open(file_name) { Ok(f) => f, Err(_) => return fail(issue,"Could not open the drawing plan.") }
+    let n = file.size(&f).unwrap_or(0) as usize
+    let ok = n > 0 && n <= PLAN_LIMIT && storage.grow(&mut data,n) && file.read_exact_at(&f,&mut data,0).is_ok()
+    let _ = file.close(f)
+    if !ok { return fail(issue,"Could not read the plan. Check its size and permissions.") }
+    apply_plan(s,&data,path.dirname(file_name),issue)
+}
