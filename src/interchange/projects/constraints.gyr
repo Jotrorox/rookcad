@@ -36,24 +36,25 @@ fn sibling(root: &[u8], suffix: &[u8]) -> h.Path {
     path
 }
 
-fn metric(row: json.Value, key: &[u8], out: &mut u32) -> bool {
-    if !json.has(row, key) { return true }
-    let item = json.get(row, key)
-    if json.is_null(item) { return true }
-    let value = match json.as_f64(item) { Some(v) => v, None => return false }
-    let nm = (value * 1000000.0).round()
-    if value < 0.0 || nm > 4294967295.0 || (value > 0.0 && nm < 1.0) { return false }
-    out = nm as u32
-    true
-}
-
 fn dimensions(row: json.Value, v: &mut h.NetClass) -> bool {
     v.name = match json.decode<h.Name>(json.get(row, "name")) { Ok(s) => s, Err(_) => return false }
-    metric(row, "track_width", &mut v.width_nm) && metric(row, "clearance", &mut v.clearance_nm) &&
-        metric(row, "via_diameter", &mut v.via_diameter_nm) && metric(row, "via_drill", &mut v.via_drill_nm) &&
-        metric(row, "microvia_diameter", &mut v.microvia_diameter_nm) && metric(row, "microvia_drill", &mut v.microvia_drill_nm) &&
-        metric(row, "diff_pair_width", &mut v.diff_pair_width_nm) && metric(row, "diff_pair_gap", &mut v.diff_pair_gap_nm) &&
-        metric(row, "diff_pair_via_gap", &mut v.diff_pair_via_gap_nm) && h.valid_class(v)
+    for j in 0..h.DIMENSIONS {
+        let item = json.get(row, h.dimension_name(j, true))
+        if !json.exists(item) || json.is_null(item) { continue }
+        let value = match json.as_f64(item) { Some(v) => v, None => return false }
+        let nm = (value * h.dimension_scale(j)).round()
+        if value < 0.0 || nm > 4294967295.0 || (value > 0.0 && nm < 1.0) { return false }
+        h.set_dimension(v, j, nm as u32)
+    }
+    let style = json.get(row, "line_style")
+    if json.exists(style) && !json.is_null(style) {
+        v.line_style = json.as_u8(style)
+        if v.line_style.is_none() { return false }
+    }
+    v.pcb_color = json.decode<h.ClassColor>(json.get(row, "pcb_color")).unwrap_or([])
+    v.schematic_color = json.decode<h.ClassColor>(json.get(row, "schematic_color")).unwrap_or([])
+    v.tuning_profile = json.decode<h.Name>(json.get(row, "tuning_profile")).unwrap_or([])
+    h.valid_class(v)
 }
 
 fn class_index(s: &Settings, name: &[u8]) -> usize {
@@ -137,27 +138,33 @@ fn memberships(result: &mut Imported, s: &mut Settings, index: &Index, settings_
     }
 }
 
-fn patterns(result: &mut Imported, s: &mut Settings, obj: json.Value) {
+fn patterns(result: &mut Imported, s: &mut Settings, obj: json.Value, index: &Index) {
+    var assigned: [map.Slot<(usize, usize), bool>; >..] = []
+    for v in &s.members { let _ = map.insert(&mut assigned, (v.rule, v.net), true) }
     var items = json.iter(json.get(obj, "netclass_patterns"))
     while let Some(item) = json.next(&mut items) {
         let rule = class_key(s, json.get(item, "netclass"))
-        let pattern = match json.decode<h.Qualified>(json.get(item, "pattern")) {
+        let body = match json.decode<h.ExactRule>(json.get(item, "pattern")) {
             Ok(v) => v, Err(_) => { omitted(result, "Invalid KiCad net class pattern")
                 continue }
         }
-        if rule == h.NONE || !h.valid_selector(&pattern) || s.patterns.len() >= c.PARTS {
+        if let Some(name) = h.exact_target(&body) {
+            let net = map.get(index, &name).unwrap_or(h.NONE)
+            if map.contains(&assigned, (rule, net)) { continue }
+        }
+        if rule == h.NONE || !h.valid_selector(&body) || s.patterns.len() >= c.PARTS {
             omitted(result, "Invalid KiCad net class pattern")
             continue
         }
+        var pattern: h.Qualified = []
+        pattern.extend(&body)
         s.classes[rule].referenced = true
         s.patterns.push(h.Assignment { class: rule, signal: pattern, pattern: true })
     }
 }
 
 fn blank_default(rule: &h.NetClass) -> bool {
-    str.eq(&rule.name, "Default") && rule.width_nm == 0 && rule.clearance_nm == 0 &&
-        rule.via_diameter_nm == 0 && rule.microvia_diameter_nm == 0 && rule.diff_pair_width_nm == 0 &&
-        rule.diff_pair_gap_nm == 0 && rule.diff_pair_via_gap_nm == 0 && rule.impedance_ohms == 0 && rule.max_length_nm == 0
+    str.eq(&rule.name, "Default") && !h.class_has_settings(rule)
 }
 
 fn native_selector(p: &h.Project, n: usize) -> h.Qualified {
@@ -172,6 +179,7 @@ fn native_selector(p: &h.Project, n: usize) -> h.Qualified {
 }
 
 fn install(result: &mut Imported, s: &mut Settings, p: &mut h.Project) {
+    p.priority_classes = true
     for k in 0..s.classes.len() {
         let v = &mut s.classes[k]
         if v.pair || (!v.referenced && blank_default(&v.rule)) { continue }
@@ -237,7 +245,7 @@ fn read_project_rules(result: &mut Imported, p: &mut h.Project, root: &[u8], sou
     }
     declarations(result, &mut s, json.get(rules, "classes"))
     memberships(result, &mut s, &index, rules)
-    patterns(result, &mut s, rules)
+    patterns(result, &mut s, rules, &index)
     supplementary(result, p, &mut s, &index, root)
     install(result, &mut s, p)
     true
@@ -255,7 +263,9 @@ fn read_settings(result: &mut Imported, p: &mut h.Project, root: &[u8], source_s
             if intern.lookup(&known, &name).is_some() { continue }
             let _ = intern.intern(&mut known, &name)
             if p.classes.len() >= h.MAX_SHEETS { return fail(result, "Too many net classes in schematic flags") }
-            p.classes.push(h.NetClass { name: name, ..h.EMPTY_CLASS })
+            var missing = h.EMPTY_CLASS
+            missing.name = name
+            p.classes.push(missing)
             if !str.eq(&name, "Default") {
                 result.report.warnings += 1
                 if result.report.message.len() == 0 { result.report.message.extend("A graphical net class has no project definition. Check the dimensions.") }

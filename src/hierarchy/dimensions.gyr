@@ -1,0 +1,73 @@
+use encoding.json.write.Writer
+
+// KiCad uses mils for the schematic widths and millimetres for copper.
+// Keep an explicit zero distinct from a missing setting during inheritance.
+pub type ClassColor = [u8; ..96]
+pub const DIMENSIONS: usize = 11
+const VIA: usize = 2
+const MICROVIA: usize = 4
+const DIFF_WIDTH: usize = 6
+const VIA_GAP: usize = 8
+const WIRE: usize = 9
+
+pub fn dimension_scale(k: usize) -> f64 { if k >= WIRE { 25400.0 } else { 1000000.0 } }
+
+pub fn dimension_name(k: usize, kicad: bool) -> &[u8] {
+    let source: [&[u8]; DIMENSIONS] = ["track_width", "clearance", "via_diameter", "via_drill",
+        "microvia_diameter", "microvia_drill", "diff_pair_width", "diff_pair_gap", "diff_pair_via_gap", "wire_width", "bus_width"]
+    let native: [&[u8]; DIMENSIONS] = ["width_nm", "clearance_nm", "via_diameter_nm", "via_drill_nm",
+        "microvia_diameter_nm", "microvia_drill_nm", "diff_pair_width_nm", "diff_pair_gap_nm", "diff_pair_via_gap_nm", "wire_width_nm", "bus_width_nm"]
+    if kicad { source[k] } else { native[k] }
+}
+
+pub fn dimension(x: &NetClass, k: usize) -> u32 {
+    match k {
+        0 => x.width_nm, 1 => x.clearance_nm, VIA => x.via_diameter_nm, 3 => x.via_drill_nm,
+        MICROVIA => x.microvia_diameter_nm, 5 => x.microvia_drill_nm, DIFF_WIDTH => x.diff_pair_width_nm,
+        7 => x.diff_pair_gap_nm, VIA_GAP => x.diff_pair_via_gap_nm, WIRE => x.wire_width_nm,
+        10 => x.bus_width_nm, _ => 0,
+    }
+}
+
+pub fn specified(x: &NetClass, k: usize) -> bool {
+    k < DIMENSIONS && (dimension(x, k) != 0 || (x.zeros & (1 as u16 << k)) != 0)
+}
+
+pub fn set_dimension(x: &mut NetClass, k: usize, n: u32) {
+    match k {
+        0 => { x.width_nm = n }, 1 => { x.clearance_nm = n }, VIA => { x.via_diameter_nm = n }
+        3 => { x.via_drill_nm = n }, MICROVIA => { x.microvia_diameter_nm = n }, 5 => { x.microvia_drill_nm = n }
+        DIFF_WIDTH => { x.diff_pair_width_nm = n }, 7 => { x.diff_pair_gap_nm = n }, VIA_GAP => { x.diff_pair_via_gap_nm = n }
+        WIRE => { x.wire_width_nm = n }, 10 => { x.bus_width_nm = n }, _ => return,
+    }
+    let bit = 1 as u16 << k
+    if n == 0 { x.zeros |= bit } else { x.zeros &= ~bit }
+}
+
+pub fn class_has_settings(x: &NetClass) -> bool {
+    for k in 0..DIMENSIONS { if specified(x, k) { return true } }
+    x.line_style.is_some() || x.pcb_color.len() > 0 || x.schematic_color.len() > 0 ||
+        x.impedance_ohms != 0 || x.max_length_nm != 0 || x.tuning_profile.len() > 0
+}
+
+fn valid_drills(x: &NetClass) -> bool {
+    (!specified(x, VIA) || x.via_drill_nm == 0 || x.via_drill_nm < x.via_diameter_nm) &&
+        (!specified(x, MICROVIA) || x.microvia_drill_nm == 0 || x.microvia_drill_nm < x.microvia_diameter_nm)
+}
+
+fn write_class_settings(w: &mut Writer, x: &NetClass, kicad: bool) {
+    for j in 0..DIMENSIONS {
+        if !specified(x, j) { continue }
+        w.key(dimension_name(j, kicad))
+        let n = dimension(x, j)
+        if kicad { w.float(n as f64 / dimension_scale(j)) } else { w.uint(n as u64) }
+    }
+    if let Some(style) = x.line_style { w.key("line_style").uint(style as u64) }
+    if x.schematic_color.len() > 0 { w.key("schematic_color").str(&x.schematic_color) }
+    if x.pcb_color.len() > 0 { w.key("pcb_color").str(&x.pcb_color) }
+    if x.tuning_profile.len() > 0 { w.key("tuning_profile").str(&x.tuning_profile) }
+    if !kicad {
+        if x.impedance_ohms > 0 { w.key("impedance_ohms").uint(x.impedance_ohms as u64) }
+        if x.max_length_nm > 0 { w.key("max_length_nm").uint(x.max_length_nm) }
+    }
+}

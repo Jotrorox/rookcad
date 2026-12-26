@@ -1,0 +1,55 @@
+use str
+use encoding.json.write.Writer
+
+// KiCad can rebuild the netclass_assignments cache from sheet flags,
+// discarding entries which exist only in the project file. Also write
+// an anchored expression so an explicit constraint survives that rebuild.
+pub type ExactRule = [u8; ..1026]
+fn special(b: u8) -> bool { str.find("\\.^$*+?()[]{}|", b).is_some() }
+
+pub fn exact_pattern(name: &[u8]) -> ExactRule {
+    var body: ExactRule = []
+    if name.len() == 0 || name.len() > 512 { return body }
+    body.push(94).unwrap()
+    for b in name {
+        if special(b) { body.push(92).unwrap() }
+        body.push(b).unwrap()
+    }
+    body.push(36).unwrap()
+    body
+}
+
+pub fn exact_target(body: &[u8]) -> Option<Qualified> {
+    if body.len() < 3 || body[0] != 94 || body[body.len() - 1] != 36 { return None }
+    var name: Qualified = []
+    var i: usize = 1
+    while i + 1 < body.len() {
+        if body[i] == 92 {
+            i += 1
+            if i + 1 >= body.len() || !special(body[i]) { return None }
+        } else if special(body[i]) { return None }
+        if name.push(body[i]).is_none() { return None }
+        i += 1
+    }
+    Some(name)
+}
+
+fn exact_rule(w: &mut Writer, name: &[u8], rule: &[u8]) {
+    w.begin_object().key("netclass").str(rule).key("pattern").str(&exact_pattern(name)).end()
+}
+
+fn explicit_patterns(w: &mut Writer, p: &Project, b: &Book) {
+    for net in &p.nets {
+        let pair = net.pair != NONE && p.pairs[net.pair].gap_nm > 0
+        let direct = net.class != NONE && net.pattern == NONE && !net.graphic
+        if !direct && !pair { continue }
+        let name = k_net_name(p, b, &net)
+        if direct { exact_rule(w, &name, &p.classes[net.class].name) }
+        if pair {
+            var rule: Qualified = []
+            rule.extend("RookPair_")
+            rule.extend(&p.pairs[net.pair].name)
+            exact_rule(w, &name, &rule)
+        }
+    }
+}

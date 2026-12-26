@@ -1,0 +1,58 @@
+use hierarchy as h
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use os.process
+use str
+
+fn verify_class_styles(p: &mut h.Project, manifest: &[u8]) {
+    assert(h.load(p, manifest) && h.compile(p) && p.errors == 0 && p.priority_classes)
+    let signal = class_for(p, "R1.1")
+    assert(signal.line_style.unwrap() == 2 && signal.wire_width_nm == 152400 && signal.bus_width_nm == 304800)
+    assert(str.eq(&signal.pcb_color, "rgb(255, 0, 0)") && str.eq(&signal.schematic_color, "rgb(0, 255, 0)"))
+    assert(h.specified(&signal, 1) && signal.clearance_nm == 0)
+    assert(!h.specified(&signal, 8) && signal.diff_pair_via_gap_nm == 0)
+    let v = class_for(p, "R2.1")
+    assert(v.line_style.is_none() && !h.specified(&v, 1))
+    assert(!h.specified(&v, 6) && v.width_nm == 275000)
+    assert(str.eq(&v.tuning_profile, "Slow nets") && v.via_drill_nm == 200000 && v.via_diameter_nm == 0)
+}
+
+#[test]
+fn kicad_class_widths_colours_and_explicit_zero_settings_survive_edits() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-project-styles-", &mut root).unwrap()
+    local_channels(&root)
+    let source = import_path(&root, "main.kicad_pro")
+    var data: [u8; >..] = []
+    data.extend("{\"net_settings\":{\"classes\":[{\"name\":\"Default\",\"via_diameter\":0.6},")
+    data.extend("{\"name\":\"Fast\",\"clearance\":0,\"via_diameter\":0.65,\"via_drill\":0.3,\"track_width\":0.225,")
+    data.extend("\"wire_width\":6,\"bus_width\":12,\"pcb_color\":\"rgb(255, 0, 0)\",\"schematic_color\":\"rgb(0, 255, 0)\",\"line_style\":2,")
+    data.extend("\"microvia_diameter\":0.35,\"microvia_drill\":0.12,\"diff_pair_gap\":0.125,\"diff_pair_width\":0.2},")
+    data.extend("{\"name\":\"Other\",\"track_width\":0.275,\"via_drill\":0.2,\"tuning_profile\":\"Slow nets\"}],")
+    data.extend("\"netclass_assignments\":{\"/SENSOR_A\":[\"Fast\"],\"/SENSOR_B\":[\"Other\"]}}}")
+    file.write_all(&source, &data).unwrap()
+    var result = kp.empty()
+    let bundle = import_path(&root, "bundle")
+    assert(kp.convert(&mut result, &source, &import_path(&root, "first")) && result.report.warnings == 0)
+    var p = h.empty()
+    verify_class_styles(&mut p, &result.manifest)
+    assert(h.bundle(&mut p, &bundle))
+    var cli: [u8; >..] = []
+    if process.find("kicad-cli", &mut cli) {
+        var cmd = process.command("kicad-cli")
+        process.current_dir(&mut cmd, &bundle)
+        process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "nets.xml", "RookCAD.kicad_sch"])
+        var out: [u8; >..] = []
+        var err: [u8; >..] = []
+        assert(process.capture(&mut cmd, &mut out, &mut err).unwrap().code == 0)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&import_path(&bundle, "nets.xml"), &mut xml).unwrap()
+        assert(str.contains(&xml, "name=\"/SENSOR_A\" class=\"Fast\""))
+        assert(str.contains(&xml, "name=\"/SENSOR_B\" class=\"Other,Default\""))
+    }
+    assert(kp.convert(&mut result, &import_path(&bundle, "RookCAD.kicad_pro"), &import_path(&root, "second")))
+    verify_class_styles(&mut p, &result.manifest)
+    dir.remove_all(&root).unwrap()
+}
