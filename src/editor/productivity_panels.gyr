@@ -41,13 +41,13 @@ pub const WORK_SAVE: u8 = 15
 pub const WORK_REFRESH: u8 = 16
 pub const WORK_FILTER: u8 = 20
 
-pub const WORK_GRID: usize = 4
+pub const WORK_GRID: usize = 8
 pub const FILTER_NAMES: [&[u8]; 7] = ["Components", "Wires", "Net labels and ports", "Power symbols", "Notes", "Drawings", "Include locked items"]
 pub const FILTER_BITS: [u8; 7] = [FILTER_COMPONENTS, FILTER_WIRES, FILTER_LABELS, FILTER_POWER, FILTER_NOTES, FILTER_GRAPHICS, FILTER_LOCKED]
 
 pub struct WorkPanel {
     pub display: DisplaySettings,
-    pub input: [Cell; 4],
+    pub input: [Cell; WORK_GRID], pub appearance: FieldPlan,
     pub active: usize, pub caret: usize, pub anchor: usize,
     pub scope: usize, pub exact: bool, pub sensitive: bool,
     parent_row: usize, pub column: usize, pub selection_only: bool, pub vertical: bool,
@@ -59,14 +59,14 @@ pub struct WorkPanel {
 
 fn work_panel() -> WorkPanel {
     WorkPanel {
-        display: DEFAULT_DISPLAY, input: [[], [], [], []], active: 0, caret: 0, anchor: 0, scope: 0, exact: false, sensitive: false,
+        display: DEFAULT_DISPLAY, input: [[]; WORK_GRID], appearance: NO_FIELD_PLAN, active: 0, caret: 0, anchor: 0, scope: 0, exact: false, sensitive: false,
         parent_row: 0, column: 1, selection_only: false, vertical: false, sort: 0, descending: false,
         capturing: false, message: [], error: false,
         find: [], replacement: [], named_field: [], net_query: [], revision: 0, generation: 0, epoch: 0,
     }
 }
 
-pub fn productivity_menu(k: u8) -> bool { (k >= FIND_REPLACE && k <= SHORTCUTS) || k == DISPLAY || k == PROPERTY_NAMES }
+pub fn productivity_menu(k: u8) -> bool { (k >= FIND_REPLACE && k <= SHORTCUTS) || k == DISPLAY || k == PROPERTY_NAMES || k == FIELD_APPEARANCE }
 
 // One editor owns the native window. Keep large result sets outside its
 // stack frame. Reopening another sheet or changing history invalidates all
@@ -100,6 +100,7 @@ fn result_message(e: &mut Editor, count: usize) {
 
 fn work_field_count(k: u8) -> usize {
     match k {
+        FIELD_APPEARANCE => WORK_GRID,
         FIND_REPLACE => 2,
         PART_TABLE | PROJECT => 3,
         ANNOTATE | NET_NAVIGATOR | SHORTCUTS | DISPLAY | PROPERTY_NAMES => 1,
@@ -109,6 +110,7 @@ fn work_field_count(k: u8) -> usize {
 }
 
 pub fn work_field(e: &mut Editor, index: usize) {
+    if e.menu == FIELD_APPEARANCE && index == 0 && e.work.panel.appearance.invalid { return }
     e.marked.clear()
     e.selecting_text = false
     let v = &mut e.work.panel
@@ -121,6 +123,7 @@ pub fn work_field(e: &mut Editor, index: usize) {
 pub fn work_page(e: &Editor) -> usize {
     let height = (e.h - 32.0).min(686.0)
     if height < 290.0 { return 1 }
+    if e.menu == FIELD_APPEARANCE { return ((height - 216.0) / 42.0) as usize }
     ((height - 258.0) / 30.0) as usize
 }
 
@@ -174,6 +177,11 @@ fn keep_work_rows(e: &mut Editor) {
             source_rows[i].field = field
         } else if e.menu == PART_TABLE && q.len() > 0 {
             if first_match(&e.sheet, &e.sheet.parts[row.id], TEXT_ALL, q, false, false) == 0 { continue }
+        } else if e.menu == FIELD_APPEARANCE {
+            if !field_plan_current(e) { continue }
+            let p = &e.sheet.parts[e.selected]
+            let text = c.display_text(&e.sheet, p, &v.appearance.items[row.id])
+            if !matches(c.display_name(&e.sheet, p, row.id), q) && !matches(&text, q) { continue }
         } else if e.menu == PROPERTY_NAMES {
             if !matches(property_at(&e.sheet, row).name, q) { continue }
         } else if e.menu == NET_NAVIGATOR {
@@ -196,6 +204,8 @@ fn work_rows(e: &mut Editor) {
         for i in 0..e.sheet.parts.len() { source_rows.push(WorkRow { id: i, ..EMPTY_ROW }).unwrap() }
     } else if e.menu == PART_TABLE {
         table_rows(e)
+    } else if e.menu == FIELD_APPEARANCE && field_plan_current(e) {
+        for i in 0..e.work.panel.appearance.items.len() { source_rows.push(WorkRow { id: i, ..EMPTY_ROW }).unwrap() }
     } else if e.menu == PROPERTY_NAMES {
         property_rows(e)
     } else if e.menu == NET_NAVIGATOR {
@@ -233,6 +243,8 @@ fn set_integer(cell: &mut Cell, n: i64) {
 }
 
 fn open_work(e: &mut Editor, menu: u8) {
+    if menu == FIELD_APPEARANCE { start_appearance(e)
+        return }
     if menu == ARRAY && e.selected == NONE {
         note(e, "Select a source for the array first")
         return
@@ -242,7 +254,7 @@ fn open_work(e: &mut Editor, menu: u8) {
     let v = &mut e.work.panel
     v.message.clear()
     v.error = false
-    v.input = [[], [], [], []]
+    v.input = [[]; WORK_GRID]
     v.selection_only = false
     if menu == DISPLAY {
         v.display = e.work.display
@@ -347,6 +359,8 @@ fn toggle_filter(e: &mut Editor, i: usize) {
 
 pub fn work_scroll(e: &mut Editor, down: bool) {
     refresh_work(e)
+    if e.menu == FIELD_APPEARANCE { appearance_scroll(e, down)
+        return }
     if work_len(e) == 0 || e.work.panel.capturing { return }
     if e.menu == PART_TABLE && e.work.panel.active == 2 { return }
     if down {
@@ -366,6 +380,8 @@ pub fn work_button(e: &mut Editor, code: u8) {
         e.marked.clear()
         e.selecting_text = false
         e.menu = 0
+        return }
+    if e.menu == FIELD_APPEARANCE { appearance_button(e, code)
         return }
     if e.menu == DISPLAY { display_button(e, code)
         return }

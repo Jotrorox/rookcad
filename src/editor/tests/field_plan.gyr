@@ -1,0 +1,118 @@
+use editor as ed
+use circuit as c
+use str
+use fmt
+use win
+use win.Key
+
+fn appearance_fixture(e: &mut ed.Editor) {
+    caption_fixture(e)
+    var p = e.sheet.parts[0]
+    p.turn = 1
+    p.mirror = true
+    for j in 0..32 {
+        let name = fmt.text(n = 32, "Grade {}", j)
+        assert(c.set_field(&mut e.sheet, &mut p, fmt.bytes(&name), "industrial"))
+    }
+    e.sheet.parts[0] = p
+    ed.reset(e)
+    e.selected = 0
+    ed.action(e, ed.FIELD_APPEARANCE)
+    assert(ed.field_plan_current(e) && ed.work_len(e) == 36)
+}
+
+fn appearance_type(e: &mut ed.Editor, index: usize, text: &[u8]) {
+    ed.work_click_field(e, index)
+    ed.type_text(e, text)
+}
+
+#[test]
+fn appearance_changes_are_staged_together_across_pages_and_follow_symbol_axes() {
+    var e = ed.init()
+    appearance_fixture(&mut e)
+    ed.work_button(&mut e, ed.FL_SHOW)
+    ed.work_button(&mut e, ed.WORK_NEXT)
+    assert(e.row == ed.work_page(&e))
+    ed.work_button(&mut e, ed.FL_BOLD)
+    ed.work_button(&mut e, ed.WORK_PREVIOUS)
+    assert(e.row == 0)
+    appearance_type(&mut e, 0, "Grade 17")
+    let slot = 17 + c.FIELD_CUSTOM
+    assert(ed.work_len(&e) == 1 && e.work.panel.appearance.slot == slot)
+    ed.work_click_row(&mut e, 0, 0, true)
+    ed.work_button(&mut e, ed.FL_NAME)
+    ed.work_button(&mut e, ed.FL_ITALIC)
+    ed.work_button(&mut e, ed.FL_MANUAL)
+    ed.work_button(&mut e, ed.FL_VERTICAL)
+    ed.work_button(&mut e, ed.FL_TOP)
+    ed.work_button(&mut e, ed.FL_RIGHT)
+    ed.work_button(&mut e, ed.FL_FOLLOW)
+    appearance_type(&mut e, 1, "Noto Sans")
+    appearance_type(&mut e, 2, "1.25")
+    appearance_type(&mut e, 3, "0.997")
+    appearance_type(&mut e, 4, "0.16")
+    appearance_type(&mut e, 5, "#3abB64")
+    appearance_type(&mut e, 6, "-1.075")
+    assert(e.work.panel.appearance.invalid)
+    appearance_type(&mut e, 7, "0.1")
+    assert(!e.work.panel.appearance.invalid)
+    assert(e.sheet.parts[0].layout_count == 0 && !e.sheet.parts[0].captions.reference.hidden)
+    let _ = ed.key(&mut e, Key.Return, win.NO_MODS)
+    assert(e.menu == 0 && e.current == 1 && ed.patch_size(&e) == 1)
+    let p = e.sheet.parts[0]
+    let v = c.field_layout(&e.sheet, &p, slot)
+    assert(v.style.follows && p.captions.reference.hidden && !v.anchor.hidden)
+    assert(v.anchor.fixed && c.same(c.field_center(&p, v.anchor), c.nm(-1075000, 100000)))
+    let t = c.page_style(&p, v.style)
+    assert(t.height == 1250000 && t.width == 997000 && t.thickness == 160000 && t.ink == Some(0x3ABB64))
+    assert(t.rotated && t.manual && t.show_name && t.italic && str.eq(&t.face, "Noto Sans"))
+    assert(t.horizontal == c.ALIGN_END && t.vertical == c.ALIGN_START)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[0].layout_count == 0 && !e.sheet.parts[0].captions.reference.hidden)
+    ed.undo(&mut e, true)
+    assert(c.same_field_layout(&v, &c.field_layout(&e.sheet, &e.sheet.parts[0], slot)))
+}
+
+#[test]
+fn appearance_invalid_input_cannot_leak_or_target_another_field() {
+    var e = ed.init()
+    appearance_fixture(&mut e)
+    ed.work_button(&mut e, ed.FL_ITALIC)
+    appearance_type(&mut e, 2, "0")
+    assert(e.work.panel.appearance.invalid && e.work.panel.error)
+    ed.work_button(&mut e, ed.WORK_GO)
+    ed.work_click_row(&mut e, 2, 0, true)
+    assert(ed.field_plan_current(&e) && e.row == 0 && e.sheet.parts[0].layout_count == 0)
+    let _ = ed.key(&mut e, Key.Escape, win.NO_MODS)
+    assert(!e.work.panel.error && !e.work.panel.appearance.invalid && str.eq(&e.work.panel.input[2], "1.27"))
+    assert(e.work.panel.appearance.items[0].style.italic)
+    appearance_type(&mut e, 5, "#1000000")
+    assert(e.work.panel.appearance.invalid)
+    ed.work_button(&mut e, ed.WORK_RESET)
+    assert(!e.work.panel.appearance.invalid && !e.work.panel.appearance.items[0].style.italic)
+    ed.work_button(&mut e, ed.FL_BOLD)
+    let _ = ed.key(&mut e, Key.Escape, win.NO_MODS)
+    assert(e.menu == 0 && e.current == 0 && e.sheet.parts[0].layout_count == 0)
+    ed.action(&mut e, ed.FIELD_APPEARANCE)
+    ed.work_button(&mut e, ed.FL_SHOW)
+    e.selected = 1
+    ed.work_button(&mut e, ed.WORK_GO)
+    assert(e.work.panel.error && e.current == 0 && !e.sheet.parts[1].captions.reference.hidden)
+}
+
+#[test]
+fn appearance_place_unhides_a_hidden_field_only_after_placement() {
+    var e = ed.init()
+    appearance_fixture(&mut e)
+    ed.work_click_row(&mut e, c.FIELD_CUSTOM, 0, false)
+    ed.work_button(&mut e, ed.FL_PLACE)
+    assert(e.menu == 0 && ed.moving_slot(&e) == c.FIELD_CUSTOM && e.current == 0)
+    label_pointer(&mut e, c.pt(6, -7))
+    ed.press(&mut e, 1, false)
+    ed.release(&mut e)
+    let p = &e.sheet.parts[0]
+    let item = c.field_layout(&e.sheet, p, c.FIELD_CUSTOM)
+    assert(item.anchor.fixed && !item.anchor.hidden && c.same(c.field_center(p, item.anchor), c.pt(6, -7)))
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[0].layout_count == 0)
+}

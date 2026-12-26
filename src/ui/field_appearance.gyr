@@ -1,0 +1,145 @@
+use editor as ed
+use circuit as c
+use drawing as dr
+use gfx
+use fmt
+
+fn appearance_list_width(b: Button) -> f32 { (b.w * 0.294).round() }
+
+fn appearance_controls(items: &mut WorkControls, e: &ed.Editor, b: Button) {
+    if !ed.field_plan_current(e) { return }
+    let a = &e.work.panel.appearance
+    let item = &a.items[a.slot]
+    let t = c.page_style(&e.sheet.parts[e.selected], item.style)
+    let list = appearance_list_width(b)
+    let x = b.x + list + 44.0
+    let right = b.x + b.w - 22.0
+    let w = right - x
+    let y = b.y + b.h - 444.0
+    work_input(items, 0, "Find a property or value", b.x + 22.0, b.y + 84.0, list)
+    let pad = (w - 512.0) / 5.0
+    var u = x
+    work_control(items, ed.FL_SHOW, "Visible", u, y, 93.0 + pad, WORK_TOGGLE, !item.anchor.hidden)
+    u += 99.0 + pad
+    work_control(items, ed.FL_NAME, "Show name", u, y, 120.0 + pad, WORK_TOGGLE, t.show_name)
+    u += 126.0 + pad
+    work_control(items, ed.FL_BOLD, "Bold", u, y, 80.0 + pad, WORK_TOGGLE, t.bold)
+    u += 86.0 + pad
+    work_control(items, ed.FL_ITALIC, "Italic", u, y, 84.0 + pad, WORK_TOGGLE, t.italic)
+    u += 90.0 + pad
+    work_control(items, ed.FL_VERTICAL, "Vertical", u, y, right - u, WORK_TOGGLE, t.rotated)
+    let dim = ((w - 204.0) / 3.0).round()
+    work_input(items, 1, "KiCad font", x, y + 62.0, w - dim * 3.0 - 8.0)
+    work_input(items, 2, "Height · mm", right - dim * 3.0, y + 62.0, dim - 8.0)
+    work_input(items, 3, "Width · mm", right - dim * 2.0, y + 62.0, dim - 8.0)
+    work_input(items, 4, "Stroke · mm", right - dim, y + 62.0, dim)
+    let size = (w - 94.0) / 3.0
+    work_input(items, 5, "Color · RGB", x, y + 125.0, size - 8.0)
+    work_input(items, 6, "X offset · mm", x + size, y + 125.0, size - 8.0)
+    work_input(items, 7, "Y offset · mm", x + size * 2.0, y + 125.0, size - 8.0)
+    work_control(items, ed.FL_AUTO, "Auto", right - 94.0, y + 125.0, 94.0, WORK_NORMAL, !item.anchor.fixed)
+    let span = (w - 18.0) * 0.5
+    let unit = (span - 8.0) / 3.0
+    let other = right - span
+    work_control(items, ed.FL_LEFT, "Left", x, y + 187.0, unit, WORK_NORMAL, t.horizontal == c.ALIGN_START)
+    work_control(items, ed.FL_CENTER, "Center", x + unit + 4.0, y + 187.0, unit, WORK_NORMAL, t.horizontal == c.ALIGN_CENTER)
+    work_control(items, ed.FL_RIGHT, "Right", x + span - unit, y + 187.0, unit, WORK_NORMAL, t.horizontal == c.ALIGN_END)
+    work_control(items, ed.FL_TOP, "Top", other, y + 187.0, unit, WORK_NORMAL, t.vertical == c.ALIGN_START)
+    work_control(items, ed.FL_MIDDLE, "Middle", other + unit + 4.0, y + 187.0, unit, WORK_NORMAL, t.vertical == c.ALIGN_CENTER)
+    work_control(items, ed.FL_BOTTOM, "Bottom", right - unit, y + 187.0, unit, WORK_NORMAL, t.vertical == c.ALIGN_END)
+    work_control(items, ed.FL_FOLLOW, "Rotate with symbol", x, y + 234.0, span, WORK_TOGGLE, item.style.follows)
+    work_control(items, ed.FL_MANUAL, "Keep position on Arrange", other, y + 234.0, span, WORK_TOGGLE, t.manual)
+    work_control(items, ed.WORK_RESET, "Reset field", x, y + 376.0, 110.0, WORK_NORMAL, false)
+    work_control(items, ed.FL_PLACE, "Apply and move", right - 245.0, y + 376.0, 137.0, WORK_NORMAL, false)
+    work_control(items, ed.WORK_GO, "Apply", right - 100.0, y + 376.0, 100.0, WORK_PRIMARY, false)
+}
+
+fn appearance_row_box(b: Button, index: usize) -> Button {
+    Button { code: 0, x: b.x + 22.0, y: b.y + 128.0 + 42.0 * index as f32, w: appearance_list_width(b), h: 40.0 }
+}
+
+fn appearance_click(e: &mut ed.Editor, b: Button, clicks: u8) {
+    if !ed.field_plan_current(e) { return }
+    let first = ed.work_start(e)
+    for i in first..(first + ed.work_page(e)).min(ed.work_len(e)) {
+        let row = appearance_row_box(b, i - first)
+        if contains(row, e) {
+            ed.work_click_row(e, i, 0, if e.mx < row.x + 31.0 { clicks < 2 } else { clicks > 1 })
+            return
+        }
+    }
+}
+
+fn appearance_preview(d: &mut Draw, e: &ed.Editor, p: &c.Part, item: &c.FieldLayout, x: f32, y: f32, w: f32, h: f32) {
+    let v = c.display_text(&e.sheet, p, item)
+    let t = c.page_style(p, item.style)
+    rect(d, x, y, w, h, 6.0, 0x111823)
+    work_clip(d, x + 1.0, y + 1.0, w - 2.0, h - 2.0)
+    let cx = x + w * 0.5
+    let cy = y + h * 0.5
+    let scale = if t.width > 0 { t.width as f64 / t.height as f64 } else { 1.0 }
+    let max_size = (c.units(t.height) as f32 * 25.0).max(10.0).min(46.0)
+    let extent = if t.rotated { h - 12.0 } else { w - 16.0 }
+    let fit = extent / (run_width(d.mono, 40.0, &v) * scale as f32 / 40.0).max(1.0)
+    let fs = (fit.min(max_size) * d.scale).floor().max(7.5 * d.scale) / d.scale
+    let width = run_width(d.mono, fs * d.scale, &v) / d.scale * scale as f32
+    let (a, b) = c.display_midpoint(&t, 0.0, 0.0, width as f64, fs as f64)
+    let u = (cx - a as f32).min(x + w - 6.0).max(x + 6.0)
+    let z = (cy - b as f32).min(y + h - 6.0).max(y + 6.0)
+    ln(d, x, z, x + w, z, 1.0, 0x263645)
+    ln(d, u, y, u, y + h, 1.0, 0x263645)
+    if v.len() > 0 {
+        let ink = if item.slot == c.FIELD_REF { WARM } else if item.slot == c.FIELD_VALUE { FG } else { BLUE }
+        let color = if let Some(rgb) = t.ink { drawing_ink(rgb) } else { ink }
+        let paint = dr.TextPaint { color: color, horizontal: dr.CENTER, bold: t.bold, italic: t.italic, scale: scale }
+        let base = fs * 0.32
+        oriented_label(d, if t.rotated { cx + base } else { cx }, if t.rotated { cy } else { cy + base }, fs, &v, &paint, t.rotated)
+        gfx.ring(d.r, u * d.scale, z * d.scale, d.scale * 3.0, d.scale * 1.25, gfx.rgb(MINT))
+    } else { mono(d, cx, cy + 4.0, 12.5, "Empty field", MUTED, true) }
+    gfx.pop_clip(d.r)
+}
+
+fn draw_appearance(d: &mut Draw, e: &ed.Editor, b: Button) {
+    if !ed.field_plan_current(e) {
+        text(d, b.x + 22.0, b.y + 92.0, 14.0, "The component changed. Close this window and reopen it.", WARM)
+        return
+    }
+    let a = &e.work.panel.appearance
+    let v = &a.items[a.slot]
+    let p = &e.sheet.parts[e.selected]
+    let list = appearance_list_width(b)
+    let x = b.x + list + 44.0
+    let w = b.w - list - 66.0
+    let y = b.y + b.h - 444.0
+    let title = fmt.text(n = 256, "{}   /   {}", &c.display_text(&e.sheet, p, &c.default_layout(c.FIELD_REF)), c.display_name(&e.sheet, p, a.slot))
+    project_text(d, x, b.y + 34.0, w - 80.0, 14.0, fmt.bytes(&title), MINT)
+    rect(d, x - 11.0, b.y + 68.0, 1.0, b.h - 164.0, 0.0, EDGE)
+    let count = ed.work_len(e)
+    let first = ed.work_start(e)
+    let last = (first + ed.work_page(e)).min(count)
+    if count == 0 { text(d, b.x + 30.0, b.y + 158.0, 13.0, "No matching fields", MUTED) }
+    for i in first..last {
+        let row = appearance_row_box(b, i - first)
+        let id = ed.work_row(e, i).id
+        if id >= a.items.len() { continue }
+        let field = &a.items[id]
+        let active = id == a.slot
+        if active || contains(row, e) { rect(d, row.x, row.y, row.w, row.h, 5.0, if active { ACTIVE } else { HOVER }) }
+        work_tick(d, row.x + 8.0, row.y + 13.0, !field.anchor.hidden)
+        let label = c.display_name(&e.sheet, p, id)
+        let data = c.display_text(&e.sheet, p, &c.default_layout(id))
+        project_text(d, row.x + 31.0, row.y + 16.0, row.w - 39.0, 13.0, label, if active { MINT } else { FG })
+        project_text(d, row.x + 31.0, row.y + 32.0, row.w - 39.0, 11.5, if data.len() > 0 { &data } else { "Empty" }, MUTED)
+        if !c.same_field_layout(field, &c.field_layout(&e.sheet, p, id)) {
+            rect(d, row.x + row.w - 5.0, row.y + 9.0, 2.0, 22.0, 1.0, WARM)
+        }
+    }
+    let n = fmt.text(n = 64, "{}–{} of {}", (first + 1).min(count), last, count)
+    mono(d, b.x + 117.0, y + 396.0, 12.0, fmt.bytes(&n), MUTED, false)
+    appearance_preview(d, e, p, v, x, b.y + 68.0, w, y - b.y - 80.0)
+    text(d, x, y + 180.0, 12.0, "Horizontal alignment", MUTED)
+    text(d, x + (w + 18.0) * 0.5, y + 180.0, 12.0, "Vertical alignment", MUTED)
+    text(d, x, y + 294.0, 12.0, "Offsets start at the symbol origin. Positive X goes right and positive Y goes down.", MUTED)
+    text(d, x, y + 315.0, 12.0, "Leave optional values blank to use defaults. KiCad uses the font and stroke on export.", MUTED)
+    text(d, x, y + 336.0, 12.0, "The green circle marks the anchor. Apply and move places this field on the sheet.", MUTED)
+}

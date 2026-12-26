@@ -1,0 +1,257 @@
+use circuit as c
+use fmt
+use str
+use sexpr as sx
+
+pub const FIELD_APPEARANCE: u8 = 103
+pub const FL_SHOW: u8 = 40
+pub const FL_NAME: u8 = 41
+pub const FL_BOLD: u8 = 42
+pub const FL_ITALIC: u8 = 43
+pub const FL_VERTICAL: u8 = 44
+pub const FL_FOLLOW: u8 = 45
+pub const FL_MANUAL: u8 = 46
+pub const FL_AUTO: u8 = 47
+pub const FL_LEFT: u8 = 48
+pub const FL_CENTER: u8 = 49
+pub const FL_RIGHT: u8 = 50
+pub const FL_TOP: u8 = 51
+pub const FL_MIDDLE: u8 = 52
+pub const FL_BOTTOM: u8 = 53
+pub const FL_PLACE: u8 = 54
+
+// All edits in the panel are private until Apply. Slots are dense here
+// for fast paging, then compacted once into the immutable sheet arena.
+pub struct FieldPlan {
+    pub items: c.FieldLayouts, pub slot: usize,
+    uid: u64, revision: u64, pub invalid: bool,
+}
+const NO_FIELD_PLAN: FieldPlan = FieldPlan { items: [], slot: 0, uid: 0, revision: 0, invalid: false }
+
+pub fn field_plan_current(e: &Editor) -> bool {
+    let a = &e.work.panel.appearance
+    if e.menu != FIELD_APPEARANCE || a.revision != e.revision || e.selected >= e.sheet.parts.len() || a.slot >= a.items.len() { return false }
+    let p = &e.sheet.parts[e.selected]
+    p.uid == a.uid && !p.locked && c.display_count(&e.sheet, p) == a.items.len()
+}
+
+fn measure_cell(cell: &mut Cell, n: i64) {
+    var buf: [u8; ..1024] = []
+    field_metric(&mut buf, n)
+    let _ = set_cell(cell, &buf)
+}
+
+fn load_appearance(e: &mut Editor, slot: usize) {
+    let v = &mut e.work.panel
+    if slot >= v.appearance.items.len() || !field_plan_current(e) { return }
+    v.appearance.slot = slot
+    let item = v.appearance.items[slot]
+    let t = &item.style
+    for i in 1..WORK_GRID { v.input[i].clear() }
+    v.input[1].extend(&t.face)
+    measure_cell(&mut v.input[2], t.height)
+    if t.width > 0 { measure_cell(&mut v.input[3], t.width) }
+    if t.thickness > 0 { measure_cell(&mut v.input[4], t.thickness) }
+    if let Some(color) = t.ink {
+        let n = fmt.text(n = 8, "#{:06x}", color)
+        v.input[5].extend(fmt.bytes(&n))
+    }
+    if item.anchor.fixed {
+        let p = &e.sheet.parts[e.selected]
+        let q = c.field_center(p, item.anchor)
+        measure_cell(&mut v.input[6], q.x - p.at.x)
+        measure_cell(&mut v.input[7], q.y - p.at.y)
+    }
+    v.appearance.invalid = false
+    v.message.clear()
+    v.error = false
+}
+
+fn start_appearance(e: &mut Editor) {
+    if e.selected >= e.sheet.parts.len() || !c.physical(e.sheet.parts[e.selected].kind) {
+        note(e, "Select a component to edit field appearance")
+        return
+    }
+    let p = &e.sheet.parts[e.selected]
+    if p.locked { lock_warning(e)
+        return }
+    e.menu = FIELD_APPEARANCE
+    e.row = 0
+    let v = &mut e.work.panel
+    v.appearance = NO_FIELD_PLAN
+    v.appearance.uid = p.uid
+    v.appearance.revision = e.revision
+    for slot in 0..c.display_count(&e.sheet, p) {
+        v.appearance.items.push(c.field_layout(&e.sheet, p, slot)).unwrap()
+    }
+    v.input[0].clear()
+    work_field(e, WORK_GRID)
+    load_appearance(e, 0)
+    work_rows(e)
+}
+
+fn invalid_appearance(e: &mut Editor, text: &[u8]) -> bool {
+    e.work.panel.appearance.invalid = true
+    work_message(e, text, true)
+    false
+}
+
+fn optional_dimension(text: &[u8]) -> i64 {
+    if text.len() == 0 { 0 } else { sx.millimetres(text).unwrap_or(-1) }
+}
+
+fn update_appearance(e: &mut Editor) -> bool {
+    if !field_plan_current(e) { return invalid_appearance(e, "The component changed. Close this window and reopen it.") }
+    let v = &mut e.work.panel
+    let a = &mut v.appearance
+    var item = a.items[a.slot]
+    let t = &mut item.style
+    if v.input[1].len() > 128 { return invalid_appearance(e, "Use a KiCad font name of at most 128 UTF-8 bytes.") }
+    t.face.clear()
+    t.face.extend(&v.input[1])
+    t.height = optional_dimension(&v.input[2])
+    t.width = optional_dimension(&v.input[3])
+    t.thickness = optional_dimension(&v.input[4])
+    if t.height <= 0 || t.height > 20000000 { return invalid_appearance(e, "Height must be greater than zero and at most 20 mm.") }
+    if t.width < 0 || t.width > 20000000 || t.thickness < 0 || t.thickness > 20000000 {
+        return invalid_appearance(e, "Enter width and stroke up to 20 mm, or leave them blank for automatic sizing.")
+    }
+    let color = &v.input[5]
+    if color.len() == 0 { t.ink = None } else {
+        let start: usize = if color[0] == 35 { 1 } else { 0 }
+        let rgb = str.parse_hex(&color[start..color.len()]).unwrap_or(0xFFFFFFF)
+        if color.len() != start + 6 || rgb > 0xFFFFFF { return invalid_appearance(e, "Use six RGB digits such as #599bc4, or clear the color.") }
+        t.ink = Some(rgb)
+    }
+    let hidden = item.anchor.hidden
+    if v.input[6].len() == 0 && v.input[7].len() == 0 { item.anchor = c.AUTO_ANCHOR } else {
+        let dx = sx.millimetres(&v.input[6]).unwrap_or(3 * c.LIMIT)
+        let dy = sx.millimetres(&v.input[7]).unwrap_or(3 * c.LIMIT)
+        if dx < -2 * c.LIMIT || dx > 2 * c.LIMIT || dy < -2 * c.LIMIT || dy > 2 * c.LIMIT {
+            return invalid_appearance(e, "Enter both offsets in mm, or clear both for automatic placement.")
+        }
+        let p = &e.sheet.parts[e.selected]
+        let q = c.nm(p.at.x + dx, p.at.y + dy)
+        if !c.inside(q) { return invalid_appearance(e, "The field anchor must be within the sheet coordinate range.") }
+        item.anchor = c.position_field(p, q)
+    }
+    item.anchor.hidden = hidden
+    a.items[a.slot] = item
+    a.invalid = false
+    v.message.clear()
+    v.error = false
+    true
+}
+
+fn appearance_row(e: &mut Editor, index: usize, active: bool) {
+    if !field_plan_current(e) || e.work.panel.appearance.invalid || index >= work_len(e) { return }
+    let slot = work_row(e, index).id
+    e.row = index
+    work_field(e, WORK_GRID)
+    load_appearance(e, slot)
+    if active {
+        let v = &mut e.work.panel.appearance.items[slot]
+        v.anchor.hidden = !v.anchor.hidden
+    }
+}
+
+fn appearance_input(e: &mut Editor) {
+    let v = &mut e.work.panel
+    if v.active == 0 {
+        e.row = 0
+        keep_work_rows(e)
+        if work_len(e) > 0 { load_appearance(e, work_row(e, 0).id) }
+    } else { let _ = update_appearance(e) }
+}
+
+fn commit_appearance(e: &mut Editor, place: bool) {
+    if !field_plan_current(e) || e.work.panel.appearance.invalid { return }
+    let a = &e.work.panel.appearance
+    let slot = a.slot
+    let id = e.selected
+    var p = e.sheet.parts[id]
+    var rows: c.FieldLayouts = []
+    var changed = false
+    for v in &a.items {
+        let old = c.field_layout(&e.sheet, &e.sheet.parts[id], v.slot)
+        if !c.same_field_layout(&old, &v) { changed = true }
+        if !c.stage_layout(&mut p, &mut rows, v) {
+            work_message(e, "Check field coordinates and formatting before applying.", true)
+            return
+        }
+    }
+    if changed {
+        if !c.store_layouts(&mut e.sheet, &mut p, &rows) {
+            work_message(e, "Could not store field settings. No changes were made.", true)
+            return
+        }
+        e.sheet.parts[id] = p
+        publish(e, Changes.Property(id))
+    }
+    cancel(e)
+    if place {
+        clear_group(e)
+        e.selected = id
+        e.caption_slot = slot
+        e.tool = if slot == c.FIELD_REF { MOVE_REFERENCE } else if slot == c.FIELD_VALUE { MOVE_VALUE } else { MOVE_PROPERTY }
+    }
+}
+
+fn appearance_button(e: &mut Editor, code: u8) {
+    if !field_plan_current(e) {
+        work_message(e, "This component has changed. Close this window and reopen it.", true)
+        return
+    }
+    let a = &mut e.work.panel.appearance
+    let slot = a.slot
+    if code == WORK_RESET {
+        a.items[slot] = c.default_layout(slot)
+        work_field(e, WORK_GRID)
+        load_appearance(e, slot)
+        return
+    }
+    if code == FL_AUTO {
+        e.work.panel.input[6].clear()
+        e.work.panel.input[7].clear()
+        if update_appearance(e) { work_field(e, WORK_GRID) }
+        return
+    }
+    if a.invalid { return }
+    if code == WORK_GO || code == FL_PLACE { commit_appearance(e, code == FL_PLACE)
+        return }
+    if code == WORK_NEXT || code == WORK_PREVIOUS {
+        let n = work_len(e)
+        let page = work_page(e)
+        let start = work_start(e)
+        if code == WORK_NEXT && start + page < n { appearance_row(e, start + page, false) }
+        if code == WORK_PREVIOUS && start > 0 { appearance_row(e, start - page, false) }
+        return
+    }
+    let v = &mut a.items[slot]
+    let p = &e.sheet.parts[e.selected]
+    let follows = v.style.follows
+    var t = c.page_style(p, v.style)
+    match code {
+        FL_SHOW => { v.anchor.hidden = !v.anchor.hidden }
+        FL_NAME => { t.show_name = !t.show_name }
+        FL_BOLD => { t.bold = !t.bold }
+        FL_ITALIC => { t.italic = !t.italic }
+        FL_MANUAL => { t.manual = !t.manual }
+        FL_VERTICAL => { t.rotated = !t.rotated }
+        FL_LEFT => { t.horizontal = c.ALIGN_START }
+        FL_CENTER => { t.horizontal = c.ALIGN_CENTER }
+        FL_RIGHT => { t.horizontal = c.ALIGN_END }
+        FL_TOP => { t.vertical = c.ALIGN_START }
+        FL_MIDDLE => { t.vertical = c.ALIGN_CENTER }
+        FL_BOTTOM => { t.vertical = c.ALIGN_END }
+        _ => {}
+    }
+    v.style = if follows != (code == FL_FOLLOW) { c.symbol_style(p, t) } else { t }
+    work_field(e, WORK_GRID)
+}
+
+fn appearance_scroll(e: &mut Editor, down: bool) {
+    if !field_plan_current(e) || e.work.panel.appearance.invalid { return }
+    if down && e.row + 1 < work_len(e) { appearance_row(e, e.row + 1, false) }
+    if !down && e.row > 0 { appearance_row(e, e.row - 1, false) }
+}
