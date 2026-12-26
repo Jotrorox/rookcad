@@ -1,0 +1,194 @@
+use circuit as c
+use editor as ed
+use str
+use fmt
+use os.file
+use os.dir
+use collections.map
+
+struct Search {
+    field: u8, find: [u8; ..384], sub: [u8; ..384], exact: bool,
+}
+struct Created { path: Path, updated: u64, bytes: u64 }
+
+fn change<n: usize>(value: &mut [u8; ..n], search: &Search) -> bool {
+    if search.exact && !str.eq(value, &search.find) { return true }
+    var tmp: [u8; ..n] = []
+    var i: usize = 0
+    while let Some(k) = str.find_str(&value[i..value.len()], &search.find) {
+        if tmp.len() + k + search.sub.len() > n { return false }
+        tmp.extend(&value[i..i + k])
+        tmp.extend(&search.sub)
+        i += k + search.find.len()
+    }
+    if i == 0 { return true }
+    if tmp.len() + value.len() - i > n { return false }
+    tmp.extend(&value[i..value.len()])
+    value = tmp
+    true
+}
+
+// Expand only bindings affected by the rename. Explicitly quoting every
+// changed member prevents punctuation in a new name changing bus width.
+fn rename_binding(p: &Project, value: &mut Expression, search: &Search, qualified: bool) -> bool {
+    var start: usize = 0
+    if qualified { let (_, pos) = scope(p, value)
+        start = pos }
+    let body = &value[start..value.len()]
+    var dst: Expression = []
+    dst.extend(&value[0..start])
+    if qualified && find_net(p, value).is_some() {
+        var label: Name = []
+        if !assign(&mut label, body) || !change(&mut label, search) || !nonempty(&label) || start + label.len() > 512 {
+            return false
+        }
+        dst.extend(&label)
+        value = dst
+        return true
+    }
+    var members: [Name; >..<] = []
+    if !expand(p, body, &mut members) { return false }
+    var changed = false
+    for i in 0..members.len() {
+        let old = members[i]
+        if !change(&mut members[i], search) || !nonempty(&members[i]) { return false }
+        if !str.eq(&old, &members[i]) { changed = true }
+    }
+    if !changed { return true }
+    if members.len() > 1 { if dst.push(123).is_none() { return false } }
+    for i in 0..members.len() {
+        if i > 0 && dst.push(32).is_none() { return false }
+        let name = &members[i]
+        let quote = !token(name)
+        if str.find(name, 96).is_some() || dst.len() + name.len() + if quote { 2 } else { 0 } > 512 { return false }
+        if quote { dst.push(96).unwrap() }
+        dst.extend(name)
+        if quote { dst.push(96).unwrap() }
+    }
+    if members.len() > 1 && dst.push(125).is_none() { return false }
+    value = dst
+    true
+}
+
+fn update_bindings(p: &Project, copy: &mut Project, search: &Search) -> bool {
+    for i in 0..copy.globals.len() {
+        if !change(&mut copy.globals[i], search) || !nonempty(&copy.globals[i]) { return false }
+        for j in 0..i { if str.eq(&copy.globals[i], &copy.globals[j]) { return false } }
+    }
+    for i in 0..copy.ports.len() {
+        let t = &mut copy.ports[i]
+        if !rename_binding(p, &mut t.local, search, false) || !rename_binding(p, &mut t.parent, search, false) { return false }
+    }
+    for i in 0..copy.aliases.len() {
+        if !rename_binding(p, &mut copy.aliases[i].members, search, false) { return false }
+    }
+    for i in 0..copy.assignments.len() {
+        if !rename_binding(p, &mut copy.assignments[i].signal, search, true) { return false }
+    }
+    for i in 0..copy.pairs.len() {
+        let pair = &mut copy.pairs[i]
+        if !rename_binding(p, &mut pair.positive, search, true) || !rename_binding(p, &mut pair.negative, search, true) { return false }
+    }
+    var members: [Name; >..<] = []
+    for alias in &copy.aliases { if !expand(copy, &alias.members, &mut members) { return false } }
+    true
+}
+
+fn override_field(key: &[u8]) -> u8 {
+    if str.eq_ignore_case(key, "Value") { return ed.VALUE }
+    if str.eq_ignore_case(key, "Footprint") { return ed.FOOTPRINT }
+    if str.eq_ignore_case(key, "MPN") { return ed.MPN }
+    if str.eq_ignore_case(key, "DNP") || str.eq_ignore_case(key, "ExcludeBOM") { return 0 }
+    ed.TEXT_CUSTOM
+}
+
+fn same_network(before: &Project, after: &Project) -> bool {
+    if before.nets.len() != after.nets.len() || before.pins.len() != after.pins.len() ||
+        before.labels.len() != after.labels.len() || before.wires.len() != after.wires.len() ||
+        before.components.len() != after.components.len() { return false }
+    // Project vertices are encountered in drawing order, independent of
+    // names. Check every conductor and its class, not just pin counts.
+    for i in 0..before.pins.len() {
+        let a = &before.pins[i]
+        let b = &after.pins[i]
+        if a.net != b.net || a.component != b.component || !str.eq(&a.number, &b.number) { return false }
+    }
+    for i in 0..before.components.len() {
+        if before.components[i].uid != after.components[i].uid || before.components[i].sheet != after.components[i].sheet { return false }
+    }
+    for i in 0..before.labels.len() { if before.labels[i].net != after.labels[i].net { return false } }
+    for i in 0..before.wires.len() { if before.wires[i].net != after.wires[i].net { return false } }
+    for i in 0..before.nets.len() {
+        let a = &before.nets[i]
+        let b = &after.nets[i]
+        if a.class != b.class || a.pair != b.pair || a.global != b.global { return false }
+    }
+    true
+}
+
+fn copy_edits(p: &mut Project, base: &[u8], search: &Search, made: &mut [Created; >..]) -> bool {
+    var staged = empty()
+    copy_manifest(&mut staged, p)
+    var seen: [map.Slot<&[u8], usize>; >..] = []
+    var changed: usize = 0
+    var source = c.empty()
+    for i in 0..p.sheets.len() {
+        let name = &p.sheets[i].file
+        if let Some(first) = map.get(&seen, name) {
+            staged.sheets[i].file = staged.sheets[first].file
+            continue
+        }
+        let _ = map.insert(&mut seen, name, i)
+        if !read_raw(&mut staged, i, &mut source) { return fail(p, &staged.error) }
+        let count = match ed.replace_text(&mut source, search.field, &search.find, &search.sub, search.exact, true) {
+            Some(n) => n, None => return problem(p, "Invalid replacement on ", &p.sheets[i].id)
+        }
+        changed += count
+        var tmp: [u8; 64] = undefined
+        let n = fmt.write(&mut tmp, "Source-{}.rooksch", made.len() + 1).unwrap()
+        let destination = file_at(base, &tmp[0..n])
+        if !c.valid(&source) || !new_sheet(&source, &destination) { return fail(p, "Cannot write updated sheet") }
+        let stat = match file.stat(&destination) {
+            Ok(stat) => stat, Err(_) => return fail(p, "Cannot check updated sheet")
+        }
+        made.push(Created { path: destination, updated: stat.mtime, bytes: stat.size })
+        staged.sheets[i].file = destination
+    }
+    for i in 0..staged.overrides.len() {
+        let v = &mut staged.overrides[i]
+        let field = override_field(&v.field)
+        if field == 0 || (field != search.field && search.field != ed.TEXT_ALL) { continue }
+        if !change(&mut v.value, search) { return fail(p, "Replacement exceeds parameter capacity") }
+        if !str.eq(&v.value, &p.overrides[i].value) { changed += 1 }
+    }
+    if changed == 0 { return fail(p, "No matching values changed") }
+    if search.field == ed.TEXT_ALL || search.field == ed.TEXT_LABELS {
+        if !update_bindings(p, &mut staged, search) { return fail(p, "Replacement would invalidate a project interface") }
+    }
+    if !compile(&mut staged) { return fail(p, &staged.error) }
+    if staged.errors > 0 || !same_network(p, &staged) {
+        return fail(p, "Replacement would alter connectivity or introduce electrical errors")
+    }
+    if !current_project(p) || !current_project(&staged) { return fail(p, "A source changed during replacement") }
+    write(&staged, &file_at(base, "Project.rookpro")) || fail(p, "Cannot create updated project")
+}
+
+// Create a separate portable project. Shared drawings are written exactly
+// once. Publishing the manifest last keeps partial jobs from being opened.
+pub fn replace_project(p: &mut Project, folder: &[u8], field: u8, find: &[u8], replacement: &[u8], exact: bool) -> bool {
+    if p.overlay { return fail(p, "Save the active project sheet before replacing text") }
+    var search = Search { field: field, find: [], sub: [], exact: exact }
+    if field == ed.REF || find.len() == 0 || !clean(find) || !clean(replacement) ||
+        !assign(&mut search.find, find) || !assign(&mut search.sub, replacement) {
+        return fail(p, "Invalid project text replacement")
+    }
+    if !compile(p) { return false }
+    if p.errors > 0 { return fail(p, "Resolve project errors before replacing text") }
+    let base = match resolve("", folder) { Some(name) => name, None => return fail(p, "Invalid output directory") }
+    if base.len() > 1980 || dir.create(&base).is_err() { return fail(p, "Choose a new writable directory") }
+    var made: [Created; >..] = []
+    if copy_edits(p, &base, &search, &mut made) { return true }
+    for item in &made { if current(&item.path, item.updated, item.bytes) { let _ = file.remove(&item.path) } }
+    let _ = dir.remove(&base)
+    false
+}
