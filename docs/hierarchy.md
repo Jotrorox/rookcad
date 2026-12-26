@@ -25,6 +25,13 @@ inspect `J2.1` or `R201.1`. The navigator also shows label locations.
 The **Checks** tab evaluates the project with unsaved edits from the
 current drawing. Saved siblings supply the rest of the circuit.
 
+The footer shows **Sheet** and **Project** results separately. Click each
+to inspect that scope. Project checks run in the background after a short
+pause in editing. The checker uses the last committed edit, skips transient
+drag previews and watches the manifest and sibling files for changes.
+If the project becomes unavailable, click its status to see the error.
+The active drawing stays in memory until you explicitly reload it.
+
 The equivalent terminal workflow is
 
 ```sh
@@ -397,7 +404,10 @@ and diagnostics together, even with electrical errors. This is a review
 snapshot. For instance, compare the `nets[].pins` groups against another
 editor after importing a design with missing footprints. Each issue records
 its severity, message, drawing coordinates in nanometres and, when available,
-sheet instance and object ID. `errors` and `warnings` count all findings.
+sheet instance, object ID, reference, unit, rule, pad or wire end. The
+`target` field identifies a reviewable issue. The `exclusions` array
+includes the reason and whether the target still exists.
+`errors` and `warnings` count all findings.
 `truncated` indicates that the list omits some findings. The command succeeds
 when it can compile the project and create a fresh file. Use
 `--project-check` for a failing exit status on electrical errors.
@@ -416,7 +426,9 @@ matrix and exclusions on the drawing that owns the reported terminal.
 Conflicting pairs are checked in manifest order and then in drawing order.
 The later terminal receives the most severe applicable conflict. Power
 flags count as sources in that same order. Repeated instances inherit the
-drawing's exclusions by persistent component ID and pad number.
+drawing's exclusions by persistent component ID and pad number. You can
+also [exclude a finding on one instance](electrical-rules.md#review-one-project-instance)
+from **Checks** and restore it from **Exclusions**.
 
 Each project net gets at most one undriven input and one missing power
 source result. These point to the first unwaived terminal with the highest

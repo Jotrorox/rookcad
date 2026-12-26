@@ -42,7 +42,7 @@ review. Reasons are single-line UTF-8 text up to 256 bytes.
 | --- | --- |
 | Error | Duplicate reference or pad, conflicting labels, connected no-connect pin, multiple strong drivers, unresolved symbol, missing footprint, inconsistent package units |
 | Warning | Dangling wire, open pin, unpowered supply, empty value, missing unit, undriven input, incompatible switched outputs, unattached power flag or no-connect marker |
-| Ignored | Off-grid symbol origin, unattached label or port, unspecified electrical type |
+| Ignored | Off-grid symbol origins or electrical endpoints, unattached labels, unspecified electrical types, isolated wire runs, four-way wire junctions and the signal-name checks below |
 
 A lone input can have both an open-pin and an undriven-input result. Adding
 a label can resolve the first while the net still lacks a driver. A power
@@ -51,6 +51,12 @@ do not create a shared net. Legacy hidden power inputs with a nonempty pin
 name other than `~` join the same named rail. The off-grid rule checks
 the current snap grid and ignores drawing annotations.
 
+The input check accepts a signal or power output, a bidirectional or
+tri-state driver, or a passive bias. An open-collector output alone still
+needs a source or pull-up. A supply symbol with **Require source** enabled
+acts as a power input. The checker looks for a power output or a power flag
+on the entire net, including connected sheets.
+
 The pin matrix covers 12 types. The default checks strong outputs against
 one another. It warns about a strong output paired with a switched output,
 a power output driving a bidirectional pin and an open collector paired
@@ -58,6 +64,29 @@ with an open emitter. Independent checks still apply to
 no-connect markers and power inputs. [Project checks](hierarchy.md) resolve
 drivers across sheet boundaries. Run them before releasing a design with
 sheet ports. A local sheet can legitimately depend on a source on another page.
+
+## Wiring and signal names
+
+Use **Configure electrical rules** to enable the following optional checks.
+The table uses the same keys as `--set-rule` and JSON reports.
+
+| Rule | What to inspect |
+| --- | --- |
+| `off_grid_endpoint` | Electrical pins, wire ends, bus segments and entry ends off the connection grid. A symbol reports its first unwaived contact. |
+| `isolated_wire` | An unnamed run with no terminals, including a run made of several bends. |
+| `four_way_junction` | A junction with four connected wire arms. A crossing without a junction is ignored. |
+| `label_without_connection` | A free label anchor, a label on a net without terminals or a bus breakout without a local destination. A child sheet pin can be a destination. |
+| `label_one_pin` | A single local label with one terminal and no intentional open mark. |
+| `single_global_label` | A global label with just one occurrence. |
+| `local_global_collision` | A local label using the same spelling as a global label or power net. |
+| `similar_labels` | Signal names that differ only by ASCII case. |
+| `similar_power` | Power names that differ only by ASCII case. |
+| `similar_label_and_power` | A label and a power name that differ only by ASCII case. |
+
+Name checks compare exact spellings without renaming or joining conductors.
+Generated sheet contacts and unused synthetic bus entries do not count as
+authored names. The project checker resolves names and terminal counts
+across instances, so a sheet report can differ from the project report.
 
 ## Intentional open ends
 
@@ -88,7 +117,7 @@ rule IDs, roles, duplicate settings and exception targets before applying
 the file. Keep the `exclusions` array empty for a settings template intended
 for other designs.
 
-The CLI creates new outputs. It leaves existing files untouched.
+The single-sheet commands below create new files and leave existing outputs untouched.
 
 ```sh
 ./rookcad --erc-report examples/supply.rooksch
@@ -115,13 +144,49 @@ Use `--check` as the pass/fail command in a build. It also checks assigned
 contains errors. Rule settings and exclusions affect RookCAD's checks.
 KiCad runs its own checks on exported files.
 
+## Review one project instance
+
+Use the **Project** result in the footer to open **Checks**. Select a row
+with the arrow keys or its **…** menu. Choose **Exclude…**, enter a reason
+and press **Enter**. Save the active drawing first. The editor checks that
+the result, location and project are still current. The exception is saved
+in the project's instance record. Another channel using the same drawing
+retains its checks. Project structure problems such as a missing port
+binding have no exclusion action.
+
+The **Exclusions** tab shows the rule, reason and instance. Click an entry
+to locate the object. **Restore…** re-enables the check, including when a
+target has been deleted. A source drawing's own exclusions continue to
+apply to all its instances. Manage those in **Electrical exclusions** on
+the drawing itself.
+
+To do the same from the terminal, copy the exact target string from
+`--project-check --targets` or the `target` field of a project report.
+Quote the string so spaces in instance names or pad numbers are preserved.
+The exclude and restore commands update the named manifest in place.
+
+```sh
+./rookcad --project-check board.rookpro --targets
+./rookcad --project-report board.rookpro review.json
+./rookcad --project-exclude board.rookpro "$target" "Test fixture supplies this rail"
+./rookcad --project-exclusions board.rookpro
+./rookcad --project-restore board.rookpro "$target"
+```
+
+The target includes the instance path, persistent object ID, rule and
+applicable pin number or wire end. Row numbers and reference changes
+do not affect it. Renaming a branch preserves existing decisions and
+changes the target strings. A newly duplicated channel needs a fresh review.
+
 ## KiCad project rules
 
 A project import reads the sibling `.kicad_pro` once. All sheet instances
 start with the same imported electrical policy. RookCAD maps the settings
 for duplicate references, conflicting net names, open pins, dangling
 wire ends, undriven input and supply pins, missing units, connected
-no-connect flags and detached no-connect flags. Other KiCad checks, such
+no-connect flags, detached no-connect flags and the optional wiring and
+name checks above. Imported connection-grid spacing is retained. Other
+KiCad checks, such
 as library synchronization, have separate semantics. Foreign exclusions
 trigger an import warning and must be reviewed before waiving issues.
 
@@ -134,5 +199,5 @@ Standalone and project bundles write the corresponding explicit settings
 to `RookCAD.kicad_pro`. Changing a matrix entry or a pair rule exports
 the effective pin matrix. Unmodified designs leave KiCad defaults in place.
 When multiple native sheets have different policies the top sheet determines
-the exported project policy. Native object exclusions stay in the original
-sheets. Use the independent ERC report from each editor before release.
+the exported project policy. Native exceptions stay with the source
+sheet or project instance. Use the independent ERC report from each editor before release.
