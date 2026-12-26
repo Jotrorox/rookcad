@@ -1,0 +1,262 @@
+// The UI compiles one immutable model, including its resolved nets, before
+// launching a run. The worker never reads mutable editor state or the user's
+// setup file. The four queue payload types are private to this operation.
+use circuit as c
+use thread
+use mem
+use scheduling
+
+pub struct Worker { handle: Option<thread.Thread>, pub running: usize, pub trials: usize, pub stopping: bool }
+pub fn worker() -> Worker { Worker { handle: None, running: 0, trials: 0, stopping: false } }
+pub fn busy(w: &Worker) -> bool { w.handle.is_some() }
+
+struct Block { bytes: [u8; 4096], length: usize }
+// Only the numeric ranges and canonical SPICE name are needed after
+// validation. Mapped queue elements must use fixed-size arrays.
+struct Element {
+    spice: [u8; 64], length: usize, first: usize, end: usize,
+    offset: usize, limit: usize, sensor: u8,
+}
+
+fn pack_devices(out: &mut mem.Buffer<Element>, p: &Plan) -> bool {
+    if mem.try_reserve(out, p.devices.len()).is_err() { return false }
+    for device in &p.devices {
+        var entry = Element { spice: [0; 64], length: device.spice.len(), first: device.first, end: device.end,
+            offset: device.offset, limit: device.limit, sensor: if device.sensor { 1 } else { 0 } }
+        for i in 0..entry.length { entry.spice[i] = device.spice[i] }
+        if mem.try_push(out, entry).is_err() { return false }
+    }
+    true
+}
+struct NodeId { id: u32 }
+struct Request {
+    bin: Path, folder: Path, title: Label, analysis: u8, axis: Label, logarithmic: bool, sweep: Sweep,
+    probes: [Probe; ..MAX_PROBES], vectors: [Vector; ..MAX_PROBES * 2],
+}
+struct CancelSimulation { stop: bool }
+struct Progress { trial: usize }
+
+// Keep exact simulation samples for cursor measurements. Plot drawing
+// reduces densely sampled traces to per-pixel extrema, never for export.
+pub struct Reading { pub x: f64, pub re: f64, pub im: f64 }
+struct Series { offset: usize, count: usize }
+struct RunList { rows: [Series; ..MAX_CASES] }
+struct Reply { status: Status, runs: RunList }
+const NO_RUNS: RunList = RunList { rows: [] }
+
+static var points: [Reading; ..MAX_VALUES] = []
+static var spans: RunList = NO_RUNS
+static var description: Request = Request {
+    bin: [], folder: [], title: [], analysis: 0, axis: [], logarithmic: false,
+    sweep: Sweep { id: [], index: 0, values: [] }, probes: [], vectors: [],
+}
+static var multiplier: u8 = 0
+
+pub fn result_cases() -> usize { spans.rows.len() }
+pub fn result_channels() -> usize { description.probes.len() }
+pub fn result_label(channel: usize) -> &[u8] { &description.probes[channel].name }
+pub fn result_current(channel: usize) -> bool { description.probes[channel].amps }
+pub fn result_length(run: usize) -> usize { spans.rows[run].count }
+pub fn result_title() -> &[u8] { &description.title }
+pub fn result_axis() -> &[u8] { &description.axis }
+pub fn result_mode() -> u8 { description.analysis }
+pub fn result_log() -> bool { description.logarithmic }
+pub fn result_setup() -> &[u8] { &description.folder }
+pub fn result_sweep() -> &[u8] { &description.sweep.id }
+pub fn result_setting(run: usize) -> f64 { description.sweep.values[run] }
+pub fn result_unit() -> &[u8] { match multiplier { b'C' => "F", b'L' => "H", _ => "Ω" } }
+pub fn reading(run: usize, channel: usize, time: usize) -> Reading {
+    let line = spans.rows[run]
+    points[line.offset + time * description.probes.len() + channel]
+}
+
+fn append_records(p: &Plan, v: &Wave, runs: &mut RunList, target: &mut mem.Buffer<Reading>) -> Result<(), Status> {
+    let row = Series { offset: mem.len(target), count: v.x.len() }
+    let full = fail("Insufficient memory for the native waveform display.")
+    if mem.try_reserve(target, v.y.len()).is_err() { return Err(full) }
+    for i in 0..v.x.len() {
+        for j in 0..p.probes.len() {
+            let item = v.y[i * p.probes.len() + j]
+            if mem.try_push(target, Reading { x: v.x[i], re: item.re, im: item.im }).is_err() { return Err(full) }
+        }
+    }
+    runs.rows.push(row).unwrap()
+    Ok(())
+}
+
+pub fn clear_results() {
+    points.clear()
+    spans = NO_RUNS
+    description.probes.clear()
+    description.folder.clear()
+    description.sweep.values.clear()
+    description.sweep.id.clear()
+}
+
+fn send_text(out: &mut mem.Buffer<Block>, bytes: &[u8]) -> bool {
+    var i: usize = 0
+    loop {
+        let n = (bytes.len() - i).min(4096)
+        var chunk = Block { bytes: [0; 4096], length: n }
+        for k in 0..n { chunk.bytes[k] = bytes[i + k] }
+        if mem.try_push(out, chunk).is_err() { return false }
+        if n < 4096 { break }
+        i += n
+    }
+    true
+}
+
+fn read_text(out: &mut [u8; >..], packets: &mem.Buffer<Block>, pos: &mut usize) {
+    loop {
+        let b = &mem.values(packets)[pos]
+        pos += 1
+        out.extend(&b.bytes[0..b.length])
+        if b.length < 4096 { break }
+    }
+}
+
+fn receive_plan(p: &mut Plan, req: &Request, setup: &mut [u8; >..]) {
+    p.title = req.title
+    p.analysis = req.analysis
+    p.axis = req.axis
+    p.logarithmic = req.logarithmic
+    p.sweep = req.sweep
+    for item in &req.probes { p.probes.push(item) }
+    for item in &req.vectors { p.vectors.push(item) }
+    let args = thread.qget<mem.Buffer<Block>>()
+    var i: usize = 0
+    read_text(setup, &args, &mut i)
+    read_text(&mut p.definitions, &args, &mut i)
+    read_text(&mut p.command, &args, &mut i)
+    read_text(&mut p.parameters, &args, &mut i)
+    let _ = mem.release(args)
+    let nodes = thread.qget<mem.Buffer<NodeId>>()
+    for item in mem.values(&nodes) { p.nodes.push(item.id) }
+    let _ = mem.release(nodes)
+    let devices = thread.qget<mem.Buffer<Element>>()
+    for item in mem.values(&devices) {
+        var spice: Name = []
+        spice.extend(&item.spice[0..item.length])
+        p.devices.push(Device { id: [], spice: spice, kind: spice[0], first: item.first, end: item.end,
+            offset: item.offset, limit: item.limit, sensor: item.sensor != 0 })
+    }
+    let _ = mem.release(devices)
+}
+
+fn canceled(interactive: bool) -> bool {
+    if !interactive { return false }
+    var stop = CancelSimulation { stop: false }
+    thread.qpoll(&mut stop) && stop.stop
+}
+
+fn notify(trial: usize) { let _ = thread.qoffer(Progress { trial: trial + 1 }) }
+
+#[thread]
+fn background() {
+    scheduling.worker_priority()
+    let req = thread.qget<Request>()
+    var setup: [u8; >..] = []
+    var p = plan()
+    receive_plan(&mut p, &req, &mut setup)
+    var samples = mem.empty<Reading>()
+    var runs = NO_RUNS
+    let result = perform(&p, &setup, &req.folder, &req.bin, &mut runs, &mut samples, true)
+    thread.qput(samples)
+    thread.qput(Reply { status: result, runs: runs })
+}
+
+pub fn launch(w: &mut Worker, s: &c.Sheet, setup: &[u8], folder: &[u8]) -> Status {
+    if busy(w) { return fail("Wait for the current simulation or cancel it first.") }
+    if folder.len() == 0 || folder.len() > 4020 { return fail("Choose a shorter output path.") }
+    var p = plan()
+    if let Err(e) = load_plan(&mut p, s, setup) { return e }
+    // The host environment is attached to the main Gyr program. Resolve
+    // PATH and any explicit ngspice override before crossing threads.
+    var bin: [u8; >..] = []
+    if !locate(&mut bin) || bin.len() > 4096 { return NOT_FOUND }
+    var args = mem.empty<Block>()
+    var devices = mem.empty<Element>()
+    var nodes = mem.empty<NodeId>()
+    var ok = send_text(&mut args, setup) && send_text(&mut args, &p.definitions) && send_text(&mut args, &p.command) &&
+        send_text(&mut args, &p.parameters) && pack_devices(&mut devices, &p) &&
+        mem.try_reserve(&mut nodes, p.nodes.len()).is_ok()
+    if ok {
+        for node in &p.nodes {
+            if mem.try_push(&mut nodes, NodeId { id: node }).is_err() { ok = false
+                break }
+        }
+    }
+    if ok {
+        if let Ok(handle) = thread.spawn(background) {
+            clear_results()
+            description.bin.clear()
+            description.bin.extend(&bin)
+            description.title = p.title
+            description.axis = p.axis
+            description.logarithmic = p.logarithmic
+            description.analysis = p.analysis
+            description.folder.extend(folder)
+            description.sweep = p.sweep
+            for item in &p.probes { description.probes.push(item).unwrap() }
+            description.vectors.clear()
+            for item in &p.vectors { description.vectors.push(item).unwrap() }
+            if p.sweep.values.len() > 0 { multiplier = p.devices[p.sweep.index].kind }
+            w.handle = Some(handle)
+            w.running = 1
+            w.trials = p.sweep.values.len().max(1)
+            w.stopping = false
+            thread.qput(args)
+            thread.qput(nodes)
+            thread.qput(devices)
+            thread.qput(description)
+            return OK
+        }
+    }
+    let _ = mem.release(args)
+    let _ = mem.release(nodes)
+    let _ = mem.release(devices)
+    fail("Could not start the simulation worker. Check available memory and threads.")
+}
+
+pub fn stop(w: &mut Worker) {
+    if !busy(w) || w.stopping { return }
+    w.stopping = true
+    thread.qput(CancelSimulation { stop: true })
+}
+
+fn drain_progress(w: &mut Worker) {
+    var p = Progress { trial: 0 }
+    while thread.qpoll(&mut p) { w.running = p.trial }
+}
+
+fn receive(w: &mut Worker, response: &Reply, show: bool) {
+    let t = w.handle.unwrap()
+    let buffer = thread.qget<mem.Buffer<Reading>>()
+    if show && response.status.ok {
+        spans = response.runs
+        for item in mem.values(&buffer) { points.push(item).unwrap() }
+    }
+    let _ = mem.release(buffer)
+    thread.join(t)
+    drain_progress(w)
+    // A very late Stop can race with the completion message.
+    let _ = canceled(true)
+    w = worker()
+}
+
+pub fn poll(w: &mut Worker) -> Option<Status> {
+    if !busy(w) { return None }
+    drain_progress(w)
+    var response: Reply = undefined
+    if !thread.qpoll(&mut response) { return None }
+    receive(w, &response, true)
+    Some(response.status)
+}
+
+pub fn shutdown(w: &mut Worker) {
+    if busy(w) {
+        stop(w)
+        let response = thread.qget<Reply>()
+        receive(w, &response, false)
+    }
+}

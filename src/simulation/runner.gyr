@@ -2,7 +2,7 @@
 // fixed argv. No setup or schematic text is evaluated as a command.
 use circuit as c
 use fmt
-use str
+use mem
 use os.clock
 use os.env
 use os.dir
@@ -12,6 +12,7 @@ use os.file
 use os.process
 use os.sys
 
+const NOT_FOUND: Status = Status { ok: false, message: "Install the ngspice command or set ROOKCAD_NGSPICE to its executable path." }
 const MAX_RAW_BYTES: usize = 128 * 1024 * 1024
 const MAX_LOG_BYTES: usize = 2 * 1024 * 1024
 type Path = [u8; ..4096]
@@ -56,7 +57,7 @@ fn oversized(output: &[u8], max: usize) -> bool {
     false
 }
 
-fn execute(bin: &[u8], cwd: &[u8], log: &[u8], deadline: u64) -> Result<(), Status> {
+fn execute(bin: &[u8], cwd: &[u8], log: &[u8], deadline: u64, interactive: bool) -> Result<(), Status> {
     let output = match file.open_with(log, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL, 0x180) {
         Ok(f) => f,
         Err(_) => return Err(fail("Could not create the simulation log.")),
@@ -77,35 +78,38 @@ fn execute(bin: &[u8], cwd: &[u8], log: &[u8], deadline: u64) -> Result<(), Stat
     }
     let raw = at(cwd, "signals.raw")
     let until = deadline.min(clock.monotonic_us() + 30000000)
-    var canceled = false
+    var limited = false
+    var aborted = false
     loop {
         match process.try_wait(&mut child) {
             Ok(Some(_)) => break,
             Ok(None) => {}
-            Err(_) => { canceled = true }
+            Err(_) => { limited = true }
         }
-        if canceled || clock.monotonic_us() > until || oversized(&raw, MAX_RAW_BYTES) || oversized(log, MAX_LOG_BYTES) {
-            canceled = true
+        aborted = canceled(interactive)
+        if aborted || limited || clock.monotonic_us() > until || oversized(&raw, MAX_RAW_BYTES) || oversized(log, MAX_LOG_BYTES) {
+            limited = true
             let _ = process.kill(&child, 9)
             break
         }
         clock.sleep(5.ms())
     }
     let status = process.wait(child)
-    if canceled { return Err(fail("Simulation stopped after a time or data limit. Try a smaller sweep.")) }
+    if aborted { return Err(fail("Simulation canceled.")) }
+    if limited { return Err(fail("Simulation stopped after a time or data limit. Try a smaller sweep.")) }
     if let Ok(exit) = status {
         if exit.code == 0 { return Ok(()) }
     }
     Err(fail("ngspice could not complete the analysis. Review the simulation log."))
 }
 
-fn trial(p: &Plan, bin: &[u8], folder: &[u8], cwd: &[u8], index: usize, report: &mut [u8; >..], budget: usize, deadline: u64) -> Result<usize, Status> {
+fn trial(p: &Plan, bin: &[u8], folder: &[u8], cwd: &[u8], index: usize, report: &mut [u8; >..], budget: usize, deadline: u64, runs: &mut RunList, samples: &mut mem.Buffer<Reading>, interactive: bool) -> Result<usize, Status> {
     var body: [u8; >..] = []
     write_deck(p, &mut body, index)
     if !create(&trial_path(folder, index, "cir"), &body) || !create(&at(cwd, "input.cir"), &body) {
         return Err(fail("Could not save the simulation deck."))
     }
-    execute(bin, cwd, &trial_path(folder, index, "log"), deadline)?
+    execute(bin, cwd, &trial_path(folder, index, "log"), deadline, interactive)?
     var raw: [u8; >..] = []
     if !read_limited(&at(cwd, "signals.raw"), &mut raw, MAX_RAW_BYTES) {
         return Err(fail("No readable simulation data within 128 MiB. Check the log."))
@@ -114,6 +118,7 @@ fn trial(p: &Plan, bin: &[u8], folder: &[u8], cwd: &[u8], index: usize, report: 
     read_raw(p, &raw, &mut signals, budget)?
     if !write_csv(p, &signals, &trial_path(folder, index, "csv")) { return Err(fail("Could not save the measured data.")) }
     write_case(p, &signals, index, report)
+    if interactive { append_records(p, &signals, runs, samples)? }
     Ok(signals.y.len())
 }
 
@@ -123,20 +128,31 @@ pub fn run(s: &c.Sheet, setup: &[u8], folder: &[u8]) -> Status {
     var p = plan()
     if let Err(e) = load_plan(&mut p, s, &data) { return e }
     var bin: [u8; >..] = []
-    if !locate(&mut bin) { return fail("Install the ngspice command or set ROOKCAD_NGSPICE to its executable path.") }
+    if !locate(&mut bin) { return NOT_FOUND }
+    var samples = mem.empty<Reading>()
+    var runs = NO_RUNS
+    let result = perform(&p, &data, folder, &bin, &mut runs, &mut samples, false)
+    let _ = mem.release(samples)
+    result
+}
+
+fn perform(p: &Plan, data: &[u8], folder: &[u8], bin: &[u8], runs: &mut RunList, samples: &mut mem.Buffer<Reading>, interactive: bool) -> Status {
+    if canceled(interactive) { return fail("Simulation canceled.") }
     if folder.len() == 0 || folder.len() > 4020 || dir.create(folder).is_err() {
         return fail("Choose a new writable directory for simulation results.")
     }
-    if !create(&at(folder, "setup.json"), &data) { return fail("Could not save the simulation settings.") }
+    if !create(&at(folder, "setup.json"), data) { return fail("Could not save the simulation settings.") }
     var report: [u8; >..] = []
     viewer_start(&mut report)
-    begin_report(&p, &mut report)
+    begin_report(p, &mut report)
     var budget = MAX_VALUES
     let deadline = clock.monotonic_us() + 120000000
     for i in 0..p.sweep.values.len().max(1) {
+        if canceled(interactive) { return fail("Simulation canceled.") }
+        if interactive { notify(i) }
         var cwd: [u8; >..] = []
         if temp.create_dir("rookcad-ngspice-", &mut cwd).is_err() { return fail("Could not create a temporary ngspice directory.") }
-        let result = trial(&p, &bin, folder, &cwd, i, &mut report, budget, deadline)
+        let result = trial(p, bin, folder, &cwd, i, &mut report, budget, deadline, runs, samples, interactive)
         let _ = dir.remove_all(&cwd)
         match result {
             Ok(n) => { budget -= n }
@@ -147,6 +163,7 @@ pub fn run(s: &c.Sheet, setup: &[u8], folder: &[u8]) -> Status {
             }
         }
     }
+    if canceled(interactive) { return fail("Simulation canceled.") }
     report.extend("]}")
     viewer_end(&mut report)
     if !create(&at(folder, "index.html"), &report) { return fail("Could not write the waveform viewer.") }

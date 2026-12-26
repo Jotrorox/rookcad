@@ -206,3 +206,61 @@ fn simulation_ngspice_operating_point_dc_transient_and_ac() {
     assert(count == 301)
     dir.remove_all(&root).unwrap()
 }
+
+use os.clock
+
+fn await_simulation(w: &mut sim.Worker) -> sim.Status {
+    let deadline = clock.monotonic_us() + 20000000
+    loop {
+        if let Some(result) = sim.poll(w) { return result }
+        assert(clock.monotonic_us() < deadline)
+        clock.sleep(1.ms())
+    }
+}
+
+#[test]
+fn simulation_worker_captures_frozen_circuit_and_cancels() {
+    var s = c.empty()
+    assert(project.load(&mut s, "examples/simulation/rc.rooksch"))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-sim-worker-", &mut root).unwrap()
+    var cfg: [u8; >..] = []
+    let _ = file.read_to("examples/simulation/rc-ac.json", &mut cfg).unwrap()
+    var worker = sim.worker()
+    assert(!sim.launch(&mut worker, &s, "{}", &temp_path(&root, "bad")).ok)
+    assert(!sim.busy(&worker))
+    if !sim.available() {
+        let missing = sim.launch(&mut worker, &s, &cfg, &temp_path(&root, "a"))
+        assert(!missing.ok && str.contains(&missing.message, "ngspice") && !sim.busy(&worker))
+        dir.remove_all(&root).unwrap()
+        return
+    }
+    assert(sim.launch(&mut worker, &s, &cfg, &temp_path(&root, "a")).ok)
+    assert(!sim.launch(&mut worker, &s, &cfg, &temp_path(&root, "b")).ok)
+    c.clear(&mut s)
+    let status = await_simulation(&mut worker)
+    assert(!sim.busy(&worker))
+    if sim.available() {
+        if !status.ok { fmt.eprintln("{}", &status.message) }
+        assert(status.ok)
+        assert(sim.result_cases() == 3 && sim.result_channels() == 3)
+        assert(sim.result_length(1) == 301 && sim.result_log())
+        assert(sim.result_setting(1) == 1000.0 && str.eq(sim.result_sweep(), "R1"))
+        assert(!sim.result_current(1) && sim.result_current(2))
+        assert(str.eq(sim.result_label(1), "V(OUT)"))
+        let data = sim.reading(1, 1, 120)
+        assert((data.x - 1000.0).abs() < 0.0001)
+        assert((data.re - 0.716957).abs() < 0.0001 && (data.im + 0.450477).abs() < 0.0001)
+    } else { assert(!status.ok && str.contains(&status.message, "ngspice")) }
+    assert(project.load(&mut s, "examples/simulation/rc.rooksch"))
+    assert(sim.launch(&mut worker, &s, &cfg, &temp_path(&root, "c")).ok)
+    sim.shutdown(&mut worker)
+    assert(!sim.busy(&worker))
+    assert(sim.launch(&mut worker, &s, &cfg, &temp_path(&root, "d")).ok)
+    let fresh = await_simulation(&mut worker)
+    assert(fresh.ok == sim.available())
+    sim.shutdown(&mut worker)
+    sim.clear_results()
+    assert(sim.result_cases() == 0)
+    dir.remove_all(&root).unwrap()
+}
