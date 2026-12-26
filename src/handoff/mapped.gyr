@@ -1,0 +1,63 @@
+use circuit as c
+use collections.vec
+use footprints as fp
+use os.dir
+use os.file
+use storage
+use str
+
+// Validate the exact bytes being copied. Library files might change after
+// the initial whole-sheet check and before a bundle reaches the disk.
+fn copy_mapped(s: &c.Sheet, i: usize, roots: &fp.Roots, folder: &[u8]) -> bool {
+    let id = &s.parts[i].footprint
+    var source: fp.Path = []
+    if fp.locate(&mut source, roots, id) != fp.OK { return false }
+    let f = match file.open(&source) { Ok(f) => f, Err(_) => return false }
+    let length = file.size(&f).unwrap_or(0)
+    var bytes: [u8; >..] = []
+    let ok = length > 0 && length <= 16 * 1024 * 1024 && storage.grow(&mut bytes, length as usize) &&
+        file.read_exact_at(&f, &mut bytes, 0).is_ok() && file.size(&f).unwrap_or(0) == length
+    if file.close(f).is_err() || !ok { return false }
+    var m = fp.model()
+    if !fp.parse(&mut m, &bytes) || fp.compare(&m, s, i).code != fp.OK { return false }
+    let destination = fp.mapped_file(folder, id)
+    destination.len() != 0 && create(&destination, &bytes)
+}
+
+// Run after the schematic and BOM in a newly created project directory.
+// Copy only assigned, distinct local mappings. A normal project with no
+// mappings keeps the original five-file bundle.
+fn bundle_mapped(s: &c.Sheet, path: &[u8]) -> bool {
+    var ids: [usize; >..<] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if c.physical(p.kind) && !p.exclude_board && fp.is_mapped(&p.footprint) { ids.push(i) }
+    }
+    if ids.len() == 0 { return true }
+    if path.len() == 0 || path.len() > 2048 { return false }
+    vec.sort(&mut ids, fn(a: usize, b: usize) -> bool { str.less(&s.parts[a].footprint, &s.parts[b].footprint) })
+    vec.dedup_by(&mut ids, fn(a: usize, b: usize) -> bool { str.eq(&s.parts[a].footprint, &s.parts[b].footprint) })
+    let roots = fp.discover()
+    if !fp.ready(&roots) { return false }
+    var folder: fp.Path = []
+    folder.extend(path)
+    folder.extend("/RookCAD_Mapped.pretty")
+    if dir.create(&folder).is_err() { return false }
+    var saved: usize = 0
+    for i in &ids {
+        if !copy_mapped(s, i, &roots, &folder) { break }
+        saved += 1
+    }
+    if saved == ids.len() {
+        var table: fp.Path = []
+        table.extend(path)
+        table.extend("/fp-lib-table")
+        if create(&table, "(fp_lib_table (version 7) (lib (name \"RookCAD_Mapped\") (type \"KiCad\") (uri \"${KIPRJMOD}/RookCAD_Mapped.pretty\") (options \"\") (descr \"Mapped footprint copies\")))\n") { return true }
+    }
+    for k in 0..saved {
+        let target = fp.mapped_file(&folder, &s.parts[ids[k]].footprint)
+        let _ = file.remove(&target)
+    }
+    let _ = dir.remove(&folder)
+    false
+}
