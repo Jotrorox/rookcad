@@ -1,0 +1,94 @@
+use collections.vec
+use encoding.json
+use str
+
+// Prices use integer millionths of the catalog currency. No rounding of
+// per-unit prices, no currency conversion and no floating point subtotal.
+const SCALE: u64 = 1000000
+pub struct Offer {
+    pub manufacturer: [u8; ..64], pub mpn: [u8; ..96],
+    pub supplier: [u8; ..96], pub sku: [u8; ..96],
+    pub stock: u32, pub moq: u32, pub multiple: u32, pub minimum: u32,
+    pub unit_price: [u8; ..19], pub as_of: [u8; ..10], pub lead_days: u16,
+}
+const BLANK_OFFER: Offer = Offer {
+    manufacturer: [], mpn: [], supplier: [], sku: [], stock: 0, moq: 1, multiple: 1,
+    minimum: 1, unit_price: [], as_of: [], lead_days: 0,
+}
+
+fn price(s: &[u8]) -> Option<u64> {
+    let point = str.find(s, b'.').unwrap_or(s.len())
+    if point == 0 || point > 9 || point + 1 == s.len() || s.len() > point + 7 { return None }
+    let whole = match str.parse_u32(&s[0..point]) { Some(n) => n, None => return None }
+    var amount = whole as u64 * SCALE
+    if point < s.len() {
+        var scale = SCALE
+        for ch in &s[point + 1..s.len()] {
+            if ch < 48 || ch > 57 { return None }
+            scale = scale / 10
+            amount += scale * (ch - 48) as u64
+        }
+    }
+    Some(amount)
+}
+
+fn valid_offer(x: &Offer) -> bool {
+    required(&x.manufacturer) && required(&x.mpn) && required(&x.supplier) && required(&x.sku) &&
+        x.moq > 0 && x.multiple > 0 && x.minimum > 0 && valid_date(&x.as_of) && price(&x.unit_price).is_some()
+}
+
+fn decode_offer(v: json.Value) -> Option<Offer> {
+    var x = BLANK_OFFER
+    if !keys(v, "manufacturer mpn supplier sku stock moq multiple minimum unit_price as_of lead_days") ||
+        !json.has(v, "stock") || !json.has(v, "lead_days") || json.update(v, &mut x).is_err() || !valid_offer(&x) { return None }
+    Some(x)
+}
+
+fn same_sku(a: &Offer, b: &Offer) -> bool {
+    str.eq(&a.sku, &b.sku) && str.eq(&a.supplier, &b.supplier)
+}
+
+fn same_part(a: &Offer, b: &Offer) -> bool {
+    str.eq(&a.mpn, &b.mpn) && str.eq(&a.manufacturer, &b.manufacturer)
+}
+
+fn sku_before(a: &Offer, b: &Offer) -> bool {
+    if !str.eq(&a.supplier, &b.supplier) { return str.less(&a.supplier, &b.supplier) }
+    if !str.eq(&a.sku, &b.sku) { return str.less(&a.sku, &b.sku) }
+    a.minimum < b.minimum
+}
+
+fn price_before(a: &Offer, b: &Offer) -> bool {
+    if !str.eq(&a.mpn, &b.mpn) { return str.less(&a.mpn, &b.mpn) }
+    if !str.eq(&a.manufacturer, &b.manufacturer) { return str.less(&a.manufacturer, &b.manufacturer) }
+    sku_before(a, b)
+}
+
+fn known_mpn(db: &Catalog, x: &Offer) -> bool {
+    for pos in mpn_start(db, &x.mpn)..db.by_mpn.len() {
+        let p = &db.components[db.by_mpn[pos]]
+        if !str.eq(&x.mpn, &p.mpn) { break }
+        if str.eq(&x.manufacturer, &p.manufacturer) { return true }
+    }
+    false
+}
+
+fn index_prices(db: &mut Catalog) -> bool {
+    db.prices.clear()
+    for i in 0..db.offers.len() { db.prices.push(i) }
+    vec.sort(&mut db.prices, fn(a: usize, b: usize) -> bool { sku_before(&db.offers[a], &db.offers[b]) })
+    for i in 0..db.prices.len() {
+        db.row = db.prices[i] + 1
+        let x = &db.offers[db.prices[i]]
+        if !known_mpn(db, x) { return fail(db, "Offer does not match a manufacturer and MPN") }
+        if i == 0 { continue }
+        let prev = &db.offers[db.prices[i - 1]]
+        if same_sku(prev, x) && (!same_part(prev, x) || prev.minimum == x.minimum || prev.stock != x.stock ||
+            prev.moq != x.moq || prev.multiple != x.multiple || prev.lead_days != x.lead_days || !str.eq(&prev.as_of, &x.as_of)) {
+            return fail(db, "Inconsistent supplier SKU or duplicate price break")
+        }
+    }
+    vec.sort(&mut db.prices, fn(a: usize, b: usize) -> bool { price_before(&db.offers[a], &db.offers[b]) })
+    db.row = 0
+    true
+}

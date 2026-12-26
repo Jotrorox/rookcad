@@ -1,0 +1,91 @@
+use managed as m
+use str
+use fmt
+
+#[test]
+fn managed_catalog() {
+    var db = m.catalog()
+    if !m.load(&mut db, "examples/managed/catalog.json") {
+        fmt.println("Failed catalog entry {} {}", db.row, &db.error)
+        assert(false)
+    }
+    assert(str.eq(&db.currency, "EUR"))
+    assert(db.components.len() == 6 && db.offers.len() == 5)
+    assert(m.find(&db, "RES-001", 0).unwrap() == 1)
+    assert(m.find(&db, "RES-001", 1).unwrap() == 0)
+    assert(m.find(&db, "RES-003", 0).is_none())
+    assert(m.search(&mut db, "res-001 1K") == 2)
+    assert(m.item(&db, 0).revision == 2)
+    assert(m.search(&mut db, "Example active R1K") == 1)
+    assert(str.eq(&m.item(&db, 0).id, "RES-002"))
+    assert(!m.load(&mut db, "examples/managed/missing.json"))
+    assert(str.eq(&m.item(&db, 0).id, "RES-002"))
+}
+
+use os.temp
+use os.dir
+use os.file
+
+fn work(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var path: [u8; ..2048] = []
+    path.extend(root)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+#[test]
+fn managed_quotes_and_revisions() {
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-managed-", &mut root).unwrap()
+    let next = work(&root, "next.json")
+    let latest = work(&root, "latest.json")
+    if !m.quotes(&mut db, "examples/managed/quotes.csv", &next) {
+        fmt.println("Failed quote row {} {}", db.row, &db.error)
+        assert(false)
+    }
+    assert(db.offers.len() == 6)
+    assert(db.offers[0].stock == 800 && str.eq(&db.offers[2].supplier, "Sample, Ltd."))
+    assert(!m.revise(&mut db, "examples/managed/approval.json", &next))
+    assert(db.components.len() == 6)
+    assert(m.revise(&mut db, "examples/managed/approval.json", &latest))
+    assert(m.find(&db, "RES-003", 0).unwrap() == 6)
+    assert(!m.revise(&mut db, "examples/managed/approval.json", &work(&root, "duplicate.json")))
+    assert(m.load(&mut db, &latest))
+    assert(db.offers.len() == 6 && db.components.len() == 7)
+    assert(str.eq(&db.components[6].author, "Alex"))
+    assert(str.eq(&db.components[3].state, "draft"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn managed_rejects_bad_feeds_without_replacing_catalog() {
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-feeds-", &mut root).unwrap()
+    var db = m.catalog()
+    assert(m.load(&mut db, "examples/managed/catalog.json"))
+    let patch = work(&root, "patch")
+    let dest = work(&root, "result")
+    let bad: [&[u8]; 6] = [
+        "Sample Passives,R1K-A,Vendor A,S-01,800,1,1,1,0.013,USD,2026-10-25,2",
+        "Sample Passives,R1K-A,Vendor A,S-01,800,1,1,1,0.013,EUR,2026-10-12,2",
+        "Sample Passives,R1K-A,Vendor A,S-01,800,1,1,1,0.013,EUR,2026-02-29,2",
+        "Sample Passives,R1K-A,Vendor A,S-01,800,1,1,1,0.0130001,EUR,2026-10-25,2",
+        "Sample Passives,R1K-A,Vendor A,S-01,800,1,0,1,0.013,EUR,2026-10-25,2",
+        "Sample Passives,R1K-OLD,Vendor A,S-01,800,1,1,1,0.013,EUR,2026-10-25,2",
+    ]
+    for row in bad {
+        var csv: [u8; ..512] = []
+        csv.extend("Manufacturer,MPN,Supplier,SKU,Stock,MOQ,Multiple,Minimum,UnitPrice,Currency,AsOf,LeadDays\r\n")
+        csv.extend(row)
+        file.write_atomic(&patch, &csv).unwrap()
+        assert(!m.quotes(&mut db, &patch, &dest))
+        assert(!file.exists(&dest))
+        assert(db.offers.len() == 5 && db.offers[0].stock == 300)
+    }
+    file.write_atomic(&patch, "{\"version\":1,\"currency\":\"EUR\",\"components\":[],\"components\":[]}").unwrap()
+    assert(!m.load(&mut db, &patch) && db.components.len() == 6)
+    dir.remove_all(&root).unwrap()
+}

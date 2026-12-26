@@ -1,0 +1,154 @@
+use collections.vec
+use encoding.csv
+use encoding.json
+use storage
+use str
+
+fn save_catalog(db: &mut Catalog, path: &[u8]) -> bool {
+    var out: [u8; >..] = []
+    var size = 128 + db.components.len() * 400 + db.offers.len() * 240
+    loop {
+        if size > MAX_INPUT || !storage.grow(&mut out, size) { return fail(db, "Catalog is too large to save") }
+        var w = json.writer(&mut out)
+        w.begin_object().key("version").uint(1).key("currency").str(&db.currency).key("components").begin_array()
+        for p in &db.components { json.encode(&mut w, &p) }
+        w.end().key("offers").begin_array()
+        for x in &db.offers { json.encode(&mut w, &x) }
+        match w.finish() {
+            Ok(n) => {
+                if !create(path, &out[0..n]) { return fail(db, "Choose a writable, new catalog filename") }
+                return true
+            }
+            Err(e) => { size = e.needed }
+        }
+    }
+}
+
+// Append a new revision. Approval and retirement never mutate an earlier
+// record. The supplied revision is an optimistic concurrency check.
+pub fn revise(db: &mut Catalog, patch: &[u8], dest: &[u8]) -> bool {
+    db.error.clear()
+    db.row = 0
+    var d = document()
+    let v = match read_json(&mut d, patch) { Some(v) => v, None => return fail(db, "Cannot read component revision") }
+    let p = match component(v) { Some(p) => p, None => return fail(db, "Invalid component metadata") }
+    if !required(&p.author) || !required(&p.reason) { return fail(db, "Include a revision author and reason") }
+    let pos = id_start(db, &p.id)
+    var head: u32 = 0
+    if pos < db.by_id.len() {
+        let old = &db.components[db.by_id[pos]]
+        if str.eq(&p.id, &old.id) { head = old.revision }
+    }
+    if p.revision - 1 != head { return fail(db, "Revision must follow the latest record for this ID") }
+    if db.components.len() >= 50000 || !db.components.try_reserve(1) { return fail(db, "Too many components") }
+    db.components.push(p)
+    let ok = index_parts(db) && save_catalog(db, dest)
+    if !ok {
+        let _ = db.components.pop()
+        let _ = index_parts(db)
+        return false
+    }
+    db.matches.clear()
+    true
+}
+
+const COLUMNS: usize = 12
+
+fn headers(row: &csv.Record) -> Option<[usize; COLUMNS]> {
+    if csv.len(row) != COLUMNS { return None }
+    let names: [&[u8]; COLUMNS] = ["Manufacturer", "MPN", "Supplier", "SKU", "Stock", "MOQ",
+        "Multiple", "Minimum", "UnitPrice", "Currency", "AsOf", "LeadDays"]
+    var ids: [usize; COLUMNS] = [0; COLUMNS]
+    for i in 0..COLUMNS {
+        ids[i] = match csv.find(row, names[i]) { Some(k) => k, None => return None }
+    }
+    Some(ids)
+}
+
+fn csv_text<N: usize>(dest: &mut [u8; ..N], row: &csv.Record, id: usize) -> bool {
+    var tmp: [u8; N] = undefined
+    let s = match csv.text(csv.at(row, id).unwrap(), &mut tmp) { Some(t) => t, None => return false }
+    copy_text(dest, s)
+}
+
+fn csv_offer(row: &csv.Record, ids: &[usize; COLUMNS], code: &[u8]) -> Option<Offer> {
+    if csv.len(row) != COLUMNS || !csv.eq(csv.at(row, ids[9]).unwrap(), code) { return None }
+    var x = BLANK_OFFER
+    if !csv_text(&mut x.manufacturer, row, ids[0]) || !csv_text(&mut x.mpn, row, ids[1]) ||
+        !csv_text(&mut x.supplier, row, ids[2]) || !csv_text(&mut x.sku, row, ids[3]) ||
+        !csv_text(&mut x.unit_price, row, ids[8]) || !csv_text(&mut x.as_of, row, ids[10]) { return None }
+    x.stock = match csv.as_u32(csv.at(row, ids[4]).unwrap()) { Some(n) => n, None => return None }
+    x.moq = csv.as_u32(csv.at(row, ids[5]).unwrap()).unwrap_or(0)
+    x.multiple = csv.as_u32(csv.at(row, ids[6]).unwrap()).unwrap_or(0)
+    x.minimum = csv.as_u32(csv.at(row, ids[7]).unwrap()).unwrap_or(0)
+    let days = csv.as_u32(csv.at(row, ids[11]).unwrap()).unwrap_or(65536)
+    if days > 65535 || !valid_offer(&x) { return None }
+    x.lead_days = days as u16
+    Some(x)
+}
+
+fn feed(db: &mut Catalog, input: &[u8]) -> bool {
+    let start: usize = if str.starts_with(input, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    var r = csv.reader(&input[start..input.len()])
+    let h = match csv.next_record(&mut r) { Ok(Some(v)) => v, _ => return fail(db, "Expected a CSV header") }
+    let ids = match headers(&h) { Some(v) => v, None => return fail(db, "Expected the twelve supplier columns") }
+    loop {
+        db.row = csv.line(&r)
+        let row = match csv.next_record(&mut r) {
+            Ok(Some(v)) => v,
+            Ok(None) => break,
+            Err(_) => return fail(db, "Invalid CSV quoting"),
+        }
+        let x = match csv_offer(&row, &ids, &db.currency) {
+            Some(x) => x, None => return fail(db, "Invalid supplier row or currency mismatch"),
+        }
+        if db.offers.len() >= 250000 || !db.offers.try_reserve(1) { return fail(db, "Too many offers") }
+        db.offers.push(x)
+    }
+    db.row = 0
+    if db.offers.len() == 0 { return fail(db, "No supplier rows") }
+    index_prices(db)
+}
+
+// Replacing one SKU always replaces *all* its tiers. Keeping the old
+// quantity break alongside a newer stock count can understate order cost.
+fn merge(next: &mut Catalog, db: &Catalog) -> bool {
+    var by_sku: [usize; >..] = []
+    for i in 0..next.offers.len() { by_sku.push(i) }
+    vec.sort(&mut by_sku, fn(a: usize, b: usize) -> bool { sku_before(&next.offers[a], &next.offers[b]) })
+    for x in &db.offers {
+        let at = vec.partition_point(&by_sku, fn(i: usize) -> bool {
+            !same_sku(&next.offers[i], &x) && sku_before(&next.offers[i], &x)
+        })
+        if at < by_sku.len() && same_sku(&next.offers[by_sku[at]], &x) {
+            let update = &next.offers[by_sku[at]]
+            if !same_part(update, &x) || str.less(&update.as_of, &x.as_of) {
+                return fail(next, "SKU changed identity or quote predates existing stock")
+            }
+        } else {
+            if next.offers.len() >= 250000 || !next.offers.try_reserve(1) { return fail(next, "Too many offers") }
+            next.offers.push(x)
+        }
+    }
+    index_prices(next)
+}
+
+pub fn quotes(db: &mut Catalog, path: &[u8], dest: &[u8]) -> bool {
+    db.row = 0
+    db.error.clear()
+    var next = catalog()
+    next.currency = db.currency
+    for p in &db.components { next.components.push(p) }
+    for i in &db.by_mpn { next.by_mpn.push(i) }
+    var bytes: [u8; >..] = []
+    if !read_bytes(&mut bytes, path, MAX_INPUT) { return fail(db, "Cannot read supplier CSV") }
+    if !feed(&mut next, &bytes) || !merge(&mut next, db) || !save_catalog(&mut next, dest) {
+        db.row = next.row
+        return fail(db, &next.error)
+    }
+    db.offers.clear()
+    db.prices.clear()
+    for x in &next.offers { db.offers.push(x) }
+    for i in &next.prices { db.prices.push(i) }
+    true
+}

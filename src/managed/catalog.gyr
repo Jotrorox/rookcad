@@ -1,0 +1,201 @@
+use collections.vec
+use encoding.json
+use str
+
+// An immutable component identity may have several revisions. Market
+// offers are independent facts keyed by manufacturer and ordering code.
+pub struct Component {
+    pub id: [u8; ..64], pub revision: u32,
+    pub state: [u8; ..16], pub lifecycle: [u8; ..16],
+    pub manufacturer: [u8; ..64], pub mpn: [u8; ..96],
+    pub value: [u8; ..192], pub footprint: [u8; ..256], pub prefix: [u8; ..16],
+    pub description: [u8; ..384], pub datasheet: [u8; ..768],
+    pub alternatives: [[u8; ..64]; ..8],
+    pub author: [u8; ..96], pub reason: [u8; ..256],
+}
+const BLANK_COMPONENT: Component = Component {
+    id: [], revision: 0, state: [], lifecycle: [], manufacturer: [], mpn: [],
+    value: [], footprint: [], prefix: [], description: [], datasheet: [],
+    alternatives: [], author: [], reason: [],
+}
+const COMPONENT_KEYS = "id revision state lifecycle manufacturer mpn value footprint prefix description datasheet alternatives author reason"
+
+pub struct Catalog {
+    pub currency: [u8; ..3],
+    pub components: [Component; >..<], pub offers: [Offer; >..<],
+    by_id: [usize; >..<], by_mpn: [usize; >..<], prices: [usize; >..<],
+    matches: [usize; >..<],
+    pub error: [u8; ..128], pub row: usize,
+}
+
+pub fn catalog() -> Catalog {
+    Catalog { currency: [], components: [], offers: [], by_id: [], by_mpn: [], prices: [], matches: [], error: [], row: 0 }
+}
+
+fn fail(db: &mut Catalog, msg: &[u8]) -> bool {
+    db.error.clear()
+    db.error.extend(msg)
+    false
+}
+
+fn component(v: json.Value) -> Option<Component> {
+    var p = BLANK_COMPONENT
+    if !keys(v, COMPONENT_KEYS) || json.update(v, &mut p).is_err() ||
+        !required(&p.id) || p.revision == 0 || !required(&p.manufacturer) || !required(&p.mpn) ||
+        !one_of(&p.state, "draft approved retired") || !one_of(&p.lifecycle, "active nrnd eol obsolete unknown") ||
+        !required(&p.value) || !required(&p.prefix) || !required(&p.footprint) ||
+        !clean(&p.description) || !clean(&p.datasheet) || !clean(&p.author) || !clean(&p.reason) { return None }
+    let sep = str.find(&p.footprint, b':').unwrap_or(0)
+    if sep == 0 || sep + 1 == p.footprint.len() { return None }
+    for i in 0..p.alternatives.len() {
+        let alt = &p.alternatives[i]
+        if !required(alt) || str.eq(&p.id, alt) { return None }
+        for j in 0..i { if str.eq(&p.alternatives[j], alt) { return None } }
+    }
+    Some(p)
+}
+
+fn before_id(a: &Component, b: &Component) -> bool {
+    if str.eq(&a.id, &b.id) { return a.revision > b.revision }
+    str.less(&a.id, &b.id)
+}
+
+fn before_mpn(a: &Component, b: &Component) -> bool {
+    if !str.eq(&a.mpn, &b.mpn) { return str.less(&a.mpn, &b.mpn) }
+    if !str.eq(&a.manufacturer, &b.manufacturer) { return str.less(&a.manufacturer, &b.manufacturer) }
+    before_id(a, b)
+}
+
+fn id_start(db: &Catalog, id: &[u8]) -> usize {
+    vec.partition_point(&db.by_id, fn(i: usize) -> bool { str.less(&db.components[i].id, id) })
+}
+
+fn mpn_start(db: &Catalog, mpn: &[u8]) -> usize {
+    vec.partition_point(&db.by_mpn, fn(i: usize) -> bool { str.less(&db.components[i].mpn, mpn) })
+}
+
+// Revision zero means the current release. Draft revisions don't replace
+// an approved one. Retirement blocks fallback to an older release.
+pub fn find(db: &Catalog, id: &[u8], revision: u32) -> Option<usize> {
+    for pos in id_start(db, id)..db.by_id.len() {
+        let i = db.by_id[pos]
+        let p = &db.components[i]
+        if !str.eq(&p.id, id) { break }
+        if revision != 0 {
+            if p.revision == revision { return Some(i) }
+        } else if !str.eq(&p.state, "draft") { return Some(i) }
+    }
+    None
+}
+
+fn index_parts(db: &mut Catalog) -> bool {
+    db.by_id.clear()
+    db.by_mpn.clear()
+    for i in 0..db.components.len() {
+        db.by_id.push(i)
+        db.by_mpn.push(i)
+    }
+    vec.sort(&mut db.by_id, fn(a: usize, b: usize) -> bool { before_id(&db.components[a], &db.components[b]) })
+    vec.sort(&mut db.by_mpn, fn(a: usize, b: usize) -> bool { before_mpn(&db.components[a], &db.components[b]) })
+    for i in 0..db.by_id.len() {
+        db.row = db.by_id[i] + 1
+        let p = &db.components[db.by_id[i]]
+        if i > 0 && !before_id(&db.components[db.by_id[i - 1]], p) { return fail(db, "Duplicate component ID and revision") }
+        for alt in &p.alternatives {
+            let at = id_start(db, &alt)
+            if at >= db.by_id.len() || !str.eq(&db.components[db.by_id[at]].id, &alt) {
+                return fail(db, "Unknown alternative component ID")
+            }
+        }
+    }
+    db.row = 0
+    true
+}
+
+fn currency(s: &[u8]) -> bool {
+    if s.len() != 3 { return false }
+    for ch in s { if ch < 65 || ch > 90 { return false } }
+    true
+}
+
+fn decode(db: &mut Catalog, root: json.Value) -> bool {
+    let parts = json.get(root, "components")
+    let offers = json.get(root, "offers")
+    let code = json.as_str(json.get(root, "currency")).unwrap_or("")
+    if !keys(root, "version currency components offers") || json.as_u8(json.get(root, "version")).unwrap_or(0) != 1 ||
+        !currency(code) || !json.is_array(parts) || (json.exists(offers) && !json.is_array(offers)) {
+        return fail(db, "Expected catalog version 1 with a currency and component list")
+    }
+    db.currency.extend(code)
+    if json.len(parts) > 50000 || !db.components.try_reserve(json.len(parts)) { return fail(db, "Too many components") }
+    var entries = json.iter(parts)
+    while let Some(v) = entries.next() {
+        db.row = db.components.len() + 1
+        let p = match component(v) { Some(p) => p, None => return fail(db, "Invalid component metadata") }
+        db.components.push(p)
+    }
+    if !index_parts(db) { return false }
+    if json.len(offers) > 250000 || !db.offers.try_reserve(json.len(offers)) { return fail(db, "Too many offers") }
+    var rows = json.iter(offers)
+    while let Some(v) = rows.next() {
+        db.row = db.offers.len() + 1
+        let x = match decode_offer(v) { Some(x) => x, None => return fail(db, "Invalid offer") }
+        db.offers.push(x)
+    }
+    index_prices(db)
+}
+
+pub fn load(db: &mut Catalog, path: &[u8]) -> bool {
+    db.row = 0
+    var d = document()
+    let v = match read_json(&mut d, path) { Some(v) => v, None => return fail(db, "Cannot read catalog JSON") }
+    var tmp = catalog()
+    if !decode(&mut tmp, v) {
+        db.row = tmp.row
+        return fail(db, &tmp.error)
+    }
+    if !db.components.try_reserve(tmp.components.len() - tmp.components.len().min(db.components.len())) ||
+        !db.offers.try_reserve(tmp.offers.len() - tmp.offers.len().min(db.offers.len())) {
+        return fail(db, "Catalog exceeds available memory")
+    }
+    db.error.clear()
+    db.currency = tmp.currency
+    db.components.clear()
+    db.offers.clear()
+    db.by_id.clear()
+    db.by_mpn.clear()
+    db.prices.clear()
+    db.matches.clear()
+    for p in &tmp.components { db.components.push(p) }
+    for x in &tmp.offers { db.offers.push(x) }
+    for i in &tmp.by_id { db.by_id.push(i) }
+    for i in &tmp.by_mpn { db.by_mpn.push(i) }
+    for i in &tmp.prices { db.prices.push(i) }
+    true
+}
+
+fn contains(s: &[u8], q: &[u8]) -> bool {
+    if q.len() > s.len() { return false }
+    for i in 0..s.len() - q.len() + 1 {
+        if str.eq_ignore_case(&s[i..i + q.len()], q) { return true }
+    }
+    false
+}
+
+fn matches(p: &Component, query: &[u8]) -> bool {
+    var words = str.fields(query)
+    while let Some(word) = words.next() {
+        if !contains(&p.id, word) && !contains(&p.manufacturer, word) && !contains(&p.mpn, word) &&
+            !contains(&p.description, word) && !contains(&p.value, word) && !contains(&p.footprint, word) &&
+            !contains(&p.state, word) && !contains(&p.lifecycle, word) { return false }
+    }
+    true
+}
+
+pub fn search(db: &mut Catalog, query: &[u8]) -> usize {
+    db.matches.clear()
+    for i in &db.by_id { if matches(&db.components[i], query) { db.matches.push(i) } }
+    db.matches.len()
+}
+
+pub fn item(db: &Catalog, row: usize) -> &Component { &db.components[db.matches[row]] }
