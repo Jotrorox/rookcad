@@ -48,7 +48,13 @@ fn design_line(d: &mut Draw, e: &Editor, l: sy.Stroke, ink: u32) {
     let thickness = (c.units(l.width) * v.zoom) as f32
     if x.max(u) + thickness < SD_LEFT || y.max(w) + thickness < SD_TOP ||
         x.min(u) - thickness > e.w - SD_RIGHT || y.min(w) - thickness > e.h - FOOT { return }
-    ln(d, x, y, u, w, thickness.max(1.0).min(256.0), ink)
+    // gfx.line fits the rounded caps inside the supplied endpoints. Extend
+    // them to keep short tessellated arcs and circle segments connected.
+    let width = thickness.max(1.0).min(256.0)
+    let dx = u - x
+    let dy = w - y
+    let extension = width * 0.5 / (dx * dx + dy * dy).sqrt().max(0.001)
+    ln(d, x - dx * extension, y - dy * extension, u + dx * extension, w + dy * extension, width, ink)
 }
 
 fn design_leads(d: &mut Draw, e: &Editor) -> bool {
@@ -70,7 +76,11 @@ fn design_leads(d: &mut Draw, e: &Editor) -> bool {
         if gfx.quads(d.r) + 6000 >= gfx.capacity(d.r) { return false }
         let selected = design_selected(v, ed.SD_PIN, i)
         let color = if selected { WARM } else if p.hidden { 0x65788E } else { BLUE }
-        if selected || p.hidden { ln(d, x, y, u, w, if selected { 2.3 } else { 1.0 }, color) }
+        if selected || p.hidden {
+            let inverted = sy.inverted(p)
+            let part: f32 = if inverted && !p.hidden { 1.0 - sy.decoration(p) as f32 / p.length.max(1) as f32 } else { 1.0 }
+            ln(d, x, y, x + (u - x) * part, y + (w - y) * part, if selected { 2.3 } else { 1.0 }, color)
+        }
         let r: f32 = if selected { 4.5 } else { (v.zoom as f32 * 0.24).min(3.4).max(1.5) }
         gfx.circle(d.r, x * a, y * a, r * a, gfx.rgb(DESIGN_BG))
         gfx.ring(d.r, x * a, y * a, r * a, 1.4 * a, gfx.rgb(color))
@@ -104,12 +114,18 @@ fn design_terminal_text(d: &mut Draw, e: &Editor, vertical: bool) -> bool {
         }
         let (start, end, axis) = if vertical { (-y, -w, u) } else { (x, u, w) }
         let ink = if selected { WARM } else { BLUE }
+        let inverted = sy.inverted(p)
+        let clock = sy.clocked(p)
+        let decoration = c.units(sy.decoration(p)) as f32 * z
         if (v.symbol.show_numbers || selected) && p.length != 0 {
-            mono(d, (start + end) * 0.5, axis - size * 0.32, size * 0.86, &p.number, ink, true)
+            let mid = (start + end) * 0.5
+            let shift: f32 = if !inverted { 0.0 } else if start < end { -0.5 * decoration } else { 0.5 * decoration }
+            mono(d, mid + shift, axis - size * 0.32, size * 0.86, &p.number, ink, true)
         }
         if (v.symbol.show_names || selected) && p.name.len() != 0 && !str.eq(&p.name, "~") {
             let width = run_width(d.mono, (size * d.scale).round(), &p.name) / d.scale
-            let pos = if p.angle == 0 || p.angle == 90 { end + size * 0.68 } else { end - width - size * 0.68 }
+            let gap = size * 0.68 + if clock { decoration } else { 0.0 }
+            let pos = if p.angle == 0 || p.angle == 90 { end + gap } else { end - width - gap }
             mono(d, pos, axis + size * 0.32, size, &p.name, if selected { WARM } else { FG }, false)
         }
     }
