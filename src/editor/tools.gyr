@@ -26,7 +26,8 @@ pub fn motion(e: &mut Editor, x: f32, y: f32) {
     }
     e.mx = x
     e.my = y
-    let at = snap(e)
+    lasso_sample(e)
+    let at = drag_point(e, snap(e))
     e.ghost.at = at
     if e.dragging && !same(at, e.last_drag) {
         e.last_drag = at
@@ -35,7 +36,7 @@ pub fn motion(e: &mut Editor, x: f32, y: f32) {
             return
         }
         c.copy(&mut e.sheet, &e.base)
-        e.valid = c.translate(&mut e.sheet, &e.group, delta(e), e.detach)
+        e.valid = if single_wire(e) { drag_wire(e) } else { c.translate(&mut e.sheet, &e.group, delta(e), e.detach) }
         if !e.valid { rollback(e) } else { publish_draft(e, true) }
     }
 }
@@ -154,6 +155,10 @@ pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
     e.note.clear()
     let v = target(e)
     let at = v.at
+    if e.work.lasso {
+        lasso_start(e)
+        return
+    }
     if e.floating {
         e.floating = false
         release(e)
@@ -190,12 +195,13 @@ pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
         e.highlight = None
         let id = pick(e)
         if e.shift && id != NONE {
-            toggle(e, id)
+            toggle_related(e, id)
             return
         }
         if !e.shift && (id == NONE || !selected(e, id)) {
             clear_group(e)
             e.selected = id
+            expand_related(e, id)
         }
         if id == NONE {
             if !e.shift && pin_at(e).is_some() {
@@ -204,7 +210,7 @@ pub fn press(e: &mut Editor, clicks: u8, detach: bool) {
             } else { e.box_start = Some(at) }
         } else if clicks > 1 && id < c.PARTS { e.selected = id
             action(e, VALUE)
-        } else if id < c.PARTS || e.grouped > 1 { begin_drag(e, detach, false) }
+        } else { begin_drag(e, detach, false) }
     }
 }
 
@@ -213,7 +219,7 @@ pub fn release(e: &mut Editor) {
         return }
     if let Some(start) = e.box_start {
         e.box_start = None
-        if !same(start, snap(e)) { marquee(e, start, snap(e)) }
+        if e.work.lasso { lasso_finish(e) } else if !same(start, snap(e)) { marquee(e, start, snap(e)) }
     }
     if !e.dragging || e.floating { return }
     e.dragging = false
@@ -235,7 +241,9 @@ pub fn release(e: &mut Editor) {
     e.valid = true
 }
 
-pub fn action(e: &mut Editor, code: u8) {
+pub fn action(e: &mut Editor, requested: u8) {
+    let code = resolve_repeat(e, requested)
+    if code == 0 { return }
     if (code == TURN || code == MIRROR) && e.tool == PLACE {
         if code == MIRROR { e.ghost.mirror = !e.ghost.mirror } else { e.ghost.turn = (e.ghost.turn + 1) % 4 }
         return
@@ -265,6 +273,7 @@ pub fn action(e: &mut Editor, code: u8) {
         return
     }
     cancel(e)
+    if productivity_action(e, code) { return }
     let id = e.selected
     if code == SEARCH { open_library(e) } else if code == COMMANDS || code == CHECKS {
         e.menu = code
@@ -300,6 +309,7 @@ pub fn action(e: &mut Editor, code: u8) {
 }
 
 pub fn key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
+    if let Some(cmd) = productivity_key(e, k, mods) { return cmd }
     if e.menu != 0 { return menu_key(e, k) }
     if e.edit {
         field_key(e, k, mods)
@@ -312,8 +322,7 @@ pub fn key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
             Key.C => COPY, Key.V => PASTE,
             Key.A => {
                 cancel(e)
-                for i in 0..e.sheet.parts.len() { include(e, i) }
-                for i in 0..e.sheet.wires.len() { include(e, c.PARTS + i) }
+                all_selectable(e)
                 0
             }
             Key.Z => if mods.shift { FORWARD } else { BACK },

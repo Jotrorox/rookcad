@@ -1,0 +1,76 @@
+use circuit as c
+use circuit.{Point, PARTS, NONE}
+
+fn lasso_start(e: &mut Editor) {
+    if !e.shift {
+        clear_group(e)
+        e.selected = NONE
+    } else { include(e, e.selected) }
+    e.work.path.clear()
+    e.box_start = Some(grid_snap(e))
+    lasso_sample(e)
+}
+
+fn lasso_sample(e: &mut Editor) {
+    if !e.work.lasso || e.box_start.is_none() || e.work.path.len() >= 2048 { return }
+    let limit = c.LIMIT as f64
+    let x = ((e.mx as f64 - e.ox) * c.GRID as f64 / e.zoom).max(-limit).min(limit)
+    let y = ((e.my as f64 - e.oy) * c.GRID as f64 / e.zoom).max(-limit).min(limit)
+    let n = e.work.path.len()
+    if n > 0 && squared(e, e.work.path[n - 1]) < 9.0 { return }
+    e.work.path.push(c.nm(x.round() as i64, y.round() as i64)).unwrap()
+}
+
+fn side(a: Point, b: Point, q: Point) -> f64 {
+    (b.x - a.x) as f64 * (q.y - a.y) as f64 - (q.x - a.x) as f64 * (b.y - a.y) as f64
+}
+
+fn lasso_contains(poly: &[Point], q: Point) -> bool {
+    var a = poly[poly.len() - 1]
+    var inside = false
+    for b in poly {
+        let cross = side(a, b, q)
+        if cross == 0.0 && q.x >= a.x.min(b.x) && q.x <= a.x.max(b.x) && q.y >= a.y.min(b.y) && q.y <= a.y.max(b.y) { return true }
+        if (a.y > q.y) != (b.y > q.y) && (cross > 0.0) == (b.y > a.y) { inside = !inside }
+        a = b
+    }
+    inside
+}
+
+fn lasso_hits(poly: &[Point], w: c.Wire) -> bool {
+    if lasso_contains(poly, w.a) || lasso_contains(poly, w.b) { return true }
+    var a = poly[poly.len() - 1]
+    for b in poly {
+        if w.a.x.min(w.b.x) <= a.x.max(b.x) && w.a.x.max(w.b.x) >= a.x.min(b.x) &&
+            w.a.y.min(w.b.y) <= a.y.max(b.y) && w.a.y.max(w.b.y) >= a.y.min(b.y) &&
+            side(a, b, w.a) * side(a, b, w.b) <= 0.0 && side(w.a, w.b, a) * side(w.a, w.b, b) <= 0.0 {
+            return true
+        }
+        a = b
+    }
+    false
+}
+
+fn lasso_finish(e: &mut Editor) {
+    e.work.lasso = false
+    let poly = &e.work.path
+    if poly.len() < 3 { return }
+    var lo = c.nm(c.LIMIT, c.LIMIT)
+    var hi = c.nm(-c.LIMIT, -c.LIMIT)
+    for p in poly {
+        lo = c.nm(lo.x.min(p.x), lo.y.min(p.y))
+        hi = c.nm(hi.x.max(p.x), hi.y.max(p.y))
+    }
+    for i in 0..e.sheet.parts.len() {
+        let p = e.sheet.parts[i].at
+        if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y &&
+            selectable(e, i) && lasso_contains(poly, p) { include(e, i) }
+    }
+    for i in 0..e.sheet.wires.len() {
+        let w = e.sheet.wires[i]
+        if w.a.x.min(w.b.x) <= hi.x && w.a.x.max(w.b.x) >= lo.x &&
+            w.a.y.min(w.b.y) <= hi.y && w.a.y.max(w.b.y) >= lo.y &&
+            selectable(e, PARTS + i) && lasso_hits(poly, w) { include(e, PARTS + i) }
+    }
+    expand_groups(e)
+}

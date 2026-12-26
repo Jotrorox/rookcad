@@ -120,3 +120,210 @@ fn numbering_distinguishes_multi_letter_prefixes_and_rejects_long_changes() {
     assert(ed.replace_text(&mut e.sheet, ed.VALUE, "1k", &too_long, true, true).is_none())
     assert(str.eq(&e.sheet.parts[0].value, "1k"))
 }
+
+fn cursor_at(e: &mut ed.Editor, x: i32, y: i32) {
+    let q = c.pt(x, y)
+    ed.motion(e, ed.screen_x(e, q.x), ed.screen_y(e, q.y))
+}
+
+fn click_at(e: &mut ed.Editor, x: i32, y: i32) {
+    cursor_at(e, x, y)
+    ed.press(e, 1, false)
+    ed.release(e)
+}
+
+fn pair(e: &mut ed.Editor) {
+    ed.start(e)
+    ed.resize(e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, c.pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, c.pt(10, 0))))
+    assert(c.append(&mut e.sheet, c.pt(0, -3), c.pt(10, -3)))
+    ed.reset(e)
+}
+
+#[test]
+fn persistent_groups_lock_and_selection_filters() {
+    var e = ed.init()
+    pair(&mut e)
+    click_at(&mut e, 0, 0)
+    ed.action(&mut e, ed.SELECT_SIMILAR)
+    assert(e.grouped == 2 && e.selected == 0)
+    ed.action(&mut e, ed.GROUP_PARTS)
+    let group = e.sheet.parts[0].group
+    assert(group != 0 && e.sheet.parts[1].group == group)
+    ed.action(&mut e, ed.PICK)
+    click_at(&mut e, 10, 0)
+    assert(e.grouped == 2 && ed.selected(&e, 0) && ed.selected(&e, 1))
+    e.shift = true
+    click_at(&mut e, 10, 0)
+    e.shift = false
+    assert(e.grouped == 0 && e.selected == c.NONE)
+    click_at(&mut e, 0, 0)
+    ed.action(&mut e, ed.LOCK_PARTS)
+    let locked = e.current
+    ed.action(&mut e, ed.REMOVE)
+    ed.action(&mut e, ed.TURN)
+    ed.action(&mut e, ed.MOVE)
+    assert(!e.dragging && e.current == locked && e.sheet.parts.len() == 2 && e.sheet.parts[0].turn == 0)
+    e.work.filter = ed.FILTER_COMPONENTS
+    cursor_at(&mut e, 0, 0)
+    assert(ed.pick(&e) == c.NONE)
+    e.work.filter = ed.FILTER_ALL
+    assert(ed.pick(&e) == 0)
+    ed.action(&mut e, ed.LOCK_PARTS)
+    ed.action(&mut e, ed.UNGROUP_PARTS)
+    assert(!e.sheet.parts[0].locked && e.sheet.parts[1].group == 0)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[1].group == group)
+}
+
+#[test]
+fn array_and_paste_have_independent_packages_and_groups() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    for i in 0..3 {
+        var p = c.part(c.IC, 2, c.pt(i as i32 * 15, 0))
+        p.group = 11
+        p.kiid.extend("11223344-1234-4343-a654-e30405060708")
+        if i < 2 {
+            p.package = 9
+            p.units = 2
+            p.unit = i as u16 + 1
+        } else { p.refbase.extend("UA") }
+        assert(c.place(&mut e.sheet, p))
+    }
+    ed.resize(&mut e, 1500.0, 800.0, 1.0)
+    ed.reset(&mut e)
+    click_at(&mut e, 0, 0)
+    assert(e.grouped == 3)
+    ed.action(&mut e, ed.COPY)
+    assert(ed.duplicate_array(&mut e, 2, 2, 45, 15))
+    assert(e.sheet.parts.len() == 12 && e.current == 1 && e.grouped == 9)
+    for i in 1..4 {
+        let a = &e.sheet.parts[i * 3]
+        let b = &e.sheet.parts[i * 3 + 1]
+        let other = &e.sheet.parts[i * 3 + 2]
+        let prev = &e.sheet.parts[(i - 1) * 3]
+        assert(a.package != prev.package && a.package == b.package && a.package != 0)
+        assert(a.number == 2 + i as u32 && b.number == a.number && other.number == a.number)
+        assert(a.group == b.group && a.group == other.group && a.group != prev.group)
+        assert(a.kiid.len() == 0 && a.uid != prev.uid)
+    }
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 3)
+    cursor_at(&mut e, 0, -10)
+    ed.action(&mut e, ed.PASTE)
+    assert(e.sheet.parts.len() == 6 && e.sheet.parts[3].group != 11 && e.sheet.parts[3].group == e.sheet.parts[5].group)
+    assert(e.sheet.parts[3].package != 9 && e.sheet.parts[3].package == e.sheet.parts[4].package)
+    assert(e.sheet.parts[3].number == 3 && e.sheet.parts[5].number == 3)
+}
+
+#[test]
+fn array_rejects_accidental_contacts_and_rolls_back() {
+    var e = ed.init()
+    pair(&mut e)
+    click_at(&mut e, 0, 0)
+    assert(!ed.duplicate_array(&mut e, 2, 1, 10, 0))
+    assert(!ed.dirty(&e) && e.sheet.parts.len() == 2 && e.sheet.wires.len() == 1)
+    assert(!ed.duplicate_array(&mut e, 0, 1, 3, 0))
+    assert(!ed.duplicate_array(&mut e, 1, 3, 0, -6))
+    assert(e.sheet.parts.len() == 2)
+    ed.action(&mut e, ed.DUPLICATE)
+    assert(e.sheet.parts.len() == 3 && e.sheet.parts[2].number == 3)
+    assert(e.sheet.parts[2].at.x < 0 && e.note.len() == 0)
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e))
+}
+
+#[test]
+fn arrangement_stretches_wires_without_shorting_new_contacts() {
+    var e = ed.init()
+    pair(&mut e)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 3, c.pt(30, 0))))
+    ed.reset(&mut e)
+    e.selected = 0
+    ed.action(&mut e, ed.SELECT_SIMILAR)
+    assert(ed.arrange_parts(&mut e, ed.DISTRIBUTE_X))
+    assert(e.sheet.parts[1].at.x == 15 * c.GRID)
+    assert(e.sheet.parts[2].at.x == 30 * c.GRID)
+    assert(c.valid(&e.sheet) && e.current == 1)
+    assert(!ed.arrange_parts(&mut e, ed.ALIGN_LEFT))
+    assert(e.current == 1 && e.sheet.parts[1].at.x == 15 * c.GRID)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts[1].at.x == 10 * c.GRID && e.sheet.wires.len() == 1)
+}
+
+#[test]
+fn wire_slide_jog_and_accidental_short() {
+    var e = ed.init()
+    pair(&mut e)
+    let uid = e.sheet.wires[0].uid
+    cursor_at(&mut e, 5, -3)
+    ed.press(&mut e, 1, false)
+    assert(e.selected == c.PARTS && e.dragging)
+    cursor_at(&mut e, 8, -5)
+    assert(e.sheet.wires.len() == 3 && ed.committed(&e).wires.len() == 1 && !ed.dirty(&e))
+    ed.release(&mut e)
+    assert(e.sheet.wires.len() == 3 && e.sheet.wires[0].uid == uid && e.sheet.wires[0].a.y == -5 * c.GRID)
+    assert(c.valid(&e.sheet) && e.current == 1)
+    ed.undo(&mut e, false)
+    cursor_at(&mut e, 5, -3)
+    ed.press(&mut e, 1, false)
+    cursor_at(&mut e, 5, 3)
+    ed.release(&mut e)
+    assert(e.sheet.wires.len() == 1 && !ed.dirty(&e))
+    e.selected = c.PARTS
+    ed.action(&mut e, ed.ADD_JOG)
+    assert(e.sheet.wires.len() == 5 && e.sheet.wires[0].uid == uid)
+    assert(c.valid(&e.sheet) && e.current == 1)
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e))
+}
+
+#[test]
+fn isolated_bend_drag_moves_both_segments_and_esc_restores() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    c.clear(&mut e.sheet)
+    assert(c.route(&mut e.sheet, c.pt(0, 0), c.pt(10, 10), false))
+    ed.reset(&mut e)
+    cursor_at(&mut e, 10, 0)
+    ed.press(&mut e, 1, false)
+    cursor_at(&mut e, 8, 2)
+    assert(c.same(e.sheet.wires[0].b, c.pt(8, 2)) && c.same(e.sheet.wires[1].a, c.pt(8, 2)))
+    ed.cancel(&mut e)
+    assert(c.same(e.sheet.wires[0].b, c.pt(10, 0)) && e.sheet.wires.len() == 2 && !ed.dirty(&e))
+    cursor_at(&mut e, 10, 0)
+    ed.press(&mut e, 1, false)
+    cursor_at(&mut e, 9, 3)
+    ed.release(&mut e)
+    assert(e.current == 1 && c.valid(&e.sheet))
+    assert(c.same(e.sheet.wires[0].b, c.pt(9, 3)) && c.same(e.sheet.wires[1].a, c.pt(9, 3)))
+}
+
+#[test]
+fn lasso_obeys_filter_and_selects_crossing_segments() {
+    var e = ed.init()
+    pair(&mut e)
+    e.work.filter = ed.FILTER_WIRES
+    ed.action(&mut e, ed.LASSO)
+    cursor_at(&mut e, 2, -4)
+    ed.press(&mut e, 1, false)
+    cursor_at(&mut e, 8, -4)
+    cursor_at(&mut e, 12, 2)
+    cursor_at(&mut e, -2, 2)
+    ed.release(&mut e)
+    assert(!e.work.lasso && e.grouped == 1 && e.selected == c.PARTS)
+    e.work.filter = ed.FILTER_COMPONENTS
+    ed.action(&mut e, ed.LASSO)
+    cursor_at(&mut e, -1, -1)
+    ed.press(&mut e, 1, false)
+    cursor_at(&mut e, 1, -1)
+    cursor_at(&mut e, 1, 1)
+    cursor_at(&mut e, -1, 1)
+    ed.release(&mut e)
+    assert(e.grouped == 1 && e.selected == 0 && !ed.dirty(&e))
+}

@@ -1,0 +1,135 @@
+use circuit as c
+use circuit.{Point, Wire, PARTS, NONE, same}
+
+// At a free end the cursor moves that end. At an isolated two-arm bend,
+// dragging the corner moves both arms. Branches and pins stay fixed.
+const SEGMENT: u8 = 0
+const END_A: u8 = 1
+const END_B: u8 = 2
+const FIXED: usize = c.WIRES
+
+fn other_end(w: Wire, q: Point) -> Point { if same(w.a, q) { w.b } else { w.a } }
+
+fn neighbor(s: &c.Sheet, i: usize, q: Point) -> usize {
+    let line = s.wires[i]
+    var next = NONE
+    for j in 0..s.wires.len() {
+        if i == j { continue }
+        let w = s.wires[j]
+        if !same(w.a, q) && !same(w.b, q) { continue }
+        if next != NONE || (line.a.x == line.b.x) == (w.a.x == w.b.x) { return FIXED }
+        next = j
+    }
+    for j in 0..s.parts.len() {
+        let p = &s.parts[j]
+        for k in 0..c.count(p) {
+            if same(c.pin_at(s, p, k), q) { return FIXED }
+        }
+    }
+    next
+}
+
+fn single_wire(e: &Editor) -> bool {
+    !e.detach && e.grouped <= 1 && e.selected >= PARTS && e.selected - PARTS < e.base.wires.len()
+}
+
+fn wire_handle(e: &Editor) -> u8 {
+    if !single_wire(e) { return SEGMENT }
+    let i = e.selected - PARTS
+    let w = e.base.wires[i]
+    let a = squared(e, w.a)
+    let b = squared(e, w.b)
+    if a.min(b) > 36.0 { return SEGMENT }
+    if neighbor(&e.base, i, if a < b { w.a } else { w.b }) == FIXED { return SEGMENT }
+    if a < b { END_A } else { END_B }
+}
+
+fn perpendicular(q: Point, wire: Wire) -> Point {
+    if wire.a.x == wire.b.x { c.nm(q.x, 0) } else { c.nm(0, q.y) }
+}
+
+// Ignore the along-track part of a drag so it cannot produce a no-op
+// history record. The original anchor can be off the current grid.
+fn drag_point(e: &Editor, q: Point) -> Point {
+    if !e.dragging || e.work.handle != SEGMENT || !single_wire(e) { return q }
+    let d = c.nm(q.x - e.grab.x, q.y - e.grab.y)
+    shift(e.grab, perpendicular(d, e.base.wires[e.selected - PARTS]))
+}
+
+fn replace_span(s: &mut c.Sheet, i: usize, old: Point, a: Point, b: Point) -> bool {
+    if same(a, b) || !c.inside(a) || !c.inside(b) { return false }
+    let w = &mut s.wires[i]
+    if same(w.a, old) {
+        w.a = a
+        w.b = b
+    } else {
+        w.a = b
+        w.b = a
+    }
+    true
+}
+
+fn slide_end(s: &mut c.Sheet, q: Point, at: Point, next: usize) -> bool {
+    if next == NONE || same(q, at) { return true }
+    if next == FIXED { return c.route(s, q, at, false) }
+    replace_span(s, next, q, at, other_end(s.wires[next], q))
+}
+
+// Rebuild the preview from the committed snapshot on every snapped motion.
+// Keep wire identities on the tracks being moved. At a fixed anchor, add
+// a perpendicular bridge. The normal connected-move guard checks the result.
+fn drag_wire(e: &mut Editor) -> bool {
+    let d = delta(e)
+    if d.x == 0 && d.y == 0 { return true }
+    let i = e.selected - PARTS
+    let source = e.base.wires[i]
+    let a = if e.work.handle == END_B { source.b } else { source.a }
+    let b = other_end(source, a)
+    let a_next = neighbor(&e.base, i, a)
+    let b_next = neighbor(&e.base, i, b)
+    let bend = e.work.handle != SEGMENT
+    let a1 = shift(a, if bend { d } else { perpendicular(d, source) })
+    let b1 = shift(b, perpendicular(d, source))
+    if !replace_span(&mut e.sheet, i, a, a1, b1) { return false }
+    if bend && a_next < FIXED {
+        let second = e.base.wires[a_next]
+        let end = other_end(second, a)
+        let end1 = shift(end, perpendicular(d, second))
+        if !replace_span(&mut e.sheet, a_next, a, a1, end1) { return false }
+        let next = neighbor(&e.base, a_next, end)
+        if next == b_next && next < FIXED { return false }
+        if !slide_end(&mut e.sheet, end, end1, next) { return false }
+    } else if !slide_end(&mut e.sheet, a, a1, a_next) { return false }
+    slide_end(&mut e.sheet, b, b1, b_next) && c.valid(&e.sheet)
+}
+
+pub fn wire_jog(e: &mut Editor) -> bool {
+    let id = if e.selected != NONE { e.selected } else { pick(e) }
+    if id < PARTS || id - PARTS >= e.sheet.wires.len() {
+        note(e, "Select a wire to insert a jog")
+        return false
+    }
+    let i = id - PARTS
+    let w = e.sheet.wires[i]
+    let horizontal = w.a.y == w.b.y
+    let distance = if horizontal { w.b.x - w.a.x } else { w.b.y - w.a.y }
+    let step = e.sheet.grid
+    let third = distance / (3 * step) * step
+    if third == 0 {
+        note(e, "A jog needs three grid steps. Use a smaller grid.")
+        return false
+    }
+    let along = if horizontal { c.nm(third, 0) } else { c.nm(0, third) }
+    let jog = if horizontal { c.nm(0, 2 * step) } else { c.nm(2 * step, 0) }
+    let left = shift(w.a, along)
+    let right = c.nm(w.b.x - along.x, w.b.y - along.y)
+    let a = shift(left, jog)
+    let b = shift(right, jog)
+    e.sheet.wires[i].a = a
+    e.sheet.wires[i].b = b
+    let ok = c.append(&mut e.sheet, w.a, left) && c.append(&mut e.sheet, left, a) &&
+        c.append(&mut e.sheet, b, right) && c.append(&mut e.sheet, right, w.b) && c.valid(&e.sheet)
+    let before = e.current
+    finish_move(e, ok, false)
+    e.verifying || e.current != before
+}

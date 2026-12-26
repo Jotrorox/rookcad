@@ -1,0 +1,127 @@
+use circuit as c
+use circuit.{Point, NONE, PARTS}
+use win
+use win.Key
+
+pub const SELECT_SIMILAR: u8 = 147
+pub const SELECT_MATCHING: u8 = 148
+pub const LOCK_PARTS: u8 = 149
+pub const GROUP_PARTS: u8 = 150
+pub const UNGROUP_PARTS: u8 = 151
+pub const ALIGN_LEFT: u8 = 152
+pub const ALIGN_RIGHT: u8 = 153
+pub const ALIGN_TOP: u8 = 154
+pub const ALIGN_BOTTOM: u8 = 155
+pub const ALIGN_X: u8 = 156
+pub const ALIGN_Y: u8 = 157
+pub const DISTRIBUTE_X: u8 = 158
+pub const DISTRIBUTE_Y: u8 = 159
+pub const DUPLICATE: u8 = 160
+pub const REPEAT_LAST: u8 = 161
+pub const LASSO: u8 = 162
+pub const ADD_JOG: u8 = 163
+
+const PRODUCTIVITY_COMMANDS: [u8; 17] = [
+    DUPLICATE, REPEAT_LAST, SELECT_SIMILAR, SELECT_MATCHING, LOCK_PARTS, GROUP_PARTS, UNGROUP_PARTS,
+    ALIGN_LEFT, ALIGN_RIGHT, ALIGN_TOP, ALIGN_BOTTOM, ALIGN_X, ALIGN_Y, DISTRIBUTE_X, DISTRIBUTE_Y, LASSO, ADD_JOG,
+]
+
+pub struct Productivity {
+    pub filter: u8, last: u8, handle: u8,
+    pub lasso: bool, pub path: [Point; ..2048],
+}
+
+fn productivity() -> Productivity {
+    Productivity { filter: FILTER_ALL, last: 0, handle: 0, lasso: false, path: [] }
+}
+
+fn productivity_title(k: u8) -> &[u8] {
+    match k {
+        DUPLICATE => "Duplicate selection",
+        REPEAT_LAST => "Repeat last tool or arrangement",
+        SELECT_SIMILAR => "Select similar symbols or net wires",
+        SELECT_MATCHING => "Select matching value and footprint",
+        LOCK_PARTS => "Lock or unlock position",
+        GROUP_PARTS => "Group selected symbols",
+        UNGROUP_PARTS => "Ungroup selected symbols",
+        ALIGN_LEFT => "Align left edges",
+        ALIGN_RIGHT => "Align right edges",
+        ALIGN_TOP => "Align top edges",
+        ALIGN_BOTTOM => "Align bottom edges",
+        ALIGN_X => "Align centers vertically",
+        ALIGN_Y => "Align centers horizontally",
+        DISTRIBUTE_X => "Distribute horizontally",
+        DISTRIBUTE_Y => "Distribute vertically",
+        LASSO => "Lasso selection",
+        ADD_JOG => "Add wire jog",
+        _ => "",
+    }
+}
+
+fn productivity_hint(k: u8) -> &[u8] {
+    match k {
+        DUPLICATE => "Mod+D",
+        GROUP_PARTS => "Mod+G",
+        LOCK_PARTS => "Mod+L",
+        REPEAT_LAST => "F4",
+        _ => "",
+    }
+}
+
+// Replaying a tool re-enters it at the current cursor. File actions,
+// deletion, undo and other destructive commands are never replayed.
+fn resolve_repeat(e: &mut Editor, code: u8) -> u8 {
+    if code == REPEAT_LAST {
+        if e.work.last == 0 { note(e, "No repeatable action yet") }
+        return e.work.last
+    }
+    if (code > 0 && code <= c.IC) || code == c.NOTE || code == DRAW || code == DOT || code == NC ||
+        code == TURN || code == MIRROR || code == MOVE || code == DETACH ||
+        (code >= ALIGN_LEFT && code <= DUPLICATE) || code == LASSO || code == ADD_JOG {
+        e.work.last = code
+    }
+    code
+}
+
+fn productivity_action(e: &mut Editor, code: u8) -> bool {
+    if (code == REMOVE || code == TURN || code == MIRROR) && locked_selection(e) {
+        lock_warning(e)
+        return true
+    }
+    if code >= ALIGN_LEFT && code <= DISTRIBUTE_Y { let _ = arrange_parts(e, code)
+        return true }
+    match code {
+        SELECT_SIMILAR | SELECT_MATCHING => select_similar(e, code == SELECT_MATCHING),
+        LOCK_PARTS | GROUP_PARTS | UNGROUP_PARTS => selection_attributes(e, code),
+        DUPLICATE => {
+            let pitch = array_dimensions(e)
+            if e.selected == NONE { note(e, "Select items to duplicate")
+                return true }
+            // Prefer a free slot to the right, then try the other sides.
+            if !duplicate_array(e, 2, 1, pitch.x, 0) && !duplicate_array(e, 2, 1, -pitch.x, 0) &&
+                !duplicate_array(e, 1, 2, 0, pitch.y) {
+                let _ = duplicate_array(e, 1, 2, 0, -pitch.y)
+            }
+        }
+        LASSO => {
+            e.work.lasso = true
+            note(e, "Draw a loop around symbols and wires. Shift adds to the selection.")
+        }
+        ADD_JOG => { let _ = wire_jog(e) }
+        _ => return false,
+    }
+    true
+}
+
+fn productivity_key(e: &mut Editor, k: Key, mods: win.Mods) -> Option<u8> {
+    if e.menu != 0 || e.edit { return None }
+    if mods.cmd || mods.ctrl {
+        return match k {
+            Key.D => Some(DUPLICATE), Key.L => Some(LOCK_PARTS),
+            Key.G => Some(if mods.shift { UNGROUP_PARTS } else { GROUP_PARTS }),
+            _ => None,
+        }
+    }
+    if let Key.F4 = k { return Some(REPEAT_LAST) }
+    None
+}

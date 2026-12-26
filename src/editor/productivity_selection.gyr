@@ -1,0 +1,226 @@
+use circuit as c
+use circuit.{Point, PARTS, NONE}
+use collections.map
+use collections.vec
+use str
+
+pub const FILTER_COMPONENTS: u8 = 1
+pub const FILTER_WIRES: u8 = 2
+pub const FILTER_LABELS: u8 = 4
+pub const FILTER_POWER: u8 = 8
+pub const FILTER_NOTES: u8 = 16
+pub const FILTER_LOCKED: u8 = 32
+pub const FILTER_ALL: u8 = 63
+
+pub fn selectable(e: &Editor, id: usize) -> bool {
+    if id >= PARTS {
+        return id - PARTS < e.sheet.wires.len() && e.work.filter & FILTER_WIRES != 0
+    }
+    if id >= e.sheet.parts.len() { return false }
+    let p = &e.sheet.parts[id]
+    if p.locked && e.work.filter & FILTER_LOCKED == 0 { return false }
+    let category = if c.physical(p.kind) { FILTER_COMPONENTS }
+        else if p.kind == c.POWER || p.kind == c.GND || p.kind == c.POWER_FLAG { FILTER_POWER }
+        else if c.named(p.kind) { FILTER_LABELS }
+        else { FILTER_NOTES }
+    e.work.filter & category != 0
+}
+
+fn all_selectable(e: &mut Editor) {
+    clear_group(e)
+    e.selected = NONE
+    for i in 0..e.sheet.parts.len() { if selectable(e, i) { include(e, i) } }
+    for i in 0..e.sheet.wires.len() { if selectable(e, PARTS + i) { include(e, PARTS + i) } }
+}
+
+fn locked_selection(e: &Editor) -> bool {
+    if e.selected < e.sheet.parts.len() && e.sheet.parts[e.selected].locked { return true }
+    if e.grouped > 1 {
+        for i in 0..e.sheet.parts.len() {
+            if e.group[i] && e.sheet.parts[i].locked { return true }
+        }
+    }
+    false
+}
+
+fn lock_warning(e: &mut Editor) {
+    note(e, "Selection contains locked items. Use Unlock before moving or deleting.")
+}
+
+// Keep electrical targeting independent of selection filters. Selection
+// gestures can expand a stored group without affecting point snapping.
+fn expand_related(e: &mut Editor, id: usize) {
+    if id >= e.sheet.parts.len() { return }
+    let group = e.sheet.parts[id].group
+    if group == 0 { return }
+    for i in 0..e.sheet.parts.len() {
+        if e.sheet.parts[i].group == group && selectable(e, i) { include(e, i) }
+    }
+    e.selected = id
+}
+
+fn expand_groups(e: &mut Editor) {
+    var groups: [map.Slot<u64, bool>; >..] = []
+    for i in 0..e.sheet.parts.len() {
+        let k = e.sheet.parts[i].group
+        if k != 0 && selected(e, i) { let _ = map.insert(&mut groups, k, true) }
+    }
+    if map.is_empty(&groups) { return }
+    for i in 0..e.sheet.parts.len() {
+        if map.contains(&groups, e.sheet.parts[i].group) && selectable(e, i) { include(e, i) }
+    }
+}
+
+fn toggle_related(e: &mut Editor, id: usize) {
+    if id >= e.sheet.parts.len() || e.sheet.parts[id].group == 0 {
+        toggle(e, id)
+        return
+    }
+    include(e, e.selected)
+    if !selected(e, id) { expand_related(e, id)
+        return }
+    let group = e.sheet.parts[id].group
+    e.selected = NONE
+    for i in 0..e.sheet.parts.len() {
+        if e.group[i] && e.sheet.parts[i].group == group {
+            e.group[i] = false
+            e.grouped -= 1
+            e.group_version += 1
+        }
+    }
+    if e.grouped > 0 {
+        for i in 0..NONE {
+            if e.group[i] { e.selected = i
+                break }
+        }
+    }
+}
+
+// A lock protects position, orientation and deletion. Fields remain
+// editable, and copying a locked component yields an unlocked copy.
+fn selection_attributes(e: &mut Editor, code: u8) {
+    var ids: [usize; >..] = []
+    var unlocked = false
+    for i in 0..e.sheet.parts.len() {
+        if !selected(e, i) { continue }
+        ids.push(i)
+        if !e.sheet.parts[i].locked { unlocked = true }
+    }
+    if ids.len() == 0 || (code == GROUP_PARTS && ids.len() < 2) {
+        note(e, if code == GROUP_PARTS { "Select at least two symbols to group" } else { "Select a symbol first" })
+        return
+    }
+    let group = if code == GROUP_PARTS { c.fresh() } else { 0 }
+    var changed = false
+    for i in &ids {
+        let p = &mut e.sheet.parts[i]
+        if code == LOCK_PARTS { p.locked = unlocked } else {
+            if p.group != group { changed = true }
+            p.group = group
+        }
+    }
+    if code == LOCK_PARTS || changed { publish_records(e, &ids, &[]) }
+    if code == LOCK_PARTS { note(e, if unlocked { "Position locked" } else { "Position unlocked" }) }
+    else if code == GROUP_PARTS { note(e, "Grouped symbols") }
+    else { note(e, if changed { "Ungrouped symbols" } else { "No grouped symbols selected" }) }
+}
+
+fn select_similar(e: &mut Editor, identical: bool) {
+    let source = if e.selected != NONE { e.selected } else { pick(e) }
+    clear_group(e)
+    e.selected = NONE
+    let s = &e.sheet
+    if source < s.parts.len() {
+        let p = &s.parts[source]
+        for i in 0..s.parts.len() {
+            let item = &s.parts[i]
+            if !selectable(e, i) || item.kind != p.kind || !str.eq(c.ref_prefix(item), c.ref_prefix(p)) { continue }
+            if identical && (!str.eq_ignore_case(&p.value, &item.value) || !str.eq(&p.footprint, &item.footprint)) { continue }
+            include(e, i)
+        }
+    } else if source >= PARTS && source - PARTS < s.wires.len() {
+        if !c.background() { let _ = c.check(s) }
+        if c.pending() {
+            e.selected = source
+            note(e, "Net update in progress. Try again when ready.")
+            return
+        }
+        let net = c.net(s.wires[source - PARTS].a)
+        for i in 0..s.wires.len() {
+            if selectable(e, PARTS + i) && c.net(s.wires[i].a) == net { include(e, PARTS + i) }
+        }
+    } else { note(e, "Select a symbol or wire first")
+        return }
+    if selected(e, source) { e.selected = source }
+    if e.grouped == 0 { note(e, "Selection filters excluded all matches") }
+}
+
+struct AlignmentItem { id: usize, pos: i64, point: i64 }
+
+fn make_alignment_item(s: &c.Sheet, i: usize, code: u8, horizontal: bool) -> AlignmentItem {
+    let at = s.parts[i].at
+    let (a, b) = bounds(s, i)
+    let pos = if horizontal { at.x } else { at.y }
+    let edge = match code {
+        ALIGN_LEFT => a.x,
+        ALIGN_RIGHT => b.x,
+        ALIGN_TOP => a.y,
+        ALIGN_BOTTOM => b.y,
+        _ => pos,
+    }
+    AlignmentItem { id: i, point: edge, pos: pos }
+}
+
+// Align symbol edges or insertion points. Wires stretch exactly as they
+// do during an ordinary connected move, including the final net guard.
+pub fn arrange_parts(e: &mut Editor, code: u8) -> bool {
+    if code < ALIGN_LEFT || code > DISTRIBUTE_Y { return false }
+    if locked_selection(e) { lock_warning(e)
+        return false }
+    var items: [AlignmentItem; >..] = []
+    let spread = code == DISTRIBUTE_X || code == DISTRIBUTE_Y
+    let horizontal = code == ALIGN_LEFT || code == ALIGN_RIGHT || code == ALIGN_X || code == DISTRIBUTE_X
+    for i in 0..e.sheet.parts.len() {
+        if selected(e, i) { items.push(make_alignment_item(&e.sheet, i, code, horizontal)) }
+    }
+    if items.len() < (if spread { 3 } else { 2 }) {
+        note(e, if spread { "Select at least three symbols to distribute" } else { "Select at least two symbols to align" })
+        return false
+    }
+    vec.sort(&mut items, fn(a: AlignmentItem, b: AlignmentItem) -> bool {
+        a.point < b.point || (a.point == b.point && a.id < b.id)
+    })
+    let start = items[0].point
+    let end = items[items.len() - 1].point
+    let center = start + (end - start) / 2
+    let steps = items.len() as i64 - 1
+    var moved = false
+    for i in 0..items.len() {
+        let item = items[i]
+        let target = match code {
+            ALIGN_LEFT | ALIGN_TOP => start,
+            ALIGN_RIGHT | ALIGN_BOTTOM => end,
+            DISTRIBUTE_X | DISTRIBUTE_Y => start + ((end - start) * i as i64 + steps / 2) / steps,
+            _ => center,
+        }
+        let d = target - item.point
+        if d == 0 { continue }
+        var p = e.sheet.parts[item.id]
+        if horizontal { p.at.x = item.pos + d } else { p.at.y = item.pos + d }
+        if !c.move_part(&mut e.sheet, item.id, p, false) {
+            rollback(e)
+            note(e, "A connection prevents this arrangement")
+            return false
+        }
+        moved = true
+    }
+    if !moved { note(e, "Already arranged")
+        return false }
+    // Normalization can compact wire slots. Restore only the part selection.
+    clear_group(e)
+    e.selected = NONE
+    for item in &items { include(e, item.id) }
+    let before = e.current
+    finish_move(e, true, false)
+    e.verifying || e.current != before
+}

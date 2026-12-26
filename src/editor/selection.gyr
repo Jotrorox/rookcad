@@ -59,11 +59,13 @@ fn marquee(e: &mut Editor, start: Point, end: Point) {
     if e.shift { include(e, e.selected) }
     for i in 0..e.sheet.parts.len() + e.sheet.wires.len() {
         let id = if i < e.sheet.parts.len() { i } else { PARTS + i - e.sheet.parts.len() }
+        if !selectable(e, id) { continue }
         let (u, v) = bounds(&e.sheet, id)
         if start.x <= end.x {
             if u.x >= a.x && v.x <= b.x && u.y >= a.y && v.y <= b.y { include(e, id) }
         } else if u.x <= b.x && v.x >= a.x && u.y <= b.y && v.y >= a.y { include(e, id) }
     }
+    expand_groups(e)
 }
 
 fn frame_selection(e: &mut Editor) {
@@ -106,24 +108,15 @@ fn copy_selection(e: &mut Editor) {
 
 fn shift(a: Point, d: Point) -> Point { c.nm(a.x + d.x, a.y + d.y) }
 
-fn series(kind: u8) -> usize { if kind == c.REG { c.IC as usize } else { kind as usize } }
-
 // A copied subcircuit is already routed. Try preserving all its segments
 // in one transaction. If a target conductor needs splitting or merging,
 // restore the base and let the normal router resolve intersections.
 fn insert_clip(e: &mut Editor, d: Point, direct: bool) -> bool {
-    var numbers: [u32; 256] = [0; 256]
-    for p in &e.sheet.parts {
-        let k = series(p.kind)
-        numbers[k] = numbers[k].max(p.number)
-    }
+    var plan = copies()
+    collect_numbers(&mut plan, &e.sheet)
     for original in &e.clip.parts {
         var p = original
-        p.uid = c.fresh()
-        p.kiid.clear()
-        let k = series(p.kind)
-        numbers[k] += 1
-        p.number = numbers[k]
+        if !copy_identity(&mut plan, &mut p, 0) { return false }
         p.at = shift(p.at, d)
         if p.number > 999999 || !c.inside(p.at) { return false }
         if direct { e.sheet.parts.push(p) } else if !c.place(&mut e.sheet, p) { return false }
@@ -185,20 +178,28 @@ fn cycle(e: &mut Editor) {
     clear_group(e)
     for i in 1..NONE + 1 {
         let id = (e.selected + i) % NONE
+        if !selectable(e, id) { continue }
         if (id < e.sheet.parts.len() && body(&e.sheet.parts[id], x, y)) ||
             (id >= PARTS && id - PARTS < e.sheet.wires.len() && c.on(e.sheet.wires[id - PARTS], at)) {
             e.selected = id
+            expand_related(e, id)
             return
         }
     }
 }
 
 fn begin_drag(e: &mut Editor, detach: bool, floating: bool) {
+    if locked_selection(e) {
+        lock_warning(e)
+        return
+    }
+    if e.selected >= PARTS { include(e, e.selected) }
     e.grab = snap(e)
     e.last_drag = e.grab
     e.dragging = true
     e.floating = floating
     e.detach = detach
+    e.work.handle = wire_handle(e)
     e.preview = e.grouped <= 1 && e.selected < e.sheet.parts.len()
     if e.preview { draft_leads(e) }
     if detach { prepare_disconnects(e) }

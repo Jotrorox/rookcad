@@ -1,0 +1,177 @@
+use circuit as c
+use circuit.{Point, NONE, PARTS}
+use collections.map
+
+// The same allocator is used by paste and rectangular arrays. A copied
+// package gets one new identity and reference, even if its units were
+// selected in a different order. Groups never link back to the original.
+struct Series { prefix: [u8; 16], kind: u8 }
+struct PackageCopy { id: u64, number: u32 }
+struct Copies {
+    refs: [map.Slot<Series, u32>; >..],
+    groups: [map.Slot<(usize, u64), u64>; >..],
+    packages: [map.Slot<(usize, u64), PackageCopy>; >..],
+}
+
+fn copies() -> Copies { Copies { refs: [], groups: [], packages: [] } }
+
+fn series_key(p: &c.Part) -> Series {
+    var key = Series { prefix: [0; 16], kind: 0 }
+    if c.physical(p.kind) {
+        let prefix = c.ref_prefix(p)
+        for i in 0..prefix.len() { key.prefix[i] = prefix[i] }
+    } else { key.kind = p.kind }
+    key
+}
+
+fn collect_numbers(plan: &mut Copies, s: &c.Sheet) {
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        let n = map.entry(&mut plan.refs, series_key(p), 0)
+        n = n.max(p.number)
+    }
+}
+
+fn copy_identity(plan: &mut Copies, p: &mut c.Part, cell: usize) -> bool {
+    p.uid = c.fresh()
+    p.kiid.clear()
+    p.locked = false
+    if p.group != 0 {
+        let k = (cell, p.group)
+        if let Some(i) = map.find(&plan.groups, k) { p.group = plan.groups[i].val }
+        else {
+            p.group = c.fresh()
+            let _ = map.insert(&mut plan.groups, k, p.group)
+        }
+    }
+    if p.package != 0 {
+        if let Some(i) = map.find(&plan.packages, (cell, p.package)) {
+            p.package = plan.packages[i].val.id
+            p.number = plan.packages[i].val.number
+            return true
+        }
+    }
+    let n = map.entry(&mut plan.refs, series_key(p), 0)
+    if n >= 999999 { return false }
+    n += 1
+    p.number = n
+    if p.package != 0 {
+        let k = (cell, p.package)
+        p.package = c.fresh()
+        let _ = map.insert(&mut plan.packages, k, PackageCopy { id: p.package, number: p.number })
+    }
+    true
+}
+
+fn array_dimensions(e: &Editor) -> Point {
+    var lo = c.nm(c.LIMIT, c.LIMIT)
+    var hi = c.nm(-c.LIMIT, -c.LIMIT)
+    for i in 0..e.sheet.parts.len() + e.sheet.wires.len() {
+        let id = if i < e.sheet.parts.len() { i } else { PARTS + i - e.sheet.parts.len() }
+        if !selected(e, id) { continue }
+        let (a, b) = bounds(&e.sheet, id)
+        lo = c.nm(lo.x.min(a.x), lo.y.min(a.y))
+        hi = c.nm(hi.x.max(b.x), hi.y.max(b.y))
+    }
+    let step = e.sheet.grid
+    c.nm(((hi.x - lo.x).max(0) + step - 1) / step + 3, ((hi.y - lo.y).max(0) + step - 1) / step + 3)
+}
+
+fn cell_contact(seen: &mut [map.Slot<Point, usize>; >..], q: Point, cell: usize) -> bool {
+    if !c.inside(q) { return false }
+    if let Some(prior) = map.insert(seen, q, cell) { return prior == cell }
+    true
+}
+
+fn check_cell(seen: &mut [map.Slot<Point, usize>; >..], s: &c.Sheet, first: usize, lines: usize, cell: usize) -> bool {
+    for i in first..s.parts.len() {
+        let p = &s.parts[i]
+        for j in 0..c.count(p) {
+            if !cell_contact(seen, c.pin_at(s, p, j), cell) { return false }
+        }
+    }
+    for i in lines..s.wires.len() {
+        let w = s.wires[i]
+        if !cell_contact(seen, w.a, cell) || !cell_contact(seen, w.b, cell) { return false }
+    }
+    true
+}
+
+fn build_array(e: &mut Editor, cols: usize, count: usize, pitch: Point, parts: &[usize], wires: &[usize]) -> bool {
+    var plan = copies()
+    collect_numbers(&mut plan, &e.base)
+    var seen: [map.Slot<Point, usize>; >..] = []
+    if !check_cell(&mut seen, &e.sheet, 0, 0, 0) { return false }
+    for cell in 1..count {
+        let d = c.nm(pitch.x * (cell % cols) as i64, pitch.y * (cell / cols) as i64)
+        let first = e.sheet.parts.len()
+        let lines = e.sheet.wires.len()
+        for i in parts {
+            var p = e.base.parts[i]
+            if !copy_identity(&mut plan, &mut p, cell) { return false }
+            p.at = shift(p.at, d)
+            if !c.inside(p.at) { return false }
+            e.sheet.parts.push(p)
+        }
+        for i in wires {
+            let w = e.base.wires[i]
+            if !c.append(&mut e.sheet, shift(w.a, d), shift(w.b, d)) { return false }
+        }
+        if !check_cell(&mut seen, &e.sheet, first, lines, cell) { return false }
+    }
+    c.valid(&e.sheet)
+}
+
+// Counts include the source cell. Signed pitch is in snap-grid steps.
+// Reject geometric contact between copies instead of silently shorting
+// their nets. Equal label names still connect by design.
+pub fn duplicate_array(e: &mut Editor, cols: usize, rows: usize, dx: i64, dy: i64) -> bool {
+    if cols == 0 || rows == 0 || cols > c.WIRES || rows > c.WIRES / cols ||
+        cols * rows <= 1 || (cols > 1 && dx == 0) || (rows > 1 && dy == 0) {
+        note(e, "Use positive counts and nonzero spacing on each repeated axis")
+        return false
+    }
+    let limit = 2 * c.LIMIT / e.sheet.grid
+    if dx < -limit || dx > limit || dy < -limit || dy > limit {
+        note(e, "Spacing exceeds sheet limits")
+        return false
+    }
+    let count = cols * rows
+    let pitch = c.nm(if cols == 1 { 0 } else { dx * e.sheet.grid }, if rows == 1 { 0 } else { dy * e.sheet.grid })
+    let first = e.sheet.parts.len()
+    let lines = e.sheet.wires.len()
+    var ids: [usize; >..] = []
+    var wires: [usize; >..] = []
+    var named = false
+    var pins: usize = 0
+    for i in 0..first {
+        if selected(e, i) {
+            ids.push(i)
+            pins += c.count(&e.sheet.parts[i])
+            if c.named(e.sheet.parts[i].kind) { named = true }
+        }
+    }
+    for i in 0..lines { if selected(e, PARTS + i) { wires.push(i) } }
+    if ids.len() == 0 && wires.len() == 0 { note(e, "Select items to duplicate")
+        return false }
+    let total = c.total_pins(&e.sheet)
+    if total > c.TOTAL_PINS || pins > (c.TOTAL_PINS - total) / (count - 1) ||
+        ids.len() > (c.PARTS - first) / (count - 1) || wires.len() > (c.WIRES - lines) / (count - 1) ||
+        !e.sheet.parts.try_reserve(ids.len() * (count - 1)) || !e.sheet.wires.try_reserve(wires.len() * (count - 1)) {
+        note(e, "Array exceeds the sheet limit")
+        return false
+    }
+    if !build_array(e, cols, count, pitch, &ids, &wires) {
+        rollback(e)
+        note(e, "Copies touch other conductors or exceed limits. Change the spacing.")
+        return false
+    }
+    commit(e, true)
+    clear_group(e)
+    e.selected = NONE
+    for i in first..e.sheet.parts.len() { include(e, i) }
+    for i in lines..e.sheet.wires.len() { include(e, PARTS + i) }
+    e.note.clear()
+    if named { note(e, "Copied labels join nets with the same name") }
+    true
+}
