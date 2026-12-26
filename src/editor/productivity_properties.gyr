@@ -1,0 +1,97 @@
+use circuit as c
+use collections.map
+use collections.vec
+use str
+
+pub const PROPERTY_NAMES: u8 = 186
+pub const WORK_FIELDS: u8 = 17
+pub const WORK_NEW_FIELD: u8 = 18
+
+// Field names are case-insensitive, while the first spelling in the
+// current table supplies the column heading. A row stores a live field
+// location and the number of packages using that property.
+type PropertyKey = [u8; c.MAX_FIELD_NAME]
+
+fn property_key(name: &[u8]) -> PropertyKey {
+    var key: PropertyKey = [0; c.MAX_FIELD_NAME]
+    for i in 0..name.len() { key[i] = str.lower(name[i]) }
+    key
+}
+
+pub fn property_at(s: &c.Sheet, row: WorkRow) -> c.FieldView {
+    c.field_at(s, &s.parts[row.id], row.pin)
+}
+
+fn property_rows(e: &mut Editor) {
+    var seen: [map.Slot<(bool, u64), bool>; >..] = []
+    var names: [map.Slot<PropertyKey, usize>; >..] = []
+    let s = &e.sheet
+    let filter = &e.work.panel.input[3]
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) || (e.work.panel.selection_only && !selected(e, i)) { continue }
+        if map.insert(&mut seen, package_key(p), true).is_some() { continue }
+        if filter.len() > 0 && first_match(s, p, TEXT_ALL, filter, false, false) == 0 { continue }
+        for j in 0..c.field_count(s, p) {
+            let item = c.field_at(s, p, j)
+            let key = property_key(item.name)
+            if let Some(k) = map.find(&names, key) {
+                source_rows[names[k].val].total += 1
+            } else {
+                if source_rows.len() == MAX_ROWS {
+                    work_message(e, "More names than this view can show. Filter the package table to narrow the list.", true)
+                    return
+                }
+                let _ = map.insert(&mut names, key, source_rows.len())
+                source_rows.push(WorkRow { id: i, pin: j, total: 1, ..EMPTY_ROW }).unwrap()
+            }
+        }
+    }
+    vec.sort(&mut source_rows, fn(a: WorkRow, b: WorkRow) -> bool {
+        str.less(property_at(s, a).name, property_at(s, b).name)
+    })
+}
+
+fn choose_property(e: &mut Editor) {
+    let v = &mut e.work.panel
+    // Preserve the filtered table and active package while changing just
+    // the final column. The fourth input is unused by both pages.
+    v.input[3] = v.input[0]
+    v.input[0].clear()
+    v.parent_row = e.row
+    v.message.clear()
+    e.menu = PROPERTY_NAMES
+    e.row = 0
+    work_field(e, 0)
+    work_rows(e)
+    for i in 0..work_len(e) {
+        if str.eq_ignore_case(property_at(&e.sheet, work_row(e, i)).name, &e.work.panel.named_field) {
+            e.row = i
+            break
+        }
+    }
+}
+
+fn return_to_table(e: &mut Editor, code: u8) {
+    let v = &mut e.work.panel
+    if code == WORK_NEW_FIELD {
+        if !c.valid_field(&v.input[0], "") {
+            work_message(e, "Use a non-reserved field name up to 64 bytes, without leading or trailing spaces.", true)
+            return
+        }
+        v.named_field = v.input[0]
+    } else if code == WORK_GO {
+        if work_len(e) == 0 { work_message(e, "Select a field, or type a new name and choose Use typed name.", true)
+            return }
+        let name = property_at(&e.sheet, work_row(e, e.row)).name
+        let _ = set_cell(&mut v.named_field, name)
+    }
+    if code != WORK_DONE { v.column = TABLE_COLUMNS.len() - 1 }
+    v.input[0] = v.input[3]
+    v.input[1] = v.named_field
+    v.message.clear()
+    e.menu = PART_TABLE
+    e.row = v.parent_row
+    work_field(e, WORK_GRID)
+    work_rows(e)
+}
