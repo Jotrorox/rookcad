@@ -94,8 +94,11 @@ one undo step. An amber line under a control shows that a
 [rule area](drawing.md#set-assembly-rules-for-an-area) applies that setting.
 Edit the area to remove it.
 
-At a readable zoom, drag a reference or value separately from its component.
-The inspector also has **Move** and **Hide** beside each field. **Reset**
+At a readable zoom, drag a visible property separately from its component.
+**Field appearance** controls visibility, alignment, rotation, lettering and
+position for each field of the selected unit. Double-click any visible
+property on the canvas to edit its text. For the reference and value,
+the inspector also has **Move** and **Hide** shortcuts. **Reset**
 restores default positions and visibility. Use **Auto arrange component
 fields** on a selection or clear the selection to arrange the whole sheet.
 See [field placement](productivity.md#placing-component-fields).

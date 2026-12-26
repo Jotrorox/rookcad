@@ -45,6 +45,17 @@ paper sizes, assembly options and variants. Ctrl (Cmd on macOS) plus O loads
 settings, Ctrl+S saves a settings copy and Ctrl+Enter publishes a sheet
 release.
 
+## Placed properties
+
+The drawing includes [visible component fields](productivity.md#placing-component-fields)
+with their positions, alignment, orientation, dimensions, emphasis and
+color. Reference text can link to the datasheet, and visible custom fields
+containing web URLs link to those addresses. The preview skips small type.
+The screen, SVG and PDF use the editor's available fonts and line weights,
+so glyphs and text extents can differ from KiCad. The KiCad file retains
+the specified font and stroke width. Hidden fields remain available to
+parts lists, assembly variants and netlists.
+
 ## Reproduce a build
 
 Use a fresh destination for each command. The first examples accept

@@ -44,9 +44,38 @@ Drag a wire segment to slide it perpendicular to its direction. Drag near a free
 
 ## Placing component fields
 
-Drag a visible reference or value at a readable zoom. The initial grab point stays under the pointer. To place the centre precisely, select the component, click **Move** beside the field and click its destination. Escape cancels. **Hide** and **Show** affect the printed drawing and canvas while retaining the electrical and parts list data.
+At a readable zoom, drag any visible field separately from its component.
+The initial grab point stays under the pointer. Double-click to edit the
+text, including custom fields on later inspector pages. Moving a field
+affects only that symbol unit. Escape cancels a drag.
 
-Choose **Auto arrange component fields** to place both visible fields near their component while avoiding wires, symbols and surrounding text where possible. With no selection, it arranges the sheet. Locked components and hidden fields keep their positions. The operation replaces manual positions on the selected unlocked components. Use Undo to restore them or **Reset** for automatic positions and default visibility.
+Select a component and open **Field appearance** in the inspector or the
+command palette. The same button appears under **Fields** on the custom
+properties page. Each unit can have its own layout for Reference, Value,
+Footprint, MPN and every named custom field.
+
+1. Find a property by name or value. Use the arrows to browse and Space
+   to toggle visibility when the list has focus. Hiding a property keeps
+   its value in the parts list and netlist.
+2. Choose **Show name** to include the field name. Set emphasis, lettering
+   dimensions, RGB color and alignment. The preview marks the alignment
+   anchor with a circle. **Rotate with symbol** preserves the current
+   appearance and follows later symbol rotations and mirrors. Vertical
+   text reads from bottom to top.
+3. For precise placement enter both offsets in mm, measured right and down
+   from the symbol origin. **Auto** clears both. **Keep position on Arrange**
+   protects a reference or value from automatic rearrangement.
+4. **Apply** or Enter commits all edited rows in one undo step. **Apply and
+   move** also starts placement at the next canvas click. Placing a hidden
+   field makes it visible. **Reset field** restores that row's defaults.
+   Escape dismisses an invalid input first, then closes without applying.
+
+The inspector's **Move** and **Hide** shortcuts still work on the reference
+and value. **Reset** there restores their default positions and visibility.
+**Auto arrange component fields** moves visible references and values near
+their components while avoiding surrounding text, wires and shapes where
+possible. Extra properties, protected fields and locked components stay
+in place. With no selection the command arranges the whole sheet.
 
 For a new copy with arranged positions, use
 
@@ -55,7 +84,7 @@ For a new copy with arranged positions, use
 ./rookcad --capture "$PWD/pin.png" sheet examples/controller/f405.rooksch U1.44
 ```
 
-The optional capture target is a component reference or a reference and pad number. Omitting it fits the sheet.
+The optional capture target is a component reference or a reference and pad number. Omitting it fits the sheet. Append `fields` and an optional property name after a reference to inspect its field appearance. The [example batch edit](managed.md#field-appearance-in-a-script) exercises the same settings.
 
 ## Transferring a selection
 
@@ -67,7 +96,7 @@ The system clipboard accepts marked selections up to 32 MiB. Mod+Shift+V pastes 
 
 ## Preferences
 
-Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. The 160 available actions include symbol and footprint tools, drawing, project navigation, ERC review, simulation and publishing. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
+Open **Keyboard shortcuts and preferences**. Search by command name or key, select a row and press Enter. Available actions include symbol and footprint tools, drawing, project navigation, ERC review, simulation and publishing. Press a letter, digit or F1 through F12, optionally with Mod and Shift. Choosing a key already assigned swaps the bindings. File, clipboard, history and command-palette shortcuts are reserved.
 
 **Canvas theme and grid preferences** (F8) offers Dark, Blueprint, High contrast and Paper themes. Choose dots, lines, crosses or a hidden grid. The major grid cycles through 2, 5 and 10 steps. Stroke weight changes the display of symbols and wires. Drawing objects retain their own stroke colors and widths. The panel and inspector chrome keep their dark background.
 

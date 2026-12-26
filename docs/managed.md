@@ -135,6 +135,9 @@ Omit the operation for a count assertion. Otherwise specify one operation.
   names and editing controls. Write `"unlink":true` before changing a managed
   value, footprint, MPN or manufacturer. It removes the managed ID and
   revision. Notes and labels allow only a value edit.
+* `appearance` edits the position and lettering of one named field on each
+  matching unit. For this operation `expect` counts units, including each
+  gate of a multi-unit device.
 * `move` requires exactly one matching object or symbol unit. Set relative `dx_nm`
   and `dy_nm` offsets, absolute quarter-turn `turn` (0–3) or `mirror`.
   Wiring follows the symbol. Edits that change pin connectivity fail.
@@ -144,6 +147,32 @@ Use `erc` for zero electrical errors, `clean` for zero warnings and errors,
 or `approved` to check all fitted BOM entries against the supplied catalog.
 Unknown keys, duplicate keys, invalid references, edits to locked parts and
 inconsistent packages fail the transaction.
+
+## Field appearance in a script
+
+The [fields example](../examples/managed/fields.json) adds a tolerance,
+places it next to R1 and emphasizes both capacitor references.
+
+```sh
+./rookcad --check-script --demo examples/managed/fields.json
+./rookcad --apply --demo examples/managed/fields.json labelled.rooksch
+./rookcad --capture "$PWD/fields.png" sheet labelled.rooksch R1 fields Tolerance
+./rookcad --diff --demo labelled.rooksch fields.html
+```
+
+Set `appearance.field` to `Reference`, `Value`, `Footprint`, `MPN` or an
+existing custom property name. All other keys are optional. A missing
+field or invalid setting on any unit cancels the script.
+
+| Setting | Meaning |
+| --- | --- |
+| `reset` | `true` starts with this field's defaults before applying the other settings. |
+| `visible`, `show_name`, `bold`, `italic`, `vertical` | Boolean display settings. |
+| `align`, `valign` | Page alignment. Use `left`, `center`, `right` and `top`, `center`, `bottom` respectively. |
+| `follow`, `manual` | Follow future symbol rotations or protect the placement from Arrange. |
+| `x_nm`, `y_nm` | Both offsets from the symbol origin, positive right and down. Use `"auto":true` instead to clear the position. |
+| `height_nm`, `width_nm`, `stroke_nm` | Integer dimensions up to 20,000,000 nm. Height must be positive. Width and stroke accept zero for automatic sizing. |
+| `color`, `face` | Six RGB digits with optional `#`, and the KiCad font name. Empty strings restore the defaults. |
 
 ## Check an assembly before release
 
@@ -253,7 +282,10 @@ permanent object IDs so reference changes and moves remain edits. It treats
 reordered objects, reordered custom fields and reversed wire endpoints as
 equivalent. It compares placed symbol graphics and metadata, terminal names,
 roles, alternate functions, no-connect marks, instance fields, flags,
-package membership and grid settings. Drawing entries also detail changed
+package membership and grid settings. Field changes include position,
+visibility and lettering. Area changes list inherited assembly settings on
+affected components. The drawing uses comparison colors, with authored
+field colors in the change details. Drawing entries also detail changed
 text, geometry, color and line styles. A sheet settings entry details changes
 to electrical rule levels, pin pair overrides and the reasons for individual
 exclusions. A separate connectivity comparison matches

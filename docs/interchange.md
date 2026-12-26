@@ -314,7 +314,13 @@ electrical rule checks.
   128 MiB apiece.
 - Embedded symbols retain their library identity, unit, pin numbers, roles,
   chosen alternate functions, orientation, pin-name spacing and no-connect
-  markers. Reference and value fields keep their visibility and positions. An
+  markers. Standard and custom fields retain per-unit visibility, position,
+  alignment, orientation, emphasis, dimensions, color, typeface, name
+  display and automatic placement protection. A source update patches
+  changed settings and retains unrelated field metadata. A fresh export
+  expresses the current page orientation in KiCad's local symbol axes.
+  Reopened fields follow that symbol's subsequent rotations. See
+  [field appearance](productivity.md#placing-component-fields). An
   unannotated reference such as `R?` receives a number with a warning.
   Check package assignments for unannotated multi-unit parts. Some older
   projects have a separate cache ID for each gate of the same chip. The
@@ -380,6 +386,8 @@ electrical rule checks.
   member with `PORT.`. Each alias definition can hold 4096 bytes. A long
   definition keeps its compact caption on the page. A class flag on the
   bus applies to the expanded signals. Conflicting definitions stop the import.
+  A standalone source update verifies unused bus members against their
+  original declaration and leaves them out of the explicit label list.
   Project bundles put compatible aliases in the root KiCad schematic.
   The companion netlist preserves nested expressions and any native names
   that could change the meaning of a literal bus member in KiCad.
