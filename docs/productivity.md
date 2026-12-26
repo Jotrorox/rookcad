@@ -15,6 +15,8 @@ Open **Commands** with **Mod+K** and start typing an action name. Mod means Comm
 
 ## Editing the component table
 
+For properties across a multi-sheet design, open the [project component table](hierarchy.md#project-component-table) from the project navigator. The drawing table below edits the source shared by every instance.
+
 **Edit component properties table** (Mod+T) shows one row per physical package. All units of that package receive the same edit. **Selected only** includes packages with at least one selected unit. Filter packages by their text fields and click column headers to sort.
 
 1. Click a cell or use the arrow keys. Type to replace its contents, or press F2 to edit the current value. The editor below the grid shows the entire value. Escape discards an unfinished cell.

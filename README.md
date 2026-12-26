@@ -71,7 +71,7 @@ a pin list, a JSON netlist and a manifest.
 | --- | --- |
 | Place, wire, annotate and edit fields | [Editor](docs/editor-guide.md) · [Bulk editing and shortcuts](docs/productivity.md) |
 | Define components and assign packages | [Symbol editor](docs/symbols.md) · [Footprint checks](docs/footprints.md) |
-| Organize and verify a circuit | [Projects, buses and constraints](docs/hierarchy.md) · [Electrical rules](docs/electrical-rules.md) |
+| Organize and verify a circuit | [Projects, buses and constraints](docs/hierarchy.md) · [Project component table](docs/hierarchy.md#project-component-table) · [Electrical rules](docs/electrical-rules.md) |
 | Exchange design changes | [KiCad import, PCB comparisons and cross-probing](docs/interchange.md) |
 | Document and release a design | [Drawing tools](docs/drawing.md) · [Publishing and variants](docs/publishing.md) |
 | Analyze a circuit | [SPICE models, probes and waveforms](docs/simulation.md) |

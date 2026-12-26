@@ -284,6 +284,12 @@ strings such as `"true"` or `"false"`. Each part can carry up to 256 custom
 fields with names up to 64 bytes and values up to 512 bytes. The JSON
 netlist records the resolved properties for each instance.
 
+Use `"remove":true` with `"value":""` to omit a custom field from an
+instance. Without `remove`, the empty value leaves the field present.
+An override with `"literal":true` keeps `${i}` in its value even when
+the instance has a channel number. When a custom field has the same
+name as an assembly flag, use `"custom":true` to address the property.
+
 ### Split packages
 
 Place different units of the same library symbol on different pages.
@@ -308,6 +314,81 @@ navigator, `--project-ref` or `--project-field` updates every unit together,
 using each sheet’s original reference. PCB back-annotation applies to all
 units too. A custom property can be brought back from the board only
 when all units already share its original value.
+
+## Project component table
+
+Save the active drawing. In **Project navigator → Components → Actions**,
+choose **Edit project component table**. Pressing Mod+T inside the navigator
+also opens it. Mod means Command on macOS and Control on other platforms.
+
+Each row represents one physical package. A channel has its own row for
+each package in the reused drawing. A package split across drawings has
+one row for all its placed units. A dash in a custom column means absent.
+A blank cell means an empty string. **Varies by unit** preserves distinct
+values until you explicitly set or remove that property on the package.
+
+1. Filter by text, sheet path or reference with Mod+F. Click headings to
+   sort. Double-click a sheet name or press Mod+Enter to jump to the first
+   placed unit of a saved package.
+2. Select a cell and type, double-click or press F2. Enter stages a change.
+   Escape abandons the current input. Click the DNP, Skip BOM or Skip PCB
+   checkbox to toggle it. Type a custom field name and press **Add field**
+   to jump to that column or prepare a new one. The field is written only
+   on packages where you give it a value.
+3. Drag or Shift-select a rectangle. Mod+A selects a column across visible
+   rows. Mod+Shift+A selects the entire visible table. Copy and paste
+   tab-separated text, including a single row to repeat across a selection.
+   **Fill down** or Mod+D copies the first row into the others. Delete clears
+   a value or removes a custom property. Mod+Z and Mod+Shift+Z undo and redo
+   a batch.
+4. **Changed** shows only edited packages. Amber marks staged changes.
+   A blue dot marks a saved override. **Revert** restores the last saved
+   project value. **Use source** removes the override and restores each
+   drawing's values, including differences between gates. A split package
+   must retain a single reference. Locked units prevent renumbering.
+5. **Apply** or Mod+S writes the manifest and returns to the navigator.
+   **Save copy** or Mod+Shift+S writes a new manifest and keeps the edits
+   staged in the original window. Both paths recompile the design and
+   check the manifest and source drawings for external changes. The table
+   never rewrites a drawing. Its undo history lasts until the table closes.
+
+### Exchange package edits with a spreadsheet
+
+**Export CSV** writes all fields for the visible rows, including staged
+changes. **Import CSV** or dropping a CSV onto the open table stages all
+valid edits as one undo step. The same operations work from the terminal.
+
+```sh
+design=examples/hierarchy/filters.rookpro
+./rookcad --project-table "$design" parts.csv "Supplier code"
+# Edit a copy called reviewed.csv in a spreadsheet, keeping IDs as text.
+./rookcad --project-apply-table "$design" reviewed.csv revised.rookpro
+./rookcad --project-check revised.rookpro
+```
+
+The optional names after the output path add custom columns. Use UTF-8
+comma-separated text. Keep **Sheet**, **UID**, **Local** and **Revision**
+unchanged. You can reorder the rows and columns, remove rows or leave out
+any editable columns. Add new property columns with a `Field:` prefix,
+such as `Field:Supplier code`. The UID and revision carry text prefixes
+to prevent spreadsheet rounding. A changed gate, unknown row, duplicate
+identity, invalid field or conflicting reference rejects the import.
+Rename packages together to swap numbers.
+
+| CSV value | Meaning |
+| --- | --- |
+| Empty custom cell | Remove the property |
+| `<empty>` | Keep a property with an empty value |
+| `<source>` | Remove the override and inherit from the source |
+| `<varies>` | Restore the saved differences between units |
+| `<keep>` | Leave this cell untouched |
+| `true`, `yes`, `1` or `false`, `no`, `0` | Set an assembly flag |
+
+Use a leading apostrophe for literal marker strings. Export also escapes
+leading apostrophes and formula prefixes. Import removes that one escape.
+Set spreadsheet columns to text to preserve leading zeroes, dates and
+part numbers. The table supports up to 4,096 columns. A paste is limited
+to 8 MiB and a CSV to 128 MiB. The manifest limits still apply when saving.
 
 ## Rules and checks
 
