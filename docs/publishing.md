@@ -98,6 +98,10 @@ Net IDs identify connected groups **within this export**. Distinct unnamed
 nets have distinct IDs. Pin numbers remain strings, including values such
 as `A1`. Unpopulated parts remain in the electrical drawing and connectivity.
 A component excluded from the BOM is omitted even when DNP rows are enabled.
+These checks include [rule areas](drawing.md#set-assembly-rules-for-an-area).
+In the netlist, a nonzero `area_rules` records the combination of exclusions
+as a sum of 1 for DNP, 2 for no BOM, 4 for no PCB and 8 for no simulation.
+The per-package Boolean fields include both direct and area settings.
 
 A drawing can be published for review with electrical issues. Production
 netlists, pin lists and release packages require clean electrical checks.

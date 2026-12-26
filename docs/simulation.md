@@ -93,6 +93,9 @@ omitted unless a setup explicitly enables it. To keep a mounting hole,
 connector or test point in the BOM and on the PCB, select **No sim** in the
 inspector or the component table. The choice applies to every gate in the
 package. It round-trips through KiCad's `exclude_from_sim` attribute.
+[Rule areas](drawing.md#set-assembly-rules-for-an-area) can apply either
+exclusion to every overlapping package. An explicit `enabled` setting on
+the device takes priority over both exclusions.
 Check probes after changing population.
 A probe referring to a removed device reports an error.
 

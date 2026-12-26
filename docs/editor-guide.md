@@ -90,7 +90,9 @@ updates the package. **DNP**, **No BOM**, **No PCB** and **No sim** control
 population, parts list, board and simulation inclusion. **No sim** leaves
 assembly and purchasing data unchanged. Use the same commands across
 a selection. Each command changes all units of each selected package in
-one undo step.
+one undo step. An amber line under a control shows that a
+[rule area](drawing.md#set-assembly-rules-for-an-area) applies that setting.
+Edit the area to remove it.
 
 At a readable zoom, drag a reference or value separately from its component.
 The inspector also has **Move** and **Hide** beside each field. **Reset**

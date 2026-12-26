@@ -69,6 +69,39 @@ through the project navigator.
   such as `${PROJECT}`, `${VARIANT}` and `${PAGE}` in notes and text boxes.
   The editor keeps the source expressions for future releases.
 
+### Set assembly rules for an area
+
+Choose **Rule area** and enable any combination of **DNP**, **No BOM**,
+**No PCB** and **No simulation**. A class flag is optional. These controls
+also appear when you reopen an existing rectangle or polygon.
+
+The editor tests the polygon against the symbol's bounding rectangle,
+including the contact ends of pins, stroke width and visible reference and
+value. Touching a boundary counts. Moving a field can therefore move a
+component into or out of a rule area. Text width is estimated, so check
+parts close to an edge after changing typography or importing a drawing.
+
+- Rules from overlapping areas accumulate with the component's own settings.
+  Moving an area away leaves direct settings intact.
+- All gates share the result. The sheet inspector considers the open
+  drawing. The project table and project exports also consider gates on
+  other sheets in the same package.
+- An amber line below a button or checkbox indicates an area assignment.
+  The control edits the direct setting. Double-click the boundary to
+  change its rules. A cross through the symbol indicates DNP.
+
+Try the [optional pull-up](../examples/drawing/assembly.json). The board
+keeps the R1 footprint. The parts list and default simulation omit R1.
+R2 and J1 remain unchanged.
+
+```sh
+out=$(mktemp -d)
+build/rookcad --import-kicad examples/exchange/divider.kicad_sch "$out/base.rooksch"
+build/rookcad --draw "$out/base.rooksch" "$out/option.rooksch" examples/drawing/assembly.json
+build/rookcad --netlist "$out/option.rooksch" "$out/option.json"
+build/rookcad --capture "$out/parts.png" table "$out/option.rooksch"
+```
+
 ### Align and style text
 
 Select **Text** or **Text box**, then open **Text style**. Click the
@@ -231,6 +264,7 @@ null properties are rejected.
 | `kind` | `line`, `arrow`, `rectangle`, `circle`, `arc`, `text`, `text_box`, `table`, `image`, `bitmap`, `polyline`, `rule_area`, `net_class` or `component_class` |
 | `end` | Second absolute point for two-point shapes, arcs and rectangular rule areas. |
 | `vertices` | Absolute points after `at` for a polyline or polygonal rule area. Omit `end`. |
+| `dnp`, `exclude_bom`, `exclude_board`, `exclude_sim` | Boolean exclusions on a `rule_area`. Omit a setting or set it to false to leave it to the component and other areas. |
 | `shape`, `stem`, `hidden` | A `net_class` or `component_class` flag requires a class name in `text`. Choose `dot`, `diamond`, `circle` or `rectangle`, a positive stem length in mm and whether to hide the name. |
 | `through` | Absolute point on the arc, required for arcs only. |
 | `text`, `size` | Text and text boxes require text. The optional size is in mm. |

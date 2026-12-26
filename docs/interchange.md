@@ -117,6 +117,13 @@ Board-only objects, unshared custom properties, track coordinates, locks and
 placement remain in the board source. Moving a footprint never moves its
 schematic symbol.
 
+A [rule area](drawing.md#set-assembly-rules-for-an-area) may force DNP
+or BOM exclusion. These changes are forward-only until the area stops
+applying. A **No PCB** area skips new placements. Existing footprints
+left without a matching symbol require review. Back-annotation stops if
+changing a displayed field would cross a boundary and change an assembly
+setting, simulation exclusion or assigned component class.
+
 ## Start a board
 
 Use **Create KiCad PCB from assigned footprints** or run

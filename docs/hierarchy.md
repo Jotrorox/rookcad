@@ -347,6 +347,11 @@ values until you explicitly set or remove that property on the package.
    a value or removes a custom property. Mod+Z and Mod+Shift+Z undo and redo
    a batch.
 4. **Changed** shows only edited packages. Amber marks staged changes.
+   An amber line below a checkbox marks an assembly or simulation setting
+   inherited from a [rule area](drawing.md#set-assembly-rules-for-an-area)
+   on any gate in the saved project. Checkboxes and CSV entries show the
+   direct settings. Saving recompiles the areas, including the effect of
+   any changes to displayed values and references.
    A blue dot marks a saved override. **Revert** restores the last saved
    project value. **Use source** removes the override and restores each
    drawing's values, including differences between gates. A split package
