@@ -16,9 +16,10 @@ struct BusImport {
     labels: [map.Slot<c.Point, usize>; >..],
     skip: [map.Slot<usize, bool>; >..],
     feeders: [BusSpan; >..],
+    scopes: [SignalScope; >..], ports: [BusPort; >..], bindings: [map.Slot<usize, BusSlice>; >..],
 }
 
-fn empty_buses() -> BusImport { BusImport { segments: [], labels: [], skip: [], feeders: [] } }
+fn empty_buses() -> BusImport { BusImport { segments: [], labels: [], skip: [], feeders: [], scopes: [], ports: [], bindings: [] } }
 fn bus_span(a: c.Point, b: c.Point, kind: u8) -> BusSpan {
     if a.x < b.x || (a.x == b.x && a.y < b.y) { BusSpan { start: a, end: b, kind: kind } } else { BusSpan { start: b, end: a, kind: kind } }
 }
@@ -143,25 +144,36 @@ fn find_bus(g: &mut BusImport, t: &sx.Tree, k: usize, s: &mut c.Sheet, aliases: 
 }
 
 fn collect_buses(g: &mut BusImport, t: &sx.Tree, s: &mut c.Sheet, aliases: &[h.Alias], r: &mut Report) -> bool {
-    if sx.child(t, sx.ROOT, "bus") == sx.NONE { return true }
+    if sx.child(t, sx.ROOT, "bus") == sx.NONE && sx.child(t, sx.ROOT, "bus_entry") == sx.NONE {
+        if sx.child(t, sx.ROOT, "sheet") == sx.NONE && sx.child(t, sx.ROOT, "hierarchical_label") == sx.NONE &&
+            sx.child(t, sx.ROOT, "global_label") == sx.NONE {
+            var label = sx.child(t, sx.ROOT, "label")
+            while label != sx.NONE {
+                if str.eq(sx.head(t, label), "label") && trunk_title(sx.arg(t, label, 1)) { break }
+                label = sx.next(t, label)
+            }
+            if label == sx.NONE { return true }
+        }
+        return read_trunks(g, t, s, aliases, r)
+    }
     if !index_buses(g, t, r) { return false }
     var n = sx.child(t, sx.ROOT, "label")
     while n != sx.NONE {
         if str.eq(sx.head(t, n), "label") && !map.contains(&g.skip, n) && !find_bus(g, t, n, s, aliases, r) { return false }
         n = sx.next(t, n)
     }
-    true
+    read_trunks(g, t, s, aliases, r)
 }
 
 // A branch ending inside a feeder cannot be replaced by a decorative
-// stroke. Keep the import transactional if any extra contact would be lost.
-fn verify_feeders(g: &BusImport, geom: &Geometry, vertical: bool, r: &mut Report) -> bool {
+// stroke. Retry with full geometry if any extra contact would be lost.
+fn verify_feeders(g: &BusImport, geom: &mut Geometry, vertical: bool) -> bool {
     for f in &g.feeders {
         if (f.start.x == f.end.x) != vertical { continue }
         let span = bus_span(f.start, f.end, FEEDER)
         let i = first_cut(&geom.anchors, span.start, vertical)
         if i < geom.anchors.len() && before(geom.anchors[i].at, span.end, vertical) {
-            return fail(r, "Bus feeder has an additional electrical contact", "")
+            return retain_feeder(geom)
         }
     }
     true

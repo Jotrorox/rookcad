@@ -1,0 +1,155 @@
+use circuit as c
+use sexpr as sx
+use str
+use collections.map
+use collections.vec
+
+// The bus graph is disjoint from the scalar wire graph. Resolve a branch
+// from its vertices and junctions. A crossing drawn through the interior
+// of two runs without an anchor is not a join.
+struct Corner {
+    at: c.Point, root: usize, weight: usize, tag: usize, pin: usize,
+    on_bus: bool, junction: bool, endpoint: bool, split: bool, first: usize,
+}
+struct Stroke { a: usize, b: usize, item: usize, tap: bool }
+struct Attachment { point: usize, item: usize, kind: u8 }
+struct Topology {
+    positions: [map.Slot<c.Point, usize>; >..],
+    corners: [Corner; >..], strokes: [Stroke; >..], marks: [Attachment; >..],
+    order: [Anchor; >..<],
+}
+const SHEET_CONTACT: u8 = 250
+const BUS_DOT: u8 = 251
+const BUS_DIRECTIVE: u8 = 252
+
+fn topology() -> Topology { Topology { positions: [], corners: [], strokes: [], marks: [], order: [] } }
+
+fn corner(g: &mut Topology, at: c.Point) -> usize {
+    if let Some(i) = map.get(&g.positions, at) { return i }
+    let i = g.corners.len()
+    let _ = map.insert(&mut g.positions, at, i)
+    g.corners.push(Corner { at: at, root: i, weight: 1, tag: sx.NONE, pin: sx.NONE,
+        on_bus: false, junction: false, endpoint: false, split: false, first: sx.NONE })
+    g.order.push(Anchor { at: at, junction: false, split: false, feeder: false })
+    i
+}
+
+fn trunk(g: &mut Topology, index: usize) -> usize {
+    var i = index
+    while i != g.corners[i].root {
+        let n = g.corners[i].root
+        g.corners[i].root = g.corners[n].root
+        i = n
+    }
+    i
+}
+
+fn join_run(g: &mut Topology, start: usize, end: usize) {
+    var a = trunk(g, start)
+    var b = trunk(g, end)
+    if a == b { return }
+    if g.corners[a].weight < g.corners[b].weight {
+        let t = a
+        a = b
+        b = t
+    }
+    let amount = g.corners[b].weight
+    g.corners[b].root = a
+    g.corners[a].weight += amount
+}
+
+fn mark_at(g: &mut Topology, t: &sx.Tree, k: usize, kind: u8) -> bool {
+    let at = match origin(t, sx.child(t, k, "at")) { Some(v) => v, None => return false }
+    let point = corner(g, at)
+    if kind == BUS_DOT { g.corners[point].junction = true }
+    g.marks.push(Attachment { point: point, item: k, kind: kind })
+    true
+}
+
+fn scan_trunks(g: &mut Topology, buses: &BusImport, t: &sx.Tree, r: &mut Report) -> bool {
+    var n = sx.first(t, sx.ROOT)
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        if map.contains(&buses.skip, k) { continue }
+        let tag = sx.head(t, k)
+        if str.eq(tag, "bus") || str.eq(tag, "bus_entry") {
+            let tap = str.eq(tag, "bus_entry")
+            let (start, end) = match bus_endpoints(t, k, if tap { TAP } else { SPINE }) {
+                Some(v) => v, None => return fail(r, "Invalid bus geometry", item_id(t, k)),
+            }
+            let a = corner(g, start)
+            let b = corner(g, end)
+            g.strokes.push(Stroke { a: a, b: b, item: k, tap: tap })
+            if !tap {
+                g.corners[a].on_bus = true
+                g.corners[b].on_bus = true
+                g.corners[a].endpoint = true
+                g.corners[b].endpoint = true
+                join_run(g, a, b)
+            }
+        } else if str.eq(tag, "sheet") {
+            var pin = sx.child(t, k, "pin")
+            while pin != sx.NONE {
+                if str.eq(sx.head(t, pin), "pin") && !mark_at(g, t, pin, SHEET_CONTACT) {
+                    return fail(r, "Invalid bus port position", sx.arg(t, pin, 1))
+                }
+                pin = sx.next(t, pin)
+            }
+        } else {
+            var kind = label_kind(tag)
+            if str.eq(tag, "junction") { kind = BUS_DOT }
+            if str.eq(tag, "directive_label") || str.eq(tag, "netclass_flag") { kind = BUS_DIRECTIVE }
+            if kind != 0 && !mark_at(g, t, k, kind) { return fail(r, "Invalid bus annotation position", item_id(t, k)) }
+        }
+        if g.strokes.len() + g.marks.len() > c.PARTS + c.WIRES { return fail(r, "Too many bus attachments", "") }
+    }
+    true
+}
+
+fn connect_trunks(g: &mut Topology, v: bool, r: &mut Report) -> bool {
+    if v { vec.sort(&mut g.order, fn(a: Anchor, b: Anchor) -> bool { vertical(a.at, b.at) }) } else { vec.sort(&mut g.order, fn(a: Anchor, b: Anchor) -> bool { horizontal(a.at, b.at) }) }
+    var steps: usize = 0
+    for span in &g.strokes {
+        if span.tap { continue }
+        let x = g.corners[span.a].at
+        let y = g.corners[span.b].at
+        if (v && x.x != y.x) || (!v && x.y != y.y) { continue }
+        let line = bus_span(x, y, SPINE)
+        var at = first_cut(&g.order, line.start, v)
+        while at < g.order.len() && before(g.order[at].at, line.end, v) {
+            let i = map.get(&g.positions, g.order[at].at).unwrap()
+            let point = &mut g.corners[i]
+            if point.split && !point.junction && !point.endpoint {
+                return fail(r, "Ambiguous bus crossing. Add a junction in KiCad first.", "")
+            }
+            point.on_bus = true
+            point.split = true
+            join_run(g, span.a, i)
+            steps += 1
+            if steps > c.WIRES * 4 { return fail(r, "Overlapping bus segments exceed the drawing limit", "") }
+            at += 1
+        }
+    }
+    true
+}
+
+fn stroke_bus(g: &mut Topology, span: &Stroke) -> usize {
+    if g.corners[span.a].on_bus { return trunk(g, span.a) }
+    if g.corners[span.b].on_bus { return trunk(g, span.b) }
+    sx.NONE
+}
+
+fn group_trunks(g: &mut Topology, r: &mut Report) -> bool {
+    if !connect_trunks(g, false, r) || !connect_trunks(g, true, r) { return false }
+    for i in 0..g.strokes.len() {
+        let span = g.strokes[i]
+        if span.tap && g.corners[span.a].on_bus && g.corners[span.b].on_bus {
+            return fail(r, "A bus entry touches two buses", "")
+        }
+        let group = stroke_bus(g, &span)
+        if group == sx.NONE { return fail(r, "A bus entry has no bus at either end", "") }
+        if !span.tap && g.corners[group].first == sx.NONE { g.corners[group].first = span.item }
+    }
+    true
+}

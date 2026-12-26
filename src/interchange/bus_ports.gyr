@@ -1,0 +1,143 @@
+use hierarchy as h
+use circuit as c
+use str
+use sexpr as sx
+use collections.map
+
+struct SignalScope { name: h.Name, kind: u8, base: u64 }
+struct BusPort { local: h.Name, parent: h.Name }
+struct BusSlice { first: usize, end: usize }
+
+fn bus_prefix(name: &[u8]) -> usize {
+    let n = str.find(name, 123).unwrap_or(0)
+    if n == 0 { 0 } else { n + 1 }
+}
+
+fn descending(name: &[u8]) -> bool {
+    let a = str.find(name, 91).unwrap() + 1
+    let b = a + str.find_str(&name[a..name.len()], "..").unwrap()
+    str.parse_u32(&name[a..b]).unwrap() > str.parse_u32(&name[b + 2..name.len() - 1]).unwrap()
+}
+
+// A group binds by member name (ignoring its optional prefix). Vector
+// indices run low to high in KiCad, even for declarations such as D[7..0].
+fn bind_bus_pair(buses: &mut BusImport, local: &[u8], parent: &[u8], pin: usize, r: &mut Report) -> bool {
+    let scratch = h.empty()
+    var a: [h.Name; >..<] = []
+    var b: [h.Name; >..<] = []
+    if !h.expand(&scratch, local, &mut a) || !h.expand(&scratch, parent, &mut b) || a.len() != b.len() ||
+        buses.ports.len() + a.len() > c.PARTS { return fail(r, "Bus port widths disagree or exceed the drawing limit", local) }
+    let first = buses.ports.len()
+    let vector = str.find(local, 123).is_none()
+    if vector != str.find(parent, 123).is_none() {
+        return fail(r, "Cannot connect a vector port directly to a group", local)
+    }
+    if vector {
+        if !str.contains(local, "..") || !str.contains(parent, "..") { return fail(r, "Invalid vector port", local) }
+        let reverse = descending(local) != descending(parent)
+        for i in 0..a.len() {
+            let j = if reverse { b.len() - i - 1 } else { i }
+            buses.ports.push(BusPort { local: a[i], parent: b[j] })
+        }
+    } else {
+        let start = bus_prefix(local)
+        let other = bus_prefix(parent)
+        var named: [map.Slot<&[u8], usize>; >..] = []
+        for j in 0..b.len() {
+            if other >= b[j].len() { return fail(r, "Invalid parent group name", parent) }
+            let _ = map.insert(&mut named, &b[j][other..b[j].len()], j)
+        }
+        for i in 0..a.len() {
+            if start >= a[i].len() { return fail(r, "Invalid sheet group name", local) }
+            let j = match map.get(&named, &a[i][start..a[i].len()]) {
+                Some(index) => index, None => return fail(r, "Bus port has no matching parent member", &a[i]),
+            }
+            buses.ports.push(BusPort { local: a[i], parent: b[j] })
+        }
+    }
+    let _ = map.insert(&mut buses.bindings, pin, BusSlice { first: first, end: buses.ports.len() })
+    true
+}
+
+fn bind_trunks(g: &mut Topology, buses: &mut BusImport, t: &sx.Tree, aliases: &[h.Alias], r: &mut Report) -> bool {
+    for i in 0..g.marks.len() {
+        let marker = g.marks[i]
+        if marker.kind != SHEET_CONTACT { continue }
+        let name = sx.arg(t, marker.item, 1)
+        if !trunk_title(name) { continue }
+        let key = trunk(g, marker.point)
+        let v = &g.corners[key]
+        let source = if v.tag != sx.NONE { v.tag } else { v.pin }
+        var a: h.Expression = []
+        var b: h.Expression = []
+        if source == sx.NONE || !kicad_expression(aliases, name, &mut a) ||
+            !kicad_expression(aliases, sx.arg(t, source, 1), &mut b) {
+            return fail(r, "Invalid sheet bus expression", name)
+        }
+        if !bind_bus_pair(buses, &a, &b, marker.item, r) { return false }
+    }
+    true
+}
+
+fn has_scope(kind: u8, requested: u8) -> bool {
+    kind == requested || (requested == c.GLOBAL_LABEL && (kind == c.GND || kind == c.POWER))
+}
+
+// Attach bus declarations to existing member labels. An unused member
+// still needs its own anchor so two sheet bindings can pass it through.
+fn apply_bus_scopes(s: &mut c.Sheet, info: &mut Structure, buses: &BusImport, r: &mut Report) -> bool {
+    if buses.scopes.len() == 0 { return true }
+    var names: [map.Slot<&[u8], usize>; >..] = []
+    var missing: [usize; >..] = []
+    var right: i64 = 0
+    var top: i64 = 0
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        right = right.max(v.at.x)
+        top = top.min(v.at.y)
+        if v.symbol != 0 {
+            let (lo, hi) = c.symbol_bounds(s, v)
+            right = right.max(hi.x)
+            top = top.min(lo.y)
+        }
+        for k in 0..c.count(v) { right = right.max(c.pin_at(s, v, k).x) }
+        if c.named(v.kind) {
+            let key = &v.value
+            if !map.contains(&names, key) || v.kind != c.LABEL { let _ = map.insert(&mut names, key, i) }
+        }
+    }
+    for w in &s.wires { right = right.max(w.a.x).max(w.b.x) }
+    var active: [map.Slot<&[u8], u8>; >..] = []
+    for i in 0..buses.scopes.len() {
+        let v = &buses.scopes[i]
+        if let Some(old) = map.insert(&mut active, &v.name, v.kind) {
+            if old != v.kind { return fail(r, "A bus member has conflicting scopes", &v.name) }
+            continue
+        }
+        if let Some(k) = map.get(&names, &v.name) {
+            let item = &mut s.parts[k]
+            if has_scope(item.kind, v.kind) { continue }
+            if item.kind == c.LABEL && item.group == 0 { item.kind = v.kind
+                continue }
+            if v.kind == c.PORT && item.kind != c.LABEL { continue }
+        }
+        missing.push(i)
+    }
+    if missing.len() == 0 { return true }
+    let x = (right / c.GRID + 16) * c.GRID
+    let y = top / c.GRID * c.GRID
+    var count: usize = 0
+    for i in &missing {
+        let v = &buses.scopes[i]
+        let at = c.nm(x, y + count as i64 * 4 * c.GRID)
+        if !c.inside(at) { return fail(r, "No space for unused bus members", &v.name) }
+        var part = c.make_part(str.hash_seeded(&v.name, v.base).max(1), v.kind, 1, at)
+        part.value = v.name
+        part.turn = 1
+        if !add_part(s, part, r) { return false }
+        info.part_source.push(sx.NONE)
+        r.labels += 1
+        count += 1
+    }
+    true
+}

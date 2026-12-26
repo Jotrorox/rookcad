@@ -1,0 +1,84 @@
+use str
+use symbols as sy
+use collections.map
+use collections.vec
+use encoding.json
+
+pub const BUS_RUN_TAG: &[u8] = "RookCAD:trunk"
+pub const BUS_ENTRY_TAG: &[u8] = "RookCAD:entry"
+
+// Resolve the centreline, including the unpainted tail of a patterned
+// stroke. The retained artwork is non-conductive. A valid entry gives
+// a named wire an endpoint, never a connection to another scalar wire.
+fn bus_segment(s: &Sheet, p: &Part) -> Option<(Point, Point)> {
+    if !valid_symbol(s, p) { return None }
+    let item = entry(s, p)
+    if !str.eq(&item.meta.id, "RookCAD:Drawing/Line") { return None }
+    var nodes: [json.Node; 96] = [json.NODE; 96]
+    let obj = match json.parse(&item.meta.description, &mut nodes) { Ok(v) => v, Err(_) => return None }
+    let q = match json.decode<Point>(json.get(obj, "delta")) { Ok(v) => v, Err(_) => return None }
+    if !inside(q) { return None }
+    Some((p.at, local_to_world(p, sy.Point { x: q.x, y: q.y })))
+}
+
+fn order_runs(rows: &mut [Interval; >..]) {
+    vec.sort(rows, earlier)
+    for k in 1..rows.len() {
+        let prev = rows[k - 1]
+        if rows[k].row == prev.row { rows[k].end = rows[k].end.max(prev.end) }
+    }
+}
+
+fn touches_run(lines: &[Interval], point: Point, v: bool) -> bool {
+    let row = coordinate(point, !v)
+    let column = coordinate(point, v)
+    var lo: usize = 0
+    var hi = lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let a = lines[mid]
+        if a.row < row || (a.row == row && a.start <= column) { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && lines[lo - 1].row == row && lines[lo - 1].end >= column
+}
+
+fn collect_taps(s: &Sheet, g: &mut Graph, contacts: &mut [map.Slot<Point, bool>; >..]) {
+    var runs: [Interval; >..] = []
+    var columns: [Interval; >..] = []
+    var entries: [(Point, Point); >..] = []
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if p.kind != ART { continue }
+        let tap = str.eq(&p.value, BUS_ENTRY_TAG)
+        if !tap && !str.eq(&p.value, BUS_RUN_TAG) { continue }
+        let (a, b) = match bus_segment(s, p) { Some(v) => v, None => continue }
+        if tap { entries.push((a, b)) } else if a.y == b.y { runs.push(Interval { row: a.y, start: a.x.min(b.x), end: a.x.max(b.x) }) } else if a.x == b.x { columns.push(Interval { row: a.x, start: a.y.min(b.y), end: a.y.max(b.y) }) } else {
+            anchor(&mut runs, a, false)
+            anchor(&mut runs, b, false)
+        }
+    }
+    order_runs(&mut runs)
+    order_runs(&mut columns)
+    for pair in &entries {
+        let (a, b) = pair
+        let first = touches_run(&runs, a, false) || touches_run(&columns, a, true)
+        let second = touches_run(&runs, b, false) || touches_run(&columns, b, true)
+        if first == second { continue }
+        let end = if first { b } else { a }
+        if graph_name(g, s, end).len() > 0 { let _ = map.insert(contacts, end, true) }
+    }
+}
+
+// The entry or its trunk can change without any pin or wire moving.
+fn bus_terminals(s: &Sheet, g: &mut Graph, present: bool) {
+    var ends: [map.Slot<Point, bool>; >..] = []
+    if present { collect_taps(s, g, &mut ends) }
+    for k in &g.active {
+        let v = &mut g.table[k]
+        let tap = v.degree > 0 && map.contains(&ends, v.at)
+        if v.tap != tap {
+            v.changed = g.generation
+            v.tap = tap
+        }
+    }
+}

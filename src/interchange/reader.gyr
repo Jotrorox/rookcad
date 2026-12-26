@@ -11,7 +11,7 @@ pub struct Child {
 }
 pub struct Link {
     pub local: [u8; ..192], pub parent: [u8; ..192], pub direction: [u8; ..8],
-    pub at: c.Point, pub uid: u64, pub angle: u16,
+    pub at: c.Point, pub uid: u64, pub angle: u16, pub bundled: bool,
 }
 pub struct Mapping { pub old: [u8; ..32], pub new_ref: [u8; ..32] }
 pub struct Structure {
@@ -55,7 +55,7 @@ fn instances(info: &mut Structure, t: &sx.Tree, k: usize, p: &c.Part, context: &
     true
 }
 
-fn read_child(info: &mut Structure, t: &sx.Tree, k: usize, g: &mut Geometry, r: &mut Report) -> bool {
+fn read_child(info: &mut Structure, t: &sx.Tree, k: usize, g: &mut Geometry, buses: &BusImport, r: &mut Report) -> bool {
     let name = if property(t, k, "Sheetname") != sx.NONE { value(t, k, "Sheetname") } else { value(t, k, "Sheet name") }
     let file = if property(t, k, "Sheetfile") != sx.NONE { value(t, k, "Sheetfile") } else { value(t, k, "Sheet file") }
     let id = item_id(t, k)
@@ -80,17 +80,28 @@ fn read_child(info: &mut Structure, t: &sx.Tree, k: usize, g: &mut Geometry, r: 
             Some(q) => q, None => return fail(r, "Invalid sheet entry", port),
         }
         if port.len() == 0 || port.len() > 192 || !one_line(port) || !uuid_ok(item_id(t, n)) ||
-            !anchor(g, q, false) || !info.links.try_reserve(1) { return fail(r, "Invalid sheet entry", port) }
+            !info.links.try_reserve(1) { return fail(r, "Invalid sheet entry", port) }
         let value = sx.number(t, sx.child(t, n, "at"), 3).unwrap_or(-1.0)
         let angle: u16 = if value == 0.0 || value == 90.0 || value == 180.0 || value == 270.0 { value as u16 } else { 360 }
-        var link = Link { local: [], parent: [], direction: [], at: q, uid: local_id(item_id(t, n)), angle: angle }
+        var link = Link { local: [], parent: [], direction: [], at: q, uid: local_id(item_id(t, n)), angle: angle, bundled: false }
         link.local.extend(port)
         if str.eq(shape, "input") { link.direction.extend("in") }
         else if str.eq(shape, "output") { link.direction.extend("out") }
         else if str.eq(shape, "bidirectional") || str.eq(shape, "tri_state") { link.direction.extend("inout") }
         else { link.direction.extend("passive") }
-        info.links.push(link)
-        child.count += 1
+        if let Some(span) = map.get(&buses.bindings, n) {
+            link.bundled = true
+            for j in span.first..span.end {
+                link.local = buses.ports[j].local
+                link.parent = buses.ports[j].parent
+                info.links.push(link)
+                child.count += 1
+            }
+        } else {
+            if !anchor(g, q, false) { return fail(r, "Invalid sheet contact", port) }
+            info.links.push(link)
+            child.count += 1
+        }
     }
     info.children.push(child)
     true
@@ -108,6 +119,7 @@ fn link_children(s: &mut c.Sheet, info: &mut Structure, r: &mut Report) -> bool 
     }
     for i in 0..info.links.len() {
         let x = &mut info.links[i]
+        if x.bundled { continue }
         if let Some(k) = map.get(&labels, x.at) {
             x.parent = s.parts[k].value
             x.uid = s.parts[k].uid
@@ -161,7 +173,32 @@ fn object_id_required(tag: &[u8]) -> bool {
 
 struct UnitKey { package: u64, unit: u64 }
 
+fn clear_rows(info: &mut Structure) {
+    info.children.clear()
+    info.links.clear()
+    info.refs.clear()
+    info.part_source.clear()
+    info.wire_source.clear()
+}
+
+// A generated linear breakout is editable as one native group only while
+// its short leads have no other electrical contacts. A pin, junction or
+// wire on a lead is detected after resolving symbols. Preserve all wires
+// in that case, without double-counting rows or keeping stale source IDs.
 fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8], children: bool, r: &mut Report) -> bool {
+    if !read_bus_aliases(t, &mut info.bus_aliases, r) { return false }
+    if !h.valid_aliases(&info.bus_aliases) { return fail(r, "Invalid KiCad bus aliases", "") }
+    let before: Report = r
+    var keep = false
+    if parse_pass(s, t, info, context, children, &mut keep, r) { return true }
+    if !keep { return false }
+    r = before
+    c.clear(s)
+    clear_rows(info)
+    parse_pass(s, t, info, context, children, &mut keep, r)
+}
+
+fn parse_pass(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8], children: bool, keep: &mut bool, r: &mut Report) -> bool {
     let uuid = item_id(t, sx.ROOT)
     if !uuid_ok(uuid) { return fail(r, "Expected a KiCad sheet UUID", uuid) }
     if !children && sx.child(t, sx.ROOT, "sheet") != sx.NONE {
@@ -197,9 +234,9 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
     }
 
     var buses = empty_buses()
-    if !read_bus_aliases(t, &mut info.bus_aliases, r) { return false }
-    if !h.valid_aliases(&info.bus_aliases) { return fail(r, "Invalid KiCad bus aliases", "") }
-    if !collect_buses(&mut buses, t, s, &info.bus_aliases, r) { return false }
+    if keep {
+        if !index_buses(&mut buses, t, r) || !read_trunks(&mut buses, t, s, &info.bus_aliases, r) { return false }
+    } else if !collect_buses(&mut buses, t, s, &info.bus_aliases, r) { return false }
     while info.part_source.len() < s.parts.len() { info.part_source.push(sx.NONE) }
     var g = geometry()
     var ids: [map.Slot<u64, bool>; >..] = []
@@ -247,7 +284,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
         } else if str.eq(tag, "junction") || str.eq(tag, "no_connect") {
             if !import_marker(t, k, &mut g, str.eq(tag, "junction"), r) { return false }
         } else if str.eq(tag, "sheet") {
-            if !read_child(info, t, k, &mut g, r) { return false }
+            if !read_child(info, t, k, &mut g, &buses, r) { return false }
         } else if str.eq(tag, "bus") || str.eq(tag, "bus_entry") ||
             str.eq(tag, "symbol_instances") || str.eq(tag, "netclass_flag") {
             return fail(r, "Unsupported electrical item in KiCad source", tag)
@@ -258,13 +295,19 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
         }
         while info.part_source.len() < s.parts.len() { info.part_source.push(k) }
     }
+    if !apply_bus_scopes(s, info, &buses, r) { return false }
     for x in &info.links {
+        if x.bundled { continue }
         if let Some(i) = map.find(&g.opens, x.at) {
             g.opens[i].val += 1
             warn(r, "Sheet entry has a no-connect marker retained only in the source", &x.local)
         }
     }
-    if !normalize(s, &mut g, &mut info.wire_source, &buses, r) || !link_children(s, info, r) { return false }
+    if !normalize(s, &mut g, &mut info.wire_source, &buses, r) {
+        keep = g.keep_feeders
+        return false
+    }
+    if !link_children(s, info, r) { return false }
     if !c.valid(s) { return fail(r, "Invalid native topology, overlapping wires or unsupported symbol data", "") }
     r.wires += s.wires.len()
     r.sheets += 1
@@ -272,11 +315,7 @@ fn parse_sheet(s: &mut c.Sheet, t: &sx.Tree, info: &mut Structure, context: &[u8
 }
 
 fn load_sheet(dest: &mut c.Sheet, path: &[u8], info: &mut Structure, context: &[u8], children: bool, r: &mut Report) -> bool {
-    info.children.clear()
-    info.links.clear()
-    info.refs.clear()
-    info.part_source.clear()
-    info.wire_source.clear()
+    clear_rows(info)
     var source = document()
     if !read_doc(&mut source, path, "kicad_sch", r) { return false }
     if children { info.fingerprint = bytes(1, &source.data) }

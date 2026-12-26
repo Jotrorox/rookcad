@@ -1,0 +1,138 @@
+use drawing as dr
+use circuit as c
+use hierarchy as h
+use sexpr as sx
+use str
+use collections.map
+
+fn trunk_title(name: &[u8]) -> bool {
+    if name.len() < 3 { return false }
+    if name[name.len() - 1] == 93 && str.contains(name, "[") && str.contains(name, "..") { return true }
+    let at = match str.find(name, 123) { Some(i) => i, None => return false }
+    if name[name.len() - 1] != 125 { return false }
+    // KiCad markup can use braces for overbars or scripts on scalar nets.
+    at == 0 || (name[at - 1] != 126 && name[at - 1] != 94 && name[at - 1] != 95 && name[at - 1] != 36)
+}
+
+fn bus_graphic(s: &mut c.Sheet, t: &sx.Tree, k: usize, group: u64, kind: u8, at: c.Point,
+    angle: u8, v: &dr.Spec, r: &mut Report) -> bool {
+    let uuid = item_id(t, k)
+    if !uuid_ok(uuid) { return fail(r, "A bus item has no valid UUID", uuid) }
+    var p = match dr.make(s, v, local_id(uuid), at) {
+        Some(v) => v, None => return fail(r, "Bus artwork exceeds drawing limits", uuid),
+    }
+    p.kiid.extend(uuid)
+    p.value.clear()
+    p.value.extend(dr.bus_tag(kind))
+    p.group = group
+    p.turn = angle
+    p.locked = str.eq(attribute(t, k, "locked"), "yes") || flag_node(t, k, "locked") != sx.NONE
+    add_part(s, p, r)
+}
+
+fn draw_run(s: &mut c.Sheet, t: &sx.Tree, span: &Stroke, g: &Topology, group: u64, r: &mut Report) -> bool {
+    let a = g.corners[span.a].at
+    let b = g.corners[span.b].at
+    var line = dr.spec(dr.LINE)
+    line.delta = c.nm(b.x - a.x, b.y - a.y)
+    let stroke = sx.child(t, span.item, "stroke")
+    let width = sx.nm(t, sx.child(t, stroke, "width"), 1).unwrap_or(0)
+    line.style.color = art_color(t, stroke).unwrap_or(0x78BAFF)
+    line.style.width = if width > 0 { width } else if span.tap { 203200 } else { 304800 }
+    line.style.pattern = art_pattern(attribute(t, stroke, "type")).unwrap_or(dr.SOLID)
+    let tag = if span.tap { dr.BUS_ENTRY } else { dr.BUS_RUN }
+    bus_graphic(s, t, span.item, group, tag, a, 0, &line, r)
+}
+
+fn draw_bus_label(s: &mut c.Sheet, t: &sx.Tree, k: usize, group: u64, point: c.Point, body: &[u8], r: &mut Report) -> bool {
+    let angle = match turn(t, k) { Some(v) => v, None => return fail(r, "Invalid bus label rotation", body) }
+    if body.len() > 256 { return fail(r, "Expanded bus label exceeds 256 bytes", body) }
+    var text = dr.spec(dr.TEXT)
+    text.text.extend(body)
+    let font = sx.child(t, sx.child(t, k, "effects"), "font")
+    let size = art_size(t, font)
+    text.style.size = if size.y >= 10000 { size.y } else { 1270000 }
+    text.style.color = art_color(t, font).unwrap_or(0x78BAFF)
+    // Text is centred in a native drawing. Store its local attachment
+    // offset so rotating or mirroring it also transforms the label origin.
+    let width = (body.len() as i64 + 1) * text.style.size / 3
+    text.mid = c.nm(-width, text.style.size)
+    let offset = rotated(text.mid, angle)
+    let center = c.nm(point.x - offset.x, point.y - offset.y)
+    bus_graphic(s, t, k, group, dr.BUS_NAME, center, angle, &text, r)
+}
+
+fn draw_bus_join(s: &mut c.Sheet, t: &sx.Tree, k: usize, group: u64, point: c.Point, r: &mut Report) -> bool {
+    let diameter = sx.nm(t, sx.child(t, k, "diameter"), 1).unwrap_or(0)
+    var dot = dr.spec(dr.CIRCLE)
+    dot.delta.x = if diameter > 0 { diameter / 2 } else { 457200 }
+    dot.style.fill = true
+    dot.style.color = art_color(t, k).unwrap_or(0x78BAFF)
+    bus_graphic(s, t, k, group, dr.BUS_JOIN, point, 0, &dot, r)
+}
+
+fn bus_group_id(g: &Topology, t: &sx.Tree, index: usize) -> u64 {
+    let first = g.corners[index].first
+    if first == sx.NONE { return 0 }
+    local_id(item_id(t, first))
+}
+
+fn read_trunk_marks(g: &mut Topology, buses: &mut BusImport, t: &sx.Tree, aliases: &[h.Alias], s: &mut c.Sheet, r: &mut Report) -> bool {
+    var body: h.Expression = []
+    var members: [h.Name; >..<] = []
+    let scratch = h.empty()
+    for i in 0..g.marks.len() {
+        let marker = g.marks[i]
+        let n = marker.item
+        let key = trunk(g, marker.point)
+        let at = g.corners[marker.point].at
+        let connected = g.corners[marker.point].on_bus
+        let group = bus_group_id(g, t, key)
+        if marker.kind == BUS_DOT {
+            if connected {
+                if !draw_bus_join(s, t, n, group, at, r) { return false }
+                let _ = map.insert(&mut buses.skip, n, true)
+            }
+            continue
+        }
+        if marker.kind == BUS_DIRECTIVE { continue }
+        let name = sx.arg(t, n, 1)
+        if !trunk_title(name) {
+            if connected { return fail(r, "A bus requires a vector or group label", name) }
+            continue
+        }
+        if !kicad_expression(aliases, name, &mut body) || !h.expand(&scratch, &body, &mut members) {
+            return fail(r, "Invalid or unsupported bus expression", name)
+        }
+        if marker.kind == SHEET_CONTACT {
+            if g.corners[key].pin == sx.NONE { g.corners[key].pin = n }
+            continue
+        }
+        let old = g.corners[key].tag
+        if old != sx.NONE && !str.eq(name, sx.arg(t, old, 1)) {
+            return fail(r, "A bus has conflicting labels", name)
+        }
+        g.corners[key].tag = n
+        if !draw_bus_label(s, t, n, group, at, &body, r) { return false }
+        let _ = map.insert(&mut buses.skip, n, true)
+        if marker.kind == c.PORT || marker.kind == c.GLOBAL_LABEL {
+            if members.len() > c.PARTS - buses.scopes.len() { return fail(r, "Bus declarations exceed the terminal limit", name) }
+            for item in &members { buses.scopes.push(SignalScope { name: item, kind: marker.kind, base: local_id(item_id(t, n)) }) }
+        }
+    }
+    true
+}
+
+fn read_trunks(buses: &mut BusImport, t: &sx.Tree, s: &mut c.Sheet, aliases: &[h.Alias], r: &mut Report) -> bool {
+    var g = topology()
+    if !scan_trunks(&mut g, buses, t, r) || !group_trunks(&mut g, r) { return false }
+    for i in 0..g.strokes.len() {
+        let span = g.strokes[i]
+        let index = stroke_bus(&mut g, &span)
+        let group = bus_group_id(&g, t, index)
+        if !draw_run(s, t, &span, &g, group, r) { return false }
+        let _ = map.insert(&mut buses.skip, span.item, true)
+    }
+    if !read_trunk_marks(&mut g, buses, t, aliases, s, r) { return false }
+    bind_trunks(&mut g, buses, t, aliases, r)
+}

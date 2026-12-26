@@ -1,0 +1,218 @@
+use hierarchy as h
+use circuit as c
+use drawing as dr
+use project
+use interchange as ix
+use interchange.projects as kp
+use os.file
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn bent_breakout(path: &[u8]) {
+    bus_source(path, "(bus (pts(xy 120 127)(xy 127 127))(uuid \"00000000-0000-0000-0000-000000000022\"))(bus (pts(xy 123 124)(xy 123 127))(uuid \"00000000-0000-0000-0000-000000000023\"))(junction(at 123 127)(diameter 0)(uuid \"00000000-0000-0000-0000-000000000024\"))(wire (pts(xy 121.92 130.81)(xy 121.92 129.54))(uuid \"00000000-0000-0000-0000-000000000021\"))")
+    swap_bus_text(path, "(at 127 127 0)", "(at 120 127 90)")
+}
+
+#[test]
+fn kicad_branching_bus_keeps_wires_and_bend_geometry_across_updates() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-trunk-", &mut root).unwrap()
+    let source = import_path(&root, "trunk.kicad_sch")
+    let target = import_path(&root, "unchanged.kicad_sch")
+    let native = import_path(&root, "source.rooksch")
+    bent_breakout(&source)
+    var s = c.empty()
+    var r = ix.report()
+    let ok = ix.read(&mut s, &source, &mut r)
+    if !ok { fmt.println("Bent bus: {}", &r.message) }
+    assert(ok && s.parts.len() == 11 && s.wires.len() == 4 && r.labels == 2 && r.ignored == 0)
+    var counts: [usize; 5] = [0; 5]
+    for v in &s.parts {
+        let kind = dr.bus_item(&v)
+        counts[kind as usize] += 1
+        if kind != 0 { assert(v.group != 0 && v.group == s.parts[0].group && v.kiid.len() == 36) } else { assert(c.named(v.kind) && v.group == 0) }
+    }
+    assert(counts[1] == 5 && counts[2] == 2 && counts[3] == 1 && counts[4] == 1)
+    assert(project.write(&s, &native) && project.load(&mut s, &native))
+    assert(ix.update(&s, &source, &target, &mut r))
+    var before: [u8; >..] = []
+    var after: [u8; >..] = []
+    let _ = file.read_to(&source, &mut before).unwrap()
+    let _ = file.read_to(&target, &mut after).unwrap()
+    assert(str.eq(&before, &after))
+    var p = h.empty()
+    assert(h.add_sheet(&mut p, "root", &native, 0) && h.compile(&mut p))
+    assert(p.nets.len() == 2 && h.find_net(&p, "D0").unwrap() != h.find_net(&p, "D1").unwrap())
+    assert(h.net_at(&p, 0, c.nm(121920000 - c.GRID * 115, 129540000 - c.GRID * 80)) == h.find_net(&p, "D0"))
+    let folder = import_path(&root, "back")
+    assert(h.bundle(&mut p, &folder))
+    let copy = import_path(&folder, "RookCAD.kicad_sch")
+    var output: [u8; >..] = []
+    let _ = file.read_to(&copy, &mut output).unwrap()
+    assert(str.contains(&output, "(label \"D[0..1]\" (at 120.000000 127.000000 90)"))
+    assert(str.contains(&output, "(bus (pts (xy 120.000000 127.000000) (xy 127.000000 127.000000))"))
+    assert(str.contains(&output, "(bus_entry (at 127.000000 128.270000) (size -2.540000 2.540000)"))
+    assert(ix.read(&mut s, &copy, &mut r) && s.parts.len() == 11 && s.wires.len() == 4)
+    dir.remove_all(&root).unwrap()
+}
+
+fn bus_book(root: &[u8], group: bool) {
+    var main: [u8; >..] = []
+    main.extend("(kicad_sch(version 20260101)(uuid \"00000000-0000-0000-0000-000000000100\")(lib_symbols)")
+    main.extend("(label \"")
+    main.extend(if group { "USB1{USB}" } else { "ADDR[0..1]" })
+    main.extend("\"(at 40 20 0)(uuid \"00000000-0000-0000-0000-000000000102\"))")
+    main.extend("(bus(pts(xy 40 20)(xy 40 25))(uuid \"00000000-0000-0000-0000-000000000103\"))")
+    main.extend("(bus(pts(xy 40 25)(xy 60 25))(uuid \"00000000-0000-0000-0000-000000000104\"))")
+    main.extend("(sheet(at 60 20)(size 20 30)(uuid \"00000000-0000-0000-0000-000000000105\")(property \"Sheetname\" \"Logic\")(property \"Sheetfile\" \"logic.kicad_sch\")(pin \"")
+    main.extend(if group { "Device{DN DP}" } else { "A[1..0]" })
+    main.extend("\" input(at 60 25 180)(uuid \"00000000-0000-0000-0000-000000000106\")))")
+    main.extend("(label \"")
+    main.extend(if group { "USB1.DP" } else { "ADDR0" })
+    main.extend("\"(at 50 40 0)(uuid \"00000000-0000-0000-0000-000000000107\")))")
+    file.write_all(&import_path(root, "main.kicad_sch"), &main).unwrap()
+    var child: [u8; >..] = []
+    child.extend("(kicad_sch(version 20260101)(uuid \"00000000-0000-0000-0000-000000000200\")(lib_symbols)")
+    if group { child.extend("(bus_alias \"USB\"(members \"DP\" \"DN\"))") }
+    child.extend("(hierarchical_label \"")
+    child.extend(if group { "Device{DN DP}" } else { "A[1..0]" })
+    child.extend("\"(shape input)(at 20 50 0)(uuid \"00000000-0000-0000-0000-000000000201\"))")
+    child.extend("(bus(pts(xy 20 50)(xy 40 50))(uuid \"00000000-0000-0000-0000-000000000202\"))")
+    child.extend("(label \"")
+    child.extend(if group { "Device.DP" } else { "A0" })
+    child.extend("\"(at 50 40 0)(uuid \"00000000-0000-0000-0000-000000000203\")))")
+    file.write_all(&import_path(root, "logic.kicad_sch"), &child).unwrap()
+}
+
+fn check_bus_book(groups: bool) {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-groups-", &mut root).unwrap()
+    bus_book(&root, groups)
+    let file_name = import_path(&root, "main.kicad_sch")
+    var result = kp.empty()
+    let ok = kp.convert(&mut result, &file_name, &import_path(&root, "first"))
+    if !ok { fmt.println("Sheet bus: {}", &result.report.message) }
+    assert(ok && result.files == 2)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    assert(p.nets.len() == 2 && p.ports.len() == 2 && p.links.len() == 2 && p.ports[0].direction == h.IN)
+    let positive = if groups { "root:USB1.DP" } else { "root:ADDR0" }
+    let negative = if groups { "root:USB1.DN" } else { "root:ADDR1" }
+    let pos = if groups { "root/Logic:Device.DP" } else { "root/Logic:A0" }
+    let neg = if groups { "root/Logic:Device.DN" } else { "root/Logic:A1" }
+    assert(h.find_net(&p, positive).unwrap() == h.find_net(&p, pos).unwrap())
+    assert(h.find_net(&p, negative).unwrap() == h.find_net(&p, neg).unwrap())
+    assert(h.find_net(&p, pos).unwrap() != h.find_net(&p, neg).unwrap())
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    var blocks: usize = 0
+    for part in &s.parts { if str.starts_with(&part.value, "RookCAD:sheet:") { blocks += 1 } }
+    assert(blocks == 1)
+    let target = import_path(&root, "export")
+    let bundled = h.bundle(&mut p, &target)
+    if !bundled { fmt.println("Sheet bus export: {}", &p.error) }
+    assert(bundled)
+    assert(kp.convert(&mut result, &import_path(&target, "RookCAD.kicad_sch"), &import_path(&root, "again")))
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p) && p.nets.len() == 2 && p.links.len() == 2)
+    assert(h.find_net(&p, positive).unwrap() == h.find_net(&p, pos).unwrap())
+    if groups {
+        swap_bus_text(&file_name, "Device{DN DP}", "Device{DN FAKE}")
+        let dest = import_path(&root, "bad")
+        assert(!kp.convert(&mut result, &file_name, &dest) && !file.exists(&dest))
+        assert(str.contains(&result.report.message, "matching parent member"))
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_hierarchical_group_bus_maps_members_by_suffix_and_preserves_implicit_pins() { check_bus_book(true) }
+#[test]
+fn kicad_descending_vector_pin_binds_the_matching_parent_indices() { check_bus_book(false) }
+
+fn count_dangling(s: &c.Sheet) -> usize {
+    var g = c.graph()
+    let report = c.analyze(&mut g, s)
+    var count: usize = 0
+    for i in 0..report.errors + report.warnings {
+        if c.graph_issue(&g, i).code == c.DANGLING { count += 1 }
+    }
+    count
+}
+
+#[test]
+fn kicad_bus_entries_only_finish_named_wires_touching_a_real_trunk() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-entry-", &mut root).unwrap()
+    let source = import_path(&root, "trunk.kicad_sch")
+    bent_breakout(&source)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &source, &mut r))
+    // The branch ending away from the bus is still open.
+    assert(count_dangling(&s) == 1)
+    let pt = c.nm(124460000 - c.GRID * 115, 130810000 - c.GRID * 80)
+    var graph = c.graph()
+    c.update_graph(&mut graph, &s)
+    let _ = c.check_updated(&mut graph, &s)
+    assert(c.degree(pt) == 1 && c.bus_end(pt))
+    var entries: usize = 0
+    for i in 0..s.parts.len() {
+        let v = &mut s.parts[i]
+        if dr.bus_item(v) == dr.BUS_ENTRY {
+            v.at.x += 10000000
+            entries += 1
+        }
+    }
+    assert(entries == 2 && count_dangling(&s) == 3)
+    c.update_graph(&mut graph, &s)
+    let _ = c.check_updated(&mut graph, &s)
+    assert(c.degree(pt) == 1 && !c.bus_end(pt) && !c.full_refresh())
+    assert(ix.read(&mut s, &source, &mut r))
+    for i in 0..s.parts.len() {
+        let v = &mut s.parts[i]
+        if dr.bus_item(v) == dr.BUS_RUN { v.at.y += 30000000 }
+    }
+    assert(count_dangling(&s) == 3)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn kicad_isolated_bus_label_is_never_an_electrical_short() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-alone-", &mut root).unwrap()
+    let path = import_path(&root, "alone.kicad_sch")
+    file.write_all(&path, "(kicad_sch(version 20260101)(uuid \"00000000-0000-0000-0000-000000000001\")(lib_symbols)(label \"GPIO[1..7]\"(at 30 20 0)(uuid \"00000000-0000-0000-0000-000000000002\"))(label \"~{CS}\"(at 50 20 0)(uuid \"00000000-0000-0000-0000-000000000003\")))").unwrap()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &path, &mut r) && r.labels == 1 && s.parts.len() == 2)
+    assert(dr.bus_item(&s.parts[0]) == dr.BUS_NAME)
+    assert(s.parts[1].kind == c.LABEL && str.eq(&s.parts[1].value, "~{CS}"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn malformed_bus_connections_fail_without_replacing_the_open_sheet() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-malformed-", &mut root).unwrap()
+    let path = import_path(&root, "bad.kicad_sch")
+    var s = c.empty()
+    var r = ix.report()
+    bent_breakout(&path)
+    assert(ix.read(&mut s, &path, &mut r))
+    let key = s.parts[0].uid
+    swap_bus_text(&path, "at 127 128.27", "at 125 128.27")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "no bus"))
+    bent_breakout(&path)
+    swap_bus_text(&path, "(size -2.54 2.54)", "(size 0 2.54)")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "two buses"))
+    bent_breakout(&path)
+    swap_bus_text(&path, "at 116.84 130.81", "at 123 126")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "vector or group"))
+    bent_breakout(&path)
+    swap_bus_text(&path, "junction(at", "label \"X[1..2]\"(at")
+    assert(!ix.read(&mut s, &path, &mut r) && str.contains(&r.message, "conflicting"))
+    assert(s.parts.len() == 11 && s.parts[0].uid == key && s.wires.len() == 4)
+    dir.remove_all(&root).unwrap()
+}
