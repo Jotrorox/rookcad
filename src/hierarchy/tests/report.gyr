@@ -1,0 +1,49 @@
+use hierarchy as h
+use circuit as c
+use project
+use encoding.json
+use str
+use os.temp
+use os.dir
+use os.file
+use os.env
+
+#[test]
+fn report_retains_issues_and_connectivity_without_allowing_release() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-report-", &mut root).unwrap()
+    let manifest = command_file(&root, "test.rookpro")
+    let sheet = command_file(&root, "resistor.rooksch")
+    let out = command_file(&root, "issues.json")
+    var s = c.empty()
+    var resistor = c.part(c.RES, 1, c.pt(-10, 4))
+    resistor.footprint.clear()
+    assert(c.place(&mut s, resistor))
+    assert(project.write(&s, &sheet) && h.create(&manifest, &sheet))
+    var p = h.empty()
+    assert(h.load(&mut p, &manifest))
+    assert(!h.write_netlist(&mut p, &out) && !file.exists(&out))
+    assert(h.write_report(&mut p, &out) && p.errors > 0)
+    assert(!h.write_report(&mut p, &out))
+    var data: [u8; >..] = []
+    let _ = file.read_to(&out, &mut data).unwrap()
+    var tape: [json.Node; 2048] = [json.NODE; 2048]
+    let obj = json.parse(&data, &mut tape).unwrap()
+    assert(str.eq(json.as_str(json.get(obj, "report")).unwrap(), "project-check"))
+    assert(json.as_u64(json.get(obj, "errors")).unwrap() == p.errors as u64)
+    assert(!json.as_bool(json.get(obj, "truncated")).unwrap())
+    assert(json.len(json.get(obj, "issues")) == p.errors + p.warnings)
+    assert(json.len(json.get(obj, "components")) == 1 && json.len(json.get(obj, "nets")) == 2)
+    assert(str.contains(&data, "\"sheet\": \"root\"") && str.contains(&data, "\"uid\":"))
+    var envbuf: [u8; 2048] = undefined
+    let size = env.get("ROOKCAD_TEST_BIN", &mut envbuf).unwrap_or(0)
+    if size != 0 {
+        let cli = command_file(&root, "project issues.json")
+        check_project_command(&envbuf[0..size], &["--project-report", &manifest, &cli], 0, "Saved project report")
+        check_project_command(&envbuf[0..size], &["--project-report", &manifest, &cli], 1, "new writable report")
+        var copy: [u8; >..] = []
+        let _ = file.read_to(&cli, &mut copy).unwrap()
+        assert(str.eq(&data, &copy))
+    }
+    dir.remove_all(&root).unwrap()
+}
