@@ -1,0 +1,35 @@
+use encoding.json
+use os.file
+use storage
+
+// The value borrows both buffers. Keep a single owner for their lifetime.
+pub struct Document { bytes: [u8; >..], tape: [json.Node; >..] }
+pub fn document() -> Document { Document { bytes: [], tape: [] } }
+
+pub fn read_bytes(bytes: &mut [u8; >..], path: &[u8], limit: usize) -> bool {
+    let f = match file.open(path) { Ok(f) => f, Err(_) => return false }
+    let size = file.size(&f).unwrap_or(0)
+    let ok = size > 0 && size <= limit as u64 && storage.grow(bytes, size as usize) &&
+        file.read_exact_at(&f, &mut bytes[0..size as usize], 0).is_ok() && file.size(&f).unwrap_or(0) == size
+    let _ = file.close(f)
+    ok
+}
+
+pub fn read_json(d: &mut Document, path: &[u8], limit: usize, max_nodes: usize) -> Option<json.Value> {
+    if d.bytes.len() != 0 || max_nodes == 0 || !read_bytes(&mut d.bytes, path, limit) { return None }
+    var n = (d.bytes.len() / 8 + 128).min(max_nodes)
+    loop {
+        if !d.tape.try_reserve(n - d.tape.len()) { return None }
+        while d.tape.len() < n { d.tape.push(json.NODE) }
+        match json.parse(&d.bytes, &mut d.tape) {
+            Ok(v) => return Some(v),
+            Err(e) => match e.fault {
+                json.Fault.Full => {
+                    if n >= max_nodes { return None }
+                    n = if n > max_nodes / 2 { max_nodes } else { n * 2 }
+                }
+                _ => return None,
+            }
+        }
+    }
+}
