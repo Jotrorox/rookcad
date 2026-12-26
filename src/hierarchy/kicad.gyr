@@ -1,0 +1,465 @@
+use circuit as c
+use handoff
+use sexpr as sx
+use fmt
+use fmt.{Writer, add_str}
+use str
+use os.path
+use os.file
+use os.dir
+use storage
+use encoding.json
+
+// One physical KiCad file per instance keeps channel-specific value,
+// footprint and assembly overrides editable in downstream tools. All
+// instance paths and pin UUIDs derive from native names and immutable IDs.
+type Uuid = [u8; ..36]
+struct Page {
+    doc: Uuid, symbol: Uuid, first_child: usize, sibling: usize, first_link: usize,
+    count: usize, number: usize, file: [u8; ..64], right: i64, bottom: i64,
+}
+struct Book {
+    root: usize, project: u64,
+    pages: [Page; >..], next_link: [usize; >..],
+}
+
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+fn identifier(project: u64, obj: u64, tag: u32) -> Uuid {
+    // UUIDv8 with a 10-bit type field disjoint from native schematic objects.
+    let a = project *% 0x9E3779B97F4A7C15
+    var buf: [u8; 36] = undefined
+    var w = fmt.writer(&mut buf)
+    fmt.add_u64_fmt(&mut w, a >> 32, 16, false, 8, true)
+    add_str(&mut w, "-")
+    fmt.add_u64_fmt(&mut w, (a >> 16) & 65535, 16, false, 4, true)
+    add_str(&mut w, "-8")
+    fmt.add_u64_fmt(&mut w, (tag as u64 << 2) | (obj >> 62), 16, false, 3, true)
+    add_str(&mut w, "-")
+    fmt.add_u64_fmt(&mut w, 32768 | ((obj >> 48) & 16383), 16, false, 4, true)
+    add_str(&mut w, "-")
+    fmt.add_u64_fmt(&mut w, obj & 0xFFFFFFFFFFFF, 16, false, 12, true)
+    var id: Uuid = []
+    id.extend(&buf)
+    id
+}
+
+fn new_book() -> Book { Book { root: NONE, project: 0, pages: [], next_link: [] } }
+
+fn layout(p: &Project, b: &mut Book) -> bool {
+    var tops: usize = 0
+    for i in 0..p.sheets.len() {
+        if p.sheets[i].parent == NONE { tops += 1
+            b.root = i }
+    }
+    if tops != 1 { b.root = p.sheets.len() }
+    b.project = project_identity(p)
+    var number: usize = 1
+    let count = p.sheets.len() + if tops == 1 { 0 } else { 1 }
+    for i in 0..count {
+        let id = if i < p.sheets.len() { identity(&p.sheets[i], 0) } else { 0 }
+        var page = Page { doc: identifier(b.project, id, 800), symbol: identifier(b.project, id, 801),
+            number: 1, file: [], first_child: NONE, sibling: NONE, first_link: NONE,
+            count: 0, right: 0, bottom: 0 }
+        if i == b.root { page.file.extend("RookCAD.kicad_sch") } else {
+            number += 1
+            page.number = number
+            var buf: [u8; 64] = undefined
+            let n = fmt.write(&mut buf, "Sheet-{}.kicad_sch", number).unwrap()
+            page.file.extend(&buf[0..n])
+        }
+        if i < p.sheets.len() {
+            page.right = p.sheets[i].high.x / c.GRID + 116
+            page.bottom = p.sheets[i].high.y / c.GRID + 81
+        }
+        b.pages.push(page)
+    }
+    for j in 0..p.sheets.len() {
+        let i = p.sheets.len() - 1 - j
+        if i == b.root { continue }
+        let parent = p.sheets[i].parent
+        let up = if parent == NONE { b.root } else { parent }
+        b.pages[i].sibling = b.pages[up].first_child
+        b.pages[up].first_child = i
+    }
+    for _i in 0..p.links.len() { b.next_link.push(NONE) }
+    for j in 0..p.links.len() {
+        let k = p.links.len() - 1 - j
+        let page = &mut b.pages[p.labels[p.links[k].local].sheet]
+        b.next_link[k] = page.first_link
+        page.first_link = k
+        page.count += 1
+    }
+    true
+}
+
+fn quoted(w: &mut Writer, value: &[u8]) {
+    add_str(w, "\"")
+    var start: usize = 0
+    for i in 0..value.len() {
+        if value[i] == 34 || value[i] == 92 {
+            add_str(w, &value[start..i])
+            add_str(w, "\\")
+            start = i
+        }
+    }
+    add_str(w, &value[start..value.len()])
+    add_str(w, "\"")
+}
+
+fn k_direction(direction: u8) -> &[u8] {
+    match direction {
+        IN => "input",
+        OUT => "output",
+        INOUT => "bidirectional",
+        _ => "passive",
+    }
+}
+
+fn section_path(p: &Project, b: &Book, index: usize, out: &mut [u8; >..]) {
+    var stack: [usize; >..<] = []
+    var i = index
+    while i != b.root && i != NONE {
+        stack.push(i)
+        i = p.sheets[i].parent
+    }
+    out.push(47)
+    out.extend(&b.pages[b.root].doc)
+    while let Some(k) = stack.pop() { out.push(47)
+        out.extend(&b.pages[k].symbol) }
+}
+
+fn at(w: &mut Writer, x: i64, y: i64) {
+    emit(w, "{:.6} {:.6}", x as f64 / 1000000.0, y as f64 / 1000000.0)
+}
+
+fn k_label(w: &mut Writer, label: &Label, x: i64, y: i64, id: Uuid, left: bool) {
+    add_str(w, if label.global { "\n (global_label " } else { "\n (label " })
+    quoted(w, &label.name)
+    if label.global { add_str(w, " (shape bidirectional)") }
+    add_str(w, " (at ")
+    at(w, x, y)
+    emit(w, " {}) (effects (font (size 1.27 1.27)) (justify {})) (uuid \"{}\"))",
+        if left { 180 } else { 0 }, if left { "right" } else { "left" }, &id)
+}
+
+// Off-sheet connections use ordinary KiCad hierarchical pins and labels.
+// Short labelled leads keep long buses legible and avoid connecting an
+// unrelated drawing that happens to lie between a label and its sheet.
+fn lead(w: &mut Writer, p: &Project, b: &Book, index: usize, x: i64, y: i64, parent: bool) {
+    let link = &p.links[index]
+    let binding = &p.ports[link.port]
+    let local = &p.labels[link.local]
+    let key = identity(&p.sheets[local.sheet], local.uid)
+    let endpoint = if parent { x - 5 } else { x + 5 }
+    let wire = identifier(b.project, key, if parent { 802 } else { 803 })
+    add_str(w, "\n (wire (pts (xy ")
+    at(w, x * c.GRID, y * c.GRID)
+    add_str(w, ") (xy ")
+    at(w, endpoint * c.GRID, y * c.GRID)
+    emit(w, ")) (stroke (width 0) (type default)) (uuid \"{}\"))", &wire)
+    if !parent {
+        add_str(w, "\n (hierarchical_label ")
+        quoted(w, &local.name)
+        emit(w, " (shape {}) (at ", k_direction(binding.direction))
+        at(w, x * c.GRID, y * c.GRID)
+        emit(w, " 180) (effects (font (size 1.27 1.27)) (justify right)) (uuid \"{}\"))", &identifier(b.project, key, 804))
+    }
+    let n = if parent { link.parent } else { link.local }
+    k_label(w, &p.labels[n], endpoint * c.GRID, y * c.GRID, identifier(b.project, key, if parent { 805 } else { 806 }), parent)
+}
+
+fn sheet_box(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], x: i64, y: i64, width: i64) {
+    let page = &b.pages[i]
+    let height = (page.count as i64 * 5 + 6).max(16)
+    add_str(w, "\n (sheet (at ")
+    at(w, x * c.GRID, y * c.GRID)
+    add_str(w, ") (size ")
+    at(w, width * c.GRID, height * c.GRID)
+    emit(w, ") (stroke (width 0.254) (type default)) (fill (color 0 0 0 0)) (uuid \"{}\")", &page.symbol)
+    add_str(w, "\n  (property \"Sheetname\" ")
+    quoted(w, path.basename(&p.sheets[i].id))
+    add_str(w, " (at ")
+    at(w, x * c.GRID, (y - 1) * c.GRID)
+    emit(w, " 0) (effects (font (size 1.27 1.27)) (justify left bottom)))\n  (property \"Sheetfile\" \"{}\" (at ", &page.file)
+    at(w, x * c.GRID, (y + height + 1) * c.GRID)
+    add_str(w, " 0) (effects (font (size 1.27 1.27)) (justify left top)))")
+    var j = page.first_link
+    var py = y + 5
+    while j != NONE {
+        let link = &p.links[j]
+        let label = &p.labels[link.local]
+        let pin_id = identifier(b.project, identity(&p.sheets[i], label.uid), 807)
+        add_str(w, "\n  (pin ")
+        quoted(w, &label.name)
+        emit(w, " {} (at ", k_direction(p.ports[link.port].direction))
+        at(w, x * c.GRID, py * c.GRID)
+        emit(w, " 180) (effects (font (size 1.27 1.27)) (justify left)) (uuid \"{}\"))", &pin_id)
+        py += 5
+        j = b.next_link[j]
+    }
+    emit(w, "\n  (instances (project \"RookCAD\" (path \"{}\" (page \"{}\")))))", hierarchy, page.number)
+    j = page.first_link
+    py = y + 5
+    while j != NONE {
+        lead(w, p, b, j, x, py, true)
+        py += 5
+        j = b.next_link[j]
+    }
+}
+
+fn interfaces(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8]) -> (i64, i64) {
+    let page = &b.pages[i]
+    var right = page.right
+    var bottom = page.bottom
+    var j = page.first_link
+    var reach: i64 = 20
+    while j != NONE {
+        reach = reach.max(p.labels[p.links[j].local].name.len() as i64 + 10)
+        j = b.next_link[j]
+    }
+    var x = (page.right + 10).max(25) + reach
+    var y: i64 = 20
+    j = page.first_link
+    while j != NONE {
+        lead(w, p, b, j, x, y, false)
+        right = right.max(x + reach + 6)
+        bottom = bottom.max(y)
+        y += 5
+        j = b.next_link[j]
+    }
+    y += 10
+    var k = page.first_child
+    while k != NONE {
+        var width = (path.basename(&p.sheets[k].id).len() as i64 + 8).max(40)
+        var left: i64 = 20
+        j = b.pages[k].first_link
+        while j != NONE {
+            let link = &p.links[j]
+            width = width.max(p.labels[link.local].name.len() as i64 + 10)
+            left = left.max(p.labels[link.parent].name.len() as i64 + 10)
+            j = b.next_link[j]
+        }
+        x = (page.right + 10).max(25) + left
+        sheet_box(w, p, b, k, hierarchy, x, y, width)
+        y += (b.pages[k].count as i64 * 5 + 6).max(16) + 10
+        right = right.max(x + width)
+        bottom = bottom.max(y)
+        k = b.pages[k].sibling
+    }
+    (right + 20, bottom + 30)
+}
+
+fn k_symbol(w: &mut Writer, t: &sx.Tree, source: &[u8], k: usize, hierarchy: &[u8]) -> bool {
+    let instances = sx.child(t, k, "instances")
+    let project = sx.child(t, instances, "project")
+    let path_node = sx.child(t, project, "path")
+    let (a, end) = sx.span(t, k)
+    if path_node == sx.NONE {
+        add_str(w, &source[a..end])
+        return true
+    }
+    let (start, stop) = sx.span(t, sx.nth(t, path_node, 1))
+    if start <= a || stop >= end { return false }
+    add_str(w, &source[a..start])
+    quoted(w, hierarchy)
+    add_str(w, &source[stop..end])
+    true
+}
+
+fn draw_page(w: &mut Writer, p: &Project, b: &Book, i: usize, hierarchy: &[u8], t: &sx.Tree, source: &[u8]) -> bool {
+    emit(w, "(kicad_sch (version 20250114) (generator \"rookcad\") (uuid \"{}\")", &b.pages[i].doc)
+    var dry: [u8; 1] = undefined
+    var dummy = fmt.writer(&mut dry)
+    let (width, height) = interfaces(&mut dummy, p, b, i, hierarchy)
+    if width <= 233 && height <= 165 { add_str(w, " (paper \"A4\")") } else {
+        emit(w, " (paper \"User\" {:.2} {:.2})", (width as f64 * 1.27).max(297.0), (height as f64 * 1.27).max(210.0))
+    }
+    var k = sx.nth(t, sx.ROOT, 1)
+    while k != sx.NONE {
+        let head = sx.head(t, k)
+        if str.eq(head, "symbol") {
+            add_str(w, "\n ")
+            if !k_symbol(w, t, source, k, hierarchy) { return false }
+        } else if str.eq(head, "lib_symbols") || str.eq(head, "wire") || str.eq(head, "junction") ||
+            str.eq(head, "no_connect") || str.eq(head, "text") || str.eq(head, "polyline") {
+            let (start, end) = sx.span(t, k)
+            add_str(w, "\n ")
+            add_str(w, &source[start..end])
+        }
+        k = sx.next(t, k)
+    }
+    if i < p.sheets.len() {
+        let instance = &p.sheets[i]
+        for j in instance.first_label..instance.end_label {
+            let label = &p.labels[j]
+            k_label(w, label, label.at.x + 115 * c.GRID, label.at.y + 80 * c.GRID,
+                identifier(b.project, identity(instance, label.uid), 808), false)
+        }
+    }
+    let _ = interfaces(w, p, b, i, hierarchy)
+    if i == b.root { add_str(w, "\n (sheet_instances (path \"/\" (page \"1\")))") }
+    add_str(w, "\n)\n")
+    true
+}
+
+fn render_page(p: &mut Project, b: &Book, i: usize, destination: &[u8]) -> bool {
+    var page = c.empty()
+    if i < p.sheets.len() {
+        if !reload(p, i, &mut page) { return false }
+        remap_ids(&p.sheets[i], &mut page)
+    }
+    page.kiid = b.pages[i].doc
+    page.project = b.project
+    var raw: [u8; >..] = []
+    var tree = sx.tree()
+    if !handoff.schematic_bytes(&page, &mut raw) || !sx.parse(&mut tree, &raw) ||
+        !str.eq(sx.head(&tree, sx.ROOT), "kicad_sch") { return fail(p, "Could not create KiCad sheet data") }
+    var hierarchy: [u8; >..] = []
+    section_path(p, b, i, &mut hierarchy)
+    var dry: [u8; 1] = undefined
+    var measure = fmt.writer(&mut dry)
+    if !draw_page(&mut measure, p, b, i, &hierarchy, &tree, &raw) { return fail(p, "Cannot resolve symbol paths") }
+    let size = fmt.written(&measure)
+    var encoded: [u8; >..] = []
+    if size > 240 * 1024 * 1024 || !storage.grow(&mut encoded, size) { return fail(p, "KiCad sheet exceeds the size limit") }
+    var w = fmt.writer(&mut encoded)
+    if !draw_page(&mut w, p, b, i, &hierarchy, &tree, &raw) || fmt.written(&w) != size {
+        return fail(p, "KiCad page changed during export")
+    }
+    if i == b.root { return file.write_atomic_mode(destination, &encoded, 0x180).is_ok() }
+    create_file(destination, &encoded)
+}
+
+fn k_net_name(p: &Project, b: &Book, n: &Net) -> Qualified {
+    if n.global || n.label == NONE { return n.name }
+    let label = &p.labels[n.label]
+    var name: Qualified = []
+    let id = &p.sheets[label.sheet].id
+    if b.root == p.sheets.len() {
+        name.push(47).unwrap()
+        name.extend(id)
+    } else {
+        let start = p.sheets[b.root].id.len()
+        name.extend(&id[start..id.len()])
+    }
+    name.push(47).unwrap()
+    name.extend(&label.name)
+    name
+}
+
+fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
+    var w = json.pretty(data, 2)
+    w.begin_object().key("meta").begin_object().key("filename").str("RookCAD.kicad_pro")
+    w.key("version").uint(1).end().key("net_settings").begin_object()
+    w.key("meta").begin_object().key("version").uint(4).end()
+    w.key("classes").begin_array()
+    var standard = false
+    for i in 0..p.classes.len() {
+        let rule = &p.classes[i]
+        let default_class = str.eq(&rule.name, "Default")
+        if default_class { standard = true }
+        w.begin_object().key("name").str(&rule.name)
+        w.key("priority").uint(if default_class { 2147483647 } else { (i + p.pairs.len()) as u64 })
+        if rule.width_nm > 0 {
+            w.key("track_width").float(rule.width_nm as f64 / 1000000.0)
+            w.key("diff_pair_width").float(rule.width_nm as f64 / 1000000.0)
+        }
+        if rule.clearance_nm > 0 { w.key("clearance").float(rule.clearance_nm as f64 / 1000000.0) }
+        if rule.via_diameter_nm > 0 { w.key("via_diameter").float(rule.via_diameter_nm as f64 / 1000000.0) }
+        if rule.via_drill_nm > 0 { w.key("via_drill").float(rule.via_drill_nm as f64 / 1000000.0) }
+        w.end()
+    }
+    if !standard { w.begin_object().key("name").str("Default").key("priority").uint(2147483647).end() }
+    for i in 0..p.pairs.len() {
+        let pair = &p.pairs[i]
+        if pair.gap_nm == 0 { continue }
+        var name: Qualified = []
+        name.extend("RookPair_")
+        name.extend(&pair.name)
+        w.begin_object().key("name").str(&name).key("priority").uint(i as u64)
+        w.key("diff_pair_gap").float(pair.gap_nm as f64 / 1000000.0).end()
+    }
+    w.end().key("netclass_assignments").begin_object()
+    for n in &p.nets {
+        let pair = n.pair != NONE && p.pairs[n.pair].gap_nm > 0
+        if n.class == NONE && !pair { continue }
+        let name = k_net_name(p, b, &n)
+        w.key(&name).begin_array()
+        if n.class != NONE { w.str(&p.classes[n.class].name) }
+        if pair {
+            var rule: Qualified = []
+            rule.extend("RookPair_")
+            rule.extend(&p.pairs[n.pair].name)
+            w.str(&rule)
+        }
+        w.end()
+    }
+    w.end().key("netclass_patterns").begin_array().end().end()
+    w.key("sheets").begin_array()
+    for i in 0..b.pages.len() {
+        w.begin_array().str(&b.pages[i].doc)
+        if i < p.sheets.len() { w.str(&p.sheets[i].id) } else { w.str("Root") }
+        w.end()
+    }
+    w.end().end()
+    w.written()
+}
+
+fn write_rules(p: &Project, b: &Book, destination: &[u8]) -> bool {
+    var data: [u8; >..] = []
+    var dry: [u8; 1] = undefined
+    let size = rules_size(p, b, &mut dry)
+    if size > 128 * 1024 * 1024 || !storage.grow(&mut data, size) || rules_size(p, b, &mut data) != size { return false }
+    file.write_atomic_mode(destination, &data, 0x180).is_ok()
+}
+
+fn file_at(base: &[u8], name: &[u8]) -> Path {
+    var full: Path = []
+    full.extend(base)
+    full.push(47).unwrap()
+    full.extend(name)
+    full
+}
+
+fn discard_bundle(path_name: &[u8], b: &Book, pages: usize, listing: bool) {
+    for i in 0..pages {
+        if i != b.root { let _ = file.remove(&file_at(path_name, &b.pages[i].file)) }
+    }
+    let originals: [&[u8]; 5] = ["RookCAD.kicad_sch", "RookCAD.kicad_sym", "sym-lib-table", "RookCAD.kicad_pro", "BOM.csv"]
+    for name in originals { let _ = file.remove(&file_at(path_name, name)) }
+    if listing { let _ = file.remove(&file_at(path_name, "RookCAD.net.json")) }
+    let _ = dir.remove(path_name)
+}
+
+pub fn bundle(p: &mut Project, path_name: &[u8]) -> bool {
+    if path_name.len() == 0 || path_name.len() > 1980 { return fail(p, "Invalid destination directory") }
+    var flat = c.empty()
+    if !assemble(p, &mut flat) { return false }
+    var book = new_book()
+    if !layout(p, &mut book) { return fail(p, "Could not lay out project sheets") }
+    // Use the ordinary KiCad handoff for package validation, local library,
+    // symbol table and BOM. The fresh directory belongs to this invocation.
+    if !handoff.bundle(&flat, path_name) {
+        return fail(p, "Check footprints and choose a new writable directory for the KiCad project")
+    }
+    for i in 0..book.pages.len() {
+        if !render_page(p, &book, i, &file_at(path_name, &book.pages[i].file)) {
+            discard_bundle(path_name, &book, i, false)
+            if p.error.len() == 0 { return fail(p, "Cannot write KiCad page") }
+            return false
+        }
+    }
+    if !write_rules(p, &book, &file_at(path_name, "RookCAD.kicad_pro")) ||
+        !netlist(p, &file_at(path_name, "RookCAD.net.json")) {
+        discard_bundle(path_name, &book, book.pages.len(), false)
+        if p.error.len() == 0 { return fail(p, "Cannot export net constraints") }
+        return false
+    }
+    if !current_project(p) {
+        discard_bundle(path_name, &book, book.pages.len(), true)
+        return fail(p, "Project changed during KiCad export")
+    }
+    true
+}

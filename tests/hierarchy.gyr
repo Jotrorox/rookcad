@@ -528,3 +528,100 @@ fn hierarchy_annotation_repairs_conflicts_preserving_unique_packages() {
     assert(str.starts_with(&p.error, "Conflicting locked references"))
     dir.remove_all(&root).unwrap()
 }
+
+use os.process
+use fmt
+
+fn hierarch_kicad_cli(directory: &[u8], erc: bool) {
+    var cmd = process.command("kicad-cli")
+    process.current_dir(&mut cmd, directory)
+    if erc {
+        process.args(&mut cmd, &["sch", "erc", "--format", "json", "--exit-code-violations", "-o", "erc.json", "RookCAD.kicad_sch"])
+    } else {
+        process.args(&mut cmd, &["sch", "export", "netlist", "--format", "kicadxml", "-o", "nets.xml", "RookCAD.kicad_sch"])
+    }
+    var stdout: [u8; >..] = []
+    var stderr: [u8; >..] = []
+    let result = process.capture(&mut cmd, &mut stdout, &mut stderr).unwrap()
+    if result.code != 0 { fmt.println("KiCad read failed in {}\n{}\n{}", directory, &stdout, &stderr) }
+    assert(result.code == 0)
+}
+
+#[test]
+fn hierarchy_real_kicad_reader() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookkicad-", &mut root).unwrap()
+    hierarch_channels(&root, &mut p)
+    let target = hierarch_location(&root, "board")
+    let ok = h.bundle(&mut p, &target)
+    if !ok { fmt.println("Bundle failed in {}. {}", &root, &p.error) }
+    assert(ok && !h.bundle(&mut p, &target))
+    assert(file.is_file(&hierarch_location(&target, "RookCAD.net.json")))
+    assert(file.is_file(&hierarch_location(&target, "Sheet-2.kicad_sch")))
+    assert(file.is_file(&hierarch_location(&target, "Sheet-3.kicad_sch")))
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) {
+        hierarch_kicad_cli(&target, false)
+        hierarch_kicad_cli(&target, true)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&target, "nets.xml"), &mut xml).unwrap()
+        assert(str.contains(&xml, "name=\"/ch1/SENSE\"") && str.contains(&xml, "name=\"/ch2/SENSE\""))
+        assert(str.contains(&xml, "ref=\"R101\"") && str.contains(&xml, "ref=\"R201\""))
+        hierarch_partition(&p, &xml)
+    } else { fmt.println("KiCad CLI unavailable. Skipped external reader.") }
+    dir.remove_all(&root).unwrap()
+}
+
+fn hierarch_partition(p: &h.Project, xml: &[u8]) {
+    let a = str.find_str(xml, "<nets>").unwrap()
+    let nets = &xml[a..xml.len()]
+    var chunks = str.split_str(nets, "<net code=")
+    let _ = chunks.next()
+    var groups: usize = 0
+    var contacts: usize = 0
+    var seen: [usize; ..32] = []
+    while let Some(row) = chunks.next() {
+        var index = h.NONE
+        var count: usize = 0
+        for pin in &p.pins {
+            var buf: [u8; 200] = undefined
+            let n = fmt.write(&mut buf, "<node ref=\"{}\" pin=\"{}\"", &p.components[pin.component].reference, &pin.number).unwrap()
+            if !str.contains(row, &buf[0..n]) { continue }
+            assert(index == h.NONE || index == pin.net)
+            index = pin.net
+            count += 1
+        }
+        assert(index != h.NONE && count == p.nets[index].pins)
+        for prior in &seen { assert(prior != index) }
+        seen.push(index).unwrap()
+        groups += 1
+        contacts += count
+    }
+    assert(groups == p.nets.len() && contacts == p.pins.len())
+}
+
+#[test]
+fn hierarchy_flat_project_has_real_kicad_sheets() {
+    var p = h.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookflatbook-", &mut root).unwrap()
+    let source = hierarch_location(&root, "shared.rooksch")
+    let target = hierarch_location(&root, "book")
+    var sheet = c.empty()
+    hierarch_resistor(&mut sheet, 1, 0, "SENSE", "GND")
+    hierarch_resistor(&mut sheet, 2, 10, "GND", "SENSE")
+    assert(project.write(&sheet, &source))
+    assert(h.add_sheet(&mut p, "left", &source, 0) && h.add_sheet(&mut p, "right", &source, 100))
+    assert(h.add_global(&mut p, "GND") && h.bundle(&mut p, &target))
+    assert(file.is_file(&hierarch_location(&target, "Sheet-3.kicad_sch")))
+    var tool: [u8; >..] = []
+    if process.find("kicad-cli", &mut tool) {
+        hierarch_kicad_cli(&target, false)
+        hierarch_kicad_cli(&target, true)
+        var xml: [u8; >..] = []
+        let _ = file.read_to(&hierarch_location(&target, "nets.xml"), &mut xml).unwrap()
+        hierarch_partition(&p, &xml)
+    }
+    dir.remove_all(&root).unwrap()
+}
