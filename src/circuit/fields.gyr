@@ -82,14 +82,35 @@ pub fn valid_fields(p: &Part) -> bool {
     true
 }
 
-pub fn valid_instance_fields(s: &Sheet, p: &Part) -> bool {
-    if !valid_fields(p) || p.field_start as usize + p.field_extra as usize > s.library.field_refs.len() { return false }
-    for i in p.fields.len()..field_count(s, p) {
-        let f = field_at(s, p, i)
+// Field names in imported catalogs often share long prefixes. Index them
+// once per component instead of comparing every pair while loading and
+// validating. Store one-based indices and confirm collisions by spelling.
+const FIELD_SLOTS: usize = 2 * MAX_FIELDS
+fn valid_items(items: &[FieldView]) -> bool {
+    var slots: [u16; FIELD_SLOTS] = [0; FIELD_SLOTS]
+    for i in 0..items.len() {
+        let f = items[i]
         if !valid_field(f.name, f.value) { return false }
-        for j in 0..i { if str.eq_ignore_case(f.name, field_at(s, p, j).name) { return false } }
+        var hash: usize = 2166136261
+        for ch in f.name { hash = (hash ^ str.lower(ch) as usize) *% 16777619 }
+        var slot = hash & (FIELD_SLOTS - 1)
+        while slots[slot] != 0 {
+            let j = slots[slot] as usize - 1
+            if str.eq_ignore_case(f.name, items[j].name) { return false }
+            slot = (slot + 1) & (FIELD_SLOTS - 1)
+        }
+        slots[slot] = (i + 1) as u16
     }
     true
+}
+
+pub fn valid_instance_fields(s: &Sheet, p: &Part) -> bool {
+    if p.field_extra == 0 { return valid_fields(p) }
+    let n = field_count(s, p)
+    if !physical(p.kind) || n > MAX_FIELDS || p.field_start as usize + p.field_extra as usize > s.library.field_refs.len() { return false }
+    var views: [FieldView; ..MAX_FIELDS] = []
+    for i in 0..n { views.push(field_at(s, p, i)).unwrap() }
+    valid_items(&views)
 }
 
 // Pack a complete ordered property list. Build the short prefix, descriptors
@@ -146,11 +167,9 @@ pub fn load_fields(s: &mut Sheet, p: &mut Part, fields: &[CustomField]) -> bool 
     var views: [FieldView; ..MAX_FIELDS] = []
     for k in 0..fields.len() {
         let f = &fields[k]
-        if !valid_field(&f.name, &f.value) { return false }
-        for v in &views { if str.eq_ignore_case(v.name, &f.name) { return false } }
         views.push(plain_field(&f.name, &f.value)).unwrap()
     }
-    pack_fields(s, p, &views)
+    valid_items(&views) && pack_fields(s, p, &views)
 }
 
 fn copy_properties(dst: &mut Sheet, src: &Sheet, p: &mut Part) -> bool {
