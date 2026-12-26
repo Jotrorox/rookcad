@@ -1,0 +1,68 @@
+use circuit as c
+use drawing as dr
+use interchange as ix
+use os.temp
+use os.dir
+use str
+
+#[test]
+fn interchange_editable_art_preserves_identity_and_untouched_source() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-art-", &mut root).unwrap()
+    let src = exchange_file(&root, "old.kicad_sch")
+    let copy = exchange_file(&root, "copy.kicad_sch")
+    let out = exchange_file(&root, "new.kicad_sch")
+    var data: [u8; >..] = []
+    data.extend("(polyline(pts(xy 0 0)(xy 100 0))(stroke(width 0.3)(type dash)(color 5 10 15 1))(uuid \"a9500000-0000-0000-0000-000000000001\"))")
+    data.extend("(rectangle(start 0 0)(end 10 20)(stroke(width 0.2)(type dot)(color 5 10 15 1)(vendor custom))(fill(type color)(color 5 10 15 1))(uuid \"a9500000-0000-0000-0000-000000000002\"))")
+    data.extend("(circle(center 40 40)(radius 8.25)(stroke(width 0)(type default))(uuid \"a9500000-0000-0000-0000-000000000003\"))")
+    data.extend("(arc(start 5 0)(mid 4 2)(end 0 5)(stroke(width 0.1)(type solid))(uuid \"a9500000-0000-0000-0000-000000000004\"))")
+    data.extend("(text \"Line 1\\nLine 2\"(at 30 55 90)(effects(font(size 2 2)(color 31 63 127 1)))(uuid \"a9500000-0000-0000-0000-000000000005\"))")
+    data.extend("(text_box \"Legend\"(at 110 75 0)(size 48 30)(stroke(width 0.15)(type dash_dot))(effects(font(size 1.27 1.27)))(uuid \"a9500000-0000-0000-0000-000000000006\"))")
+    exchange_write(&src, &data)
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, &src, &mut r) && r.warnings == 0)
+    assert(s.parts.len() == 6 && s.wires.len() == 0 && c.total_pins(&s) == 0)
+    for i in 0..6 {
+        let v = dr.read(&s, &s.parts[i]).unwrap()
+        assert(s.parts[i].kind == c.ART && v.kind == if i == 0 { dr.LINE } else { i as u8 + 2 })
+    }
+    assert(ix.update(&s, &src, &copy, &mut r))
+    var a: [u8; 8192] = undefined
+    var b: [u8; 8192] = undefined
+    let n = exchange_data(&src, &mut a)
+    let k = exchange_data(&copy, &mut b)
+    assert(str.eq(&a[0..n], &b[0..k]))
+    let line = dr.read(&s, &s.parts[0]).unwrap()
+    assert(line.delta.x == 100000000 && line.style.width == 300000 && line.style.pattern == dr.DASH)
+    s.parts[0].turn = 1
+    s.parts[0].mirror = true
+    var rect = dr.read(&s, &s.parts[1]).unwrap()
+    assert(rect.style.color == 0x050A0F && rect.style.fill)
+    rect.style.color = 0x80AFED
+    rect.style.width = 20000
+    rect.style.pattern = dr.DASH_DOT
+    assert(dr.replace(&mut s, 1, &rect))
+    var circle = dr.read(&s, &s.parts[2]).unwrap()
+    circle.delta = c.nm(3000000, 4000000)
+    assert(dr.replace(&mut s, 2, &circle))
+    s.parts[3].at = c.pt(-22, 30)
+    var text = dr.read(&s, &s.parts[4]).unwrap()
+    assert(str.eq(&text.text, "Line 1\nLine 2") && s.parts[4].turn == 3)
+    text.text.clear()
+    text.text.extend("New legend")
+    text.style.size = 1350000
+    assert(dr.replace(&mut s, 4, &text))
+    s.parts[5].turn = 1
+    let added = dr.make(&mut s, &line, 1000001, c.pt(10, 10)).unwrap()
+    assert(c.place(&mut s, added))
+    assert(ix.update(&s, &src, &out, &mut r))
+    let sz = exchange_data(&out, &mut a)
+    assert(str.contains(&a[0..sz], "(vendor custom)"))
+    assert(ix.read(&mut s, &out, &mut r) && s.parts.len() == 7)
+    assert(dr.read(&s, &s.parts[1]).unwrap().style.color == rect.style.color)
+    assert(dr.read(&s, &s.parts[2]).unwrap().delta.x == 5000000)
+    assert(str.eq(&dr.read(&s, &s.parts[4]).unwrap().text, "New legend"))
+    dir.remove_all(&root).unwrap()
+}

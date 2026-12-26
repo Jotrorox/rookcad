@@ -47,7 +47,8 @@ fn note_rows(edits: &mut Patches, d: &Document, old: &c.Sheet, s: &c.Sheet,
     }
 }
 
-fn new_definitions(edits: &mut Patches, t: &sx.Tree, extra: &c.Sheet, r: &mut Report) -> bool {
+fn new_definitions(edits: &mut Patches, t: &sx.Tree, extra: &c.Sheet,
+    drawings: &[map.Slot<u64, DrawingChange>; >..], r: &mut Report) -> bool {
     if extra.parts.len() == 0 { return true }
     var out = document()
     if !handoff.schematic_bytes(extra, &mut out.data) || !sx.parse(&mut out.tree, &out.data) {
@@ -79,6 +80,11 @@ fn new_definitions(edits: &mut Patches, t: &sx.Tree, extra: &c.Sheet, r: &mut Re
     while item != sx.NONE {
         let kind = sx.head(&out.tree, item)
         if str.eq(kind, "symbol") || label_kind(kind) != 0 { add_item(edits, t, raw(&out, item)) }
+        if artwork(kind) {
+            let id = local_id(item_id(&out.tree, item))
+            if let Some(v) = map.get(drawings, id) { patch_art(edits, t, v, &out, item) }
+            else { add_item(edits, t, raw(&out, item)) }
+        }
         item = sx.next(&out.tree, item)
     }
     true
@@ -91,6 +97,7 @@ fn pose_changed(a: &c.Part, b: &c.Part) -> bool {
 fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, info: &Structure, r: &mut Report) -> bool {
     var existing: [map.Slot<u64, bool>; >..] = []
     var lookup: [map.Slot<u64, usize>; >..] = []
+    var drawings: [map.Slot<u64, DrawingChange>; >..] = []
     var compared: [map.Slot<(u32, u32), bool>; >..] = []
     for i in 0..s.parts.len() {
         let v = &s.parts[i]
@@ -112,12 +119,21 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
         let index = map.get(&lookup, a.uid).unwrap_or(sx.NONE)
         if index == sx.NONE {
             change(edits, &d.tree, node, "")
-            if a.kind != c.NOTE { moved = true }
+            if c.count(&a) > 0 { moved = true }
             continue
         }
         let b = &s.parts[index]
         if !str.eq_ignore_case(&a.kiid, &b.kiid) { return fail(r, "Changed KiCad item identity", &a.kiid) }
         if a.kind != b.kind { return fail(r, "Object type changed. Export a fresh schematic for this edit.", &a.kiid) }
+        if a.kind == c.ART {
+            let before = match art_geometry(old, &a) { Some(v) => v, None => return fail(r, "Unknown drawing", &a.kiid) }
+            let after = match art_geometry(s, b) { Some(v) => v, None => return fail(r, "Export a fresh schematic for compound artwork", &b.kiid) }
+            if before.data.kind != after.data.kind { return fail(r, "Drawing type changed. Export a fresh schematic.", &b.kiid) }
+            let changes = drawing_change(node, &before, &after)
+            if changed_art(changes) { let _ = map.insert(&mut drawings, a.uid, changes) }
+            if a.locked != b.locked || a.group != b.group { warn(r, "Drawing locks and groups remain native-only", &b.kiid) }
+            continue
+        }
         let key = (a.symbol, b.symbol)
         if !map.contains(&compared, key) {
             if !existing_definition(&mut old.library, s, &a, b) {
@@ -125,7 +141,7 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
             }
             let _ = map.insert(&mut compared, key, true)
         }
-        if a.kind != c.NOTE && pose_changed(&a, b) { moved = true }
+        if c.count(&a) > 0 && pose_changed(&a, b) { moved = true }
         if !patch_existing(edits, &d.tree, node, old, s, &a, b, r) { return false }
     }
     var extra = c.empty()
@@ -133,8 +149,11 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
     extra.kiid = s.kiid
     for j in 0..s.parts.len() {
         let v = &s.parts[j]
-        if map.contains(&existing, source_key(v)) { continue }
-        if v.kind != c.NOTE { moved = true }
+        if map.contains(&existing, source_key(v)) && !map.contains(&drawings, source_key(v)) { continue }
+        if v.kind == c.ART && art_geometry(s, v).is_none() {
+            return fail(r, "Export a fresh schematic for compound artwork", &v.kiid)
+        }
+        if c.count(v) > 0 { moved = true }
         if v.kind == c.NOTE || v.kind == c.LABEL || v.kind == c.GLOBAL_LABEL || v.kind == c.PORT {
             text_node(edits, d, s, v, sx.NONE)
         } else {
@@ -143,7 +162,7 @@ fn revise(edits: &mut Patches, d: &Document, old: &mut c.Sheet, s: &c.Sheet, inf
             extra.parts.push(added)
         }
     }
-    if !new_definitions(edits, &d.tree, &extra, r) { return false }
+    if !new_definitions(edits, &d.tree, &extra, &drawings, r) { return false }
     if patch_wires(edits, d, old, s, info, moved) { markers(edits, &d.tree, s, true) }
     markers(edits, &d.tree, s, false)
     true
@@ -153,6 +172,7 @@ fn wire_key(w: c.Wire) -> (c.Point, c.Point) {
     if horizontal(w.a, w.b) { (w.a, w.b) } else { (w.b, w.a) }
 }
 fn verified_part(s: &c.Sheet, check: &c.Sheet, wanted: &c.Part, actual: &c.Part) -> bool {
+    if wanted.kind == c.ART { return same_art(s, check, wanted, actual) }
     if !c.same(wanted.at, actual.at) || !str.eq(&wanted.value, &actual.value) ||
         c.physical(wanted.kind) != c.physical(actual.kind) || c.count(wanted) != c.count(actual) { return false }
     if !c.physical(wanted.kind) {

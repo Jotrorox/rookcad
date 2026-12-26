@@ -1,0 +1,218 @@
+use circuit as c
+use drawing as dr
+use math.scalar64 as math
+use sexpr as sx
+use str
+
+// A drawing has no electrical pins. If we cannot represent its geometry
+// safely it remains in the source document and the import reports it.
+fn artwork(tag: &[u8]) -> bool {
+    str.eq(tag, "polyline") || str.eq(tag, "rectangle") || str.eq(tag, "arc") ||
+        str.eq(tag, "circle") || str.eq(tag, "text_box") || str.eq(tag, "text")
+}
+
+fn art_color(t: &sx.Tree, node: usize) -> Option<u32> {
+    let v = sx.child(t, node, "color")
+    if v == sx.NONE || sx.number(t, v, 4).unwrap_or(1.0) <= 0.0 { return None }
+    let r = str.parse_u32(sx.arg(t, v, 1)).unwrap_or(256)
+    let g = str.parse_u32(sx.arg(t, v, 2)).unwrap_or(256)
+    let b = str.parse_u32(sx.arg(t, v, 3)).unwrap_or(256)
+    if r > 255 || g > 255 || b > 255 { return None }
+    Some((r << 16) | (g << 8) | b)
+}
+
+fn art_pattern(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() == 0 || str.eq(bytes, "default") || str.eq(bytes, "solid") { return Some(dr.SOLID) }
+    if str.eq(bytes, "dash") { return Some(dr.DASH) }
+    if str.eq(bytes, "dot") { return Some(dr.DOT) }
+    if str.eq(bytes, "dash_dot") { return Some(dr.DASH_DOT) }
+    None
+}
+
+fn art_size(t: &sx.Tree, k: usize) -> c.Point {
+    let v = sx.child(t, k, "size")
+    c.nm(sx.nm(t, v, 1).unwrap_or(0), sx.nm(t, v, 2).unwrap_or(0))
+}
+
+fn artwork_part(s: &mut c.Sheet, t: &sx.Tree, k: usize, r: &mut Report) -> Option<c.Part> {
+    let id = item_id(t, k)
+    if !uuid_ok(id) { return None }
+    let tag = sx.head(t, k)
+    let kind = if str.eq(tag, "polyline") { dr.LINE } else if str.eq(tag, "rectangle") { dr.RECT }
+        else if str.eq(tag, "circle") { dr.CIRCLE } else if str.eq(tag, "arc") { dr.ARC }
+        else if str.eq(tag, "text_box") { dr.BOX } else { dr.TEXT }
+    var spec = dr.spec(kind)
+    var simplified = false
+    var angle: u8 = 0
+    var start = sx.child(t, k, "start")
+    var end = sx.child(t, k, "end")
+    if kind == dr.LINE {
+        let points = sx.child(t, k, "pts")
+        start = sx.nth(t, points, 1)
+        end = sx.nth(t, points, 2)
+        if sx.nth(t, points, 3) != sx.NONE || !str.eq(sx.head(t, start), "xy") || !str.eq(sx.head(t, end), "xy") {
+            return None
+        }
+    } else if kind == dr.CIRCLE { start = sx.child(t, k, "center") }
+    else if kind == dr.TEXT || kind == dr.BOX { start = sx.child(t, k, "at") }
+    let at = match origin(t, start) { Some(p) => p, None => return None }
+    if kind != dr.TEXT {
+        let stroke = sx.child(t, k, "stroke")
+        spec.style.width = sx.nm(t, sx.child(t, stroke, "width"), 1).unwrap_or(0)
+        let pattern = art_pattern(attribute(t, stroke, "type"))
+        if pattern.is_none() { simplified = true }
+        spec.style.pattern = pattern.unwrap_or(dr.SOLID)
+        spec.style.color = art_color(t, stroke).unwrap_or(dr.DEFAULT.color)
+        let fill = sx.child(t, k, "fill")
+        let mode = attribute(t, fill, "type")
+        if mode.len() > 0 && !str.eq(mode, "none") {
+            if (kind == dr.CIRCLE || kind == dr.RECT) && (str.eq(mode, "outline") ||
+                (str.eq(mode, "color") && art_color(t, fill) == Some(spec.style.color))) {
+                spec.style.fill = true
+            } else { simplified = true }
+        }
+    }
+    if kind == dr.TEXT || kind == dr.BOX {
+        let value = sx.arg(t, k, 1)
+        let effects = sx.child(t, k, "effects")
+        let font = sx.child(t, effects, "font")
+        let size = art_size(t, font)
+        if value.len() > 2048 || size.y < 10000 { return None }
+        if sx.child(t, effects, "justify") != sx.NONE {
+            if kind == dr.TEXT { return None }
+            simplified = true
+        }
+        let color = art_color(t, font).unwrap_or(spec.style.color)
+        if (kind == dr.BOX && color != spec.style.color) || size.x != size.y ||
+            str.eq(attribute(t, font, "bold"), "yes") || str.eq(attribute(t, font, "italic"), "yes") ||
+            sx.child(t, font, "face") != sx.NONE { simplified = true }
+        spec.text.extend(value)
+        spec.style.size = size.y
+        if kind == dr.TEXT { spec.style.color = color }
+        angle = match turn(t, k) { Some(n) => n, None => return None }
+        if kind == dr.BOX {
+            let extent = art_size(t, k)
+            if !c.inside(extent) { return None }
+            spec.delta = rotated(extent, (4 - angle) % 4)
+        }
+    } else if kind == dr.CIRCLE {
+        let radius = sx.nm(t, sx.child(t, k, "radius"), 1).unwrap_or(0)
+        if radius <= 0 { return None }
+        spec.delta.x = radius
+    } else {
+        let target = match origin(t, end) { Some(p) => p, None => return None }
+        spec.delta = c.nm(target.x - at.x, target.y - at.y)
+        if kind == dr.ARC {
+            let mid = match origin(t, sx.child(t, k, "mid")) { Some(p) => p, None => return None }
+            spec.mid = c.nm(mid.x - at.x, mid.y - at.y)
+        }
+    }
+    var p = match dr.make(s, &spec, local_id(id), at) { Some(v) => v, None => return None }
+    p.kiid.extend(id)
+    p.turn = angle
+    p.locked = str.eq(attribute(t, k, "locked"), "yes") || flag_node(t, k, "locked") != sx.NONE
+    if simplified {
+        warn(r, "Simplified drawing style. Original style retained in source", id)
+        r.simplified += 1
+    }
+    Some(p)
+}
+
+fn world_delta(p: &c.Part, q: c.Point) -> c.Point {
+    rotated(c.nm(if p.mirror { -q.x } else { q.x }, q.y), p.turn)
+}
+
+// Compare the geometry actually represented by a KiCad object. In a
+// circle, for example, the direction of the radius handle is immaterial.
+struct Drawing { at: c.Point, rotation: u8, data: dr.Spec }
+fn art_geometry(s: &c.Sheet, p: &c.Part) -> Option<Drawing> {
+    var v = match dr.read(s, p) { Some(v) => v, None => return None }
+    if v.kind == dr.BITMAP || v.kind == dr.ARROW { return None }
+    var at = p.at
+    var angle: u8 = 0
+    if v.kind != dr.ARC { v.mid = c.nm(0, 0) }
+    if v.kind == dr.TEXT { v.delta = c.nm(0, 0) }
+    if v.kind == dr.CIRCLE {
+        v.delta = c.nm(math.hypot_f64(v.delta.x as f64, v.delta.y as f64).round() as i64, 0)
+    } else {
+        v.delta = world_delta(p, v.delta)
+        v.mid = world_delta(p, v.mid)
+    }
+    if v.kind == dr.TEXT || v.kind == dr.BOX {
+        let entry = c.entry(s, p)
+        if entry.texts == 0 { return None }
+        v.style.size = s.library.texts[entry.text].size
+        angle = p.turn
+        if v.kind == dr.BOX {
+            at = c.nm(at.x + v.delta.x.min(0), at.y + v.delta.y.min(0))
+            v.delta = c.nm(v.delta.x.abs(), v.delta.y.abs())
+            angle = p.turn % 2
+        }
+    }
+    Some(Drawing { at: at, rotation: angle, data: v })
+}
+
+struct DrawingChange {
+    node: usize, geometry: bool, text: bool, width: bool, pattern: bool, color: bool, size: bool, fill: bool,
+}
+fn drawing_change(node: usize, a: &Drawing, b: &Drawing) -> DrawingChange {
+    let f = &a.data.style
+    let g = &b.data.style
+    let pen = a.data.kind != dr.TEXT
+    let text = a.data.kind == dr.TEXT || a.data.kind == dr.BOX
+    DrawingChange { node: node, geometry: !c.same(a.at, b.at) || a.rotation != b.rotation ||
+        !c.same(a.data.delta, b.data.delta) || !c.same(a.data.mid, b.data.mid),
+        text: text && !str.eq(&a.data.text, &b.data.text), width: pen && f.width != g.width,
+        pattern: pen && f.pattern != g.pattern, color: f.color != g.color,
+        size: text && f.size != g.size, fill: f.fill != g.fill || (f.fill && f.color != g.color) }
+}
+fn changed_art(v: DrawingChange) -> bool {
+    v.geometry || v.text || v.width || v.pattern || v.color || v.size || v.fill
+}
+fn same_art(s: &c.Sheet, t: &c.Sheet, a: &c.Part, b: &c.Part) -> bool {
+    if b.kind != c.ART { return false }
+    let left = match art_geometry(s, a) { Some(v) => v, None => return false }
+    let right = match art_geometry(t, b) { Some(v) => v, None => return false }
+    left.data.kind == right.data.kind && !changed_art(drawing_change(0, &left, &right))
+}
+
+// Reuse the native KiCad writer as the source of edited geometry and style.
+// Patch only changed fields so transforms preserve line patterns, font
+// details, extensions, comments and other original drawing data.
+fn art_copy(edits: &mut Patches, t: &sx.Tree, parent: usize, generated: &Document, item: usize, key: &[u8]) {
+    let source = sx.child(&generated.tree, item, key)
+    if source == sx.NONE { return }
+    let old = sx.child(t, parent, key)
+    if old == sx.NONE {
+        insert(edits, t, parent, " ")
+        insert(edits, t, parent, raw(generated, source))
+    } else { change(edits, t, old, raw(generated, source)) }
+}
+
+fn patch_art(edits: &mut Patches, t: &sx.Tree, d: DrawingChange, generated: &Document, item: usize) {
+    let k = d.node
+    let tree = &generated.tree
+    if d.geometry {
+        for tag in ["at", "start", "end", "mid", "center", "radius", "size", "pts"] {
+            art_copy(edits, t, k, generated, item, tag)
+        }
+    }
+    if d.text { set_string(edits, t, sx.nth(t, k, 1), sx.arg(tree, item, 1)) }
+    if d.fill { art_copy(edits, t, k, generated, item, "fill") }
+    if d.color || d.pattern || d.width {
+        let old = sx.child(t, k, "stroke")
+        let pen = sx.child(tree, item, "stroke")
+        if old == sx.NONE { art_copy(edits, t, k, generated, item, "stroke") }
+        else {
+            if d.width { art_copy(edits, t, old, generated, pen, "width") }
+            if d.pattern { art_copy(edits, t, old, generated, pen, "type") }
+            if d.color { art_copy(edits, t, old, generated, pen, "color") }
+        }
+    }
+    if d.size || d.color {
+        let old = sx.child(t, sx.child(t, k, "effects"), "font")
+        let font = sx.child(tree, sx.child(tree, item, "effects"), "font")
+        if d.size { art_copy(edits, t, old, generated, font, "size") }
+        if d.color { art_copy(edits, t, old, generated, font, "color") }
+    }
+}
