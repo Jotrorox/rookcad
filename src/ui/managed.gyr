@@ -19,16 +19,20 @@ pub const MANAGE_COPY: u8 = 9
 pub const MANAGE_HTML: u8 = 13
 pub const MANAGE_IMPORT: u8 = 14
 const INPUT: u8 = 10
+pub const MANAGE_REVISION: u8 = 15
+pub const MANAGE_TIER: u8 = 16
+const SCOPE: u8 = 17
 const ROW: u8 = 20
-const PAGE_SIZE: usize = 6
 
 fn manage_x(e: &Editor) -> f32 { ((e.w - 824.0) * 0.5).round() }
 fn manage_y(e: &Editor) -> f32 { ((e.h - 528.0) * 0.5).round() }
 fn review_mode(e: &Editor) -> bool { e.menu == ed.REVIEW }
 
+fn page_size(e: &Editor) -> usize { if review_mode(e) { 6 } else { 5 } }
+
 fn manage_page(e: &Editor) -> usize {
     let n: usize = if review_mode(e) && e.row > 0 { e.row - 1 } else { e.row }
-    n / PAGE_SIZE * PAGE_SIZE
+    n / page_size(e) * page_size(e)
 }
 
 fn manage_buttons(e: &Editor) -> Buttons {
@@ -38,9 +42,10 @@ fn manage_buttons(e: &Editor) -> Buttons {
     add(&mut b, MANAGE_CLOSE, x + 770.0, y + 13.0, 34.0, 32.0)
     add(&mut b, MANAGE_LOAD, x + 629.0, y + 13.0, 132.0, 32.0)
     let start = manage_page(e)
-    for i in 0..PAGE_SIZE {
+    let list_y: f32 = if review_mode(e) { 120.0 } else { 160.0 }
+    for i in 0..page_size(e) {
         if i + start >= e.managed.rows { break }
-        add(&mut b, ROW + i as u8, x + 14.0, y + 120.0 + i as f32 * 53.0, 338.0, 52.0)
+        add(&mut b, ROW + i as u8, x + 14.0, y + list_y + i as f32 * 53.0, 338.0, 52.0)
     }
     if review_mode(e) {
         add(&mut b, MANAGE_HTML, x + 492.0, y + 13.0, 128.0, 32.0)
@@ -60,11 +65,17 @@ fn manage_buttons(e: &Editor) -> Buttons {
             add(&mut b, MANAGE_SECONDARY, x + if closed { 653.0 } else { 515.0 }, y + 431.0, if closed { 151.0 } else { 128.0 }, 32.0)
         }
     } else {
+        add(&mut b, SCOPE, x + 20.0, y + 116.0, 68.0, 32.0)
+        add(&mut b, SCOPE + 1, x + 95.0, y + 116.0, 110.0, 32.0)
+        add(&mut b, SCOPE + 2, x + 212.0, y + 116.0, 134.0, 32.0)
+        add(&mut b, MANAGE_REVISION, x + 191.0, y + 431.0, 155.0, 32.0)
         add(&mut b, MANAGE_IMPORT, x + 492.0, y + 13.0, 128.0, 32.0)
         add(&mut b, INPUT, x + 20.0, y + 74.0, 326.0, 34.0)
         add(&mut b, INPUT + 1, x + 386.0, y + 362.0, 113.0, 34.0)
         add(&mut b, MANAGE_SECONDARY, x + 514.0, y + 363.0, 137.0, 32.0)
         if e.row < e.managed.rows {
+            let (lo, hi) = m.tiers(&e.managed.db, m.item(&e.managed.db, e.row))
+            if hi > lo { add(&mut b, MANAGE_TIER, x + 684.0, y + 217.0, 120.0, 32.0) }
             add(&mut b, MANAGE_COPY, x + 668.0, y + 363.0, 136.0, 32.0)
             add(&mut b, MANAGE_PRIMARY, x + 652.0, y + 431.0, 152.0, 32.0)
         }
@@ -79,6 +90,11 @@ pub fn managed_click(e: &mut Editor, clicks: u8) -> u8 {
         if b.code >= ROW {
             ed.managed_select(e, manage_page(e) + (b.code - ROW) as usize + if review_mode(e) { 1 } else { 0 })
             if clicks > 1 && review_mode(e) { return MANAGE_JUMP }
+            return 0
+        }
+        if b.code >= SCOPE {
+            ed.managed_scope(e, b.code - SCOPE)
+            e.note.clear()
             return 0
         }
         if b.code >= INPUT && b.code <= INPUT + 2 {
@@ -105,6 +121,20 @@ fn manage_button(d: &mut Draw, e: &Editor, b: Button) {
         project_input(d, b.x, b.y, b.w, value, hint, t.field == k, t.replace)
         return
     }
+    if b.code >= SCOPE {
+        let k = b.code - SCOPE
+        let label: &[u8] = if k == 0 { "All" } else if k == 1 { "Fits selection" } else { "Alternatives" }
+        project_button(d, e, b.x, b.y, b.w, label, t.scope == k)
+        return
+    }
+    if b.code == MANAGE_TIER {
+        let (lo, hi) = m.tiers(&t.db, m.item(&t.db, e.row))
+        var buf: [u8; 64] = undefined
+        let n = if t.tier == 0 { fmt.write(&mut buf, "{} tiers  →", hi - lo).unwrap() }
+            else { fmt.write(&mut buf, "Tier {} / {}  →", t.tier, hi - lo).unwrap() }
+        project_button(d, e, b.x, b.y, b.w, &buf[0..n], t.tier > 0)
+        return
+    }
     let name: &[u8] = match b.code {
         MANAGE_CLOSE => "×",
         MANAGE_LOAD => if review { "Open review…" } else { "Load catalog…" },
@@ -113,6 +143,7 @@ fn manage_button(d: &mut Draw, e: &Editor, b: Button) {
         MANAGE_JUMP => "Show target",
         MANAGE_HTML => "Export HTML…",
         MANAGE_IMPORT => "Import quotes…",
+        MANAGE_REVISION => "Import revision…",
         MANAGE_OPEN => "+    New comment on selection",
         MANAGE_PREV => "←  Earlier",
         MANAGE_NEXT => "Later  →",
@@ -142,7 +173,9 @@ fn manage_row(d: &mut Draw, e: &Editor, b: Button) {
         let item = m.item(&t.db, i)
         let n = fmt.write(&mut buf, "{}    ·    {}", &item.manufacturer, &item.value).unwrap()
         project_text(d, x, y + 20.0, 231.0, 14.0, &item.mpn, FG)
-        text(d, x + 243.0, y + 20.0, 12.0, &item.state, if str.eq(&item.state, "approved") { MINT } else { WARM })
+        let code = m.release_code(&t.db, i)
+        let state: &[u8] = if code == m.REVISED { "previous" } else { &item.state }
+        text(d, x + 243.0, y + 20.0, 12.0, state, if code == m.AVAILABLE { MINT } else if code == m.REVISED { MUTED } else { WARM })
         project_text(d, x, y + 40.0, 314.0, 12.5, &buf[0..n], MUTED)
     }
 }
@@ -152,7 +185,9 @@ fn catalog_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     let count = ed.managed_quantity(e)
     text(d, x, y + 351.0, 12.0, "Quantity   ·   units for this quote, boards for the CSV", MUTED)
     if e.row >= t.rows {
-        text(d, x, y + 96.0, 14.0, "No matching components", FG)
+        let message: &[u8] = if t.scope == 2 { "Select a catalog part with listed alternatives." }
+            else if t.scope == 1 { "Select a schematic part with a compatible release." } else { "No matching components" }
+        text(d, x, y + 96.0, 14.0, message, FG)
         return
     }
     let part = m.item(&t.db, e.row)
@@ -165,11 +200,24 @@ fn catalog_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     project_text(d, x, y + 168.0, 418.0, 13.0, &buf[0..n], FG)
     project_text(d, x, y + 190.0, 418.0, 12.5, &part.footprint, MUTED)
     rect(d, x, y + 208.0, 418.0, 1.0, 0.0, EDGE)
-    if let Some(q) = m.quote(&t.db, part, count as u64) {
+    if t.tier > 0 {
+        let (lo, hi) = m.tiers(&t.db, part)
+        if lo + t.tier <= hi {
+            let offer = m.tier(&t.db, lo + t.tier - 1)
+            n = fmt.write(&mut buf, "{}    ·    {}", &offer.supplier, &offer.sku).unwrap()
+            project_text(d, x, y + 236.0, 287.0, 14.0, &buf[0..n], FG)
+            n = fmt.write(&mut buf, "{} in stock    ·    {} days    ·    {}", offer.stock, offer.lead_days, &offer.as_of).unwrap()
+            project_text(d, x, y + 258.0, 418.0, 13.0, &buf[0..n], MINT)
+            n = fmt.write(&mut buf, "MOQ {}    ·    Pack {}    ·    Break at {}", offer.moq, offer.multiple, offer.minimum).unwrap()
+            project_text(d, x, y + 282.0, 418.0, 12.5, &buf[0..n], MUTED)
+            n = fmt.write(&mut buf, "{} {} per unit", &t.db.currency, &offer.unit_price).unwrap()
+            project_text(d, x, y + 311.0, 418.0, 16.0, &buf[0..n], FG)
+        }
+    } else if let Some(q) = m.quote(&t.db, part, count as u64) {
         if q.code == m.AVAILABLE {
             let offer = &t.db.offers[q.offer]
             n = fmt.write(&mut buf, "{}    ·    {}", &offer.supplier, &offer.sku).unwrap()
-            project_text(d, x, y + 236.0, 418.0, 14.0, &buf[0..n], FG)
+            project_text(d, x, y + 236.0, 287.0, 14.0, &buf[0..n], FG)
             n = fmt.write(&mut buf, "{} in stock    ·    {} days    ·    {}", q.stock, offer.lead_days, &offer.as_of).unwrap()
             project_text(d, x, y + 258.0, 418.0, 13.0, &buf[0..n], MINT)
             n = fmt.write(&mut buf, "MOQ {}    ·    Pack {}    ·    {} per unit", offer.moq, offer.multiple, &m.amount(q.unit_micros)).unwrap()
@@ -187,10 +235,12 @@ fn catalog_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     if e.selected < e.sheet.parts.len() && c.physical(e.sheet.parts[e.selected].kind) {
         let p = &e.sheet.parts[e.selected]
         let current = m.resolve(&t.db, p)
-        let ready = m.compatible(p, part) && !p.locked
+        let code = m.release_code(&t.db, e.row)
+        let ready = code == m.AVAILABLE && m.compatible(p, part) && !p.locked
+        let message: &[u8] = if ready { "Value and footprint compatible" } else if code != m.AVAILABLE { m.message(code) } else { "Locked or incompatible selection" }
         n = fmt.write(&mut buf, "{}{}   ·   {}", c.ref_prefix(p), p.number, m.message(current.code)).unwrap()
         project_text(d, x, y + 441.0, 252.0, 13.0, &buf[0..n], FG)
-        text(d, x, y + 460.0, 12.0, if ready { "Value and footprint compatible" } else { "Locked or incompatible selection" }, if ready { MINT } else { WARM })
+        text(d, x, y + 460.0, 12.0, message, if ready { MINT } else { WARM })
     } else { text(d, x, y + 451.0, 13.0, "Select a part to assign", MUTED) }
 }
 
@@ -268,9 +318,9 @@ fn managed_panel(d: &mut Draw, e: &Editor) {
     if review { review_detail(d, e, x + 386.0, y) } else { catalog_detail(d, e, x + 386.0, y) }
     if t.rows > 0 {
         let i = manage_page(e)
-        let size = fmt.write(&mut buf, "{} – {}  of  {}", i + 1, (i + PAGE_SIZE).min(t.rows), t.rows).unwrap()
-        mono(d, x + 25.0, y + 461.0, 12.0, &buf[0..size], MUTED, false)
-    } else { text(d, x + 24.0, y + 152.0, 13.0, if review { "No comments yet" } else { "No results" }, MUTED) }
+        let size = fmt.write(&mut buf, "{} – {}  of  {}", i + 1, (i + page_size(e)).min(t.rows), t.rows).unwrap()
+        mono(d, x + 25.0, y + 452.0, 12.0, &buf[0..size], MUTED, false)
+    } else { text(d, x + 24.0, y + 186.0, 13.0, if review { "No comments yet" } else { "No results" }, MUTED) }
     if e.note.len() > 0 { project_text(d, x + 20.0, y + 509.0, 780.0, 13.0, &e.note, WARM) }
     else { text(d, x + 20.0, y + 509.0, 12.5, if review { "↑ ↓   Threads       ← →   History       Tab   Next field       Enter   Save       Esc   Close" }
         else { "↑ ↓   Navigate       Tab   Search or quantity       Enter   Assign or export       Esc   Close" }, MUTED) }

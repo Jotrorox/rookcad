@@ -169,10 +169,18 @@ review checks the sheet project ID and its KiCad UUID if supplied.
 Open **Commands** and search for **catalog**. Choose the example catalog
 JSON or your own file. Search by typing, then use the arrow keys to browse
 revisions. To assign a component, select its schematic symbol before
-opening the catalog. Review the current MPN, lifecycle and stock, then
-choose **Assign to part**. The quantity field calculates the offer for
-that many units. **Import quotes** imports supplier CSV data into a new
-catalog file, then loads that version into the browser. **Source CSV** uses the same number as a board count
+opening the catalog. **Fits selection** filters to current approved
+revisions with compatible value, prefix and footprint. **Alternatives**
+shows the selected part’s explicitly listed compatible active replacements,
+including options that may be out of stock. Review the MPN, lifecycle,
+stock and electrical suitability before choosing **Assign to part**.
+
+The quantity field calculates an offer for that many units. Use the
+**tiers** button to inspect individual supplier price breaks and cycle
+back to the recommended offer. **Import quotes** accepts the supplier CSV
+format. **Import revision** accepts the complete JSON component record.
+Both operations require a fresh output filename and load the resulting
+catalog into the panel. **Source CSV** uses the quantity as a board count
 for the whole fitted assembly. Use the CLI for a named variant.
 
 **Run batch edit script** applies an entire JSON script as one undo step.

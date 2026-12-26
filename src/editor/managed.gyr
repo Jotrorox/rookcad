@@ -40,16 +40,33 @@ pub struct ManagedTools {
     pub db: m.Catalog, pub review: m.Review, pub session: u64,
     pub query: [u8; ..128], pub quantity: [u8; ..10], pub rows: usize,
     pub author: [u8; ..96], pub body: [u8; ..2048], pub pin: [u8; ..64],
-    pub field: u8, pub replace: bool, pub event: usize, pub offset: usize,
+    pub field: u8, pub replace: bool, pub event: usize, pub tier: usize, pub scope: u8,
 }
 
 fn managed_tools() -> ManagedTools {
     ManagedTools { db: m.catalog(), review: m.notes(), session: 0,
         query: [], quantity: [], rows: 0, author: [], body: [], pin: [],
-        field: 0, replace: false, event: 0, offset: 0 }
+        field: 0, replace: false, event: 0, tier: 0, scope: 0 }
 }
 
 pub fn managed_open(e: &Editor) -> bool { e.menu == CATALOG || e.menu == REVIEW }
+
+pub fn managed_scope(e: &mut Editor, scope: u8) {
+    let t = &mut e.managed
+    t.scope = scope
+    t.tier = 0
+    e.row = 0
+    t.rows = if scope == 0 { m.search(&mut t.db, &t.query) }
+        else if e.selected < e.sheet.parts.len() { m.candidates(&mut t.db, &e.sheet.parts[e.selected], &t.query, scope == 2) }
+        else { 0 }
+}
+
+pub fn managed_tier(e: &mut Editor) {
+    let t = &mut e.managed
+    if e.menu != CATALOG || e.row >= t.rows { return }
+    let (a, b) = m.tiers(&t.db, m.item(&t.db, e.row))
+    t.tier = (t.tier + 1) % (1 + b - a)
+}
 
 pub fn managed_catalog(e: &mut Editor, path: &[u8], report: bool) -> bool {
     if path.len() > 0 {
@@ -64,7 +81,7 @@ pub fn managed_catalog(e: &mut Editor, path: &[u8], report: bool) -> bool {
     cancel(e)
     let t = &mut e.managed
     if t.quantity.len() == 0 { t.quantity.extend("1") }
-    t.rows = m.search(&mut t.db, &t.query)
+    managed_scope(e, 0)
     t.field = if report { 1 } else { 0 }
     t.replace = true
     e.menu = CATALOG
@@ -79,9 +96,31 @@ pub fn managed_assign(e: &mut Editor) -> bool {
         return false
     }
     cancel(e)
-    commit(e, true)
-    note(e, "Assigned managed component to package")
+    if managed_commit(e) { note(e, "Assigned managed component to package") }
+    else { note(e, "Package already uses this component") }
     true
+}
+
+fn managed_commit(e: &mut Editor) -> bool {
+    var changed = e.base.wires.len() != e.sheet.wires.len()
+    for i in 0..e.sheet.parts.len() {
+        if !same_part(&e.base.parts[i], &e.sheet.parts[i]) {
+            changed = true
+            break
+        }
+    }
+    if !changed {
+        for j in 0..e.sheet.wires.len() {
+            let a = &e.base.wires[j]
+            let b = &e.sheet.wires[j]
+            if a.uid != b.uid || !c.same(a.a, b.a) || !c.same(a.b, b.b) {
+                changed = true
+                break
+            }
+        }
+    }
+    if changed { commit(e, true) }
+    changed
 }
 
 pub fn managed_run(e: &mut Editor, path: &[u8]) -> bool {
@@ -94,15 +133,9 @@ pub fn managed_run(e: &mut Editor, path: &[u8]) -> bool {
         note(e, &buf[0..n])
         return false
     }
-    var changed = e.base.wires.len() != e.sheet.wires.len()
-    for i in 0..e.sheet.parts.len() {
-        if !same_part(&e.base.parts[i], &e.sheet.parts[i]) { changed = true
-            break }
-    }
-    if changed {
+    if managed_commit(e) {
         clear_group(e)
         e.selected = c.NONE
-        commit(e, true)
         note(e, "Batch edits applied. Undo reverts all steps.")
     } else { note(e, "Script passed without changes") }
     true
@@ -114,11 +147,11 @@ pub fn managed_select(e: &mut Editor, row: usize) {
     if e.menu == REVIEW {
         if row > t.review.topics.len() { return }
         if row > 0 { t.event = t.review.topics[row - 1].last }
-        t.offset = 0
         if row != e.row { t.pin.clear() }
         if row > 0 && t.field == 1 { t.field = 2 }
     } else if row >= t.rows { return }
     e.row = row
+    t.tier = 0
 }
 
 pub fn managed_scroll(e: &mut Editor, down: bool) {
@@ -168,7 +201,6 @@ pub fn managed_history(e: &mut Editor, forward: bool) {
         while t.review.next[i] != t.event { i = t.review.next[i] }
         t.event = i
     }
-    t.offset = 0
 }
 
 pub fn managed_jump(e: &mut Editor) {
@@ -241,10 +273,7 @@ pub fn managed_text(e: &mut Editor, bytes: &[u8], delete: bool) {
     let ok = if e.menu == CATALOG {
         if t.field == 0 {
             let changed = type_managed(&mut t.query, bytes, t.replace, delete)
-            if changed {
-                t.rows = m.search(&mut t.db, &t.query)
-                e.row = 0
-            }
+            if changed { managed_scope(e, t.scope) }
             changed
         } else { type_managed(&mut t.quantity, bytes, t.replace, delete) }
     } else if t.field == 0 { type_managed(&mut t.author, bytes, t.replace, delete) }
