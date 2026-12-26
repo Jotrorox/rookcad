@@ -1,0 +1,52 @@
+use circuit as c
+use drawing as art
+use str
+
+// Text boxes and freestanding drawing notes have one retained text run per
+// line. Search the runs directly so typing into Find does not decode JSON or
+// generate geometry for each drawing. The text tool also stores two bounds.
+fn drawing_line(s: &c.Sheet, p: &c.Part, query: &[u8], exact: bool, sensitive: bool) -> Option<usize> {
+    let (a, b) = match art.text_range(s, p) { Some(range) => range, None => return None }
+    for i in a..b {
+        if find_text(&s.library.texts[i].value, query, exact, sensitive).is_some() { return Some(i) }
+    }
+    None
+}
+
+fn replaced_lines(text: &[u8], q: &[u8], sub: &[u8], exact: bool, sensitive: bool) -> Option<art.Content> {
+    var out: art.Content = []
+    var start: usize = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] != b'\n' { continue }
+        var line: [u8; ..256] = []
+        if !set_cell(&mut line, &text[start..i]) || !replace_bytes(&mut line, q, sub, exact, sensitive) { return None }
+        if start > 0 && out.push(b'\n').is_none() { return None }
+        if out.len() + line.len() > 2048 { return None }
+        out.extend(&line)
+        start = i + 1
+    }
+    Some(out)
+}
+
+// A drawing edit appends a new library definition. Stage these revisions
+// in a scratch sheet and publish only once every replacement succeeds.
+// Existing handles continue to resolve during undo and redo.
+fn replace_drawings(s: &mut c.Sheet, ids: &[usize], q: &[u8], sub: &[u8], exact: bool, sensitive: bool, changed: &mut [usize; >..]) -> bool {
+    if ids.len() == 0 { return true }
+    var scratch = c.empty()
+    let before = changed.len()
+    for i in ids {
+        var spec = match art.read(s, &s.parts[i]) { Some(v) => v, None => return false }
+        let text = match replaced_lines(&spec.text, q, sub, exact, sensitive) { Some(v) => v, None => return false }
+        if str.eq(&text, &spec.text) { continue }
+        if changed.len() == before { c.copy(&mut scratch, s) }
+        spec.text = text
+        if !art.replace(&mut scratch, i, &spec) { return false }
+        changed.push(i)
+    }
+    if changed.len() != before {
+        c.copy_library(&mut s.library, &scratch.library)
+        for i in ids { s.parts[i] = scratch.parts[i] }
+    }
+    true
+}

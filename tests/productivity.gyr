@@ -1,3 +1,4 @@
+use drawing as art
 use project
 use win
 use win.Key
@@ -675,4 +676,83 @@ fn display_preferences_round_trip_and_upgrade_filters() {
     assert(e.work.display.period == 5 && e.work.display.theme == 3 && e.work.filter == ed.FILTER_GRAPHICS)
     ed.productivity_capture(&mut e, "find")
     assert(ed.rows(&e) == 2 && str.eq(&e.work.panel.input[1], "4.7µF"))
+}
+
+#[test]
+fn drawing_text_replacement_is_atomic_and_undoable() {
+    var e = ed.init()
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    var v = art.spec(art.TEXT)
+    v.text.extend("Header\nNote\nEnd")
+    let a = art.make(&mut e.sheet, &v, c.fresh(), c.pt(0, 0)).unwrap()
+    assert(c.place(&mut e.sheet, a))
+    v.kind = art.BOX
+    v.delta = c.pt(12, 9)
+    v.text.clear()
+    v.text.extend("Note\nSecond Note")
+    let b = art.make(&mut e.sheet, &v, c.fresh(), c.pt(0, 12)).unwrap()
+    assert(c.place(&mut e.sheet, b))
+    assert(c.place(&mut e.sheet, c.part(c.NOTE, 1, c.pt(0, 25))))
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.FIND_REPLACE)
+    ed.type_text(&mut e, "note")
+    assert(ed.rows(&e) == 3 && str.eq(&ed.work_match(&e, ed.work_row(&e, 0)), "Note"))
+    ed.work_click_field(&mut e, 1)
+    ed.type_text(&mut e, "Test")
+    ed.work_button(&mut e, ed.WORK_EXACT)
+    ed.work_button(&mut e, ed.WORK_ALL)
+    assert(e.current == 1 && ed.patch_size(&e) == 3)
+    assert(str.eq(&art.read(&e.sheet, &e.sheet.parts[0]).unwrap().text, "Header\nTest\nEnd"))
+    assert(str.eq(&art.read(&e.sheet, &e.sheet.parts[1]).unwrap().text, "Test\nSecond Note"))
+    assert(str.eq(&e.sheet.parts[2].value, "Test"))
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e) && e.sheet.parts[0].symbol == a.symbol && e.sheet.parts[1].symbol == b.symbol)
+    ed.undo(&mut e, true)
+    assert(str.eq(&art.read(&e.sheet, &e.sheet.parts[0]).unwrap().text, "Header\nTest\nEnd"))
+    e.sheet.parts[1].locked = true
+    let count = e.sheet.library.entries.len()
+    assert(ed.replace_text(&mut e.sheet, ed.TEXT_NOTES, "Test", "Changed", false, true).is_none())
+    assert(e.sheet.library.entries.len() == count && str.eq(&e.sheet.parts[2].value, "Test"))
+    assert(str.eq(&art.read(&e.sheet, &e.sheet.parts[0]).unwrap().text, "Header\nTest\nEnd"))
+}
+
+#[test]
+fn drawing_filter_and_clipboard_preserve_geometry_and_interface_names() {
+    var e = ed.init()
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    var v = art.spec(art.BOX)
+    v.delta = c.pt(14, 8)
+    v.text.extend("Signal\nA")
+    v.style.width = 380000
+    v.style.color = 0xD43B89
+    let a = art.make(&mut e.sheet, &v, c.fresh(), c.pt(0, 0)).unwrap()
+    assert(c.place(&mut e.sheet, a))
+    assert(c.place(&mut e.sheet, c.part(c.NOTE, 2, c.pt(6, 12))))
+    ed.reset(&mut e)
+    e.work.filter = ed.FILTER_GRAPHICS
+    press_key(&mut e, Key.A, true, false)
+    assert(e.selected == 0 && e.grouped == 1)
+    ed.action(&mut e, ed.COPY)
+    var bytes: [u8; >..] = []
+    let n = project.clipboard_data(&e, &mut bytes).unwrap()
+    c.clear(&mut e.sheet)
+    ed.reset(&mut e)
+    assert(project.read_clipboard(&mut e, &bytes[0..n]))
+    ed.action(&mut e, ed.PASTE_LOCAL)
+    assert(e.sheet.parts.len() == 1 && e.sheet.parts[0].kind == c.ART && e.sheet.parts[0].uid != a.uid)
+    let copy = art.read(&e.sheet, &e.sheet.parts[0]).unwrap()
+    assert(str.eq(&copy.text, &v.text) && c.same(copy.delta, v.delta) && copy.style.width == v.style.width && copy.style.color == v.style.color)
+    ed.action(&mut e, ed.PART_TABLE)
+    assert(ed.rows(&e) == 0)
+    ed.cancel(&mut e)
+    let group = c.fresh()
+    e.sheet.parts[0].group = group
+    e.sheet.parts[0].value.extend("RookCAD:bus:test")
+    var label = c.part(c.LABEL, 1, c.pt(16, 20))
+    label.value.clear()
+    label.value.extend("Signal")
+    label.group = group
+    assert(c.place(&mut e.sheet, label))
+    assert(ed.replace_text(&mut e.sheet, ed.TEXT_ALL, "Signal", "Other", false, false).unwrap() == 0)
+    assert(str.eq(&art.read(&e.sheet, &e.sheet.parts[0]).unwrap().text, &v.text) && str.eq(&e.sheet.parts[1].value, "Signal"))
 }

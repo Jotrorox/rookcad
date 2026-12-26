@@ -86,7 +86,11 @@ fn value_field(p: &c.Part) -> u8 {
     if c.physical(p.kind) { VALUE } else if c.named(p.kind) { TEXT_LABELS } else { TEXT_NOTES }
 }
 
-fn first_match(p: &c.Part, field: u8, query: &[u8], exact: bool, sensitive: bool) -> u8 {
+fn first_match(s: &c.Sheet, p: &c.Part, field: u8, query: &[u8], exact: bool, sensitive: bool) -> u8 {
+    if p.kind == c.ART {
+        if (field == TEXT_NOTES || field == TEXT_ALL) && drawing_line(s, p, query, exact, sensitive).is_some() { return TEXT_NOTES }
+        return 0
+    }
     let phys = c.physical(p.kind)
     if phys && (field == REF || field == TEXT_ALL) &&
         find_text(&reference_text(p), query, exact, sensitive).is_some() { return REF }
@@ -173,11 +177,17 @@ fn replace_matching(s: &mut c.Sheet, field: u8, find: &[u8], replacement: &[u8],
     if find.len() == 0 || !printable_input(find) || !printable_input(replacement) { return false }
     if only != c.NONE && only >= s.parts.len() { return false }
     var proposed: [u32; >..] = []
+    var drawings: [usize; >..] = []
     for i in 0..s.parts.len() {
         let old = &s.parts[i]
         if field == REF { proposed.push(old.number) }
         if only != c.NONE && i != only && !c.same_package(old, &s.parts[only]) { continue }
-        if first_match(old, field, find, exact, sensitive) == 0 { continue }
+        if first_match(s, old, field, find, exact, sensitive) == 0 { continue }
+        // The hierarchical interface owns generated captions and contacts.
+        // They are navigable in Find, but must be edited with their binding.
+        if (old.kind == c.ART || c.named(old.kind)) && hierarchy_object(s, old) { continue }
+        if old.kind == c.ART { drawings.push(i)
+            continue }
         var next = s.parts[i]
         if !replace_part(&mut next, field, find, replacement, exact, sensitive) { return false }
         if !same_part(old, &next) {
@@ -186,7 +196,9 @@ fn replace_matching(s: &mut c.Sheet, field: u8, find: &[u8], replacement: &[u8],
         }
     }
     if field == REF && !valid_numbers(s, &proposed) { return false }
+    if !replace_drawings(s, &drawings, find, replacement, exact, sensitive, changed) { return false }
     for i in &changed {
+        if s.parts[i].kind == c.ART { continue }
         assert(replace_part(&mut s.parts[i], field, find, replacement, exact, sensitive))
     }
     true
