@@ -1,0 +1,85 @@
+use fmt
+use fmt.{Writer, add_str}
+use circuit as c
+use storage
+
+fn tally(w: &mut Writer, state: &[u8], n: usize) {
+    emit(w, "<span class='legend {}'>{} {}</span>", state, n, state)
+}
+
+fn begin_canvas(w: &mut Writer, prior: &c.Sheet, d: &Delta, r: &Review, review: bool) {
+    web_start(w)
+    emit(w, "<h1>{}</h1><span class='meta'>Project {}</span><div class='spacer'></div>",
+        if review { "Design review" } else { "Revision comparison" }, prior.project)
+    if review {
+        var open: usize = 0
+        var resolved: usize = 0
+        var orphan: usize = 0
+        for t in &r.topics {
+            if t.slot == c.NONE { orphan += 1 } else if t.resolved { resolved += 1 } else { open += 1 }
+        }
+        tally(w, "open", open)
+        tally(w, "resolved", resolved)
+        tally(w, "orphan", orphan)
+    } else {
+        tally(w, "added", d.added)
+        tally(w, "changed", d.changed)
+        tally(w, "removed", d.removed)
+    }
+    add_str(w, "</header><main><section><nav>")
+    if !review {
+        add_str(w, "<div class='views'><button data-mode='before' aria-pressed='false'>Before</button>")
+        add_str(w, "<button data-mode='overlay' aria-pressed='true'>Overlay</button><button data-mode='after' aria-pressed='false'>After</button></div>")
+    } else {
+        emit(w, "<span class='meta'>{} symbols · {} wires · {} messages</span>", prior.parts.len(), prior.wires.len(), r.events.len())
+    }
+    add_str(w, "<button class='spacer' id='out' aria-label='Zoom out'>−</button><button id='in' aria-label='Zoom in'>+</button>")
+    add_str(w, "<button id='fit'>Fit sheet</button></nav>")
+    add_str(w, "<svg xmlns='http://www.w3.org/2000/svg' id='canvas' role='img' aria-label='Schematic' data-view='overlay' viewBox='-50 -40 100 80'><g id='sheet'>\n")
+}
+
+fn begin_list(w: &mut Writer, review: bool) {
+    add_str(w, "</g></svg><footer>Drag to pan · Scroll to zoom · F to fit · / to search")
+    add_str(w, "<span role='status' class='spacer' id='shown'></span></footer></section><aside>")
+    add_str(w, "<div class='filters'><input id='query' type='search' aria-label='Search entries' placeholder='Search…'>")
+    add_str(w, "<select id='filter' aria-label='Filter entries'><option value=''>All</option>")
+    if review {
+        add_str(w, "<option value='open'>Open</option><option value='resolved'>Resolved</option><option value='orphan'>Orphan</option>")
+    } else {
+        add_str(w, "<option value='added'>Added</option><option value='changed'>Changed</option><option value='removed'>Removed</option>")
+    }
+    add_str(w, "</select></div><div id='entries'>\n")
+}
+
+fn write_visual(a: &c.Sheet, b: &c.Sheet, d: &Delta, r: &Review, review: bool, path: &[u8]) -> bool {
+    var output: [u8; >..] = []
+    var size = 24000 + b.parts.len() * 620 + b.wires.len() * 128
+    loop {
+        if size > MAX_OUT || !storage.grow(&mut output, size) { return false }
+        var w = fmt.writer(&mut output)
+        begin_canvas(&mut w, a, d, r, review)
+        if review { draw_review(&mut w, b, r) } else { draw_changes(&mut w, a, b, d) }
+        begin_list(&mut w, review)
+        if review { thread_list(&mut w, b, r) } else { change_list(&mut w, a, b, d) }
+        web_end(&mut w)
+        let n = fmt.written(&w)
+        if n <= output.len() { return create(path, &output[0..n]) }
+        size = n
+    }
+}
+
+pub fn diff(a: &c.Sheet, b: &c.Sheet, path: &[u8]) -> bool {
+    var d = delta()
+    var r = notes()
+    compare(&mut d, a, b) && write_visual(a, b, &d, &r, false, path)
+}
+
+pub fn review_html(s: &c.Sheet, r: &mut Review, path: &[u8]) -> bool {
+    var d = delta()
+    refresh_notes(r, s) && write_visual(s, s, &d, r, true, path)
+}
+
+pub fn review(s: &c.Sheet, history: &[u8], path: &[u8]) -> bool {
+    var r = notes()
+    read_notes(&mut r, s, history) && review_html(s, &mut r, path)
+}

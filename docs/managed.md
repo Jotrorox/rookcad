@@ -192,3 +192,33 @@ Tab moves between text fields. Use Command or Control with A, C, X or V
 for whole-field selection, copy, cut and paste. Escape closes the panel
 and discards an unsaved message. Dropping a catalog or discussion JSON
 onto its panel loads the dropped file.
+
+## Compare revisions and publish a review
+
+```sh
+./rookcad --diff --demo assigned.rooksch changes.html
+./rookcad --review --demo examples/managed/review.json review.html
+```
+
+Open the HTML file in a browser. Each file embeds the drawing and its
+viewer, with no external assets or network access. Select an entry to zoom
+to the affected geometry or a marker to find its discussion. Drag to pan,
+scroll to zoom and press **F** to fit the sheet. Use **/** to search by
+reference, MPN, author or text. The comparison offers **Before**,
+**Overlay** and **After** views. Dashed geometry marks earlier positions.
+
+The comparator requires two versions of the same native sheet. It matches
+permanent object IDs so reference changes and moves remain edits. It treats
+reordered objects and reversed wire endpoints as equivalent. It compares
+placed symbol graphics, terminal data, instance fields, flags, package
+membership and grid settings. A separate connectivity comparison matches
+physical terminals by object ID and pin number, so changes in net membership
+or net labels can flag parts that did not move. A deleted and newly drawn
+object has a different identity and appears as a removal and an addition.
+
+In the editor, **Compare sheet revisions** compares an earlier native file
+with the current sheet, including unsaved edits. In the review panel,
+**Export HTML** includes the current drawing and saved messages. The
+export is a read-only review aid. Use the JSON discussion to continue
+editing. The comparison covers one sheet at a time. It omits unplaced
+library records and separate settings files.

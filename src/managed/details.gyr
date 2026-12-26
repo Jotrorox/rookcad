@@ -1,0 +1,184 @@
+use fmt
+use fmt.{Writer, add_str}
+use circuit as c
+use str
+
+fn datum(w: &mut Writer, value: &[u8]) {
+    if value.len() > 0 { html(w, value) } else { add_str(w, "—") }
+}
+
+fn difference(w: &mut Writer, name: &[u8], old: &[u8], new: &[u8]) {
+    if str.eq(old, new) { return }
+    add_str(w, "<div><dt>")
+    html(w, name)
+    add_str(w, "</dt><dd><del>")
+    datum(w, old)
+    add_str(w, "</del> → <ins>")
+    datum(w, new)
+    add_str(w, "</ins></dd></div>")
+}
+
+fn flag(w: &mut Writer, name: &[u8], a: bool, b: bool) {
+    if a != b { difference(w, name, if a { "yes" } else { "no" }, if b { "yes" } else { "no" }) }
+}
+
+fn delta_number(w: &mut Writer, name: &[u8], a: u64, b: u64) {
+    if a != b { emit(w, "<div><dt>{}</dt><dd><del>{}</del> → <ins>{}</ins></dd></div>", name, a, b) }
+}
+
+fn position(w: &mut Writer, q: c.Point) {
+    emit(w, "{:.4}, {:.4} mm", q.x as f64 / 1000000.0, q.y as f64 / 1000000.0)
+}
+
+fn location(w: &mut Writer, key: &[u8], a: c.Point, b: c.Point) {
+    if c.same(a, b) { return }
+    emit(w, "<div><dt>{}</dt><dd><del>", key)
+    position(w, a)
+    add_str(w, "</del> → <ins>")
+    position(w, b)
+    add_str(w, "</ins></dd></div>")
+}
+
+fn properties(w: &mut Writer, x: &c.Part, y: &c.Part) {
+    if c.same_fields(x, y) { return }
+    // A field with an empty value is still a custom field.
+    for f in &x.fields {
+        var found = false
+        for g in &y.fields {
+            if str.eq(&f.name, &g.name) {
+                difference(w, &f.name, &f.value, &g.value)
+                found = true
+                break
+            }
+        }
+        if !found {
+            add_str(w, "<div><dt>")
+            html(w, &f.name)
+            add_str(w, "</dt><dd><del>")
+            datum(w, &f.value)
+            add_str(w, "</del> removed</dd></div>")
+        }
+    }
+    for g in &y.fields {
+        var found = false
+        for f in &x.fields { if str.eq(&f.name, &g.name) { found = true } }
+        if !found {
+            add_str(w, "<div><dt>")
+            html(w, &g.name)
+            add_str(w, "</dt><dd><ins>")
+            datum(w, &g.value)
+            add_str(w, "</ins></dd></div>")
+        }
+    }
+}
+
+fn part_details(w: &mut Writer, a: &c.Sheet, b: &c.Sheet, d: &Delta, edit: Change) {
+    let x = &a.parts[edit.prior]
+    let y = &b.parts[edit.current]
+    if c.physical(x.kind) && c.physical(y.kind) { difference(w, "Reference", &ref_text(x), &ref_text(y)) }
+    difference(w, "Value", &x.value, &y.value)
+    difference(w, "Footprint", &x.footprint, &y.footprint)
+    difference(w, "MPN", &x.mpn, &y.mpn)
+    difference(w, "UUID", &x.kiid, &y.kiid)
+    difference(w, "Type", c.name(x.kind), c.name(y.kind))
+    properties(w, x, y)
+    location(w, "Position", x.at, y.at)
+    delta_number(w, "Degrees", x.turn as u64 * 90, y.turn as u64 * 90)
+    delta_number(w, "Group", x.group, y.group)
+    delta_number(w, "Package", x.package, y.package)
+    delta_number(w, "Unit", x.unit as u64, y.unit as u64)
+    delta_number(w, "Units", x.units as u64, y.units as u64)
+    flag(w, "Mirrored", x.mirror, y.mirror)
+    flag(w, "Locked", x.locked, y.locked)
+    flag(w, "DNP", x.dnp, y.dnp)
+    flag(w, "Exclude BOM", x.exclude_bom, y.exclude_bom)
+    flag(w, "Exclude PCB", x.exclude_board, y.exclude_board)
+    flag(w, "Source", x.external, y.external)
+    if edit.symbol {
+        add_str(w, "<div><dt>Symbol</dt><dd>Definition changed</dd></div>")
+        if x.symbol != 0 && y.symbol != 0 {
+            difference(w, "Library ID", &c.entry(a, x).meta.id, &c.entry(b, y).meta.id)
+        }
+    }
+    if edit.terminals { add_str(w, "<div><dt>Terminals</dt><dd>Pin data changed</dd></div>") }
+    for j in edit.pins..edit.pins + edit.count {
+        let v = d.pins[j]
+        let old = label(a, v.prior_label)
+        let new = label(b, v.current_label)
+        add_str(w, "<div><dt>Pin ")
+        html(w, c.terminal_number(b, y, v.pin))
+        add_str(w, "</dt><dd>")
+        if !str.eq(old, new) {
+            add_str(w, "<del>")
+            datum(w, old)
+            add_str(w, "</del> → <ins>")
+            datum(w, new)
+            add_str(w, "</ins>")
+        } else { add_str(w, "Net membership changed") }
+        add_str(w, "</dd></div>")
+    }
+}
+
+fn change_list(w: &mut Writer, a: &c.Sheet, b: &c.Sheet, d: &Delta) {
+    if d.grid { emit(w, "<p class='notice'>Snap grid {} → {} nm</p>", a.grid, b.grid) }
+    if d.edits.len() == 0 { add_str(w, "<p class='notice'>No object changes</p>") }
+    for i in 0..d.edits.len() {
+        if fmt.written(w) > MAX_OUT { return }
+        let edit = d.edits[i]
+        let state = category(edit)
+        emit(w, "<article class='{}' id='item-{}' data-kind='{}'><button data-focus='{}'><span>{}</span>", state, i + 1, state, i + 1, state)
+        if edit.current == c.NONE { object_title(w, a, edit.prior) } else { object_title(w, b, edit.current) }
+        add_str(w, "</button>")
+        if edit.prior != c.NONE && edit.current != c.NONE {
+            add_str(w, "<dl>")
+            if edit.current < c.PARTS {
+                part_details(w, a, b, d, edit)
+            } else {
+                let x = &a.wires[edit.prior - c.PARTS]
+                let y = &b.wires[edit.current - c.PARTS]
+                location(w, "End A", x.a, y.a)
+                location(w, "End B", x.b, y.b)
+            }
+            add_str(w, "</dl>")
+        } else if edit.current < c.PARTS || edit.prior < c.PARTS {
+            let at = if edit.current == c.NONE { a.parts[edit.prior].at } else { b.parts[edit.current].at }
+            add_str(w, "<small>")
+            position(w, at)
+            add_str(w, "</small>")
+        }
+        add_str(w, "</article>\n")
+    }
+}
+
+fn thread_list(w: &mut Writer, s: &c.Sheet, r: &Review) {
+    if r.topics.len() == 0 { add_str(w, "<p class='notice'>No comments yet</p>") }
+    for i in 0..r.topics.len() {
+        if fmt.written(w) > MAX_OUT { return }
+        let t = r.topics[i]
+        let state = status(t)
+        emit(w, "<article class='{}' id='item-{}' data-kind='{}'><button data-focus='{}'><span>{}</span>#{} · ", state, i + 1, state, i + 1, state, i + 1)
+        object_title(w, s, t.slot)
+        let first = &r.events[t.first]
+        if first.pin.len() > 0 {
+            add_str(w, " · pin ")
+            html(w, &first.pin)
+        }
+        add_str(w, "</button>")
+        if t.slot == c.NONE { emit(w, "<small>Object {} · anchor unavailable</small>", t.object) }
+        var k = t.first
+        while k != c.NONE {
+            let event = &r.events[k]
+            add_str(w, "<div class='message'><b>")
+            html(w, &event.author)
+            add_str(w, "</b> · ")
+            html(w, &event.action)
+            add_str(w, "<small>")
+            html(w, &event.at)
+            add_str(w, "</small><p>")
+            html(w, &event.text)
+            add_str(w, "</p></div>")
+            k = r.next[k]
+        }
+        add_str(w, "</article>\n")
+    }
+}

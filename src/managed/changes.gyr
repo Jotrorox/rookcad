@@ -1,0 +1,206 @@
+use circuit as c
+use collections.map
+use collections.vec
+use str
+
+// Compare two independently loaded sheets by permanent object identity.
+// Reference numbers, dense array indices and local graph IDs can all change.
+pub struct Change {
+    pub prior: usize, pub current: usize, pub pins: usize, pub count: usize,
+    pub symbol: bool, pub terminals: bool,
+}
+pub struct PinChange {
+    pub owner: usize, pub pin: usize, pub prior_label: usize, pub current_label: usize,
+}
+pub struct Delta {
+    pub edits: [Change; >..<], pub pins: [PinChange; >..<],
+    pub added: usize, pub removed: usize, pub changed: usize, pub grid: bool,
+    same: [usize; >..<],
+}
+pub fn delta() -> Delta {
+    Delta { edits: [], pins: [], added: 0, removed: 0, changed: 0, grid: false, same: [] }
+}
+
+struct Member {
+    uid: u64, owner: usize, pin: usize, net: u32, label: usize,
+}
+
+fn number(s: &c.Sheet, p: Member) -> &[u8] {
+    c.terminal_number(s, &s.parts[p.owner], p.pin)
+}
+
+fn members(s: &c.Sheet, out: &mut [Member; >..]) {
+    var g = c.graph()
+    c.update_graph(&mut g, s)
+    for i in 0..s.parts.len() {
+        let p = &s.parts[i]
+        if !c.physical(p.kind) { continue }
+        for j in 0..c.count(p) {
+            let at = c.pin_at(s, p, j)
+            out.push(Member { uid: p.uid, owner: i, pin: j, net: c.graph_net(&mut g, at), label: c.graph_label(&mut g, at) })
+        }
+    }
+    vec.sort(out, fn(a: Member, b: Member) -> bool {
+        if a.uid != b.uid { return a.uid < b.uid }
+        let x = number(s, a)
+        let y = number(s, b)
+        if str.eq(x, y) { a.pin < b.pin } else { str.less(x, y) }
+    })
+}
+
+// A matching net must map one-to-one in both directions. Zero means
+// the set of members changed, including an added or deleted terminal.
+fn join_net(m: &mut [map.Slot<u32, u32>; >..], a: u32, b: u32) {
+    let v = map.get(m, a).unwrap_or(b)
+    if v == b { let _ = map.insert(m, a, b) } else { let _ = map.insert(m, a, 0) }
+}
+
+fn label(s: &c.Sheet, n: usize) -> &[u8] {
+    if n < s.parts.len() { &s.parts[n].value } else { "" }
+}
+
+fn connectivity(d: &mut Delta, prior: &c.Sheet, current: &c.Sheet) {
+    var old: [Member; >..] = []
+    var new: [Member; >..] = []
+    members(prior, &mut old)
+    members(current, &mut new)
+    var forward: [map.Slot<u32, u32>; >..] = []
+    var reverse: [map.Slot<u32, u32>; >..] = []
+    var paired: [(usize, usize); >..] = []
+    var i: usize = 0
+    var j: usize = 0
+    while i < old.len() || j < new.len() {
+        if j == new.len() || (i < old.len() && (old[i].uid < new[j].uid ||
+            (old[i].uid == new[j].uid && str.less(number(prior, old[i]), number(current, new[j]))))) {
+            join_net(&mut forward, old[i].net, 0)
+            i += 1
+        } else if i == old.len() || old[i].uid != new[j].uid || !str.eq(number(prior, old[i]), number(current, new[j])) {
+            join_net(&mut reverse, new[j].net, 0)
+            j += 1
+        } else {
+            join_net(&mut forward, old[i].net, new[j].net)
+            join_net(&mut reverse, new[j].net, old[i].net)
+            paired.push((i, j))
+            i += 1
+            j += 1
+        }
+    }
+    for pair in &paired {
+        let (a, b) = pair
+        let x = old[a]
+        let y = new[b]
+        if map.get(&forward, x.net).unwrap_or(0) == y.net && map.get(&reverse, y.net).unwrap_or(0) == x.net &&
+            str.eq(label(prior, x.label), label(current, y.label)) { continue }
+        d.pins.push(PinChange { owner: y.owner, pin: y.pin, prior_label: x.label, current_label: y.label })
+    }
+    vec.sort(&mut d.pins, fn(a: PinChange, b: PinChange) -> bool {
+        if a.owner == b.owner { a.pin < b.pin } else { a.owner < b.owner }
+    })
+}
+
+fn same_terminals(a: &c.Sheet, x: &c.Part, b: &c.Sheet, y: &c.Part) -> bool {
+    if c.count(x) != c.count(y) || x.external != y.external { return false }
+    for j in 0..c.count(x) {
+        if !str.eq(c.terminal_name(a, x, j), c.terminal_name(b, y, j)) ||
+            !str.eq(c.terminal_number(a, x, j), c.terminal_number(b, y, j)) ||
+            c.terminal_role(a, x, j) != c.terminal_role(b, y, j) ||
+            c.terminal_marked(a, x, j) != c.terminal_marked(b, y, j) { return false }
+    }
+    for k in 0..x.table.len() { if k >= y.table.len() || x.table[k].right != y.table[k].right { return false } }
+    true
+}
+
+fn same_symbol(a: &c.Sheet, x: &c.Part, b: &c.Sheet, y: &c.Part) -> bool {
+    if x.kind != y.kind || x.definition != y.definition || (x.symbol == 0) != (y.symbol == 0) { return false }
+    if x.symbol == 0 { return true }
+    let m = c.entry(a, x)
+    let n = c.entry(b, y)
+    if !str.eq(&m.meta.id, &n.meta.id) || m.meta.style != n.meta.style || m.pins != n.pins ||
+        m.strokes != n.strokes || m.texts != n.texts || m.meta.show_names != n.meta.show_names ||
+        m.meta.show_numbers != n.meta.show_numbers { return false }
+    for k in 0..m.pins {
+        let u = &a.library.pins[m.pin + k]
+        let v = &b.library.pins[n.pin + k]
+        if u.at.x != v.at.x || u.at.y != v.at.y || u.length != v.length || u.angle != v.angle ||
+            u.shape != v.shape || u.hidden != v.hidden { return false }
+    }
+    for k in 0..m.strokes {
+        let u = &a.library.strokes[m.stroke + k]
+        let v = &b.library.strokes[n.stroke + k]
+        if u.a.x != v.a.x || u.a.y != v.a.y || u.b.x != v.b.x || u.b.y != v.b.y || u.width != v.width { return false }
+    }
+    for k in 0..m.texts {
+        let u = &a.library.texts[m.text + k]
+        let v = &b.library.texts[n.text + k]
+        if u.at.x != v.at.x || u.at.y != v.at.y || u.angle != v.angle || u.size != v.size || !str.eq(&u.value, &v.value) { return false }
+    }
+    true
+}
+
+fn same_instance(x: &c.Part, y: &c.Part) -> bool {
+    x.number == y.number && x.turn == y.turn && x.mirror == y.mirror && x.group == y.group &&
+        x.locked == y.locked && x.unit == y.unit && x.units == y.units && x.package == y.package &&
+        x.dnp == y.dnp && x.exclude_bom == y.exclude_bom && x.exclude_board == y.exclude_board &&
+        c.same(x.at, y.at) && str.eq(&x.kiid, &y.kiid) && str.eq(c.ref_prefix(x), c.ref_prefix(y)) &&
+        str.eq(&x.value, &y.value) && str.eq(&x.footprint, &y.footprint) && str.eq(&x.mpn, &y.mpn) && c.same_fields(x, y)
+}
+
+fn single(d: &mut Delta, old: usize, new: usize) {
+    d.edits.push(Change { prior: old, current: new, pins: 0, count: 0, symbol: false, terminals: false })
+    if old == c.NONE { d.added += 1 } else if new == c.NONE { d.removed += 1 } else { d.changed += 1 }
+}
+
+pub fn compare(d: &mut Delta, prior: &c.Sheet, current: &c.Sheet) -> bool {
+    if prior.project != current.project || !str.eq(&prior.kiid, &current.kiid) { return false }
+    d.added = 0
+    d.removed = 0
+    d.changed = 0
+    d.grid = prior.grid != current.grid
+    d.edits.clear()
+    d.pins.clear()
+    d.same.clear()
+    connectivity(d, prior, current)
+    var objects: [map.Slot<u64, usize>; >..] = []
+    object_index(prior, &mut objects)
+    var first: usize = 0
+    for i in 0..current.parts.len() {
+        let y = &current.parts[i]
+        let k = map.get(&objects, y.uid).unwrap_or(c.NONE)
+        if k >= prior.parts.len() {
+            single(d, c.NONE, i)
+            continue
+        }
+        let _ = map.remove(&mut objects, y.uid)
+        let x = &prior.parts[k]
+        let start = first
+        while first < d.pins.len() && d.pins[first].owner == i { first += 1 }
+        let symbol = !same_symbol(prior, x, current, y)
+        let terminals = !same_terminals(prior, x, current, y)
+        if !symbol && !terminals && first == start && same_instance(x, y) {
+            d.same.push(i)
+        } else {
+            d.edits.push(Change { prior: k, current: i, pins: start, count: first - start, symbol: symbol, terminals: terminals })
+            d.changed += 1
+        }
+    }
+    for j in 0..current.wires.len() {
+        let y = &current.wires[j]
+        let k = map.get(&objects, y.uid).unwrap_or(c.NONE)
+        if k < c.PARTS || k == c.NONE {
+            single(d, c.NONE, c.PARTS + j)
+            continue
+        }
+        let _ = map.remove(&mut objects, y.uid)
+        let x = &prior.wires[k - c.PARTS]
+        if (c.same(x.a, y.a) && c.same(x.b, y.b)) || (c.same(x.a, y.b) && c.same(x.b, y.a)) {
+            d.same.push(c.PARTS + j)
+        } else { single(d, k, c.PARTS + j) }
+    }
+    for i in 0..prior.parts.len() {
+        if map.contains(&objects, prior.parts[i].uid) { single(d, i, c.NONE) }
+    }
+    for j in 0..prior.wires.len() {
+        if map.contains(&objects, prior.wires[j].uid) { single(d, c.PARTS + j, c.NONE) }
+    }
+    true
+}

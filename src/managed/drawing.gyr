@@ -1,0 +1,194 @@
+use circuit as c
+use fmt
+use fmt.{Writer, add_str}
+use str
+
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+// All user content goes through this function in text nodes only.
+// Dataset keys, IDs and coordinates are generated numbers.
+fn html(w: &mut Writer, value: &[u8]) {
+    var start: usize = 0
+    for i in 0..value.len() {
+        let entity = match value[i] {
+            34 => "&quot;",
+            38 => "&amp;",
+            39 => "&#39;",
+            60 => "&lt;",
+            62 => "&gt;",
+            _ => continue,
+        }
+        add_str(w, &value[start..i])
+        add_str(w, entity)
+        start = i + 1
+    }
+    add_str(w, &value[start..value.len()])
+}
+
+fn object_title(w: &mut Writer, s: &c.Sheet, slot: usize) {
+    if slot == c.NONE { add_str(w, "Removed object")
+        return }
+    if slot >= c.PARTS {
+        emit(w, "Wire {}", s.wires[slot - c.PARTS].uid)
+        return
+    }
+    let p = &s.parts[slot]
+    if c.physical(p.kind) {
+        html(w, &ref_text(p))
+        if p.units > 1 { emit(w, " · unit {}", p.unit) }
+    } else { html(w, c.name(p.kind)) }
+    if p.value.len() > 0 {
+        add_str(w, " · ")
+        html(w, &p.value)
+    }
+}
+
+fn caption(w: &mut Writer, x: f64, y: f64, value: &[u8], center: bool) {
+    if value.len() == 0 { return }
+    emit(w, "<text x='{:.4}' y='{:.4}'", x, y)
+    if center { add_str(w, " text-anchor='middle'") }
+    add_str(w, ">")
+    html(w, value)
+    add_str(w, "</text>")
+}
+
+fn symbol_text(w: &mut Writer, s: &c.Sheet, p: &c.Part) {
+    let x = c.units(p.at.x)
+    let y = c.units(p.at.y)
+    if p.kind == c.NOTE { caption(w, x, y, &p.value, false)
+        return }
+    if c.named(p.kind) {
+        let at = c.world(p, 0, if p.kind == c.GND { 3 } else { -2 })
+        caption(w, c.units(at.x), c.units(at.y), &p.value, true)
+        return
+    }
+    if p.symbol != 0 {
+        let a = c.entry(s, p)
+        for k in a.text..a.text + a.texts {
+            let item = &s.library.texts[k]
+            let q = c.local_to_world(p, item.at)
+            caption(w, c.units(q.x), c.units(q.y), &item.value, true)
+        }
+    }
+    let centered = p.kind == c.IC || p.kind == c.JACK || p.kind == c.REG || p.turn % 2 == 1 || p.symbol != 0
+    let u = if centered { x } else { x + if p.kind == c.LED { 2.5 } else { 1.8 } }
+    let v = if p.kind == c.JACK { y - 3.9 } else if p.kind == c.REG && p.turn % 2 == 0 { y - 4.85 }
+        else if p.kind == c.IC || p.symbol != 0 { y - 0.3 } else if centered { y - 3.15 } else { y - 0.18 }
+    if c.physical(p.kind) {
+        caption(w, u, v, &ref_text(p), centered)
+        caption(w, u, v + 1.22, &p.value, centered)
+        if p.dnp { caption(w, u, v + 2.44, "DNP", centered) }
+    }
+}
+
+fn draw_symbol(w: &mut Writer, s: &c.Sheet, p: &c.Part, lines: &mut [c.Segment; >..<]) {
+    c.draw_shape(s, p, lines)
+    if lines.len() > 0 {
+        add_str(w, "<path d='")
+        for l in lines { emit(w, "M{:.4} {:.4}L{:.4} {:.4}", l.x, l.y, l.u, l.v) }
+        add_str(w, "'/>")
+    }
+    for j in 0..c.count(p) {
+        let at = c.pin_at(s, p, j)
+        let x = c.units(at.x)
+        let y = c.units(at.y)
+        if c.terminal_marked(s, p, j) {
+            emit(w, "<path d='M{:.4} {:.4}l.56 .56m-.56 0l.56 -.56'/>", x - 0.28, y - 0.28)
+        } else {
+            emit(w, "<circle cx='{:.4}' cy='{:.4}' r='.14'><title>", x, y)
+            html(w, c.terminal_number(s, p, j))
+            let name = c.terminal_name(s, p, j)
+            if name.len() > 0 && !str.eq(name, "~") {
+                add_str(w, " · ")
+                html(w, name)
+            }
+            add_str(w, "</title></circle>")
+        }
+    }
+    symbol_text(w, s, p)
+}
+
+fn draw_object(w: &mut Writer, s: &c.Sheet, slot: usize, class: &[u8], id: usize, lines: &mut [c.Segment; >..<]) {
+    emit(w, "<g class='{} {}'", class, if slot >= c.PARTS { "wire" } else { "symbol" })
+    if id > 0 { emit(w, " data-entry='{}'", id) }
+    add_str(w, "><title>")
+    object_title(w, s, slot)
+    add_str(w, "</title>")
+    if slot >= c.PARTS {
+        let wire = &s.wires[slot - c.PARTS]
+        emit(w, "<path d='M{:.4} {:.4}L{:.4} {:.4}'/>", c.units(wire.a.x), c.units(wire.a.y), c.units(wire.b.x), c.units(wire.b.y))
+    } else { draw_symbol(w, s, &s.parts[slot], lines) }
+    add_str(w, "</g>\n")
+}
+
+fn category(change: Change) -> &[u8] {
+    if change.prior == c.NONE { "added" } else if change.current == c.NONE { "removed" } else { "changed" }
+}
+
+fn status(t: Topic) -> &[u8] {
+    if t.slot == c.NONE { "orphan" } else if t.resolved { "resolved" } else { "open" }
+}
+
+// Draw connections from the electrical graph. Geometric crossings alone
+// have no dot and wire segments never imply a junction at their midpoint.
+fn draw_connections(w: &mut Writer, s: &c.Sheet, class: &[u8]) {
+    var g = c.graph()
+    c.update_graph(&mut g, s)
+    emit(w, "<g class='{}'>", class)
+    for wire in &s.wires {
+        let ends = [wire.a, wire.b]
+        for q in ends {
+            if c.junction(&mut g, q) {
+                emit(w, "<circle cx='{:.4}' cy='{:.4}' r='.25'/>", c.units(q.x), c.units(q.y))
+            }
+        }
+        if fmt.written(w) > MAX_OUT { return }
+    }
+    add_str(w, "</g>")
+}
+
+fn draw_changes(w: &mut Writer, a: &c.Sheet, b: &c.Sheet, d: &Delta) {
+    var lines: [c.Segment; >..<] = []
+    for slot in &d.same {
+        if fmt.written(w) > MAX_OUT { return }
+        draw_object(w, b, slot, "same", 0, &mut lines)
+    }
+    for i in 0..d.edits.len() {
+        if fmt.written(w) > MAX_OUT { return }
+        let edit = d.edits[i]
+        if edit.prior != c.NONE {
+            draw_object(w, a, edit.prior, if edit.current == c.NONE { "removed" } else { "prior" }, i + 1, &mut lines)
+        }
+    }
+    for i in 0..d.edits.len() {
+        if fmt.written(w) > MAX_OUT { return }
+        let edit = d.edits[i]
+        if edit.current != c.NONE {
+            draw_object(w, b, edit.current, category(edit), i + 1, &mut lines)
+        }
+    }
+    draw_connections(w, a, "same prior-dots")
+    draw_connections(w, b, "same current-dots")
+}
+
+fn draw_review(w: &mut Writer, s: &c.Sheet, r: &Review) {
+    var lines: [c.Segment; >..<] = []
+    for j in 0..s.wires.len() {
+        if fmt.written(w) > MAX_OUT { return }
+        draw_object(w, s, c.PARTS + j, "base", 0, &mut lines)
+    }
+    for i in 0..s.parts.len() {
+        if fmt.written(w) > MAX_OUT { return }
+        draw_object(w, s, i, "base", 0, &mut lines)
+    }
+    draw_connections(w, s, "base wire")
+    for i in 0..r.topics.len() {
+        let t = r.topics[i]
+        if t.slot == c.NONE { continue }
+        emit(w, "<g class='marker {}' data-entry='{}' transform='translate({:.4} {:.4})'><title>", status(t), i + 1, c.units(t.at.x), c.units(t.at.y))
+        object_title(w, s, t.slot)
+        add_str(w, "</title><path d='M0 0L1.45 -1.45'/><circle r='.27'/><circle class='badge' cx='1.72' cy='-1.72' r='1.05'/>")
+        emit(w, "<text x='1.72' y='-1.38' text-anchor='middle'>{}</text></g>\n", i + 1)
+    }
+}
