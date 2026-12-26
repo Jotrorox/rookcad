@@ -1,0 +1,86 @@
+use project_table as grid
+use str
+
+fn packages(t: &mut grid.Table) {
+    grid.begin(t)
+    var source = grid.Source { id: [], file: [], updated: 1, bytes: 42 }
+    source.id.extend("control")
+    t.sources.push(source)
+    for i in 0..3 {
+        var name: grid.Name = []
+        if i == 0 { name.extend("R10") }
+        if i == 1 { name.extend("R2") }
+        if i == 2 { name.extend("C3") }
+        let row = grid.add(t, 0, i, 31 + i as u64, &name)
+        assert(row == i)
+        for raw in [true, false] {
+            grid.member(t, i, 0, 31 + i as u64, &name, i == 2, raw)
+            assert(grid.observe(t, i, grid.REF, &name, raw))
+            assert(grid.observe(t, i, grid.VALUE, "10k", raw))
+            assert(grid.observe(t, i, grid.MPN, "", raw))
+            assert(grid.observe(t, i, grid.DNP, "false", raw))
+        }
+    }
+    let extra = grid.add_field(t, "Height")
+    assert(grid.observe(t, 1, extra, "2mm", true))
+    assert(grid.observe(t, 1, extra, "3mm", false))
+    grid.finish(t)
+}
+
+#[test]
+fn project_grid_tracks_sparse_fields_and_uses_natural_order() {
+    var t = grid.empty()
+    packages(&mut t)
+    assert(t.visible[0] == 2 && t.visible[1] == 1 && t.visible[2] == 0)
+    grid.sort(&mut t, grid.REF)
+    assert(t.visible[0] == 0)
+    let extra = grid.column(&t, "height", true)
+    assert(grid.state(&t, 0, extra) == grid.ABSENT && grid.state(&t, 0, grid.MPN) == grid.PRESENT)
+    assert(str.eq(grid.text(&t, 1, extra), "3mm") && t.rows[1].members == 1)
+    t.filter.extend("3MM")
+    grid.refresh(&mut t)
+    assert(t.visible.len() == 1 && t.visible[0] == 1)
+}
+
+#[test]
+fn project_grid_edits_check_the_final_references_and_undo_across_columns() {
+    var t = grid.empty()
+    packages(&mut t)
+    var swap = grid.batch()
+    assert(grid.put(&mut t, &mut swap, 0, grid.REF, "R2"))
+    assert(grid.put(&mut t, &mut swap, 1, grid.REF, "R10"))
+    assert(grid.put(&mut t, &mut swap, 1, grid.DNP, "YES"))
+    assert(grid.put(&mut t, &mut swap, 1, grid.MPN, "42-1"))
+    assert(grid.commit(&mut t, &swap))
+    assert(t.changed == 4 && t.changed_rows == 2 && t.visible[2] == 1)
+    assert(str.eq(grid.text(&t, 1, grid.DNP), "true"))
+    assert(grid.undo(&mut t) && !grid.can_undo(&t) && t.changed == 0 && t.changed_rows == 0)
+    assert(t.visible[2] == 0 && str.eq(grid.text(&t, 1, grid.REF), "R2"))
+    var wrong = grid.batch()
+    assert(grid.put(&mut t, &mut wrong, 0, grid.VALUE, "15k"))
+    assert(grid.put(&mut t, &mut wrong, 1, grid.REF, "R10"))
+    assert(!grid.commit(&mut t, &wrong) && str.contains(&t.error, "Duplicate"))
+    assert(str.eq(grid.text(&t, 0, grid.VALUE), "10k"))
+    assert(grid.redo(&mut t) && !grid.can_redo(&t) && t.changed == 4 && t.visible[2] == 1)
+    assert(grid.undo(&mut t))
+    var bad = grid.batch()
+    assert(grid.put(&mut t, &mut bad, 0, grid.VALUE, "20k"))
+    assert(!grid.put(&mut t, &mut bad, 2, grid.REF, "C5"))
+    assert(str.contains(&t.error, "Unlock"))
+    assert(!grid.commit(&mut t, &bad) && t.changed == 0 && grid.can_redo(&t))
+    var prefix = grid.batch()
+    assert(!grid.put(&mut t, &mut prefix, 1, grid.REF, "U5"))
+    var branch = grid.batch()
+    assert(grid.use_source(&mut t, &mut branch, 1, grid.CUSTOM))
+    assert(grid.put(&mut t, &mut branch, 2, grid.CUSTOM, ""))
+    assert(grid.commit(&mut t, &branch) && t.changed == 2 && !grid.can_redo(&t))
+    assert(str.eq(grid.text(&t, 1, grid.CUSTOM), "2mm") && grid.state(&t, 2, grid.CUSTOM) == grid.PRESENT)
+    var revert = grid.batch()
+    assert(grid.revert_cell(&mut t, &mut revert, 1, grid.CUSTOM))
+    assert(grid.remove(&mut t, &mut revert, 2, grid.CUSTOM))
+    assert(grid.commit(&mut t, &revert) && t.changed == 0 && grid.state(&t, 2, grid.CUSTOM) == grid.ABSENT)
+    assert(grid.undo(&mut t) && t.changed == 2)
+    t.only_changed = true
+    grid.refresh(&mut t)
+    assert(t.visible.len() == 2 && t.visible[1] == 1)
+}

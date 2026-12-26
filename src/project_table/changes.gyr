@@ -1,0 +1,230 @@
+use circuit as c
+use str
+use str.utf8
+use fmt
+use collections.map
+use collections.vec
+
+// Validate the whole operation before adding sparse cells, discarding a
+// redo branch, changing the visible order, or recording a single edit.
+const MAX_EDITS: usize = 1024 * 1024
+struct Delta { row: usize, column: usize, value: Span }
+pub struct Batch { changes: [Delta; >..], data: [u8; >..], rejected: bool }
+
+pub fn batch() -> Batch { Batch { changes: [], data: [], rejected: false } }
+
+fn invalid(t: &mut Table, b: &mut Batch, row: usize, col: usize, reason: &[u8]) -> bool {
+    b.rejected = true
+    if row >= t.rows.len() || col >= t.columns.len() { return fail(t, "Edit outside the project table") }
+    var buf: [u8; 384] = undefined
+    let size = fmt.write(&mut buf, "{} · {} · {}", text(t, row, REF), &t.columns[col], reason).unwrap()
+    fail(t, &buf[0..size])
+}
+
+fn prefix(s: &[u8]) -> usize {
+    var i = s.len()
+    while i > 0 && s[i - 1] >= 48 && s[i - 1] <= 57 { i -= 1 }
+    i
+}
+
+fn valid_ref(v: &[u8], original: &[u8]) -> bool {
+    let n = prefix(v)
+    if n == 0 || n >= v.len() || n != prefix(original) || !str.eq(&v[0..n], &original[0..n]) || v[n] == 48 { return false }
+    let id = str.parse_u32(&v[n..v.len()]).unwrap_or(0)
+    id > 0 && id <= 999999
+}
+
+fn flag(s: &[u8]) -> Option<bool> {
+    let v = str.trim(s)
+    if str.eq_ignore_case(v, "true") || str.eq(v, "1") || str.eq_ignore_case(v, "yes") { return Some(true) }
+    if str.eq_ignore_case(v, "false") || str.eq(v, "0") || str.eq_ignore_case(v, "no") { return Some(false) }
+    None
+}
+
+fn original(t: &Table, id: usize) -> Span {
+    if id == NONE { return MISSING }
+    t.cells[id].base
+}
+
+fn candidate(t: &mut Table, b: &mut Batch, row: usize, col: usize, value: &[u8], mode: u8) -> bool {
+    if b.rejected { return false }
+    if row >= t.rows.len() || col >= t.columns.len() { return invalid(t, b, row, col, "") }
+    let id = cell(t, row, col)
+    let base = original(t, id)
+    if mode == INHERIT {
+        if id == NONE { return true }
+        let v = &t.cells[id]
+        if col == REF && v.raw.kind != PRESENT {
+            return invalid(t, b, row, col, "Gates have different drawing references")
+        }
+    }
+    if col == REF && mode != VARIES {
+        let v = if mode == INHERIT { bytes(t, t.cells[id].raw) } else { value }
+        if !str.eq(v, bytes(t, base)) {
+            if t.rows[row].locked { return invalid(t, b, row, col, "Unlock the package before renumbering") }
+            if v.len() > 64 || !valid_ref(v, bytes(t, base)) {
+                return invalid(t, b, row, col, "Keep the prefix and use a number from 1 to 999999")
+            }
+        }
+    }
+    if mode == PRESENT {
+        if !utf8.valid(value) { return invalid(t, b, row, col, "Invalid UTF-8") }
+        for ch in value { if ch < 32 || ch == 127 { return invalid(t, b, row, col, "Use a single line of text") } }
+        if col == MPN && value.len() > 96 { return invalid(t, b, row, col, "MPN exceeds 96 bytes") }
+        if col == VALUE && value.len() > 192 { return invalid(t, b, row, col, "Value exceeds 192 bytes") }
+        if col == FOOTPRINT && value.len() > 256 { return invalid(t, b, row, col, "Footprint exceeds 256 bytes") }
+        if col >= CUSTOM && !c.valid_field(&t.columns[col], value) {
+            return invalid(t, b, row, col, "Custom values must fit 512 bytes")
+        }
+    }
+    let previous = if id == NONE { MISSING } else { t.cells[id].value }
+    if mode == PRESENT && previous.kind == PRESENT && str.eq(bytes(t, previous), value) { return true }
+    if mode == ABSENT && previous.kind == ABSENT { return true }
+    if mode == INHERIT && previous.kind == INHERIT { return true }
+    if mode == VARIES && same(t, previous, base) { return true }
+    if b.changes.len() >= MAX_EDITS || b.data.len() + value.len() > BYTE_LIMIT {
+        return invalid(t, b, row, col, "Too many edits in one transaction")
+    }
+    let span = Span { kind: mode, start: b.data.len() as u32, length: value.len() as u16 }
+    b.data.extend(value)
+    b.changes.push(Delta { row: row, column: col, value: span })
+    true
+}
+
+pub fn put(t: &mut Table, b: &mut Batch, row: usize, col: usize, value: &[u8]) -> bool {
+    if col >= DNP && col <= BOARD {
+        let enabled = match flag(value) {
+            Some(v) => v, None => return invalid(t, b, row, col, "Use true or false, yes or no, or 1 or 0"),
+        }
+        return candidate(t, b, row, col, if enabled { "true" } else { "false" }, PRESENT)
+    }
+    candidate(t, b, row, col, value, PRESENT)
+}
+
+pub fn remove(t: &mut Table, b: &mut Batch, row: usize, col: usize) -> bool {
+    if col < CUSTOM { return invalid(t, b, row, col, "Only custom properties can be removed") }
+    candidate(t, b, row, col, "", ABSENT)
+}
+
+pub fn use_source(t: &mut Table, b: &mut Batch, row: usize, col: usize) -> bool {
+    if row < t.rows.len() && col < t.columns.len() {
+        let id = cell(t, row, col)
+        if id == NONE { return true }
+        let v = &t.cells[id]
+        if !v.overridden && same(t, v.raw, v.base) { return revert_cell(t, b, row, col) }
+    }
+    candidate(t, b, row, col, "", INHERIT)
+}
+
+// VARIES here means re-use the original span, including the per-gate
+// differences. It is never converted into a display string on the sheet.
+pub fn revert_cell(t: &mut Table, b: &mut Batch, row: usize, col: usize) -> bool {
+    candidate(t, b, row, col, "", VARIES)
+}
+
+fn pending(t: &Table, b: &Batch, delta: Delta) -> &[u8] {
+    let v = delta.value
+    if v.kind == INHERIT { return bytes(t, t.cells[cell(t, delta.row, delta.column)].raw) }
+    if v.kind == VARIES { return bytes(t, original(t, cell(t, delta.row, delta.column))) }
+    let start = v.start as usize
+    &b.data[start..start + v.length as usize]
+}
+
+fn validate(t: &mut Table, b: &Batch) -> bool {
+    if b.rejected { return false }
+    if b.data.len() + t.data.len() > BYTE_LIMIT || t.cursor + b.changes.len() > MAX_EDITS * 2 {
+        return fail(t, "Table history is full. Save or reopen before making more changes.")
+    }
+    var cells: [map.Slot<(usize, usize), bool>; >..] = []
+    var refs: [map.Slot<usize, usize>; >..] = []
+    var added: usize = 0
+    var names_changed = false
+    for i in 0..b.changes.len() {
+        let v = b.changes[i]
+        if map.insert(&mut cells, (v.row, v.column), true).is_some() { return fail(t, "Duplicate edits to one cell") }
+        if v.column == REF {
+            let _ = map.insert(&mut refs, v.row, i)
+            names_changed = true
+        } else if cell(t, v.row, v.column) == NONE { added += 1 }
+    }
+    if t.cells.len() + added > CELL_LIMIT { return fail(t, "Too many project properties") }
+    if !names_changed { return true }
+    // A reference swap is legal. Check uniqueness on the final state.
+    var names: [map.Slot<&[u8], bool>; >..] = []
+    for row in 0..t.rows.len() {
+        let key = match map.get(&refs, row) {
+            Some(i) => pending(t, b, b.changes[i]), None => text(t, row, REF),
+        }
+        if map.insert(&mut names, key, true).is_some() {
+            var msg: [u8; 160] = undefined
+            let n = fmt.write(&mut msg, "Duplicate project reference {}. Renumber together or use annotation.", key).unwrap()
+            return fail(t, &msg[0..n])
+        }
+    }
+    true
+}
+
+fn assign(t: &mut Table, row: usize, id: usize, value: Span) {
+    let was = changed(t, id)
+    t.cells[id].value = value
+    let now = changed(t, id)
+    if was == now { return }
+    if now {
+        if t.rows[row].changed == 0 { t.changed_rows += 1 }
+        t.rows[row].changed += 1
+        t.changed += 1
+    } else {
+        t.rows[row].changed -= 1
+        t.changed -= 1
+        if t.rows[row].changed == 0 { t.changed_rows -= 1 }
+    }
+}
+
+pub fn commit(t: &mut Table, b: &Batch) -> bool {
+    if !validate(t, b) { return false }
+    t.error.clear()
+    if b.changes.len() == 0 { return true }
+    vec.truncate(&mut t.history, t.cursor)
+    for i in 0..b.changes.len() {
+        let v = b.changes[i]
+        let id = ensure(t, v.row, v.column)
+        var after = MISSING
+        if v.value.kind == PRESENT { after = append(t, pending(t, b, v)) }
+        if v.value.kind == VARIES { after = t.cells[id].base }
+        if v.value.kind == INHERIT { after = RESET }
+        t.history.push(Step { row: v.row, cell: id, before: t.cells[id].value, after: after, first: i == 0 })
+        assign(t, v.row, id, after)
+    }
+    t.cursor = t.history.len()
+    refresh(t)
+    true
+}
+
+pub fn can_undo(t: &Table) -> bool { t.cursor > 0 }
+pub fn can_redo(t: &Table) -> bool { t.cursor < t.history.len() }
+
+pub fn undo(t: &mut Table) -> bool {
+    if !can_undo(t) { return false }
+    while t.cursor > 0 {
+        t.cursor -= 1
+        let v = t.history[t.cursor]
+        assign(t, v.row, v.cell, v.before)
+        if v.first { break }
+    }
+    t.error.clear()
+    refresh(t)
+    true
+}
+
+pub fn redo(t: &mut Table) -> bool {
+    if !can_redo(t) { return false }
+    while t.cursor < t.history.len() {
+        let v = t.history[t.cursor]
+        assign(t, v.row, v.cell, v.after)
+        t.cursor += 1
+        if t.cursor == t.history.len() || t.history[t.cursor].first { break }
+    }
+    t.error.clear()
+    refresh(t)
+    true
+}

@@ -1,0 +1,243 @@
+// The project adapter supplies the physical package identities and visits
+// each gate twice, before and after applying instance overrides. Sparse
+// custom fields stay sparse even when many libraries contribute columns.
+use circuit as c
+use str
+use fmt
+
+pub const NONE: usize = 0xFFFFFFFF
+pub const REF: usize = 0
+pub const VALUE: usize = 1
+pub const FOOTPRINT: usize = 2
+pub const MPN: usize = 3
+pub const DNP: usize = 4
+pub const BOM: usize = 5
+pub const BOARD: usize = 6
+pub const CUSTOM: usize = 7
+pub const MAX_COLUMNS: usize = 4096
+const BYTE_LIMIT: usize = 512 * 1024 * 1024
+const CELL_LIMIT: usize = 8 * 1024 * 1024
+
+pub const ABSENT: u8 = 0
+pub const PRESENT: u8 = 1
+pub const VARIES: u8 = 2
+pub const INHERIT: u8 = 3
+
+pub type Name = [u8; ..64]
+pub type Path = [u8; ..2048]
+pub struct Source {
+    pub id: [u8; ..256], pub file: Path, pub updated: u64, pub bytes: u64,
+}
+pub struct Row {
+    pub sheet: usize, pub component: usize, pub uid: u64, pub local: Name, pub revision: u64,
+    pub start: usize, pub head: usize, pub members: usize, pub locked: bool, pub changed: usize,
+    raw_members: usize,
+}
+pub struct Span { start: u32, length: u16, pub kind: u8 }
+const MISSING: Span = Span { start: 0, length: 0, kind: ABSENT }
+const MIXED: Span = Span { start: 0, length: 0, kind: VARIES }
+const RESET: Span = Span { start: 0, length: 0, kind: INHERIT }
+
+pub struct Cell {
+    pub column: usize, pub next: usize, pub raw: Span, pub base: Span, pub value: Span, pub overridden: bool,
+    seen: usize, raw_seen: usize,
+}
+struct Step { row: usize, cell: usize, before: Span, after: Span, first: bool }
+
+pub struct Table {
+    pub manifest: Path, pub modified: u64, pub bytes: u64, pub components: usize,
+    pub sources: [Source; >..<], pub rows: [Row; >..<], pub columns: [Name; >..<],
+    pub cells: [Cell; >..<], pub visible: [usize; >..<],
+    data: [u8; >..<], history: [Step; >..<], cursor: usize,
+    pub changed: usize, pub changed_rows: usize, pub error: [u8; ..384],
+    pub filter: [u8; ..128], pub only_changed: bool, pub sort: usize, pub descending: bool,
+}
+
+pub fn empty() -> Table {
+    Table { manifest: [], modified: 0, bytes: 0, components: 0, sources: [], rows: [], columns: [],
+        cells: [], visible: [], data: [], history: [], cursor: 0, changed: 0, changed_rows: 0, error: [],
+        filter: [], only_changed: false, sort: REF, descending: false }
+}
+
+pub fn fail(t: &mut Table, message: &[u8]) -> bool {
+    t.error.clear()
+    if message.len() <= 384 { t.error.extend(message) } else { t.error.extend("Cannot update the project table") }
+    false
+}
+
+fn column_name(i: usize) -> &[u8] {
+    if i == REF { return "Reference" }
+    if i == VALUE { return "Value" }
+    if i == FOOTPRINT { return "Footprint" }
+    if i == MPN { return "MPN" }
+    if i == DNP { return "DNP" }
+    if i == BOM { return "ExcludeBOM" }
+    "ExcludeBoard"
+}
+
+pub fn begin(t: &mut Table) {
+    t.manifest.clear()
+    t.sources.clear()
+    t.rows.clear()
+    t.columns.clear()
+    t.cells.clear()
+    t.visible.clear()
+    t.data.clear()
+    t.history.clear()
+    t.cursor = 0
+    t.changed = 0
+    t.changed_rows = 0
+    t.filter.clear()
+    t.only_changed = false
+    t.sort = REF
+    t.descending = false
+    t.error.clear()
+    for i in 0..CUSTOM {
+        var name: Name = []
+        name.extend(column_name(i))
+        t.columns.push(name)
+    }
+}
+
+pub fn column(t: &Table, field: &[u8], custom: bool) -> usize {
+    let start = if custom { CUSTOM } else { 0 }
+    for i in start..t.columns.len() {
+        if str.eq_ignore_case(&t.columns[i], field) { return i }
+    }
+    NONE
+}
+
+pub fn add_field(t: &mut Table, name: &[u8]) -> usize {
+    let found = column(t, name, true)
+    if found != NONE { return found }
+    if t.columns.len() >= MAX_COLUMNS || !c.valid_field(name, "") { return NONE }
+    var key: Name = []
+    key.extend(name)
+    t.columns.push(key)
+    t.columns.len() - 1
+}
+
+pub fn cell(t: &Table, row: usize, col: usize) -> usize {
+    let item = &t.rows[row]
+    if col < CUSTOM { return item.start + col }
+    var i = item.head
+    while i != item.start + CUSTOM - 1 {
+        if t.cells[i].column == col { return i }
+        i = t.cells[i].next
+    }
+    NONE
+}
+
+fn insert(t: &mut Table, row: usize, col: usize) -> usize {
+    let id = t.cells.len()
+    let item = &mut t.rows[row]
+    t.cells.push(Cell { column: col, next: item.head, raw: MISSING, base: MISSING, value: MISSING,
+        overridden: false, seen: 0, raw_seen: 0 })
+    item.head = id
+    id
+}
+
+pub fn ensure(t: &mut Table, row: usize, col: usize) -> usize {
+    let i = cell(t, row, col)
+    if i != NONE { return i }
+    if col >= t.columns.len() || t.cells.len() >= CELL_LIMIT { return NONE }
+    insert(t, row, col)
+}
+
+pub fn add(t: &mut Table, sheet: usize, component: usize, uid: u64, local: &[u8]) -> usize {
+    if local.len() > 64 || sheet >= t.sources.len() || t.cells.len() + CUSTOM > CELL_LIMIT { return NONE }
+    let i = t.rows.len()
+    var name: Name = []
+    name.extend(local)
+    t.rows.push(Row { sheet: sheet, component: component, uid: uid, local: name, revision: 1,
+        start: t.cells.len(), head: NONE, members: 0, raw_members: 0, locked: false, changed: 0 })
+    for col in 0..CUSTOM { let _ = insert(t, i, col) }
+    i
+}
+
+pub fn bytes(t: &Table, span: Span) -> &[u8] {
+    let start = span.start as usize
+    &t.data[start..start + span.length as usize]
+}
+
+fn append(t: &mut Table, value: &[u8]) -> Span {
+    let span = Span { start: t.data.len() as u32, length: value.len() as u16, kind: PRESENT }
+    t.data.extend(value)
+    span
+}
+
+pub fn current(t: &Table, id: usize) -> Span {
+    if id == NONE { return MISSING }
+    let v = &t.cells[id]
+    if v.value.kind == INHERIT { return v.raw }
+    v.value
+}
+
+pub fn text(t: &Table, row: usize, col: usize) -> &[u8] { bytes(t, current(t, cell(t, row, col))) }
+pub fn state(t: &Table, row: usize, col: usize) -> u8 { current(t, cell(t, row, col)).kind }
+
+fn same(t: &Table, a: Span, b: Span) -> bool {
+    a.kind == b.kind && (a.start == b.start && a.length == b.length || str.eq(bytes(t, a), bytes(t, b)))
+}
+
+pub fn changed(t: &Table, id: usize) -> bool {
+    id != NONE && !same(t, t.cells[id].value, t.cells[id].base)
+}
+
+pub fn inherit(t: &Table, id: usize) -> bool {
+    let v = &t.cells[id]
+    v.value.kind == INHERIT || same(t, v.raw, v.value)
+}
+
+// Frame each input for the optimistic CSV revision. Include values on
+// every gate, even those displayed to the user as a mixed cell.
+pub fn stamp(t: &mut Table, row: usize, value: &[u8]) {
+    let r = &mut t.rows[row]
+    r.revision = str.hash_seeded(value, r.revision ^ value.len() as u64)
+}
+
+pub fn member(t: &mut Table, row: usize, sheet: usize, uid: u64, local: &[u8], locked: bool, raw: bool) {
+    let r = &mut t.rows[row]
+    if raw { r.raw_members += 1 } else { r.members += 1 }
+    r.locked = r.locked || locked
+    var buffer: [u8; 64] = undefined
+    let size = fmt.write(&mut buffer, "{}/{}/{}", uid, raw, locked).unwrap()
+    stamp(t, row, &buffer[0..size])
+    stamp(t, row, &t.sources[sheet].id)
+    stamp(t, row, local)
+}
+
+pub fn observe(t: &mut Table, row: usize, col: usize, value: &[u8], raw: bool) -> bool {
+    if value.len() > 512 || t.data.len() + value.len() > BYTE_LIMIT { return false }
+    let id = ensure(t, row, col)
+    if id == NONE { return false }
+    stamp(t, row, &t.columns[col])
+    stamp(t, row, value)
+    let before = if raw { t.cells[id].raw } else { t.cells[id].base }
+    var after = before
+    if before.kind == ABSENT {
+        let source = t.cells[id].raw
+        if !raw && source.kind == PRESENT && str.eq(bytes(t, source), value) {
+            after = source
+        } else { after = append(t, value) }
+    } else if before.kind == PRESENT && !str.eq(bytes(t, before), value) { after = MIXED }
+    let v = &mut t.cells[id]
+    if raw { v.raw = after
+        v.raw_seen += 1 } else { v.base = after
+        v.seen += 1 }
+    true
+}
+
+pub fn finish(t: &mut Table) {
+    for row in &t.rows {
+        var i = row.head
+        while i != NONE {
+            let item = &mut t.cells[i]
+            if item.raw_seen > 0 && item.raw_seen != row.raw_members { item.raw = MIXED }
+            if item.seen > 0 && item.seen != row.members { item.base = MIXED }
+            item.value = item.base
+            i = item.next
+        }
+    }
+    refresh(t)
+}
