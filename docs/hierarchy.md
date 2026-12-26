@@ -1,0 +1,278 @@
+# Multi-sheet projects
+
+A RookCAD project is a versioned JSON file with the extension `.rookpro`.
+It links ordinary editable `.rooksch` files. One drawing can have several
+instances, each with its own local nets, component references and assembly
+parameters.
+
+## Try a two-channel design
+
+Open the [RC filter example](../examples/hierarchy/filters.rookpro) from
+**Commands → Open multi-sheet project**, drop it on the editor or run
+
+```sh
+./rookcad examples/hierarchy/filters.rookpro
+```
+
+Open **Commands → Project navigator**. In **Components**, type `R201`.
+The second channel uses a 2 kΩ resistor. Open the result to edit its source,
+where that resistor is named `R1`. The first channel uses the same drawing
+with a 1 kΩ resistor. Edits to the drawing affect both channels. Change a
+single channel through **Components → Actions → Override instance field**.
+
+In **Nets**, select `headers:IN2`. Open either end of the connection to
+inspect `J2.1` or `R201.1`. The navigator also shows label locations.
+The **Checks** tab evaluates the project with unsaved edits from the
+current drawing. Saved siblings supply the rest of the circuit.
+
+The equivalent terminal workflow is
+
+```sh
+design=examples/hierarchy/filters.rookpro
+./rookcad --project-check "$design"
+./rookcad --project-probe "$design" headers/filter2:INPUT
+./rookcad --project-probe "$design" R201.1
+./rookcad --project-netlist "$design" filter-netlist.json
+./rookcad --project-bundle "$design" filter-board
+```
+
+This example has three sheet instances, eight physical components, five
+nets, sixteen pins and four connections between sheets. Inspect
+`filter-board/RookCAD.kicad_pro` in KiCad. The root drawing contains
+hierarchical sheet symbols with input and output pins for each filter.
+The bundle includes the local symbol library, symbol table, BOM and
+`RookCAD.net.json` with expanded port connections and constraints.
+
+## Using the navigator
+
+| Task | Control |
+| --- | --- |
+| Open commands | Cmd/Ctrl+K |
+| Change navigator tab | Tab, Shift+Tab or Left/Right |
+| Filter by name, sheet or details | Type text, Backspace to remove a character |
+| Move through results | Up/Down, Page Up/Down, Home/End |
+| Open a sheet, net, component, port or check | Click a result or press Enter |
+| Open actions for the selected row | Click **…**, click **Actions** or press Cmd/Ctrl+E |
+| Copy the selected name or form field | Cmd/Ctrl+C |
+| Refresh other files from disk | Cmd/Ctrl+R |
+| Edit form values | Tab or Shift+Tab, Cmd/Ctrl+A, Cmd/Ctrl+V, Enter |
+| Return from net endpoints or a form | Esc |
+
+**Probe highlighted net across project** uses a highlighted point, a
+selected wire or an electrical label on the current drawing. The navigator
+opens the matching endpoints. When choosing a result in another file,
+the usual unsaved-changes prompt applies. Switching channels that share
+the same file keeps the current drawing and its undo history.
+
+## Building a project
+
+1. Save a native root drawing. Choose **Create project from current sheet**.
+2. In **Sheets**, use **New sheet** for a blank drawing or **Add existing**
+   for a saved one. Enter a path such as `root/clock` for a child or
+   `connectors` for a second top-level page. The parent must exist.
+3. Draw a hierarchical port or net label on the child and a named net on
+   the parent. Select the child in **Sheets** and use **Connect**. Enter the
+   local and parent names and choose the direction from the child's side.
+4. To reuse a drawing and its descendants, select it in **Sheets** and use
+   **Actions → Reuse sheet as a channel**. Enter a new path and reference
+   increment. The copy keeps the original port bindings. Change any signals
+   that should be separate with **Ports → Actions → Connect or update ports**.
+5. Check the results in **Checks**. Save the drawing before exporting.
+
+The manifest records paths relative to its directory whenever possible.
+Move the directory together with its drawings to retain those links.
+Project actions save the manifest separately from drawing edits. Saving
+normalizes a compact repeated declaration into explicit instances and
+preserves the channel index. Keep a copy of template text if you need to
+edit the original shorthand later.
+
+## Scope and connections
+
+- A regular label is local to one instance, including on flat projects.
+  A second instance of the same file starts with independent local nets.
+- Power, ground and global-label objects connect to other globally scoped
+  occurrences of the same spelling. A regular label in another instance
+  stays local. A name in `globals` makes every occurrence global.
+- Each child port binds one local scalar signal or ordered group to its
+  immediate parent's labelled signals. Ordinary child net labels may also
+  be bound explicitly. A dedicated child port without a binding produces
+  an error. Parent and child spellings may differ.
+- The directions are `in`, `out`, `inout` and `passive`. The default is
+  `passive`. A direction describes the child's interface. Electrical drive
+  comes from the actual connected pins and power flags.
+- The same label can appear at multiple locations in one drawing.
+  Bind a signal once. Use a scoped selector such as `headers/filter2:INPUT`
+  for ambiguous labels. `R201.1` addresses a project reference and
+  `headers/filter2:R1.1` addresses the original drawing reference.
+- Sheet paths are case-sensitive, use `/` between nonempty segments and
+  reserve `:` for selectors. Paths may contain up to 256 UTF-8 bytes.
+  Absolute sheet filenames and project paths support up to 2048 bytes.
+
+### Buses, groups and harnesses
+
+Use the following expressions in port bindings and net-class assignments.
+Place individual electrical labels on each conductor. An interface
+expression describes the mapping between conductors. The drawing editor
+currently displays these conductors as individual wires.
+
+| Expression | Expanded order |
+| --- | --- |
+| `D[3..0]` | `D3 D2 D1 D0` |
+| `{CLK D[0..1] EN}` | `CLK D0 D1 EN` |
+| `ADC{CLK D[0..1]}` | `ADC.CLK ADC.D0 ADC.D1` |
+| `LINK{A{P N} B{P N}}` | `LINK.A.P LINK.A.N LINK.B.P LINK.B.N` |
+| `@SPI` | Members of the project alias named `SPI` |
+
+For example, connecting `D[0..3]` to `BUS[3..0]` maps `D0` to `BUS3`.
+Quote a literal signal containing grouping punctuation with backticks.
+Spaces and commas separate group members. Empty groups, duplicate scalar
+members, alias cycles, malformed ranges and unequal widths are rejected.
+An expression is limited to 512 bytes, 4096 members and 16 nested levels.
+A scalar name can contain up to 192 bytes.
+
+## Manifest example
+
+```json
+{
+  "version": 1,
+  "sheets": [
+    { "id": "headers", "file": "headers.rooksch" },
+    {
+      "id": "headers/filter",
+      "file": "filter.rooksch",
+      "repeat": 2,
+      "offset": 100,
+      "ports": [
+        { "local": "INPUT", "parent": "IN${i}", "direction": "in" },
+        { "local": "OUTPUT", "parent": "OUT${i}", "direction": "out" }
+      ],
+      "overrides": [
+        { "reference": "R1", "field": "Value", "value": "${i}k" }
+      ]
+    }
+  ],
+  "aliases": [
+    { "name": "IO", "members": "{IN[1..2] OUT[1..2]}" }
+  ],
+  "classes": [
+    { "name": "Signal", "nets": ["headers:@IO"], "width_nm": 250000 }
+  ]
+}
+```
+
+`repeat` expands instances in one-based order. `${i}` substitutes the
+channel number in IDs, binding names, reference destinations and override
+values. Without a placeholder, a repeated ID gets the channel number
+appended. A repeated `offset` multiplies by the channel number. A single
+instance uses the given offset directly.
+
+The optional per-instance `refs` array maps original drawing references to
+unique project references. For example, `[{"from":"R1","to":"R220"}]`
+takes precedence over the offset. A mapping must retain the reference
+prefix. Multi-unit packages get one reference and their fields are updated
+together. `overrides` supports `Value`, `Footprint`, `MPN`, `DNP`,
+`ExcludeBOM` and custom field names. Boolean values use strings such as
+`"true"` or `"false"`.
+
+## Rules and checks
+
+Use **Nets → Actions** to assign classes, define differential pairs, add
+global names or author bus aliases. A class has a unique `name`, a list
+of `nets` and these optional nonnegative integer settings.
+
+| Setting | Meaning |
+| --- | --- |
+| `width_nm`, `clearance_nm` | Trace width and spacing |
+| `via_diameter_nm`, `via_drill_nm` | Via and drill diameters. Drill must be smaller than via. |
+| `impedance_ohms`, `max_length_nm` | Design targets for board layout |
+
+The optional top-level `pairs` array accepts objects like
+`{"name":"USB","positive":"root:D+","negative":"root:D-","gap_nm":160000,"skew_nm":500000}`.
+Pair members must resolve to different nets. A net can belong to one pair.
+The KiCad project carries width, clearance, via geometry and differential
+gap assignments. The JSON netlist also records impedance, maximum length
+and skew targets. Board geometry is needed to verify those targets.
+
+Project ERC checks reference collisions, missing or repeated port bindings,
+shorted top-level signals, conflicting globals, drive conflicts,
+power sources, input drive, ambiguous class selectors, conflicting rules
+and invalid pairs. Checks on each drawing still cover wiring, symbols,
+footprints and no-connect markers. A warning can identify an interface
+whose declared direction lacks a corresponding source. Run
+`--project-check` again after changing a binding.
+
+## Terminal authoring
+
+These commands create a fresh project that reuses the example drawings.
+Run them from the repository root with a new manifest path.
+
+```sh
+project=board.rookpro
+./rookcad --project-init "$project" examples/hierarchy/headers.rooksch
+./rookcad --project-add "$project" root/left examples/hierarchy/filter.rooksch 100
+./rookcad --project-connect "$project" root/left INPUT IN1 in
+./rookcad --project-connect "$project" root/left OUTPUT OUT1 out
+./rookcad --project-duplicate "$project" root/left root/right 100
+./rookcad --project-connect "$project" root/right INPUT IN2 in
+./rookcad --project-connect "$project" root/right OUTPUT OUT2 out
+./rookcad --project-field "$project" root/right R1 Value 2k
+./rookcad --project-ref "$project" root/right R1 R220
+./rookcad --project-alias "$project" INPUTS 'IN[1..2]'
+./rookcad --project-class "$project" Signal 'root:@INPUTS' 250000 200000
+./rookcad --project-check "$project"
+```
+
+The first drawing passed to `--project-init` becomes `root`. Additional
+filenames create independent top-level sheets named after their file stems.
+The commands below edit the specified manifest in place. The complete
+argument list is available with `--help`.
+
+| Command after `./rookcad` | Effect |
+| --- | --- |
+| `--project-blank DESIGN ID NEW.rooksch [OFFSET]` | Create an empty source and attach it |
+| `--project-offset DESIGN ID OFFSET` | Change the offset of one instance |
+| `--project-disconnect DESIGN CHILD LOCAL` | Remove a binding by its full local expression |
+| `--project-global DESIGN SIGNAL` | Make every occurrence global |
+| `--project-pair DESIGN PAIR POSITIVE NEGATIVE GAP_NM` | Create or update a pair |
+
+## Copies and exports
+
+Every command below requires a new output file or directory.
+
+```sh
+./rookcad --project-annotate board.rookpro unique.rookpro
+./rookcad --project-annotate board.rookpro sequential.rookpro --reset
+./rookcad --project-replace board.rookpro revised value 2k 2k2
+./rookcad --project-replace board.rookpro renamed label IN1 LEFT_INPUT
+./rookcad --project-flatten board.rookpro combined.rooksch
+./rookcad --project-bundle board.rookpro board-output
+```
+
+- **Annotation** preserves locked packages. By default it keeps unique
+  references and repairs collisions. `--reset` numbers unlocked packages
+  sequentially by prefix. The new manifest still points at the original
+  drawings.
+- **Replace** creates a portable directory containing `Project.rookpro` and
+  one drawing per distinct source. Choose `value`, `label`, `footprint`,
+  `mpn`, `note`, `custom` or `all`. Matching is exact and case-sensitive
+  unless `--contains` requests substring replacement. Reference numbers
+  have separate commands. A label change updates bindings and selectors.
+  If connectivity changes, the copy is discarded.
+- **Flatten** packs drawings on one canvas with qualified local net names.
+  It verifies a one-to-one mapping between the original and flattened
+  connections. A qualified name must fit a 192-byte label. Name collisions,
+  coordinate overflow and excess single-sheet geometry fail the export.
+- **KiCad bundle** uses a new directory, includes each instance as a distinct
+  downstream sheet, and checks the combined circuit and footprints first.
+  The combined model must fit single-sheet limits. A flat design with
+  multiple top-level sheets gets a generated root page. Native project
+  buses become ordered scalar sheet pins. Shared native drawings remain
+  separate downstream pages so each can carry its own values.
+- **Project PDF** uses `--project-pdf DESIGN.rookpro NEW.pdf` to print all
+  instances with their resolved references and values.
+
+The project format supports 4096 sheet instances, 65536 physical symbol
+units and up to one million expanded port bindings. The navigator displays
+up to 65536 rows per tab. Headless checks count all issues and print the
+first 100000 diagnostics. Project files have a 16 MiB limit. Unknown schema
+fields are rejected to protect settings written by newer versions.
