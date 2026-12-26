@@ -102,9 +102,23 @@ fn rows() -> Rows {
     Rows { positions: [], functions: [], count: [0; 4], longest: [0; 4], edge: [0; 4], fixed: [false; 4] }
 }
 
-fn parse_row(s: &mut Symbol, r: &mut Rows, row: &csv.Record, h: &Header, err: &mut CsvIssue) -> bool {
+fn csv_kind(value: &[u8], electrical: bool) -> u8 {
+    if value.len() > 32 { return 255 }
+    var key: [u8; ..32] = []
+    for c in value { key.push(if c == b' ' || c == b'-' { b'_' } else { str.lower(c) }).unwrap() }
+    if !electrical { return shape(&key).unwrap_or(255) }
+    if str.eq(&key, "power_input") { return SUPPLY }
+    if str.eq(&key, "power_output") { return SOURCE }
+    if str.eq(&key, "nc") { return UNCONNECTED }
+    if str.eq(&key, "i/o") || str.eq(&key, "bidi") { return BIDIR }
+    role(&key).unwrap_or(255)
+}
+
+type PinIndex = [map.Slot<&[u8], usize>; >..]
+
+fn parse_row(s: &mut Symbol, r: &mut Rows, row: &csv.Record, h: &Header, err: &mut CsvIssue, fallback: u32) -> bool {
     let unit_text = cell(row, h[UNIT])
-    let unit = if unit_text.len() == 0 { if h[UNIT] == sx.NONE { s.unit as u32 } else { 1 } } else { str.parse_u32(unit_text).unwrap_or(65536) }
+    let unit = if unit_text.len() == 0 { fallback } else { str.parse_u32(unit_text).unwrap_or(65536) }
     if unit > 65535 { return issue(err, "Invalid unit number") }
     s.units = s.units.max(unit as u16)
     let selected = unit == 0 || unit as u16 == s.unit
@@ -118,8 +132,8 @@ fn parse_row(s: &mut Symbol, r: &mut Rows, row: &csv.Record, h: &Header, err: &m
         match csv.text(csv.at(row, h[NAME]).unwrap(), &mut buffer) { Some(v) => v, None => return issue(err, "Pin name is too long") }
     }
     if name.len() > 128 || !one_line(name) { return issue(err, "Use a single-line pin name of at most 128 bytes") }
-    let electrical = if kind.len() == 0 { PASSIVE } else { role(kind).unwrap_or(255) }
-    let style = if form.len() == 0 { LINE } else { shape(form).unwrap_or(255) }
+    let electrical = if kind.len() == 0 { PASSIVE } else { csv_kind(kind, true) }
+    let style = if form.len() == 0 { LINE } else { csv_kind(form, false) }
     if electrical == 255 { return issue(err, "Unknown electrical pin type") }
     if style == 255 { return issue(err, "Unknown pin shape") }
     if alternate.len() > 0 {
@@ -172,6 +186,35 @@ fn parse_row(s: &mut Symbol, r: &mut Rows, row: &csv.Record, h: &Header, err: &m
     true
 }
 
+// Partial spreadsheet edits retain unspecified properties by pad number.
+// Supplying a side explicitly requests layout on that side. A complete
+// exported table always supplies the original coordinates and orientation.
+fn preserve_pins(s: &mut Symbol, old: &Symbol, rows: &mut Rows, h: &Header) {
+    var ids: PinIndex = []
+    for i in 0..old.pins.len() { let _ = map.insert(&mut ids, &old.pins[i].number, i) }
+    for k in 0..rows.positions.len() {
+        let row = rows.positions[k]
+        for j in row.start..row.end {
+            let id = match map.get(&ids, &s.pins[j].number) { Some(v) => v, None => continue }
+            let saved = &old.pins[id]
+            if h[NAME] == sx.NONE { s.pins[j].name = saved.name }
+            if h[TYPE] == sx.NONE { s.pins[j].role = saved.role }
+            if h[SHAPE] == sx.NONE { s.pins[j].shape = saved.shape }
+            if h[HIDE] == sx.NONE { s.pins[j].hidden = saved.hidden }
+            if h[LENGTH] == sx.NONE { s.pins[j].length = saved.length }
+            if h[SIDE] == sx.NONE {
+                s.pins[j].angle = saved.angle
+                if !row.explicit {
+                    s.pins[j].at = saved.at
+                    rows.positions[k].explicit = true
+                }
+            }
+        }
+    }
+    rows.count = [0; 4]
+    for v in &rows.positions { rows.count[(s.pins[v.start].angle / 90) as usize] += 1 }
+}
+
 fn positions(s: &mut Symbol, r: &Rows, build: bool, err: &mut CsvIssue) -> bool {
     // All four sides use a 100 mil pitch and a 50 mil half-step so the
     // anchors stay on the standard grid with even and odd pin counts.
@@ -180,6 +223,17 @@ fn positions(s: &mut Symbol, r: &Rows, build: bool, err: &mut CsvIssue) -> bool 
     var edges = [-width, height, width, -height]
     for i in 0..4 {
         if r.fixed[i] { edges[i] = r.edge[i] }
+    }
+    if !build && s.body_strokes > 0 {
+        let a = s.strokes[0].a
+        edges = [a.x, a.y, a.x, a.y]
+        for i in 0..s.body_strokes {
+            let l = s.strokes[i]
+            edges[0] = edges[0].min(l.a.x).min(l.b.x)
+            edges[1] = edges[1].max(l.a.y).max(l.b.y)
+            edges[2] = edges[2].max(l.a.x).max(l.b.x)
+            edges[3] = edges[3].min(l.a.y).min(l.b.y)
+        }
     }
     if edges[0] >= edges[2] || edges[3] >= edges[1] {
         // Nonrectangular layouts can still be imported at explicit locations.
@@ -243,6 +297,16 @@ fn functions(s: &mut Symbol, src: &Symbol, rows: &Rows, preserve: bool, err: &mu
     true
 }
 
+fn pin_delimiter(bytes: &[u8]) -> u8 {
+    var quoted = false
+    for ch in bytes {
+        if ch == 10 || ch == 13 { break }
+        if ch == 34 { quoted = !quoted }
+        if !quoted && (ch == 9 || ch == 44 || ch == 59) { return ch }
+    }
+    44
+}
+
 // Pass build=false to keep the drawing and replace the pin table of an
 // existing unit. All changes are staged until validation succeeds.
 pub fn import_pins(dst: &mut Symbol, bytes: &[u8], name: &[u8], prefix: &[u8], unit: u16, build: bool, err: &mut CsvIssue) -> bool {
@@ -259,11 +323,17 @@ pub fn import_pins(dst: &mut Symbol, bytes: &[u8], name: &[u8], prefix: &[u8], u
         s.prefix.extend(prefix)
         s.unit = unit
     } else {
+        if dst.body_strokes > dst.strokes.len() { return issue(err, "Invalid drawing boundary") }
+        for p in &dst.pins {
+            if p.angle >= 360 || p.angle % 90 != 0 { return issue(err, "Invalid existing pin angle") }
+        }
         if !copy(&mut s, dst) { return issue(err, "The existing definition is too large") }
         s.pins.clear()
         s.alternates.clear()
     }
-    var reader = csv.reader_with(bytes, csv.Options { trim: true, skip_empty: true, ..csv.RFC4180 })
+    let first: usize = if str.starts_with(bytes, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let input = &bytes[first..bytes.len()]
+    var reader = csv.reader_with(input, csv.Options { delimiter: pin_delimiter(input), trim: true, skip_empty: true, ..csv.RFC4180 })
     let header = match csv.next_record(&mut reader) { Ok(Some(v)) => v, _ => return issue(err, "Missing CSV header") }
     let h = match columns(&header) { Some(h) => h, None => return issue(err, "Use unique columns, including number and optional paired x_mm,y_mm") }
     var r = rows()
@@ -274,7 +344,11 @@ pub fn import_pins(dst: &mut Symbol, bytes: &[u8], name: &[u8], prefix: &[u8], u
             Err(_) => return issue(err, "Malformed CSV row"),
         }
         if csv.len(&row) != csv.len(&header) { return issue(err, "Row and header have different field counts") }
-        if !parse_row(&mut s, &mut r, &row, &h, err) { return false }
+        if !parse_row(&mut s, &mut r, &row, &h, err, if build { 1 } else { dst.unit as u32 }) { return false }
+    }
+    if !build {
+        s.units = dst.units
+        preserve_pins(&mut s, dst, &mut r, &h)
     }
     if s.unit > s.units || s.pins.len() == 0 { return issue(err, "No pins for the selected unit") }
     if !positions(&mut s, &r, build, err) || !functions(&mut s, dst, &r, !build && h[ALTERNATE] == sx.NONE, err) { return false }

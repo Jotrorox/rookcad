@@ -342,3 +342,55 @@ fn symbol_writer_preserves_shared_native_art_unknown_fields_and_derived_values()
     assert(!sy.write(&lib, &s, true) && sy.current(&lib, broken))
     dir.remove_all(&root).unwrap()
 }
+
+#[test]
+fn symbol_csv_accepts_spreadsheets_and_preserves_partial_edits() {
+    var s = sy.empty()
+    let sheet = b"\xEF\xBB\xBFnumber\tname\ttype\tside\tshape\tlength_mm\thidden\tunit\nA1\tIO\tI/O\tT\tinverted clock\t1.27\tyes\t2\nB4\tVDD\tPower input\tL\tline\t2.54\tno\t2"
+    assert(sy.from_csv(&mut s, sheet, "Adapter", "IC", 2))
+    assert(s.pins[0].role == sy.BIDIR && s.pins[1].role == sy.SUPPLY && s.pins[0].angle == 270)
+    assert(s.pins[0].shape == sy.INVERTED_CLOCK && s.pins[0].hidden && s.pins[0].length == 1270000)
+    let before = s.pins[0].at
+    assert(sy.edit_csv(&mut s, "number;name\nB4;Supply\nA1;DATA\n"))
+    assert(s.unit == 2 && s.units == 2 && s.pins[1].at.x == before.x && s.pins[1].at.y == before.y)
+    assert(s.pins[1].angle == 270 && s.pins[1].hidden && s.pins[1].length == 1270000 && s.pins[1].role == sy.BIDIR)
+    assert(s.pins[1].shape == sy.INVERTED_CLOCK && str.eq(&s.pins[1].name, "DATA"))
+    assert(!sy.from_csv(&mut s, "number\n2", "Adapter", "IC", 2))
+    var tree = sx.tree()
+    assert(sx.parse(&mut tree, "(symbol \"P\" (property \"Reference\" \"U?\"))"))
+    assert(sy.parse_node(&mut s, &tree, sx.ROOT, sx.ROOT, 1, 1) && str.eq(&s.prefix, "U"))
+}
+
+#[test]
+fn symbol_writer_emits_body_styles_and_groups_alternates_by_pin() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-styles-", &mut root).unwrap()
+    var path_name: [u8; >..] = []
+    path.join(&mut path_name, &root, "Styles.kicad_sym")
+    var s = sy.empty()
+    var b = sy.book()
+    let csv = "number,name,alternate_of\nA,Input,\nB,Output,\n,AltB,B\n,AltA,A\n,OtherB,B\n"
+    assert(sy.from_csv(&mut s, csv, "Multiple", "U", 1))
+    s.styles = 2
+    assert(sy.add_unit(&mut b, &s))
+    s.style = 2
+    s.pins[0].shape = sy.CLOCK
+    assert(sy.add_unit(&mut b, &s) && sy.write_book(&path_name, &b, false))
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&path_name, &mut bytes).unwrap()
+    assert(str.contains(&bytes, "(body_styles demorgan)"))
+    assert(sy.load_file(&mut s, &path_name, "Multiple", 1, 2))
+    assert(s.alternates.len() == 3 && s.alternates[0].pin == 0 && str.eq(&s.alternates[1].name, "AltB"))
+    assert(s.pins[0].shape == sy.CLOCK)
+    s.styles = 3
+    s.style = 3
+    s.pins[0].shape = sy.INVERTED
+    assert(sy.write(&path_name, &s, true))
+    assert(sy.load_file(&mut s, &path_name, "Multiple", 1, 1) && s.styles == 3 && s.pins[0].shape == sy.LINE)
+    assert(sy.load_file(&mut s, &path_name, "Multiple", 1, 2) && s.pins[0].shape == sy.CLOCK)
+    assert(sy.load_file(&mut s, &path_name, "Multiple", 1, 3) && s.pins[0].shape == sy.INVERTED)
+    var tree = sx.tree()
+    assert(sx.parse(&mut tree, "(symbol \"Shared\" (body_styles \"Standard\" \"Second\" \"Third\") (symbol \"Shared_1_0\" (pin input line (at 0 0) (length 1.27) (number \"1\"))))"))
+    assert(sy.parse_node(&mut s, &tree, sx.ROOT, sx.ROOT, 1, 3) && s.styles == 3 && s.pins.len() == 1)
+    dir.remove_all(&root).unwrap()
+}

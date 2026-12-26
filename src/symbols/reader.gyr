@@ -46,9 +46,12 @@ fn read_pin(s: &mut Symbol, t: &sx.Tree, id: usize) -> bool {
 
 fn property(s: &mut Symbol, key: &[u8], value: &[u8]) -> bool {
     if str.eq(key, "Reference") {
-        if value.len() > 16 { return false }
+        // Some stock libraries retain the trailing unannotated designator.
+        // Store the prefix alone so placement can assign a reference number.
+        let n = if str.ends_with(value, "?") { value.len() - 1 } else { value.len() }
+        if n > 16 { return false }
         s.prefix.clear()
-        s.prefix.extend(value)
+        s.prefix.extend(&value[0..n])
     } else if str.eq(key, "Value") {
         if value.len() > 192 { return false }
         s.value.clear()
@@ -114,6 +117,22 @@ fn read_body(s: &mut Symbol, t: &sx.Tree, id: usize) -> bool {
     true
 }
 
+// KiCad 10 records either a De Morgan pair or a sequence of style names
+// on the parent. Shared-only drawings need not have an explicit body for
+// every advertised style.
+fn style_count(t: &sx.Tree, id: usize) -> u16 {
+    if id == sx.NONE { return 0 }
+    var k = sx.nth(t, id, 1)
+    if str.eq(sx.text(t, k), "demorgan") && sx.next(t, k) == sx.NONE { return 2 }
+    var n: u16 = 0
+    while k != sx.NONE {
+        if n == 65535 || sx.list(t, k) || sx.text(t, k).len() == 0 { return 0 }
+        n += 1
+        k = sx.next(t, k)
+    }
+    n
+}
+
 fn read_definition(s: &mut Symbol, t: &sx.Tree, id: usize, bodies: bool) -> bool {
     var k = sx.first(t, id)
     while k != sx.NONE {
@@ -124,6 +143,8 @@ fn read_definition(s: &mut Symbol, t: &sx.Tree, id: usize, bodies: bool) -> bool
             s.styles = s.styles.max(style)
             // Unit or style zero contributes to every variant.
             if bodies && (unit == 0 || unit == s.unit) && (style == 0 || style == s.style) && !read_body(s, t, k) { return false }
+        } else if str.eq(kind, "body_styles") {
+            s.styles = s.styles.max(style_count(t, k))
         } else if str.eq(kind, "property") {
             if !property(s, sx.arg(t, k, 1), sx.arg(t, k, 2)) { return false }
         } else if str.eq(kind, "pin_names") {
