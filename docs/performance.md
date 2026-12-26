@@ -305,30 +305,36 @@ oldest transactions before the normal 31-step limit.
 
 ## Reproduce
 
-From the repository root with the sibling Gyr toolchain, run
+Build the local compiler using the [setup instructions](../README.md).
+From the repository root, run
 
 ```sh
-../gyr/build/gyr build --locked --release -o build/rookcad
-ROOKCAD_TEST_BIN="$PWD/build/rookcad" ../gyr/build/gyr test
-../gyr/build/gyr run --gpu-debug . -- --smoke
-../gyr/build/gyr run --gpu-debug --shader-engine spirv . -- --gpu-test
-../gyr/build/gyr run . -- --benchmark
-../gyr/build/gyr build --locked -o build/rookcad-dev
+mkdir -p build
+gyr=.gyr/compiler/build/gyr
+"$gyr" build tools/check-coordinates.gyr --locked --host native --release -o build/coordinates
+build/coordinates
+"$gyr" build --locked --release -o build/rookcad
+ROOKCAD_TEST_BIN="$PWD/build/rookcad" "$gyr" test --locked --until 180s
+"$gyr" run --gpu-debug . -- --smoke
+"$gyr" run --gpu-debug --shader-engine spirv . -- --gpu-test
+"$gyr" run . -- --benchmark
+"$gyr" build --locked -o build/rookcad-dev
 /usr/bin/time -l build/rookcad-dev --stress-benchmark
 build/rookcad --trace-short
 build/rookcad --trace
 build/rookcad --trace-window
 build/rookcad --trace-window --fastest
 build/rookcad --trace-window --fastest --fullscreen
-../gyr/build/gyr prof --gpu -o build/gpu-frames.txt . -- --trace-short
-../gyr/build/gyr prof --gpu -o build/gpu-frames-sustained.txt . -- --trace
-../gyr/build/gyr run --shader-engine spirv . -- --benchmark
-../gyr/build/gyr check --locked --host linux-x86_64
-../gyr/build/gyr check --locked --host windows-x86_64
+"$gyr" prof --gpu -o build/gpu-frames.txt . -- --trace-short
+"$gyr" prof --gpu -o build/gpu-frames-sustained.txt . -- --trace
+"$gyr" run --shader-engine spirv . -- --benchmark
+"$gyr" check --locked --host linux-x86_64
+"$gyr" check --locked --host windows-x86_64
 ```
 
-All 74 tests passed with KiCad on PATH and the packaged executable set via
-`ROOKCAD_TEST_BIN`. The native smoke replay covers drag, undo, search,
+The coordinate probe exercises optimized signed comparisons at each sheet
+edge, on the axes and just beyond the allowed range. Keep KiCad and ngspice
+on PATH for the external checks. The native smoke replay covers drag, undo, search,
 mirror, pin checks, no-connect, redo, group selection, zoom, inline editing
 and custom fields. The macOS window backend exposes Metal. The offscreen
 tests run on Metal and MoltenVK and compare readback at the origin and

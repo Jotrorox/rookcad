@@ -24,7 +24,9 @@ The [build script](tools/build-gyr.sh) makes a local compiler under
 `.gyr/compiler`. The [patch](tools/gyr-desktop.patch) raises the analysis
 limits needed by this application. It also checks for event registrations
 and executor spawns before tracing potential waiters through the entire
-call graph. The original source tree stays unchanged.
+call graph. It preserves signed coordinate comparisons in optimized builds
+when the compiler inlines a point on an axis. The original source tree
+stays unchanged.
 Keep the source directory in place because the compiler uses its libraries.
 For a compatible existing Gyr checkout, supply its path to the script and
 skip the clone and checkout steps.
@@ -76,6 +78,8 @@ a pin list, a JSON netlist and a manifest.
 ## Verify the build
 
 ```sh
+.gyr/compiler/build/gyr build tools/check-coordinates.gyr --host native --locked --release -o .gyr/coordinates
+.gyr/coordinates
 ROOKCAD_TEST_BIN="$PWD/rookcad" .gyr/compiler/build/gyr test --locked --until 180s
 ./rookcad --gpu-test
 ./rookcad --smoke
