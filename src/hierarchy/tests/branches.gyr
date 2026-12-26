@@ -1,0 +1,64 @@
+use hierarchy as h
+use circuit as c
+use editor as ed
+use project
+use str
+use os.temp
+use os.dir
+use os.file
+
+#[test]
+fn hierarchy_relocate_and_detach_reindex_nested_project() {
+    var p = h.empty()
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro"))
+    assert(h.set_pair(&mut p, "Signals", "headers/filter1:INPUT", "headers/filter2:INPUT", 180000))
+    assert(h.set_ref(&mut p, 2, "R1", "R987"))
+    assert(h.compile(&mut p) && p.errors == 0)
+    assert(!h.rename_sheet(&mut p, 1, "headers/filter2") && p.compiled)
+    assert(!h.rename_sheet(&mut p, 1, "other") && p.compiled)
+    assert(!h.rename_sheet(&mut p, 0, "headers/filter2/top") && p.compiled)
+    assert(!h.detach_sheet(&mut p, 0) && p.compiled && p.sheets.len() == 3)
+    assert(h.rename_sheet(&mut p, 0, "front") && !p.compiled)
+    assert(str.eq(&p.assignments[0].signal, "front:@IO"))
+    assert(str.eq(&p.pairs[0].positive, "front/filter1:INPUT") && str.eq(&p.pairs[0].negative, "front/filter2:INPUT"))
+    assert(h.compile(&mut p) && p.errors == 0 && h.find_net(&p, "front/filter2:INPUT").is_some())
+    assert(h.detach_sheet(&mut p, 1))
+    assert(p.pairs.len() == 0 && p.ports.len() == 2 && p.ports[0].sheet == 1 && p.refs[0].sheet == 1)
+    assert(p.overrides.len() == 1 && p.overrides[0].sheet == 1 && str.eq(&p.overrides[0].value, "2k"))
+    assert(h.compile(&mut p) && p.errors == 0 && h.find_net(&p, "R987.1").is_some())
+    let shared_file = p.sheets[1].file
+    assert(h.add_sheet(&mut p, "back", "examples/hierarchy/headers.rooksch", 300))
+    assert(h.rename_sheet(&mut p, 1, "back/right") && p.sheets[1].parent == 2)
+    assert(h.compile(&mut p) && p.errors == 0)
+    assert(h.find_net(&p, "R987.1").unwrap() == h.find_net(&p, "back:IN2").unwrap())
+    assert(h.detach_sheet(&mut p, 2) && p.sheets.len() == 1 && p.overrides.len() == 0 && p.refs.len() == 0)
+    assert(file.is_file(&shared_file) && p.ports.len() == 0)
+    assert(h.compile(&mut p) && p.errors == 0)
+}
+
+#[test]
+fn hierarchy_branch_forms_keep_active_channel_and_original_drawings() {
+    var p = h.empty()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-branch-", &mut folder).unwrap()
+    var name: h.Path = []
+    name.extend(&folder)
+    name.extend("/branch.rookpro")
+    assert(h.load(&mut p, "examples/hierarchy/filters.rookpro") && h.write(&p, &name) && h.load(&mut p, &name))
+    var e = ed.init()
+    ed.resize(&mut e, 1280.0, 900.0, 1.0)
+    assert(project.load(&mut e.sheet, &p.sheets[2].file))
+    ed.reset(&mut e)
+    e.path = p.sheets[2].file
+    e.hierarchy.manifest = p.manifest
+    e.hierarchy.active = p.sheets[2].id
+    assert(h.refresh_view(&mut e, false) && e.row == 2)
+    assert(h.start_form(&mut e, ed.H_RENAME, ""))
+    ed.hierarchy_text(&mut e, "headers/right")
+    assert(h.submit_form(&mut e) && str.eq(&e.hierarchy.active, "headers/right"))
+    assert(h.load(&mut p, &name) && str.eq(&p.sheets[2].id, "headers/right"))
+    assert(h.start_form(&mut e, ed.H_DETACH, "") && h.submit_form(&mut e))
+    assert(h.load(&mut p, &name) && p.sheets.len() == 2 && p.ports.len() == 2)
+    assert(file.is_file(&e.path) && !ed.dirty(&e) && str.eq(&e.hierarchy.active, "headers/filter1"))
+    dir.remove_all(&folder).unwrap()
+}

@@ -1,0 +1,88 @@
+use str
+
+fn scoped_to(selector: &[u8], id: &[u8]) -> bool {
+    if let Some(k) = str.find(selector, 58) { return belongs(id, &selector[0..k]) }
+    false
+}
+
+// Re-index the manifest in one transaction. Drawings and their object IDs
+// are untouched, including files used by several independent instances.
+fn revise_branch(src: &Project, dst: &mut Project, sheet: usize, name: &[u8], remove: bool) -> bool {
+    if sheet >= src.sheets.len() { return fail(dst, "Unknown project sheet") }
+    let old = &src.sheets[sheet].id
+    if !remove && (!valid_id(name) || belongs(old, name)) {
+        return fail(dst, "Choose a new path outside the branch being moved")
+    }
+    dst.manifest = src.manifest
+    dst.bytes = src.bytes
+    dst.changed = src.changed
+    var index: [usize; >..] = []
+    for i in 0..src.sheets.len() {
+        let v = &src.sheets[i]
+        var id = v.id
+        if in_subtree(src, sheet, i) {
+            if remove { index.push(NONE)
+                continue }
+            if !prefixed(&mut id, old, name) { return fail(dst, "New sheet path too long") }
+        }
+        index.push(dst.sheets.len())
+        if !insert_sheet(dst, &id, v.file, v.offset, v.channel) { return false }
+    }
+    if dst.sheets.len() == 0 { return fail(dst, "Keep at least one top-level drawing in the project") }
+    for i in 0..dst.sheets.len() { if !find_parent(dst, i) { return false } }
+    for i in 0..src.ports.len() {
+        var port = src.ports[i]
+        port.sheet = index[port.sheet]
+        if port.sheet == NONE { continue }
+        if dst.sheets[port.sheet].parent == NONE {
+            return fail(dst, "Disconnect the branch's parent bindings before making it a top-level sheet")
+        }
+        dst.ports.push(port)
+    }
+    for i in 0..src.refs.len() {
+        var item = src.refs[i]
+        item.sheet = index[item.sheet]
+        if item.sheet != NONE { dst.refs.push(item) }
+    }
+    for i in 0..src.overrides.len() {
+        var item = src.overrides[i]
+        item.sheet = index[item.sheet]
+        if item.sheet != NONE { dst.overrides.push(item) }
+    }
+    for item in &src.globals { dst.globals.push(item) }
+    for item in &src.aliases { dst.aliases.push(item) }
+    for item in &src.classes { dst.classes.push(item) }
+    for i in 0..src.assignments.len() {
+        var rule = src.assignments[i]
+        if scoped_to(&rule.signal, old) {
+            if remove { continue }
+            if !prefixed(&mut rule.signal, old, name) { return fail(dst, "Revised net selector too long") }
+        }
+        dst.assignments.push(rule)
+    }
+    for i in 0..src.pairs.len() {
+        var pair = src.pairs[i]
+        let a = scoped_to(&pair.positive, old)
+        let b = scoped_to(&pair.negative, old)
+        if remove && (a || b) { continue }
+        if (a && !prefixed(&mut pair.positive, old, name)) || (b && !prefixed(&mut pair.negative, old, name)) {
+            return fail(dst, "Revised pair selector too long")
+        }
+        dst.pairs.push(pair)
+    }
+    true
+}
+
+pub fn rename_sheet(p: &mut Project, sheet: usize, name: &[u8]) -> bool {
+    var staged = empty()
+    if !revise_branch(p, &mut staged, sheet, name, false) { return fail(p, &staged.error) }
+    copy_manifest(p, &staged)
+    true
+}
+
+pub fn detach_sheet(p: &mut Project, sheet: usize) -> bool {
+    var staged = empty()
+    if !revise_branch(p, &mut staged, sheet, "", true) { return fail(p, &staged.error) }
+    copy_manifest(p, &staged)
+    true
+}

@@ -88,6 +88,18 @@ the same file keeps the current drawing and its undo history.
    that should be separate with **Ports → Actions → Connect or update ports**.
 5. Check the results in **Checks**. Save the drawing before exporting.
 
+Use **Sheets → Actions → Rename or move sheet branch** to change a path
+and its descendants together. Scoped class and pair assignments follow
+the branch. Moving a branch under another parent reuses its port names
+there. Disconnect its parent bindings before making it a top-level page.
+After moving a branch, update any placed sheet blocks that refer to its
+previous name.
+
+**Detach sheet branch** removes the selected instance, its descendants,
+their bindings, overrides and scoped constraints from the manifest. The
+source drawings stay on disk. A branch shared by other instances remains
+available to those instances. Keep at least one top-level page.
+
 The manifest records paths relative to its directory whenever possible.
 Move the directory together with its drawings to retain those links.
 Project actions save the manifest separately from drawing edits. Saving
@@ -277,6 +289,8 @@ argument list is available with `--help`.
 | --- | --- |
 | `--project-blank DESIGN ID NEW.rooksch [OFFSET]` | Create an empty source and attach it |
 | `--project-offset DESIGN ID OFFSET` | Change the offset of one instance |
+| `--project-rename DESIGN ID NEW_ID` | Rename a branch or move it to a new parent |
+| `--project-detach DESIGN ID` | Detach a branch while keeping its source files |
 | `--project-disconnect DESIGN CHILD LOCAL` | Remove a binding by its full local expression |
 | `--project-global DESIGN SIGNAL` | Make every occurrence global |
 | `--project-pair DESIGN PAIR POSITIVE NEGATIVE GAP_NM` | Create or update a pair |
