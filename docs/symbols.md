@@ -136,8 +136,10 @@ drawing intact and reports the failing row.
 A library update preserves unrelated entries. A properties-only edit keeps
 the original drawing records. When possible, unchanged KiCad primitives,
 property positioning and pin styling survive an in-place drawing edit. New
-or modified curves are saved as line segments. The editor displays outlines
-and basic text and does not reproduce every KiCad fill or font setting.
+or modified outlines are saved as native rectangles, circles or arcs when
+they can be reconstructed exactly. Other paths are saved as polylines. The
+editor displays outlines and basic text and does not reproduce every KiCad
+fill or font setting.
 Updating an inherited symbol's drawing in place is disabled to keep its
 parent relationship intact. Use a new name or a new library to save an
 independent drawing. Each saved unit needs unique, nonempty pin numbers.

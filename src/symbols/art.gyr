@@ -1,0 +1,116 @@
+use fmt.{Writer, add_str}
+
+// The editor caches line segments for rendering and hit testing. Recover
+// native KiCad objects only when the reader produces the exact same
+// segments at nanometre precision. A partially edited arc stays a path.
+fn matches_segments(s: &Symbol, first: usize, n: usize, traced: &Symbol) -> bool {
+    if traced.strokes.len() != n { return false }
+    for i in 0..n {
+        if !same_line(s.strokes[first + i], traced.strokes[i]) { return false }
+    }
+    true
+}
+
+fn art_finish(w: &mut Writer, width: i64) {
+    add_str(w, " (stroke (width ")
+    mm(w, width)
+    add_str(w, ") (type default)) (fill (type none)))")
+}
+
+fn write_loop(w: &mut Writer, s: &Symbol, first: usize, n: usize) -> bool {
+    if n < 4 || n > 256 { return false }
+    let a = s.strokes[first].a
+    let width = s.strokes[first].width
+    var traced = empty()
+    if n == 4 {
+        let b = s.strokes[first + 2].a
+        if rectangle(&mut traced, a, b, width) && matches_segments(s, first, n, &traced) {
+            add_str(w, "\n      (rectangle (start ")
+            xy(w, a)
+            add_str(w, ") (end ")
+            xy(w, b)
+            add_str(w, ")")
+            art_finish(w, width)
+            return true
+        }
+        traced.strokes.clear()
+    }
+    // A circle has equal angular steps. The centroid of its vertices is
+    // the centre even when there is no vertex exactly opposite the first.
+    var x: i64 = 0
+    var y: i64 = 0
+    for i in first..first + n {
+        x += s.strokes[i].a.x
+        y += s.strokes[i].a.y
+    }
+    let center = point((x as f64 / n as f64).round() as i64, (y as f64 / n as f64).round() as i64)
+    let r = a.x - center.x
+    if a.y != center.y || !circle(&mut traced, center, r, width) || !matches_segments(s, first, n, &traced) { return false }
+    add_str(w, "\n      (circle (center ")
+    xy(w, center)
+    add_str(w, ") (radius ")
+    mm(w, r)
+    add_str(w, ")")
+    art_finish(w, width)
+    true
+}
+
+fn write_sweep(w: &mut Writer, s: &Symbol, first: usize, n: usize) -> bool {
+    if n < 4 || n > 256 { return false }
+    let a = s.strokes[first].a
+    let b = s.strokes[first + n - 1].b
+    let width = s.strokes[first].width
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let x = a.x + b.x
+    let y = a.y + b.y
+    // Semicircles can have an odd number of chords and no sample at the
+    // midpoint. Also test real samples for general three-point sweeps.
+    let points = [
+        point((x + dy) / 2, (y - dx) / 2), point((x - dy) / 2, (y + dx) / 2),
+        s.strokes[first + n / 2].a, s.strokes[first + n / 4].a, s.strokes[first + 3 * n / 4].a,
+    ]
+    var traced = empty()
+    for mid in points {
+        traced.strokes.clear()
+        if !in_range(mid) || !arc(&mut traced, a, mid, b, width) || !matches_segments(s, first, n, &traced) { continue }
+        add_str(w, "\n      (arc (start ")
+        xy(w, a)
+        add_str(w, ") (mid ")
+        xy(w, mid)
+        add_str(w, ") (end ")
+        xy(w, b)
+        add_str(w, ")")
+        art_finish(w, width)
+        return true
+    }
+    false
+}
+
+fn write_art(w: &mut Writer, s: &Symbol, first: usize, end: usize) {
+    var i = first
+    while i < end {
+        let line = s.strokes[i]
+        var last = i + 1
+        while last < end && last - i < 1024 && s.strokes[last].width == line.width &&
+            !same_point(line.a, s.strokes[last - 1].b) && same_point(s.strokes[last - 1].b, s.strokes[last].a) {
+            last += 1
+        }
+        if last == i + 1 { write_line(w, line) }
+        else {
+            let looped = same_point(line.a, s.strokes[last - 1].b)
+            let shape = if looped { write_loop(w, s, i, last - i) } else { write_sweep(w, s, i, last - i) }
+            if !shape {
+                add_str(w, "\n      (polyline (pts (xy ")
+                xy(w, line.a)
+                for k in i..last {
+                    add_str(w, ") (xy ")
+                    xy(w, s.strokes[k].b)
+                }
+                add_str(w, "))")
+                art_finish(w, line.width)
+            }
+        }
+        i = last
+    }
+}
