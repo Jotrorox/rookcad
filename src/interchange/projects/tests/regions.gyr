@@ -1,0 +1,75 @@
+use hierarchy as h
+use circuit as c
+use drawing as dr
+use project
+use interchange.projects as kp
+use os.dir
+use os.temp
+use str
+use fmt
+
+fn exercise_region(p: &mut h.Project) {
+    var s = c.empty()
+    assert(project.load(&mut s, &p.sheets[0].file))
+    var boundary = c.NONE
+    var marker = c.NONE
+    for i in 0..s.parts.len() {
+        let v = &s.parts[i]
+        if dr.class_flag(v) { marker = i }
+        if dr.rule_area(v) { boundary = i }
+    }
+    assert(boundary < s.parts.len() && marker < s.parts.len())
+    s.parts[boundary].at.y += 45720000
+    assert(h.compile_active(p, 0, &s))
+    assert(p.errors == 1 && str.contains(&p.issues[0].message, "Detached net class flag"))
+    s.parts[marker].at.y += 45720000
+    assert(h.compile_active(p, 0, &s))
+    verify_flags(p, true)
+    s.parts[boundary].at.y += 30000000
+    s.parts[marker].at.y += 30000000
+    assert(h.compile_active(p, 0, &s))
+    assert(p.errors == 0 && p.warnings == 1 && str.contains(&p.issues[0].message, "No nets in rule area"))
+    assert(h.compile(p))
+    verify_flags(p, false)
+}
+
+#[test]
+fn kicad_area_follows_crossing_wire_and_exports_reusable_class_geometry() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-region-", &mut root).unwrap()
+    flag_project(&root)
+    let main = import_path(&root, "main.kicad_sch")
+    swap_bus_text(&main, "(at 76.2 50.8 0)(length 3.81)", "(at 76.2 48 0)(length 3.81)")
+    swap_bus_text(&main, "(paper \"A4\")", "(paper \"A4\")(rule_area(polyline(pts(xy 76.2 48)(xy 80 48)(xy 80 55)(xy 76.2 55)(xy 76.2 48))(stroke(width 0)(type dash))(fill(type none))(uuid \"10000000-0000-4000-8000-000000000076\")))")
+    var result = kp.empty()
+    let ok = kp.convert(&mut result, &main, &import_path(&root, "native"))
+    if !ok || result.report.warnings > 0 { fmt.println("Area import {}", &result.report.message) }
+    assert(ok && result.report.warnings == 0)
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    verify_flags(&p, false)
+    exercise_region(&mut p)
+    let bundle = import_path(&root, "out")
+    assert(h.bundle(&mut p, &bundle))
+    check_class_export(&bundle)
+    let copy = import_path(&bundle, "RookCAD.kicad_sch")
+    assert(kp.convert(&mut result, &copy, &import_path(&root, "again")))
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    verify_flags(&p, false)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn region_intersecting_bus_applies_once_per_member() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-bus-region-", &mut root).unwrap()
+    let source = import_path(&root, "bus.kicad_sch")
+    bus_source(&source, "(rule_area(polyline(pts(xy 126 126)(xy 128 126)(xy 128 136)(xy 126 136)(xy 126 126))(stroke(width 0)(type dash))(fill(type none))(uuid \"10000000-0000-4000-8000-000000000082\")))(directive_label \"\" (shape round)(at 126 129 90)(length 2.54)(uuid \"10000000-0000-4000-8000-000000000081\")(property \"Netclass\" \"Data\"(at 124 128 0)(effects(font(size 1.0 1.0)))))")
+    var result = kp.empty()
+    assert(kp.convert(&mut result, &source, &import_path(&root, "native")))
+    var p = h.empty()
+    assert(h.load(&mut p, &result.manifest) && h.compile(&mut p))
+    assert(p.errors == 0 && p.nets.len() == 2 && p.assignments.len() == 0 && p.directives.len() == 2)
+    assert(str.eq(&class_for(&p, "D0").name, "Data") && str.eq(&class_for(&p, "D1").name, "Data"))
+    dir.remove_all(&root).unwrap()
+}

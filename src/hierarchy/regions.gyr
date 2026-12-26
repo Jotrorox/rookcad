@@ -1,0 +1,92 @@
+use drawing as dr
+use circuit as c
+use collections.map
+
+// Keep one entry per conductor even if several wire spans, labels or pins
+// of that conductor fall inside a rule area.
+struct Contacts { nodes: [usize; >..], seen: [map.Slot<usize, bool>; >..] }
+fn region_nodes() -> Contacts { Contacts { nodes: [], seen: [] } }
+fn include_node(out: &mut Contacts, node: usize) {
+    if node != NONE && map.insert(&mut out.seen, node, true).is_none() { out.nodes.push(node) }
+}
+
+fn bus_contacts(out: &mut Contacts, p: &Project, g: &Network, s: &c.Sheet, sheet: usize, label: usize) -> bool {
+    let v = match dr.read(s, &s.parts[label]) { Some(v) => v, None => return false }
+    var members: [Name; >..<] = []
+    var text: AliasBody = []
+    if !resolve_bus_aliases(&p.aliases, &v.text, &mut text) || !expand(p, &text, &mut members) { return false }
+    for member in &members {
+        if let Some(i) = label_number(g, sheet, &member) { include_node(out, p.labels[i].net) }
+    }
+    true
+}
+
+fn region_contacts(out: &mut Contacts, p: &Project, g: &Network, s: &c.Sheet, area: &dr.Region,
+    sheet: usize, first: usize, labels: &[map.Slot<u64, usize>; >..]) -> bool {
+    let page = &p.sheets[sheet]
+    for i in first..p.wires.len() {
+        let w = &p.wires[i]
+        if dr.crosses(area, w.wire) { include_node(out, w.net) }
+    }
+    for i in page.first_label..p.labels.len() {
+        let v = &p.labels[i]
+        if dr.location(area, v.at) != dr.OUTSIDE { include_node(out, v.net) }
+    }
+    for i in page.first..p.components.len() {
+        let owner = &p.components[i]
+        for j in owner.first_pin..owner.end_pin {
+            let pin = &p.pins[j]
+            if dr.location(area, pin.at) != dr.OUTSIDE { include_node(out, pin.net) }
+        }
+    }
+    var seen: [map.Slot<u64, bool>; >..] = []
+    for i in 0..s.parts.len() {
+        let part = &s.parts[i]
+        if part.group == 0 || map.contains(&seen, part.group) { continue }
+        let kind = dr.bus_item(part)
+        if kind == dr.BUS_RUN {
+            let line = match dr.read(s, part) { Some(v) => v, None => return false }
+            let w = c.Wire { uid: part.uid, a: part.at, b: bus_end(part, line.delta) }
+            if !dr.crosses(area, w) { continue }
+        } else if kind != dr.BUS_NAME || dr.location(area, part.at) == dr.OUTSIDE { continue }
+        let _ = map.insert(&mut seen, part.group, true)
+        if let Some(k) = map.get(labels, part.group) {
+            if !bus_contacts(out, p, g, s, sheet, k) { return false }
+        }
+    }
+    true
+}
+
+fn add_contacts(p: &mut Project, flag: &Directive, list: &Contacts) -> bool {
+    if p.directives.len() + list.nodes.len() > 2000000 || !p.directives.try_reserve(list.nodes.len()) { return false }
+    for node in &list.nodes { p.directives.push(Directive { net: node, ..flag }) }
+    true
+}
+
+fn attach_regions(p: &mut Project, g: &Network, s: &c.Sheet, sheet: usize, first: usize,
+    sites: &mut [Spot], labels: &[map.Slot<u64, usize>; >..]) -> bool {
+    var area = dr.region()
+    var attached: [usize; >..<] = []
+    for i in 0..s.parts.len() {
+        let boundary = &s.parts[i]
+        if !dr.rule_area(boundary) { continue }
+        if !dr.outline(&mut area, s, boundary) { return false }
+        attached.clear()
+        for j in 0..sites.len() {
+            if dr.location(&area, sites[j].at) == dr.BORDER { attached.push(j) }
+        }
+        if attached.len() == 0 { continue }
+        var active = region_nodes()
+        if !region_contacts(&mut active, p, g, s, &area, sheet, first, labels) { return false }
+        for j in &attached {
+            let site = &mut sites[j]
+            let flag = match read_flag(s, sheet, site) { Some(v) => v, None => return false }
+            if active.nodes.len() > 0 {
+                if !add_contacts(p, &flag, &active) { return false }
+                site.applied = true
+            }
+            site.area = true
+        }
+    }
+    true
+}

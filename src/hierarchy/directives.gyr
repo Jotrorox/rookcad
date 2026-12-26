@@ -10,7 +10,7 @@ pub struct Directive {
     pub sheet: usize, pub uid: u64, pub at: c.Point, pub name: Name, pub net: usize,
 }
 
-struct Spot { at: c.Point, index: usize, node: usize, bus: u64, conflict: bool }
+struct Spot { at: c.Point, index: usize, node: usize, bus: u64, conflict: bool, area: bool, applied: bool }
 
 fn probe_span(sites: &mut [Spot], tree: &c.PointIndex, hits: &mut [c.Site; >..<], w: c.Wire, node: usize, bus: u64) {
     c.sites_on(tree, w, true, hits)
@@ -49,19 +49,13 @@ fn probe_sheet(p: &Project, first: usize, s: &c.Sheet, sites: &mut [Spot]) {
     }
 }
 
-fn bus_members(p: &mut Project, g: &Network, s: &c.Sheet, flag: &Directive, label: usize) -> bool {
-    let expression = match dr.read(s, &s.parts[label]) { Some(v) => v, None => return false }
-    var members: [Name; >..<] = []
-    var text: AliasBody = []
-    if !resolve_bus_aliases(&p.aliases, &expression.text, &mut text) || !expand(p, &text, &mut members) { return false }
-    let before = p.directives.len()
-    if before + members.len() > 2000000 { return false }
-    for member in &members {
-        if let Some(i) = label_number(g, flag.sheet, &member) {
-            p.directives.push(Directive { net: p.labels[i].net, ..flag })
-        }
-    }
-    p.directives.len() > before
+fn read_flag(s: &c.Sheet, sheet: usize, site: &Spot) -> Option<Directive> {
+    let part = &s.parts[site.index]
+    let spec = match dr.read(s, part) { Some(v) => v, None => return None }
+    if !dr.flag_kind(spec.kind) { return None }
+    var flag = Directive { sheet: sheet, uid: part.uid, at: site.at, name: [], net: site.node }
+    flag.name.extend(&spec.text)
+    Some(flag)
 }
 
 fn collect_directives(p: &mut Project, g: &Network, sheet: usize, s: &c.Sheet, graph: &mut c.Graph,
@@ -72,27 +66,32 @@ fn collect_directives(p: &mut Project, g: &Network, sheet: usize, s: &c.Sheet, g
         let part = &s.parts[i]
         if dr.class_flag(part) {
             let node = map.get(index, c.graph_net(graph, part.at)).unwrap_or(NONE)
-            sites.push(Spot { at: part.at, index: i, node: node, bus: 0, conflict: false })
+            sites.push(Spot { at: part.at, index: i, node: node, bus: 0, conflict: false, area: false, applied: false })
         } else if part.group != 0 && dr.bus_item(part) == dr.BUS_NAME {
             let _ = map.insert(&mut labels, part.group, i)
         }
     }
     if sites.len() == 0 { return true }
     probe_sheet(p, first_wire, s, &mut sites)
+    if !attach_regions(p, g, s, sheet, first_wire, &mut sites, &labels) { return false }
     for site in &sites {
-        let part = &s.parts[site.index]
-        let spec = match dr.read(s, part) { Some(v) => v, None => return false }
-        if !dr.flag_kind(spec.kind) || p.directives.len() == 2000000 { return false }
-        var flag = Directive { sheet: sheet, uid: part.uid, at: site.at, name: [], net: site.node }
-        flag.name.extend(&spec.text)
-        if site.conflict || site.bus != 0 && site.node != NONE {
+        if site.applied { continue }
+        let flag = match read_flag(s, sheet, &site) { Some(v) => v, None => return false }
+        if p.directives.len() == 2000000 { return false }
+        if site.area {
+            note(p, sheet, flag.uid, flag.at, false, "No nets in rule area for ", &flag.name)
+        } else if site.conflict || site.bus != 0 && site.node != NONE {
             note(p, sheet, flag.uid, flag.at, true, "Ambiguous net class flag at crossing ", &flag.name)
         } else if site.node != NONE {
             p.directives.push(flag)
             continue
         } else if site.bus != 0 {
             if let Some(label) = map.get(&labels, site.bus) {
-                if bus_members(p, g, s, &flag, label) { continue }
+                var signals = region_nodes()
+                if bus_contacts(&mut signals, p, g, s, sheet, label) && signals.nodes.len() > 0 {
+                    if !add_contacts(p, &flag, &signals) { return false }
+                    continue
+                }
             }
             note(p, sheet, flag.uid, flag.at, true, "No labelled bus members for class ", &flag.name)
         } else {
