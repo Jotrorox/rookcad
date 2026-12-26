@@ -1,3 +1,11 @@
+use publish
+use project
+use handoff
+use fmt
+use os.temp
+use os.file
+use os.dir
+
 use img.png
 use img.bmp
 use img.jpeg.writer as jpg
@@ -78,4 +86,60 @@ fn vectorize_png_bmp_jpeg_with_transparency_and_size_limit() {
     bmp.encode(320,4,&raw,&mut data).unwrap()
     let bmp_image = dr.bitmap(&mut s,dr.DEFAULT,3,c.pt(0,0),&data,90,false).unwrap()
     assert(c.entry(&s,&bmp_image).strokes == 1)
+}
+
+fn artwork_path(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var path: [u8; ..2048] = []
+    path.extend(root)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+#[test]
+fn keep_drawings_across_save_publish_and_kicad_without_parts() {
+    var s = c.empty()
+    var root: [u8; >..] = []
+    temp.create_dir("rookcad-graphics-", &mut root).unwrap()
+    for kind in [dr.RECT, dr.CIRCLE, dr.ARC, dr.TEXT, dr.BOX, dr.ARROW] {
+        var v = dr.spec(kind)
+        v.delta = c.pt(10,6)
+        v.mid = c.pt(6,10)
+        v.style.color = 0xD5A76B
+        v.style.pattern = dr.DASH_DOT
+        v.style.fill = kind == dr.CIRCLE || kind == dr.RECT
+        if kind == dr.TEXT || kind == dr.BOX { v.text.extend("AC input\n\"230\" V") }
+        var p = dr.make(&mut s,&v,c.fresh(),c.pt(kind as i32 * 15,0)).unwrap()
+        p.turn = 1
+        p.mirror = true
+        assert(c.place(&mut s,p))
+    }
+    let file_name = artwork_path(&root,"fixture.rooksch")
+    assert(project.write_new(&s,&file_name))
+    var loaded = c.empty()
+    assert(project.load(&mut loaded,&file_name))
+    assert(loaded.parts.len() == s.parts.len() && loaded.library.pins.len() == 0)
+    for i in 0..s.parts.len() {
+        let v = dr.read(&loaded,&loaded.parts[i]).unwrap()
+        assert(v.kind == dr.read(&s,&s.parts[i]).unwrap().kind && v.style.color == 0xD5A76B)
+    }
+    let opt = publish.settings()
+    let path = artwork_path(&root,"drawing.svg")
+    assert(publish.write(&loaded,&path,publish.SVG,&opt))
+    var svg: [u8; >..] = []
+    let _ = file.read_to(&path,&mut svg).unwrap()
+    assert(str.contains(&svg, "<path fill=\"#d5a76b\"") && str.contains(&svg, "<circle cx="))
+    assert(str.contains(&svg, "rotate(-90") && str.contains(&svg, "AC input"))
+    var data: [u8; >..] = []
+    assert(handoff.schematic_bytes(&loaded,&mut data))
+    assert(str.contains(&data, "(rectangle (start ") && str.contains(&data, "(circle (center "))
+    assert(str.contains(&data, "(arc (start ") && str.contains(&data, "(mid "))
+    assert(str.contains(&data, "(text_box \"AC input\\n\\\"230\\\" V\"") && str.contains(&data, "(polyline (pts"))
+    assert(str.contains(&data, "(type dash_dot) (color 213 167 107 1)"))
+    assert(!str.contains(&data, "(symbol ") && !str.contains(&data,"(wire "))
+    var buf: [u8; 1024] = undefined
+    var w = fmt.writer(&mut buf)
+    publish.table(&mut w,&loaded,&opt.page,"")
+    assert(!str.contains(&buf[0..fmt.written(&w)],"A1"))
+    dir.remove_all(&root).unwrap()
 }

@@ -1,5 +1,6 @@
 use circuit as c
 use drawing as art
+use math.scalar64 as math
 use circuit.{Part, Sheet}
 use collections.map
 use fmt
@@ -252,17 +253,42 @@ fn contents(d: &mut Document, s: &Sheet, graph: &mut c.Graph, opt: &Settings, na
         c.draw_shape(s, p, &mut segments)
         let pen = if p.kind == c.ART { art.color(s, p) } else if c.named(p.kind) || p.kind == c.POWER_FLAG { SIGNAL } else { INK }
         if p.symbol != 0 { body_text(d, s, p, pen) }
-        for index in 0..segments.len() {
+        var bitmap = false
+        var first: usize = 0
+        if p.kind == c.ART {
+            if let Some(v) = art.read(s, p) {
+                bitmap = v.kind == art.BITMAP
+                first = art.filled_strokes(&v)
+                if first > segments.len() { return false }
+                let x = c.units(p.at.x)
+                let y = c.units(p.at.y)
+                if first != 0 && v.kind == art.CIRCLE {
+                    let r = math.hypot_f64(c.units(v.delta.x),c.units(v.delta.y))
+                    segment(d, x,y,x,y,2.0 * r,pen)
+                    if d.failed { return false }
+                    d.lines[d.lines.len() - 1].exact = true
+                    include(&mut b,x - r,y - r)
+                    include(&mut b,x + r,y + r)
+                } else if first != 0 {
+                    let q = c.local_to_world(p,sy.Point { x:v.delta.x,y:v.delta.y })
+                    solid_box(d,x,y,c.units(q.x),c.units(q.y),pen)
+                    include(&mut b,c.units(q.x),c.units(q.y))
+                }
+            }
+        }
+        for index in first..segments.len() {
             let l = segments[index]
             let width: f64 = if p.symbol == 0 { 0.115 } else {
                 let v = s.library.strokes[c.entry(s, p).stroke + index].width
                 if v == 0 { 0.115 } else { c.units(v) }
             }
-            segment(d, l.x, l.y, l.u, l.v, width, pen)
+            let r = width * 0.5
+            if bitmap {
+                solid_box(d,l.x.min(l.u) - r,l.y.min(l.v) - r,l.x.max(l.u) + r,l.y.max(l.v) + r,pen)
+            } else { segment(d, l.x, l.y, l.u, l.v, width, pen) }
             if p.kind == c.ART && !d.failed {
                 // Exact ink thickness keeps the scanlines of a bitmap joined.
                 d.lines[d.lines.len() - 1].exact = true
-                let r = width * 0.5
                 include(&mut b, l.x.min(l.u) - r, l.y.min(l.v) - r)
                 include(&mut b, l.x.max(l.u) + r, l.y.max(l.v) + r)
             }
