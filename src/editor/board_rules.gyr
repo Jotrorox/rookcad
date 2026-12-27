@@ -8,16 +8,19 @@ use str
 // Keep edits out of the design until all five values can be applied in
 // one operation. Numeric input uses the same nm precision as board files.
 pub struct BoardRules {
-    pub active: bool, pub values: [[u8; ..10]; 5],
+    pub active: bool, pub net: usize, pub inherit: bool, pub switching: bool, changed: bool,
+    pub values: [[u8; ..10]; 5],
     pub field: usize, pub caret: usize, pub anchor: usize,
     pub error: [u8; ..256],
 }
 
 fn board_rules() -> BoardRules {
-    BoardRules { active: false, values: [[]; 5], field: 0, caret: 0, anchor: 0, error: [] }
+    BoardRules { active: false, net: 0, inherit: false, switching: false, changed: false,
+        values: [[]; 5], field: 0, caret: 0, anchor: 0, error: [] }
 }
 
 fn rules_focus(v: &mut BoardRules, field: usize) {
+    v.switching = false
     v.field = field
     v.caret = v.values[field].len()
     v.anchor = 0
@@ -47,10 +50,55 @@ fn rules_load(v: &mut BoardRules, r: pv.Rules) {
 
 fn board_rules_open(e: &mut BoardWindow) {
     let b = &mut e.layout
+    b.rules.net = 0
+    b.rules.inherit = false
+    b.rules.changed = false
     rules_load(&mut b.rules, b.design.rules)
     b.rules.active = true
     b.hover = pv.NO
     b.target = pv.NO
+}
+
+// Apply or cancel before changing scope. A stray click should never
+// discard a number just typed into the current set of rules.
+fn rules_scope(b: &mut BoardEditor, prev: bool, jump: bool = false) {
+    let v = &mut b.rules
+    if v.changed {
+        v.switching = true
+        return
+    }
+    let count = b.design.map.names.len().max(1)
+    if jump {
+        // Jump directly to a selection even in a project with thousands of nets.
+        var net: usize = 0
+        if !prev {
+            if b.track < pcb.track_count(&b.design) { net = pcb.track(&b.design, b.track).net }
+            else if b.pad < b.design.map.pads.len() { net = b.design.map.pads[b.pad].net }
+            else if b.zone < b.design.zones.len() { net = b.design.zones[b.zone].net }
+            if net == 0 || net >= count {
+                v.error.clear()
+                v.error.extend("Select copper on a named net before opening rules.")
+                return
+            }
+        }
+        v.net = net
+    } else {
+        for _i in 0..count {
+            v.net = (v.net + if prev { count - 1 } else { 1 }) % count
+            if v.net == 0 || b.design.map.names[v.net].len() > 0 { break }
+        }
+    }
+    v.inherit = v.net != 0 && !pcb.custom_rules(&b.design, v.net)
+    let r = if v.net == 0 { b.design.rules } else { pcb.net_rules(&b.design, v.net) }
+    rules_load(v, r)
+}
+
+fn rules_defaults(b: &mut BoardEditor) {
+    let v = &mut b.rules
+    v.inherit = v.net != 0
+    v.changed = true
+    let r = if v.inherit { pcb.inherited_rules(&b.design, v.net) } else { pv.default_rules() }
+    rules_load(v, r)
 }
 
 pub fn rules_draft(v: &BoardRules) -> pv.Rules {
@@ -68,7 +116,11 @@ fn rules_apply(e: &mut BoardWindow) {
     if bad < 5 { rules_focus(&mut b.rules, bad)
         return }
     if b.rules.error.len() > 0 { return }
-    if !pcb.set_rules(&mut b.design, draft) {
+    let net = b.rules.net
+    let ok = if net == 0 { pcb.set_rules(&mut b.design, draft) }
+        else if b.rules.inherit { pcb.clear_net_rules(&mut b.design, net) }
+        else { pcb.set_net_rules(&mut b.design, net, draft) }
+    if !ok {
         b.rules.error.extend(&b.design.error)
         return
     }
@@ -97,6 +149,8 @@ pub fn rules_boxes(p: BoardControl) -> BoardControls {
     board_box(&mut boxes, 5, p.x + 18.0, y, 84.0, 30.0)
     board_box(&mut boxes, 6, right - 158.0, y, 74.0, 30.0)
     board_box(&mut boxes, 7, right - 76.0, y, 76.0, 30.0)
+    board_box(&mut boxes, 8, right - 64.0, p.y + 32.0, 30.0, 24.0)
+    board_box(&mut boxes, 9, right - 30.0, p.y + 32.0, 30.0, 24.0)
     boxes
 }
 
@@ -131,6 +185,9 @@ fn rules_splice(v: &mut BoardRules, bytes: &[u8]) {
         next.push(if ch == b',' { b'.' } else { ch }).unwrap()
     }
     next.extend(&old[b..old.len()])
+    v.inherit = false
+    v.switching = false
+    v.changed = true
     v.values[v.field] = next
     v.caret = a + bytes.len()
     v.anchor = v.caret
@@ -172,6 +229,7 @@ fn rules_key(e: &mut BoardWindow, key: Key, mods: win.Mods) {
         Key.Escape => { v.active = false
             board_hover(e) }
         Key.Return | Key.PadEnter => rules_apply(e),
+        Key.PageUp | Key.PageDown => rules_scope(&mut e.layout, key == Key.PageUp, mods.shift),
         Key.Up | Key.Down | Key.Tab => {
             let prev = key == Key.Up || (key == Key.Tab && mods.shift)
             rules_focus(v, (v.field + if prev { 4 } else { 1 }) % 5)
@@ -220,10 +278,11 @@ fn board_rules_event(e: &mut BoardWindow, event: Event) -> bool {
             if button == Button.Left {
                 let i = rules_hit(e)
                 if i < 5 { rules_focus(&mut b.rules, i) }
-                else if i == 5 { rules_load(&mut b.rules, pv.default_rules()) }
+                else if i == 5 { rules_defaults(b) }
                 else if i == 6 { b.rules.active = false
                     board_hover(e) }
                 else if i == 7 { rules_apply(e) }
+                else if i == 8 || i == 9 { rules_scope(b, i == 8) }
             }
         }
         _ => {}

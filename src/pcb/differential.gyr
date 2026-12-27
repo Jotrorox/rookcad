@@ -1,0 +1,181 @@
+use interchange.preview as pv
+use str
+
+// A schematic pair with a specified gap exports as its own KiCad
+// RookPair_ class. Exact patterns and direct assignments can name the
+// same member twice. Only unambiguous two-net classes determine mates.
+fn assign_mates(d: &mut Design, t: &ClassTable) -> bool {
+    var members: [[usize; ..3]; >..] = []
+    if !members.try_reserve(t.rows.len()) { return false }
+    for _i in 0..t.rows.len() { members.push([]) }
+    for link in &t.links {
+        if !str.starts_with(&t.rows[link.class].name, "RookPair_") { continue }
+        let pair = &mut members[link.class]
+        if pair.len() >= 3 || (pair.len() > 0 && pair[0] == link.net) ||
+            (pair.len() > 1 && pair[1] == link.net) { continue }
+        pair.push(link.net).unwrap()
+    }
+    for pair in &members {
+        if pair.len() != 2 { continue }
+        for i in 0..2 {
+            let item = &mut d.project.nets[pair[i]]
+            let mate = pair[1 - i]
+            item.mate = if item.mate == pv.NO || item.mate == mate { mate } else { 0 }
+        }
+    }
+    true
+}
+
+// Keep the hierarchy prefix and optional channel digits intact. Looking
+// up the other spelling prevents the router from guessing a nearby net.
+pub fn mate_net(d: &Design, net: usize) -> usize {
+    if net == 0 || net >= d.map.names.len() { return pv.NO }
+    if net < d.project.nets.len() && d.project.nets[net].mate != pv.NO {
+        let other = d.project.nets[net].mate
+        if other > 0 && other < d.project.nets.len() && d.project.nets[other].mate == net { return other }
+        return pv.NO
+    }
+    var name = d.map.names[net]
+    var n = name.len()
+    while n > 0 && name[n - 1] >= b'0' && name[n - 1] <= b'9' { n -= 1 }
+    if n < 2 { return pv.NO }
+    let ch = name[n - 1]
+    let sep = name[n - 2]
+    if ch == b'+' || ch == b'-' {
+        name[n - 1] = if ch == b'+' { b'-' } else { b'+' }
+    } else if sep == b'_' || sep == b'.' {
+        name[n - 1] = match ch {
+            b'P' => b'N', b'N' => b'P', b'p' => b'n', b'n' => b'p', _ => return pv.NO,
+        }
+    } else if sep == b'D' && (ch == b'P' || ch == b'M') {
+        name[n - 1] = if ch == b'P' { b'M' } else { b'P' }
+    } else { return pv.NO }
+    for i in 1..d.map.names.len() {
+        if str.eq(&d.map.names[i], &name) && (i >= d.project.nets.len() || d.project.nets[i].mate == pv.NO) { return i }
+    }
+    pv.NO
+}
+
+fn pair_contact(d: &Design, id: usize, mate: usize, layer: u8) -> usize {
+    let a = &d.map.pads[id]
+    var best = pv.NO
+    var distance: f64 = 1000000000000.0
+    let first = if a.foot < d.map.parts.len() { d.map.parts[a.foot].first } else { 0 }
+    let limit = if a.foot < d.map.parts.len() { d.map.parts[a.foot].end } else { d.map.pads.len() }
+    for i in first..limit {
+        let p = &d.map.pads[i]
+        if p.foot != a.foot || p.net != mate || !can_route(p, layer) { continue }
+        let sq = separation(a.at, p.at)
+        if sq < distance { best = i
+            distance = sq }
+    }
+    best
+}
+
+fn midpoint(a: pv.XY, b: pv.XY) -> pv.XY { pv.xy((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) }
+
+// For parallel launches split the straight part of an octilinear path
+// across both ends. Two opposite bends have equal total length per lane.
+fn pair_spine(a: pv.XY, b: pv.XY, flip: bool, split: bool) -> [Axis; ..3] {
+    var spans: [Axis; ..3] = []
+    let path = elbow(a, b, 0, pv.FRONT, 0.0, flip && !split)
+    if path.lines.len() == 2 && split {
+        let t = path.lines[0]
+        let mix: f64 = if flip { 0.65 } else { 0.35 }
+        let u = (t.b.x - a.x) * mix
+        let v = (t.b.y - a.y) * mix
+        let p = pv.xy(a.x + u, a.y + v)
+        let q = pv.xy(p.x + b.x - t.b.x, p.y + b.y - t.b.y)
+        spans.push(axis(a, p)).unwrap()
+        spans.push(axis(p, q)).unwrap()
+        spans.push(axis(q, b)).unwrap()
+    } else {
+        for t in &path.lines { spans.push(axis(t.a, t.b)).unwrap() }
+    }
+    spans
+}
+
+// Fan out from the pad on a straight lead and a 45 degree diagonal.
+// The offset lines meet at the intersection of their two shifted axes.
+fn pair_lane(r: &mut Routing, path: &[Axis], a: pv.Contact, b: pv.Contact,
+        layer: u8, width: f64, offset: f64) -> bool {
+    let first = path[0]
+    let last = path[path.len() - 1]
+    let y = normal(first, a.at)
+    let z = normal(last, b.at)
+    if y * offset <= 0.0 || z * offset <= 0.0 { return false }
+    let t = pv.Line { a: a.at, b: b.at, net: a.net, kind: layer, width: width }
+    var prev = on_nm(a.at)
+    if (y - offset).abs() > TOL {
+        let x = along(first, a.at) + a.width.max(a.height) * 0.5
+        route_to(r, t, &mut prev, local_point(first, x, y))
+        route_to(r, t, &mut prev, local_point(first, x + (y - offset).abs(), offset))
+    }
+    for i in 1..path.len() {
+        let p = path[i - 1]
+        let q = path[i]
+        let k = offset / (1.0 + p.u * q.u + p.v * q.v)
+        let mid = pv.xy(q.at.x - k * (p.v + q.v), q.at.y + k * (p.u + q.u))
+        if along(p, mid) <= along(p, prev) + TOL { return false }
+        route_to(r, t, &mut prev, mid)
+    }
+    let taper = (z - offset).abs() > TOL
+    let x = along(last, b.at) - if taper { b.width.max(b.height) * 0.5 } else { 0.0 }
+    let stop = x - (z - offset).abs()
+    if stop <= along(last, prev) + TOL { return false }
+    if taper {
+        route_to(r, t, &mut prev, local_point(last, stop, offset))
+        route_to(r, t, &mut prev, local_point(last, x, z))
+    }
+    route_to(r, t, &mut prev, b.at)
+    true
+}
+
+pub fn pair_plan(d: &Design, start: usize, target: usize, end: pv.XY, layer: u8,
+        width: f64, spacing: f64, flip: bool) -> Routing {
+    let reason = route_end_error(d, start, target, layer)
+    if reason.len() != 0 { return routing(reason) }
+    let a = d.map.pads[start]
+    let mate = mate_net(d, a.net)
+    if mate == pv.NO { return routing("Choose a pair named with +/-, _P/_N or DP/DM.") }
+    if !(spacing >= pair_clearance(d, a.net, mate) - TOL && spacing <= 30.0) {
+        return routing("Check the pair gap against both net clearances.")
+    }
+    let j = pair_contact(d, start, mate, layer)
+    if j == pv.NO { return routing("No adjacent mate pad on this footprint and layer.") }
+    let b = d.map.pads[j]
+    var c = a
+    var e = b
+    if target == pv.NO {
+        c.at = end
+        e.at = pv.xy(end.x + b.at.x - a.at.x, end.y + b.at.y - a.at.y)
+    } else {
+        let k = pair_contact(d, target, mate, layer)
+        if k == pv.NO || k == j { return routing("Choose the matching pair of destination pads.") }
+        c = d.map.pads[target]
+        e = d.map.pads[k]
+    }
+    let begin = midpoint(a.at, b.at)
+    let to = midpoint(c.at, e.at)
+    if near(begin, to) { return routing("Choose a different destination.") }
+    // Leave two nanometres for independent diagonal corner rounding.
+    let extra: f64 = if begin.x == to.x || begin.y == to.y { 0.0 } else { 0.000002 }
+    let half = (width + spacing + extra) * 0.5
+    var r = routing("Not enough room for both lanes. Check pad order and pitch.")
+    for split in [true, false] {
+        let path = pair_spine(begin, to, flip, split)
+        if path.len() == 0 { continue }
+        let offset = if normal(path[0], a.at) > 0.0 { half } else { -half }
+        var attempt = routing("")
+        if !pair_lane(&mut attempt, &path, a, c, layer, width, offset) { continue }
+        let count = attempt.lines.len()
+        if !pair_lane(&mut attempt, &path, b, e, layer, width, -offset) { continue }
+        attempt.length = trace_length(&attempt.lines[0..count])
+        attempt.other = trace_length(&attempt.lines[count..attempt.lines.len()])
+        attempt.reason = replacement_check(d, &[], &attempt.lines, &[])
+        if attempt.reason.len() == 0 { return attempt }
+        r = attempt
+        if path.len() == 1 { break }
+    }
+    r
+}

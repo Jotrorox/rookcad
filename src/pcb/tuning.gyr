@@ -1,0 +1,63 @@
+use interchange.preview as pv
+
+// Replace a length of straight track with equally spaced U-shaped
+// excursions. Cutting the four corners at 45 degrees removes
+// 4 * (2 - sqrt(2)) * corner from the extra length of each excursion.
+fn meander(r: &mut Routing, t: pv.Line, extra: f64, count: usize, flip: bool) {
+    let f = axis(t.a, t.b)
+    let pitch = f.length / count as f64
+    let half = extra / (2.0 * count as f64)
+    let corner = half.min(pitch * 0.1)
+    let two: f64 = 2.0
+    let height = half + (4.0 - 2.0 * two.sqrt()) * corner
+    let sign: f64 = if flip { -1.0 } else { 1.0 }
+    var prev = t.a
+    for i in 0..count {
+        let a = (i as f64 + 0.2) * pitch
+        let b = (i as f64 + 0.8) * pitch
+        route_to(r, t, &mut prev, local_point(f, a, 0.0))
+        route_to(r, t, &mut prev, local_point(f, a + corner, sign * corner))
+        route_to(r, t, &mut prev, local_point(f, a + corner, sign * (height - corner)))
+        route_to(r, t, &mut prev, local_point(f, a + 2.0 * corner, sign * height))
+        route_to(r, t, &mut prev, local_point(f, b - 2.0 * corner, sign * height))
+        route_to(r, t, &mut prev, local_point(f, b - corner, sign * (height - corner)))
+        route_to(r, t, &mut prev, local_point(f, b - corner, sign * corner))
+        route_to(r, t, &mut prev, local_point(f, b, 0.0))
+    }
+    route_to(r, t, &mut prev, t.b)
+}
+
+// The target is the total copper centreline length of this net. A zero
+// target uses its differential mate. Trail lengths exclude via barrels.
+pub fn tune_plan(d: &Design, id: usize, target: f64, flip: bool) -> Routing {
+    let reason = detour_error(d, id)
+    if reason.len() != 0 { return routing(reason) }
+    let t = track(d, id)
+    let current = net_length(d, t.net)
+    let mate = net_length(d, mate_net(d, t.net))
+    let add = if target == 0.0 { mate - current } else { target - current }
+    if !(add >= 0.00001 && add <= 50000.0) { return routing("Set a longer target or choose the shorter net.") }
+    let length = separation(t.a, t.b).sqrt()
+    let pitch = 5.0 * (t.width + net_rules(d, t.net).clearance)
+    let limit = (length / pitch).min(15.0) as usize
+    if limit == 0 { return routing("Choose a longer straight segment to tune.") }
+    // Prefer shallow excursions but try both fewer and more lobes if
+    // board clearance or an endpoint pad blocks the preferred shape.
+    let first = ((add / 4.0).ceil() as usize).max(1).min(limit)
+    var r = routing("")
+    r.removed.push(id).unwrap()
+    r.other = mate
+    for i in 0..limit {
+        let n = if i < first { first - i } else { i + 1 }
+        r.lines.clear()
+        meander(&mut r, t, add, n, flip)
+        r.length = current - length + trace_length(&r.lines)
+        r.reason = replacement_check(d, &r.removed, &r.lines, &[])
+        if r.reason.len() == 0 && shortcut(d, id, &r.lines) { r.reason = "Tuning would touch another branch or pad." }
+        if r.reason.len() == 0 && (r.length - current - add).abs() > 0.0001 {
+            r.reason = "Cannot represent this target on the board grid."
+        }
+        if r.reason.len() == 0 { break }
+    }
+    r
+}

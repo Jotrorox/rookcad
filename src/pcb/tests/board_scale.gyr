@@ -1,0 +1,127 @@
+use pcb
+use interchange.preview as pv
+use str
+
+#[test]
+fn layout_block_queries_match_unindexed_picks_and_keep_dragged_geometry() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    for i in 0..96 {
+        let q = pv.xy(i as f64 * 2.0 - 92.0, -4.0)
+        var f = d.map.parts[2]
+        f.bounds = pv.neighbourhood(q, 0.9)
+        f.at = q
+        f.first = d.map.pads.len()
+        f.end = f.first + 1
+        var contact = d.map.pads[6]
+        contact.foot = d.map.parts.len()
+        contact.at = q
+        contact.anchor = q
+        contact.angle = i as f64 * 0.13
+        d.map.pads.push(contact)
+        d.map.parts.push(f)
+        d.map.lines.push(conductor_line(q, pv.xy(q.x + 0.1, q.y), pv.FRONT, 1))
+        d.tracks.push(conductor_line(q, pv.xy(q.x, q.y + 0.1), pv.BACK, 1))
+    }
+    pv.index_board(&mut r.blocks, &d.map, &d.tracks)
+    let view = pv.Window { left: 1024.0, top: 100.0, zoom: 10.0 }
+    for i in 0..768 {
+        let x = 104.0 + i as f32 * 2.5
+        let y = 60.0 + (i % 16) as f32
+        let (a, b) = pv.pick(&d.map, view, x, y)
+        let (c, e) = pv.pick_near(&d.map, view, x, y, &r.blocks.pads, &r.blocks.feet)
+        assert(a == c && b == e)
+    }
+    let offscreen = pv.neighbourhood(pv.xy(360.0, 330.0), 1.0)
+    let n = d.map.pads.len()
+    let (a, b) = pv.next_block(&r.blocks.pads, n, 0, offscreen)
+    assert(a == n && b == n)
+    let (c, e) = pv.next_block(&r.blocks.pads, n, 0, offscreen, n - 1, n)
+    assert(c < n && e == n)
+    for i in 0..96 {
+        let q = d.tracks[i].a
+        var hits: usize = 0
+        var cursor: usize = 0
+        while cursor < pcb.track_count(&d) {
+            let (start, end) = pcb.track_block(&d, &r, cursor, q, 0.05)
+            assert(end > cursor)
+            cursor = end
+            for k in start..end {
+                let t = pcb.track(&d, k)
+                if t.a.x == q.x && t.a.y == q.y { hits += 1 }
+            }
+        }
+        assert(hits == 2)
+    }
+}
+
+#[test]
+fn layout_aligned_pads_do_not_exhaust_the_drc_budget() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    pour_edge(&mut d, pour_box(0.0, 0.0, 6.0, 12004.0))
+    // All pads share one X interval, over 18 million pairs on that axis.
+    for i in 0..6000 { copper_pad(&mut d, 3.0, 2.0 * i as f64 + 2.0, 0, false) }
+    d.map.pads[5999].at.y = d.map.pads[5998].at.y + 1.1
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 1)
+    assert(r.issues[0].at.y > 11990.0)
+}
+
+#[test]
+fn layout_strip_sweep_finds_each_conflicting_pair_once() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    pour_edge(&mut d, pour_box(-2.0, -2.0, 100.0, 50.0))
+    // Independent exhaustive circle/circle and circle/line checks. A
+    // board-spanning track reaches well beyond its starting strip.
+    var expected: usize = 0
+    for i in 0..787 {
+        let x = ((i * 331) % 913) as f64 * 0.1
+        let y = ((i * 151) % 467) as f64 * 0.1
+        for pad in &d.map.pads {
+            let dx = x - pad.at.x
+            let dy = y - pad.at.y
+            if dx * dx + dy * dy < 1.199999 * 1.199999 { expected += 1 }
+        }
+        if (y - 10.0).abs() < 0.825 { expected += 1 }
+        copper_pad(&mut d, x, y, 0, false)
+    }
+    d.tracks.push(conductor_line(pv.xy(-1.0, 10.0), pv.xy(98.0, 10.0), pv.FRONT, 1))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == expected && expected > 0)
+}
+
+#[test]
+fn layout_indexed_route_preview_matches_full_obstacle_and_outline_checks() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    let corners = pour_box(0.0, 0.0, 90.0, 50.0)
+    // Keep each edge in a separate block. The right edge is essential
+    // for the inside test even when the preview ends well short of it.
+    for i in 0..4 {
+        let q = corners[i]
+        let t = corners[(i + 1) % 4]
+        d.map.lines.push(conductor_line(q, t, pv.EDGE, 0))
+        for _ in 1..32 { d.map.lines.push(conductor_line(q, t, pv.SILK, 0)) }
+    }
+    d.map.edges = 4
+    copper_pad(&mut d, 20.0, 20.0, 1, false)
+    for i in 0..96 {
+        let x = i as f64 * 0.8 + 2.0
+        copper_pad(&mut d, x, 12.0, 2, false)
+        d.tracks.push(conductor_line(pv.xy(x, 25.0), pv.xy(x, 26.0), pv.FRONT, 2))
+    }
+    pcb.analyze(&d, &mut r)
+    assert(pcb.preview(&d, 0, pv.xy(45.0, 20.0), pv.FRONT, 0.25, false, Some(&r)).reason.len() == 0)
+    for i in 0..216 {
+        let q = pv.xy((i % 18) as f64 * 5.5 - 2.0, (i / 18) as f64 * 4.0)
+        let a = pcb.preview(&d, 0, q, pv.FRONT, 0.25, i % 2 == 0)
+        let b = pcb.preview(&d, 0, q, pv.FRONT, 0.25, i % 2 == 0, Some(&r))
+        assert(str.eq(a.reason, b.reason) && a.lines.len() == b.lines.len())
+        for j in 0..a.lines.len() {
+            assert(a.lines[j].b.x == b.lines[j].b.x && a.lines[j].b.y == b.lines[j].b.y)
+        }
+    }
+}

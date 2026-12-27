@@ -1,3 +1,4 @@
+use pcb
 use editor as ed
 use editor.{BoardWindow, BoardEditor, TOP}
 use interchange.preview as pv
@@ -5,11 +6,14 @@ use gfx
 use fmt
 
 fn layout_net(b: &BoardEditor) -> usize {
+    if b.route.track != pv.NO { return b.net }
     let m = &b.design.map
     if b.start < m.pads.len() { return m.pads[b.start].net }
     if b.tool == ed.BOARD_VIA || b.tool == ed.BOARD_POUR { return b.net }
     if b.zone < b.design.zones.len() { return b.design.zones[b.zone].net }
     if b.tool == ed.BOARD_OUTLINE || b.vertex != pv.NO { return 0 }
+    if b.track != pv.NO { return pcb.track(&b.design, b.track).net }
+    if b.hover_track != pv.NO { return pcb.track(&b.design, b.hover_track).net }
     let pad = if b.target != pv.NO { b.target } else { b.pad }
     if pad < m.pads.len() { m.pads[pad].net } else { 0 }
 }
@@ -135,7 +139,7 @@ fn layout_vias(d: &mut Draw, e: &BoardWindow, invalid: bool) {
     if !b.routing && b.target != pv.NO { return }
     let q = ed.board_endpoint(e)
     let (x, y) = pv.screen(b.view, q)
-    let rules = b.design.rules
+    let rules = pcb.net_rules(&b.design, b.net)
     let gap = ((rules.via_size * 0.5 + rules.clearance) as f32 * b.view.zoom).max(7.0)
     let ink = if invalid { RED } else { MINT }
     gfx.ring(d.r, x * d.scale, y * d.scale, gap * d.scale, d.scale, gfx.rgb(ink))
@@ -170,4 +174,40 @@ fn layout_polygon_info(d: &mut Draw, b: &BoardEditor, x: f32) {
         fitted_label(d, d.mono, 12.0, x, 314.0, 216.0, &buf[0..j], MINT)
     }
     text(d, x, 338.0, 12.0, if b.vertex != pv.NO { "Release to place    Esc  Cancel" } else { "Enter  Finish    Backspace  Undo" }, MUTED)
+}
+
+// Selection handles distinguish a single segment from the rest of the
+// highlighted net. Dashed leaders during a drag show the displacement
+// separately from the solid copper that will be checked on release.
+fn layout_copper_selection(d: &mut Draw, b: &BoardEditor) {
+    let tune = b.tool == ed.BOARD_ROUTE && b.route.mode == ed.ROUTE_TUNE && b.route.track == pv.NO
+    if b.tool != ed.BOARD_MOVE && !tune { return }
+    let v = b.view
+    if b.drag && b.selected == pv.NO && b.track == pv.NO && b.pad < b.design.map.pads.len() {
+        let p = &b.design.map.pads[b.pad]
+        let (x, y) = pv.screen(v, p.at)
+        let (u, t) = pv.screen(v, b.drop_at)
+        closing_guide(d, x, y, u, t, MINT)
+        layout_via(d, v, b.drop_at, p.width, p.drill_x, MINT)
+        return
+    }
+    let id = if b.track != pv.NO { b.track } else { b.hover_track }
+    if id == pv.NO { return }
+    var line = pcb.track(&b.design, id)
+    if b.drag && id == b.track {
+        let (x, y) = pv.screen(v, line.a)
+        let (u, t) = pv.screen(v, line.b)
+        line.a = pv.xy(line.a.x + b.drop_at.x, line.a.y + b.drop_at.y)
+        line.b = pv.xy(line.b.x + b.drop_at.x, line.b.y + b.drop_at.y)
+        let (ax, ay) = pv.screen(v, line.a)
+        let (bx, by) = pv.screen(v, line.b)
+        closing_guide(d, x, y, ax, ay, MINT)
+        closing_guide(d, u, t, bx, by, MINT)
+    }
+    trace_line(d, v, line, if b.track != pv.NO { MINT } else { BRIGHT })
+    for q in [line.a, line.b] {
+        let (x, y) = pv.screen(v, q)
+        gfx.circle(d.r, x * d.scale, y * d.scale, 4.0 * d.scale, gfx.rgb(CANVAS))
+        gfx.ring(d.r, x * d.scale, y * d.scale, 4.0 * d.scale, 1.5 * d.scale, gfx.rgb(BRIGHT))
+    }
 }

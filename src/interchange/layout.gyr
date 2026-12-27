@@ -138,34 +138,66 @@ fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Conta
         drill_y: if oval { sx.number(t, drill, 3).unwrap_or(hole).max(0.0).min(200.0) } else { hole } }
 }
 
-fn map_art(m: &mut pv.BoardMap, b: &Board) {
+fn copper_source(rows: &mut [pv.CopperSource; >..<], index: usize, k: usize, fixed: bool) -> bool {
+    if !rows.try_reserve(index + 1 - rows.len()) { return false }
+    while rows.len() < index { rows.push(pv.CopperSource { node: pv.NO, fixed: true }) }
+    rows.push(pv.CopperSource { node: k, fixed: fixed })
+    true
+}
+
+fn map_art(m: &mut pv.BoardMap, b: &Board, members: &GroupMembers) -> bool {
     let t = &b.src.tree
     let ident = Frame { at: pv.xy(0.0, 0.0), sn: 0.0, cs: 1.0 }
     // Bindings are recorded in source order. Walk the actual copper too,
     // since an unassigned track or via can lack a net node altogether.
     var link: usize = 0
+    // Keep replaceable edges after all copper. Redrawing the outline can
+    // then never invalidate a source index or an undo entry for a segment.
+    var edges: [usize; >..] = []
     var n = sx.first(t, sx.ROOT)
     while n != sx.NONE {
         let k = n
         n = sx.next(t, n)
         let tag = sx.head(t, k)
-        if str.starts_with(tag, "gr_") { preview_shape(m, t, k, ident, 0) }
+        if str.starts_with(tag, "gr_") {
+            if str.eq(attribute(t, k, "layer"), "Edge.Cuts") {
+                if !edges.try_reserve(1) { return false }
+                edges.push(k)
+            }
+            else { preview_shape(m, t, k, ident, 0) }
+            continue
+        }
         if !str.eq(tag, "via") && !str.eq(tag, "segment") && !str.eq(tag, "arc") { continue }
         while link < b.uses.len() && b.uses[link].owner < k { link += 1 }
         let net = if link < b.uses.len() && b.uses[link].owner == k { b.uses[link].net } else { 0 }
+        let fixed = yes_or_token(t, k, "locked") ||
+            (members.len() > 0 && map.get(members, uuid_key(item_id(t, k))).is_some())
         if str.eq(tag, "via") {
             if m.pads.len() >= 500000 || !m.pads.try_reserve(1) { m.partial = true
                 continue }
             let via = contact(t, k, ident, net, pv.NO)
             pv.include(&mut m.bounds, via.at, via.width * 0.5)
+            let layers = sx.child(t, k, "layers")
+            let special = flag_node(t, k, "blind") != sx.NONE || flag_node(t, k, "micro") != sx.NONE ||
+                flag_node(t, k, "buried") != sx.NONE || board_position(t, k).is_none() ||
+                (layers != sx.NONE && (flag_node(t, layers, "F.Cu") == sx.NONE || flag_node(t, layers, "B.Cu") == sx.NONE))
+            if special { m.partial = true }
+            if !copper_source(&mut m.vias, m.pads.len(), if special { pv.NO } else { k }, fixed || special) { return false }
             m.pads.push(via)
-            if flag_node(t, k, "blind") != sx.NONE || flag_node(t, k, "micro") != sx.NONE { m.partial = true }
         } else {
             let count = m.lines.len()
             preview_shape(m, t, k, ident, net)
             if count == m.lines.len() { m.partial = true }
+            else if str.eq(tag, "segment") {
+                let invalid = vertex_nm(t, sx.child(t, k, "start")).is_none() || vertex_nm(t, sx.child(t, k, "end")).is_none()
+                if invalid { m.partial = true }
+                if !copper_source(&mut m.segments, count, if invalid { pv.NO } else { k },
+                    fixed || invalid || m.lines[count].kind == pv.INNER) { return false }
+            } else if !copper_source(&mut m.segments, m.lines.len() - 1, pv.NO, true) { return false }
         }
     }
+    for k in &edges { preview_shape(m, t, k, ident, 0) }
+    true
 }
 
 fn geometry_map(m: &mut pv.BoardMap, b: &Board) -> bool {
@@ -177,12 +209,16 @@ fn geometry_map(m: &mut pv.BoardMap, b: &Board) -> bool {
         name.extend(text)
         m.names.push(name)
     }
+    let members = group_members(&b.src.tree)
     for i in 0..b.placements.len() {
         let v = &b.placements[i]
         let f = frame(v)
         var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: c.NONE, schematic: c.nm(0, 0), caption: None,
             reference: v.reference, source: v.reference, footprint: v.footprint, uuid: v.uuid, back: v.back,
-            first: m.pads.len(), end: m.pads.len(), locked: v.locked, line_start: m.lines.len(), line_end: m.lines.len() }
+            angle: v.angle, can_flip: can_flip_foot(&b.src.tree, v.node),
+            first: m.pads.len(), end: m.pads.len(),
+            locked: v.locked || v.angle.abs() > 36000.0 || map.get(&members, uuid_key(&v.uuid)).is_some(),
+            line_start: m.lines.len(), line_end: m.lines.len() }
         pv.include(&mut m.bounds, f.at, 0.6)
         pv.include(&mut foot.bounds, f.at, 0.6)
         var n = sx.first(&b.src.tree, v.node)
@@ -216,8 +252,7 @@ fn geometry_map(m: &mut pv.BoardMap, b: &Board) -> bool {
         }
         m.parts.push(foot)
     }
-    map_art(m, b)
-    true
+    map_art(m, b, &members)
 }
 
 fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {

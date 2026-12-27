@@ -1,0 +1,111 @@
+use archive
+use board_output as jobs
+use kicad
+use os.dir
+use os.file
+use os.temp
+use str
+use fmt
+
+fn fab_path(folder: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(folder)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+fn fab_input(out: &mut [u8; >..]) {
+    // Exercise two inner layers, a rear through-hole header and a DNP.
+    var original: [u8; >..] = []
+    let _ = file.read_to("examples/layout/signal-link-routed.kicad_pcb", &mut original).unwrap()
+    let stack = str.find_str(&original, "(2 \"B.Cu\" signal)").unwrap()
+    let header = str.find_str(&original, "(layer \"F.Cu\") (uuid \"e7d921d1").unwrap()
+    let dnp = str.find_str(&original, "(attr smd)").unwrap()
+    out.extend(&original[0..stack])
+    out.extend("(4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) ")
+    out.extend(&original[stack..header])
+    out.extend("(layer \"B.Cu\")")
+    out.extend(&original[header + "(layer \"F.Cu\")".len()..dnp])
+    out.extend("(attr smd dnp)")
+    out.extend(&original[dnp + "(attr smd)".len()..original.len()])
+}
+
+#[test]
+fn fabrication_keeps_source_and_rules_private_and_never_replaces_files() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-guard-", &mut root).unwrap()
+    let board = fab_path(&root, "input.kicad_pcb")
+    file.write_all(&board, "board").unwrap()
+    file.write_all(&fab_path(&root, "input.kicad_pro"), "project").unwrap()
+    file.write_all(&fab_path(&root, "input.kicad_dru"), "rules").unwrap()
+    let dest = fab_path(&root, "existing")
+    dir.create(&dest).unwrap()
+    assert(jobs.fabricate(&board, &dest).len() != 0)
+    assert(jobs.fabricate(&board, &board).len() != 0)
+    assert(kicad.snapshot(&board, &dest))
+    assert(!kicad.snapshot(&board, &dest))
+    for ext in ["input.kicad_pcb", "input.kicad_pro", "input.kicad_dru"] {
+        var before: [u8; >..] = []
+        var after: [u8; >..] = []
+        let _ = file.read_to(&fab_path(&root, ext), &mut before).unwrap()
+        let _ = file.read_to(&fab_path(&dest, ext), &mut after).unwrap()
+        assert(str.eq(&before, &after))
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn fabrication_zip_matches_all_layers_drills_and_populated_components() {
+    if kicad.executable().len() == 0 { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-check-", &mut root).unwrap()
+    let board = fab_path(&root, "4L board.kicad_pcb")
+    var input: [u8; >..] = []
+    fab_input(&mut input)
+    file.write_all(&board, &input).unwrap()
+    let dest = fab_path(&root, "Production files")
+    let problem = jobs.fabricate(&board, &dest)
+    if problem.len() > 0 { fmt.println("Fabrication error {}", &problem) }
+    assert(problem.len() == 0 && file.is_file(&fab_path(&dest, "drc.json")))
+    var saved: [u8; >..] = []
+    let _ = file.read_to(&board, &mut saved).unwrap()
+    assert(str.eq(&saved, &input) && !file.exists(&fab_path(&root, "4L board.kicad_prl")))
+    assert(jobs.fabricate(&board, &dest).len() > 0)
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(&fab_path(&dest, "fabrication.zip"), &mut bytes).unwrap()
+    var zip = archive.open_as(&bytes, archive.Format.Zip).unwrap()
+    var name: [u8; >..<] = []
+    var count: usize = 0
+    while let Some(entry) = archive.next(&mut zip, &mut name).unwrap() {
+        var packed: [u8; >..] = []
+        var loose: [u8; >..] = []
+        let _ = archive.read(&zip, entry, &mut packed, 1000000).unwrap()
+        let _ = file.read_to(&fab_path(&dest, &name), &mut loose).unwrap()
+        assert(str.eq(&packed, &loose) && loose.len() > 0)
+        if str.eq(&name, "placement.csv") {
+            assert(str.contains(&loose, "\"J2\",\"OUT\",\"Header_1x03\",121.000000,-76.000000,0.000000,bottom"))
+            assert(str.contains(&loose, "\"R2\"") && !str.contains(&loose, "\"R1\""))
+        }
+        if str.ends_with(&name, "-PTH.drl") { assert(str.contains(&loose, "X107.0Y-76.0")) }
+        if str.ends_with(&name, "-F_Cu.gbr") { assert(str.contains(&loose, "G36*")) }
+        count += 1
+    }
+    assert(count == 15 && archive.find(&zip, "drc.json").is_err())
+    for file_name in ["4L board-In1_Cu.gbr", "4L board-In2_Cu.gbr", "4L board-Edge_Cuts.gbr",
+        "4L board-NPTH.drl", "4L board-PTH.drl", "4L board-job.gbrjob", "placement.csv"] {
+        assert(archive.find(&zip, file_name).is_ok())
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn fabrication_refuses_unrouted_boards_without_a_partial_release() {
+    if kicad.executable().len() == 0 { return }
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-open-", &mut root).unwrap()
+    let dest = fab_path(&root, "blocked")
+    let problem = jobs.fabricate("examples/layout/signal-link.kicad_pcb", &dest)
+    assert(str.contains(&problem, "unrouted") && !file.exists(&dest))
+    dir.remove_all(&root).unwrap()
+}

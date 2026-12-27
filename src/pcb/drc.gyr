@@ -18,12 +18,13 @@ fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, reason: &[u8]) {
     r.issues.push(Issue { at: at, reason: reason, net: net })
 }
 
-fn check_pair(a: &Shape, b: &Shape, rules: &pv.Rules, r: &mut Analysis) -> bool {
+fn check_pair(a: &Shape, b: &Shape, d: &Design, r: &mut Analysis) -> bool {
     let edge = a.layers == pv.EDGE || b.layers == pv.EDGE
     if edge && a.layers == b.layers { return false }
     if !edge && (a.layers & b.layers) == 0 { return false }
     let same_net = a.net == b.net && a.net != 0
-    let limit = if edge { rules.edge } else if same_net { TOL } else { rules.clearance }
+    let limit = if edge { net_rules(d, a.net.max(b.net)).edge } else if same_net { TOL }
+        else { pair_clearance(d, a.net, b.net) }
     if !close_boxes(a.bounds, b.bounds, limit) { return false }
     if a.body || b.body {
         if a.body && b.body && !separated(a, b) && !separated(b, a) {
@@ -72,39 +73,86 @@ fn check_drills(p: pv.Contact, q: pv.Contact, r: &mut Analysis) {
     if g.size <= TOL { report_issue(r, g.at, p.net, "Overlapping drill holes") }
 }
 
+// A one-axis sweep visits every pad in a column even when most are
+// millimetres apart vertically. Split the sorted board into narrow strips,
+// then sweep overlapping strip pairs along the other axis. A long trace
+// stays in one strip. Its far endpoint extends the strip's search bound.
+const STRIP: usize = 256
+struct Strip { low: f64, high: f64, first: usize, end: usize }
+struct Interval { low: f64, high: f64, id: usize }
+
+fn interval(box: pv.Bounds, id: usize, rows: bool) -> Interval {
+    if rows { Interval { low: box.y, high: box.v, id: id } }
+    else { Interval { low: box.x, high: box.u, id: id } }
+}
+
+fn earlier_interval(a: Interval, b: Interval) -> bool { a.low < b.low }
+
 fn check_islands(shapes: &[Shape], parents: &mut [usize], d: &Design, r: &mut Analysis) {
-    let rules = &d.rules
-    var order: [usize; >..] = []
-    if !order.try_reserve(shapes.len()) { r.partial = true
+    let reach = largest_clearance(d)
+    let n = shapes.len()
+    let count = (n + STRIP - 1) / STRIP
+    var order: [Interval; >..] = []
+    var strips: [Strip; >..] = []
+    if !order.try_reserve(n) || !strips.try_reserve(count) { r.partial = true
         return }
-    for i in 0..shapes.len() { order.push(i) }
-    // Pours consist of horizontal runs. Sweep by Y when present so that
-    // even a full-board pour only compares runs in neighbouring rows.
+    // Sort horizontal pour runs by Y first. For a small board a single
+    // sweep already covers everything, so skip the second sort.
     let rows = r.fill.len() != 0
-    vec.sort(&mut order, fn(i: usize, j: usize) -> bool {
-        if rows { shapes[i].bounds.y < shapes[j].bounds.y } else { shapes[i].bounds.x < shapes[j].bounds.x }
-    })
-    let reach = rules.clearance.max(rules.edge)
-    // Bound work for malformed boards with thousands of shapes
-    // superimposed at the origin and flag incomplete checks.
+    for i in 0..n { order.push(interval(shapes[i].bounds, i, rows)) }
+    vec.sort(&mut order, earlier_interval)
+    for k in 0..count {
+        let first = k * STRIP
+        let end = (first + STRIP).min(n)
+        var range = Strip { low: order[first].low, high: order[first].high, first: first, end: end }
+        if count > 1 {
+            for i in first..end {
+                let id = order[i].id
+                range.high = range.high.max(order[i].high)
+                order[i] = interval(shapes[id].bounds, id, !rows)
+            }
+            vec.sort(&mut order[first..end], earlier_interval)
+        }
+        strips.push(range)
+    }
+    // Bound both the merge work and candidate tests for degenerate input.
     var budget: usize = 16000000
-    for i in 0..order.len() {
-        let a = order[i]
-        let end = if rows { shapes[a].bounds.v } else { shapes[a].bounds.u }
-        for j in i + 1..order.len() {
-            let b = order[j]
-            let start = if rows { shapes[b].bounds.y } else { shapes[b].bounds.x }
-            if start > end + reach { break }
-            if budget == 0 { r.partial = true
-                return }
-            budget -= 1
-            if check_pair(&shapes[a], &shapes[b], rules, r) {
-                if a < d.map.pads.len() && b < d.map.pads.len() {
-                    check_drills(d.map.pads[a], d.map.pads[b], r)
+    for i in 0..count {
+        let a = strips[i]
+        for j in i..count {
+            let b = strips[j]
+            if b.low > a.high + reach { break }
+            var left = a.first
+            var right = b.first
+            while left < a.end && right < b.end {
+                if budget == 0 { r.partial = true
+                    return }
+                budget -= 1
+                // Take the lower start, then compare only against the
+                // unvisited suffix opposite it. Ties belong to the left.
+                let take_left = order[left].low <= order[right].low
+                let current = if take_left { order[left] } else { order[right] }
+                if take_left { left += 1 } else { right += 1 }
+                if i == j { right = left }
+                let first = if take_left { right } else { left }
+                let end = if take_left { b.end } else { a.end }
+                let x = current.id
+                for k in first..end {
+                    if order[k].low > current.high + reach { break }
+                    if budget == 0 { r.partial = true
+                        return }
+                    budget -= 1
+                    let y = order[k].id
+                    if !close_boxes(shapes[x].bounds, shapes[y].bounds, reach) { continue }
+                    if check_pair(&shapes[x], &shapes[y], d, r) {
+                        if x < d.map.pads.len() && y < d.map.pads.len() {
+                            check_drills(d.map.pads[x], d.map.pads[y], r)
+                        }
+                        let u = island(parents, x)
+                        let v = island(parents, y)
+                        parents[u] = v
+                    }
                 }
-                let x = island(parents, a)
-                let y = island(parents, b)
-                parents[x] = y
             }
         }
     }
@@ -182,9 +230,11 @@ fn check_outline(edges: &[pv.Line], at: pv.XY, net: usize, r: &mut Analysis) {
 }
 
 pub fn analyze(d: &Design, r: &mut Analysis) {
+    r.revision += 1
+    pv.index_board(&mut r.blocks, &d.map, &d.tracks)
     r.air.clear()
     r.issues.clear()
-    r.partial = d.map.partial
+    r.partial = d.map.partial || d.project.partial
     fill_zones(d, r)
     var shapes: [Shape; >..] = []
     var parents: [usize; >..] = []
@@ -211,7 +261,7 @@ pub fn analyze(d: &Design, r: &mut Analysis) {
         if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.EDGE { continue }
         shapes.push(trace_shape(t))
         if t.kind == pv.EDGE { continue }
-        if t.width < d.rules.min_width - TOL { report_issue(r, t.a, t.net, "Track narrower than minimum") }
+        if t.width < net_rules(d, t.net).min_width - TOL { report_issue(r, t.a, t.net, "Track narrower than minimum") }
         check_outline(&edges, t.a, t.net, r)
     }
     for i in 0..d.map.parts.len() {

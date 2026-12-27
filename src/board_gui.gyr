@@ -2,6 +2,7 @@ use circuit as c
 use editor as ed
 use editor.{Editor, BoardWindow}
 use pcb
+use board_output as jobs
 use project
 use win
 use str
@@ -73,7 +74,53 @@ fn discard_layout(e: &BoardWindow) -> bool {
         "Use Save copy to keep your placement and routing changes.", "Discard PCB edits", "Keep editing")
 }
 
-fn layout_input(e: &mut BoardWindow, event: win.Event) -> bool {
+// Both exporters read a saved KiCad project. Never silently send an older
+// revision to the fabrication tools or a viewer after an edit or undo.
+fn layout_output(e: &mut BoardWindow, code: u8, job: &mut jobs.Job) {
+    if jobs.busy(job) {
+        ed.board_note(e, "A PCB export is already running.")
+        return
+    }
+    if e.layout.design.dirty {
+        save_layout(e)
+        if e.layout.design.dirty { return }
+    }
+    let view = code == ed.BOARD_3D
+    var buf: [u8; 2048] = undefined
+    let n = if view { win.save_file_dialog("Save and open the interactive 3D view", "Assembly.html", &mut buf) }
+        else { win.save_file_dialog("Create a new folder for fabrication files", "Fabrication", &mut buf) }
+    if n == 0 { return }
+    var path: [u8; ..2048] = []
+    path.extend(&buf[0..n])
+    if view && (n < 5 || !str.eq_ignore_case(&path[n - 5..n], ".html")) {
+        if n > 2043 { ed.board_note(e, "Choose a shorter file name.")
+            return }
+        path.extend(".html")
+    }
+    if jobs.start(job, &e.layout.design.path, &path, view) {
+        e.layout.exporting = code
+        ed.board_note(e, if view { "Building the 3D view…" } else { "Checking the board and exporting fabrication files…" })
+    } else { ed.board_note(e, "Cannot start the PCB export worker.") }
+}
+
+fn layout_output_tick(job: &mut jobs.Job, board: &mut BoardWindow, e: &mut Editor, now: u64, deadline: &mut u64) -> bool {
+    if !jobs.busy(job) { return false }
+    if let Some(result) = jobs.poll(job) {
+        board.layout.exporting = 0
+        var message = result.problem
+        if message.len() == 0 {
+            if !job.view { message.extend("Wrote fabrication.zip and placement files. Review drc.json before ordering.") }
+            else if launch_3d_view(&job.target) { message.extend("Opened the 3D assembly in your browser.") }
+            else { message.extend("3D view saved. Open the HTML file in a WebGL 2 browser.") }
+        }
+        if board.layout.active { ed.board_note(board, &message) } else { ed.note(e, &message) }
+        return true
+    }
+    if deadline == 0 || deadline > now + 50000 { deadline = now + 50000 }
+    false
+}
+
+fn layout_input(e: &mut BoardWindow, event: win.Event, job: &mut jobs.Job) -> bool {
     if e.layout.rules.active && ed.board_rules_clipboard(e, event) { return true }
     let code = ed.board_event(e, event)
     if code == ed.BOARD_PASS {
@@ -83,6 +130,7 @@ fn layout_input(e: &mut BoardWindow, event: win.Event) -> bool {
         }
     }
     if code == ed.BOARD_SAVE { save_layout(e) }
+    if code == ed.BOARD_FABRICATE || code == ed.BOARD_3D { layout_output(e, code, job) }
     if code == ed.BOARD_CLOSE && discard_layout(e) {
         e.layout.active = false
     }

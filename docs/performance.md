@@ -1,9 +1,9 @@
 # RookCAD verification
 
-The timing tables below record the single-sheet baseline on Apple M5,
+The schematic measurements record the single-sheet baseline on Apple M5,
 macOS arm64, 26 December 2026. See the [build instructions](../README.md)
-for the current compiler and test commands. All editor code,
-shaders, tests and benchmark drivers are Gyr. The
+for the current compiler and test commands. The native editor, its
+shaders and benchmark drivers use Gyr. The
 [specification](schematic-editor.md) sets a 120 Hz goal. Window presentation,
 offscreen completion and GPU execution are timed separately.
 
@@ -12,6 +12,89 @@ at 2560 × 1440. Of 7,200 intervals, 47 (0.65%) exceeded 12.5 ms. Long
 pauses remain possible. The [release replay](#sustained-replay) missed
 2.55% of strict offscreen deadlines and the [profiling run](#gpu-timestamps)
 missed 0.84%.
+
+## PCB interaction
+
+Build and run the [PCB replay](../tools/bench-pcb.gyr) from the project root.
+
+```sh
+.gyr/compiler/build/gyr build tools/bench-pcb.gyr --host native --locked --release -o .gyr/bench-pcb
+.gyr/bench-pcb
+```
+
+The replay lays out 3,072 eight-pad packages on a 640 × 384 mm board.
+Its 24,576 pads, 49,136 trace segments, 12,288 body lines, four edges and
+21,504 airwires exercise imported and newly drawn geometry. It checks that
+the initial DRC finishes without skipped pairs or local violations and that
+the ratsnest contains the expected seven connections per package.
+
+Each phase warms up for 24 frames, then measures 240 at 2560 × 1440.
+A pan shifts the camera one pixel per frame while moving the pointer.
+The detail view uses 36 pixels/mm. The drag moves the central package and
+its eight pads. The single-track preview starts on an actual pad. Both
+gestures cancel after the last sample. The replay asserts that the canvas
+stays complete and the interface drops no quads. Input includes picking.
+CPU encoding includes input, route planning and drawing. Completion adds
+a blocking GPU finish. The 8.33 ms threshold measures the time to process
+one sample. Presentation, OS input dispatch, commits and post-edit checks
+are outside those frame timings.
+
+On 27 December 2026 the [release replay](measurements/pcb.txt) on an
+Apple M5 running macOS arm64 used Metal and the same interactive priority
+as the desktop app. All 960 measured frames finished within the 8.33 ms
+budget for 120 Hz. The slowest frame took 6.127 ms. Initial analysis
+took 44.256 ms on the input thread. The one-minute load average at
+launch was 10.81, with tests and a compiler check running.
+
+| Phase | Input p95, ms | CPU encode p50, ms | Completion p50, ms | Completion p95, ms | Over 8.33 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Overview pan | 0.023 | 0.902 | 2.189 | 3.519 | 0 / 240 |
+| Detail pan | 0.027 | 1.102 | 2.196 | 3.803 | 0 / 240 |
+| Detail drag | 0.002 | 0.957 | 1.975 | 3.708 | 0 / 240 |
+| Route preview | 0.011 | 1.103 | 2.284 | 3.933 | 0 / 240 |
+
+An [earlier run under heavier load](measurements/pcb-loaded.txt) on the
+same machine missed 520 of 960 frame deadlines. The one-minute load
+average was 21.60 at launch. Initial analysis took 589 ms. All pointer
+samples were processed within 8.33 ms.
+
+| Phase | Input p95, ms | CPU encode p50, ms | Completion p50, ms | Completion p95, ms | Over 8.33 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Overview pan | 0.053 | 2.501 | 8.675 | 32.989 | 122 / 240 |
+| Detail pan | 0.419 | 11.171 | 22.493 | 67.924 | 181 / 240 |
+| Detail drag | 0.011 | 2.730 | 9.165 | 39.452 | 124 / 240 |
+| Route preview | 0.037 | 1.696 | 5.612 | 35.023 | 93 / 240 |
+
+After the RookCAD builds and tests finished, [three consecutive release
+replays](measurements/pcb-repeat.txt) missed 318, 177 and 25 deadlines
+respectively. Across those 2,880 frames, one input sample exceeded
+8.33 ms, 14 exceeded the budget through CPU encoding and 520 exceeded
+it through GPU completion. These cumulative counts include earlier
+stages. The worst frame took 42.32 ms. Other system activity continued
+during these runs. Sustained 120 Hz remains unverified, particularly
+under load. Display presentation requires a separate measurement.
+
+The [PCB renderer](../src/ui/board_gpu.gyr) retains the imported and
+edited strokes, airwires, pads and drills in one immutable GPU buffer.
+Pan, zoom and net highlighting change the camera uniforms. During placement
+the shader shifts the moving footprint and the CPU updates its airwire
+endpoints. When pin numbers become legible the editor draws contacts and
+labels together in source order. The selected pad gets a separate halo at
+overview zoom. A small board, a board beyond the buffer limit or a failed
+allocation uses immediate drawing with clipping.
+
+The [block index](../src/interchange/preview/blocks.gyr) uses groups of 32
+records. It keeps pick order stable, including a tie between coincident
+pads. Single-track previews use the index to reject distant pads and tracks.
+An outline test still includes edges to the right of the route, and route
+commits always validate directly against the latest geometry. Dragged
+geometry bypasses its previous bounds. On commit or history changes the
+editor rebuilds the index alongside DRC. The [DRC sweep](../src/pcb/drc.gyr)
+sorts large boards into strips of 256 shapes and checks overlapping strips
+on the perpendicular axis. The [scale tests](../src/pcb/tests/board_scale.gyr)
+compare overlapping pairs with exhaustive checks and exercise one column
+of 6,000 pads. Run `./rookcad --gpu-test` to compare retained and immediate
+pixels through a net highlight, a ratsnest toggle and a track deletion.
 
 ## Offscreen measurements
 

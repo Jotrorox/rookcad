@@ -1,0 +1,311 @@
+use interchange.preview as pv
+use hierarchy as h
+use encoding.json
+use encoding.json.write.Writer
+use storage
+use storage.documents
+use os.file
+use os.path
+use str
+use fmt
+use collections.map
+use collections.vec
+use collections.intern
+use sexpr as sx
+
+// KiCad applies track_width from a class as a preference. A separate
+// custom rule is needed to enforce a minimum and a net's edge clearance.
+// Only a class identifier enters the condition. Never interpolate a net
+// name (which can contain quotes, wildcards or expression operators).
+fn custom_line(id: &[u8], r: pv.Rules) -> [u8; ..256] {
+    var line: [u8; ..256] = []
+    let text = fmt.text(n = 256,
+        "(rule \"{}\" (condition \"A.hasNetclass('{}')\") (constraint track_width (min {:.6}mm)) (constraint edge_clearance (min {:.6}mm)))",
+        id, id, r.min_width, r.edge)
+    line.extend(fmt.bytes(&text))
+    line
+}
+
+fn minimum_mm(t: &sx.Tree, node: usize) -> f64 {
+    let v = sx.arg(t, sx.child(t, node, "min"), 1)
+    if !str.ends_with(v, "mm") { return 0.0 }
+    sx.millimetres(&v[0..v.len() - 2]).unwrap_or(0) as f64 / 1000000.0
+}
+
+type OwnedIndex = [map.Slot<[u8; 40], usize>; >..]
+
+fn rule_key(name: &[u8]) -> [u8; 40] {
+    var key: [u8; 40] = [0; 40]
+    for i in 0..name.len() { key[i] = name[i] }
+    key
+}
+
+fn original_classes(d: &Design, ids: &mut OwnedIndex) -> bool {
+    for i in 1..d.project.nets.len() {
+        let v = &d.project.nets[i]
+        if v.custom.is_none() && !v.original { continue }
+        let id = net_class_id(&d.map.names[i])
+        if map.insert(ids, rule_key(&id), i).is_some() { return false }
+    }
+    true
+}
+
+fn owned_id(ids: &OwnedIndex, name: &[u8]) -> usize {
+    if name.len() > 40 { return pv.NO }
+    map.get(ids, rule_key(name)).unwrap_or(pv.NO)
+}
+
+fn read_custom_file(d: &mut Design, name: &[u8]) -> bool {
+    var input: [u8; >..] = []
+    if !documents.read_bytes(&mut input, name, RULE_LIMIT) { return false }
+    var ids: OwnedIndex = []
+    if !original_classes(d, &mut ids) || !vec.try_append(&mut d.project.dru, &input) { return false }
+    var t = sx.tree()
+    var start: usize = 0
+    while start < input.len() {
+        let end = (str.find_from(&input, 10, start).unwrap_or(input.len()) + 1).min(input.len())
+        let line = str.trim(&input[start..end])
+        let offset = start
+        start = end
+        if str.starts_with(line, "(rule \"RookCAD_") && sx.parse(&mut t, line) {
+            let id = sx.arg(&t, sx.ROOT, 1)
+            let i = owned_id(&ids, id)
+            if i != pv.NO {
+                let first = sx.child(&t, sx.ROOT, "constraint")
+                var r = d.project.nets[i].custom.unwrap()
+                r.min_width = minimum_mm(&t, first)
+                r.edge = minimum_mm(&t, sx.next(&t, first))
+                // Rewriting a manually modified condition or a duplicate
+                // could change precedence. Refuse an ambiguous update.
+                if !pv.valid_rules(r) || !str.eq(line, &custom_line(id, r)) || d.project.nets[i].has_line ||
+                    !vec.try_push(&mut d.project.spans, RuleSpan { start: offset, end: end, net: i }) { return false }
+                d.project.nets[i].custom = Some(r)
+                d.project.nets[i].has_line = true
+                continue
+            }
+        }
+        if line.len() > 0 && line[0] != 35 && !str.eq(line, "(version 1)") { d.project.partial = true }
+    }
+    true
+}
+
+fn emit_rule(out: &mut [u8; >..], name: &[u8], r: pv.Rules) -> bool {
+    if out.len() >= RULE_LIMIT - 280 || !out.try_reserve(280) { return false }
+    if out.len() == 0 { out.extend("(version 1)\n") }
+    if out[out.len() - 1] != 10 { out.push(10) }
+    out.extend(&custom_line(&net_class_id(name), r))
+    out.push(10)
+    true
+}
+
+fn custom_file(d: &Design, out: &mut [u8; >..]) -> bool {
+    // KiCad evaluates custom rules in reverse order. Replace owned
+    // lines in place so unrelated expressions retain their precedence.
+    let src = &d.project.dru
+    var next: usize = 0
+    for span in &d.project.spans {
+        if !vec.try_append(out, &src[next..span.start]) { return false }
+        if let Some(r) = d.project.nets[span.net].custom {
+            if !emit_rule(out, &d.map.names[span.net], r) { return false }
+        }
+        next = span.end
+    }
+    if !vec.try_append(out, &src[next..src.len()]) { return false }
+    for i in 1..d.project.nets.len() {
+        if d.project.nets[i].has_line { continue }
+        if let Some(r) = d.project.nets[i].custom {
+            if !emit_rule(out, &d.map.names[i], r) { return false }
+        }
+    }
+    out.len() <= RULE_LIMIT
+}
+
+// Copy source values as JSON fragments, including extensions, arrays and
+// unfamiliar fields. Refuse ambiguous duplicate members before updating.
+fn keep_settings(w: &mut Writer, row: json.Value, omit: &[&[u8]]) -> bool {
+    if json.exists(row) && !json.is_null(row) && !json.is_object(row) { return false }
+    var seen = intern.new()
+    var fields = json.iter(row)
+    while let Some(value) = json.next(&mut fields) {
+        let key = match json.decode<h.Path>(json.key(value)) { Ok(k) => k, Err(_) => return false }
+        if intern.lookup(&seen, &key).is_some() { return false }
+        let _ = intern.intern(&mut seen, &key)
+        var skip = false
+        for name in omit { if str.eq(name, &key) { skip = true } }
+        if !skip { w.key(&key).raw(json.raw(value)) }
+    }
+    true
+}
+
+fn project_board(w: &mut Writer, d: &Design, board: json.Value) -> bool {
+    let settings = json.get(board, "design_settings")
+    let rules = json.get(settings, "rules")
+    w.key("board").begin_object()
+    if !keep_settings(w, board, &["design_settings"]) { return false }
+    w.key("design_settings").begin_object()
+    if !keep_settings(w, settings, &["rules"]) { return false }
+    if !json.has(settings, "meta") { w.key("meta").begin_object().key("version").uint(2).end() }
+    w.key("rules").begin_object()
+    if !keep_settings(w, rules, &["min_clearance", "min_track_width", "min_copper_edge_clearance"]) { return false }
+    write_mm(w, rules, "min_clearance", d.rules.clearance, d.project.original.clearance)
+    write_mm(w, rules, "min_track_width", d.rules.min_width, d.project.original.min_width)
+    write_mm(w, rules, "min_copper_edge_clearance", d.rules.edge, d.project.original.edge)
+    w.end().end().end()
+    true
+}
+
+fn write_mm(w: &mut Writer, source: json.Value, name: &[u8], value: f64, prior: f64) {
+    if value == prior && json.has(source, name) { w.key(name).raw(json.raw(json.get(source, name))) }
+    else { w.key(name).float(value) }
+}
+
+fn default_settings(w: &mut Writer, d: &Design, row: json.Value) -> bool {
+    w.begin_object()
+    if !keep_settings(w, row, &["name", "clearance", "via_diameter", "via_drill"]) { return false }
+    w.key("name").str("Default")
+    if !json.has(row, "priority") { w.key("priority").uint(2147483647) }
+    write_mm(w, row, "clearance", d.rules.clearance, d.project.original.clearance)
+    write_mm(w, row, "via_diameter", d.rules.via_size, d.project.original.via_size)
+    write_mm(w, row, "via_drill", d.rules.via_drill, d.project.original.via_drill)
+    w.end()
+    true
+}
+
+fn individual_class(w: &mut Writer, id: &[u8], r: pv.Rules, original: json.Value) -> bool {
+    w.begin_object()
+    if !keep_settings(w, original, &["name", "priority", "clearance", "track_width", "via_diameter", "via_drill"]) { return false }
+    w.key("name").str(id).key("priority").uint(0)
+    w.key("clearance").float(r.clearance).key("track_width").float(r.min_width)
+    w.key("via_diameter").float(r.via_size).key("via_drill").float(r.via_drill).end()
+    true
+}
+
+fn project_classes(w: &mut Writer, d: &Design, settings: json.Value, ids: &OwnedIndex) -> bool {
+    let absent = json.at(settings, pv.NO)
+    var standard = false
+    w.key("classes").begin_array()
+    for i in 1..d.project.nets.len() {
+        if d.project.nets[i].original { continue }
+        if let Some(r) = d.project.nets[i].custom {
+            if !individual_class(w, &net_class_id(&d.map.names[i]), r, absent) { return false }
+        }
+    }
+    var entries = json.iter(json.get(settings, "classes"))
+    while let Some(row) = json.next(&mut entries) {
+        let name = match json.decode<h.Path>(json.get(row, "name")) { Ok(k) => k, Err(_) => return false }
+        let i = owned_id(ids, &name)
+        if str.eq(&name, "Default") {
+            if !default_settings(w, d, row) { return false }
+            standard = true
+        } else if i != pv.NO {
+            if !d.project.nets[i].original { return false }
+            if let Some(r) = d.project.nets[i].custom {
+                if !individual_class(w, &name, r, row) { return false }
+            }
+        } else { w.raw(json.raw(row)) }
+    }
+    if !standard && !default_settings(w, d, absent) { return false }
+    w.end()
+    true
+}
+
+fn project_nets(w: &mut Writer, d: &Design, settings: json.Value, ids: &OwnedIndex) -> bool {
+    w.key("net_settings").begin_object()
+    if !keep_settings(w, settings, &["classes", "netclass_patterns", "meta"]) { return false }
+    let meta = json.get(settings, "meta")
+    w.key("meta").begin_object()
+    if !keep_settings(w, meta, &["version"]) { return false }
+    let version = json.as_u32(json.get(meta, "version")).unwrap_or(4)
+    w.key("version").uint(version as u64).end()
+    if !project_classes(w, d, settings, ids) { return false }
+    // A project-only direct assignment can disappear when KiCad
+    // rebuilds schematic flags. Use an exact anchored pattern instead.
+    w.key("netclass_patterns").begin_array()
+    var entries = json.iter(json.get(settings, "netclass_patterns"))
+    while let Some(row) = json.next(&mut entries) {
+        let name = match json.decode<h.Path>(json.get(row, "netclass")) { Ok(k) => k, Err(_) => return false }
+        let i = owned_id(ids, &name)
+        if i != pv.NO {
+            let pattern = match json.decode<h.ExactRule>(json.get(row, "pattern")) { Ok(k) => k, Err(_) => return false }
+            if !str.eq(&pattern, &h.exact_pattern(&d.map.names[i])) { return false }
+            if d.project.nets[i].custom.is_none() { continue }
+        }
+        w.raw(json.raw(row))
+    }
+    for i in 1..d.project.nets.len() {
+        let n = &d.project.nets[i]
+        if n.original || n.custom.is_none() { continue }
+        let name = &d.map.names[i]
+        w.begin_object().key("netclass").str(&net_class_id(name)).key("pattern").str(&h.exact_pattern(name)).end()
+    }
+    w.end().end()
+    true
+}
+
+fn project_bytes(buf: &mut [u8], d: &Design, root: json.Value, name: &[u8], ids: &OwnedIndex) -> usize {
+    var w = json.pretty(buf, 2)
+    w.begin_object()
+    if !keep_settings(&mut w, root, &["board", "net_settings", "meta"]) { return 0 }
+    let meta = json.get(root, "meta")
+    w.key("meta").begin_object()
+    if !keep_settings(&mut w, meta, &["filename"]) { return 0 }
+    w.key("filename").str(path.basename(name))
+    if !json.has(meta, "version") { w.key("version").uint(1) }
+    w.end()
+    if !project_board(&mut w, d, json.get(root, "board")) ||
+        !project_nets(&mut w, d, json.get(root, "net_settings"), ids) { return 0 }
+    w.end()
+    w.written()
+}
+
+fn encode_project(d: &Design, name: &[u8], data: &mut [u8; >..]) -> bool {
+    var doc = documents.document()
+    if d.project.source.len() == 0 { doc.bytes.extend("{}") }
+    else if !vec.try_append(&mut doc.bytes, &d.project.source) { return false }
+    let root = match documents.parse(&mut doc, RULE_NODES) { Some(v) => v, None => return false }
+    var ids: OwnedIndex = []
+    if !original_classes(d, &mut ids) { return false }
+    let size = project_bytes(data, d, root, name, &ids)
+    size > 0 && size <= RULE_LIMIT && storage.grow(data, size) && project_bytes(data, d, root, name, &ids) == size
+}
+
+fn rollback_project(d: &mut Design, board: &[u8]) {
+    if d.project.wrote_pro { let _ = file.remove(&rule_path(board, ".kicad_pro")) }
+    if d.project.wrote_dru { let _ = file.remove(&rule_path(board, ".kicad_dru")) }
+    d.project.wrote_dru = false
+    d.project.wrote_pro = false
+}
+
+fn save_project(d: &mut Design, board: &[u8]) -> bool {
+    d.project.wrote_pro = false
+    d.project.wrote_dru = false
+    if d.project.invalid { return board_error(d, "Cannot copy invalid or unsupported KiCad project rules.") }
+    let pro = rule_path(board, ".kicad_pro")
+    let dru = rule_path(board, ".kicad_dru")
+    var needed = d.project.source.len() != 0 || !same_rules(d.rules, pv.default_rules())
+    for n in &d.project.nets { if n.custom.is_some() { needed = true
+        break } }
+    if pro.len() == 0 {
+        if needed || d.project.dru.len() != 0 { return board_error(d, "Use a .kicad_pcb filename to save project rules.") }
+        return true
+    }
+    if file.exists(board) || file.exists(&pro) || file.exists(&dru) || file.is_link(&pro) || file.is_link(&dru) {
+        return board_error(d, "Choose a new board name without existing project or rule files.")
+    }
+    if !needed && d.project.dru.len() == 0 { return true }
+    var data: [u8; >..] = []
+    var custom: [u8; >..] = []
+    if !encode_project(d, &pro, &mut data) || !custom_file(d, &mut custom) {
+        return board_error(d, "Cannot preserve KiCad project rules.")
+    }
+    if !documents.create_new(&pro, &data) { return board_error(d, "Cannot create KiCad project file.") }
+    d.project.wrote_pro = true
+    if custom.len() != 0 {
+        if !documents.create_new(&dru, &custom) {
+            rollback_project(d, board)
+            return board_error(d, "Cannot create KiCad custom rules.")
+        }
+        d.project.wrote_dru = true
+    }
+    true
+}

@@ -1,0 +1,226 @@
+use editor as ed
+use interchange.preview as pv
+use gfx
+use gfx.font.Font
+use gpu
+use math.scalar64 as math
+
+// The PCB has no per-frame animation in its base strokes. Keep one
+// immutable image per analysis revision. The camera, highlighted net and
+// dragged footprint are uniforms, so pointer motion needs no new upload.
+struct BoardStroke gpu {
+    x: f32, y: f32, u: f32, v: f32,
+    width: f32, minimum: f32, net: u32,
+    red: f32, green: f32, blue: f32,
+    cs: f32, sn: f32, owner: u32,
+}
+
+struct BoardView gpu {
+    width: f32, height: f32, top: f32, bottom: f32, right: f32,
+    left: f32, y: f32, zoom: f32, scale: f32, net: u32,
+    first: u32, end: u32, dx: f32, dy: f32,
+    base: u32, pads: u32, active: u32,
+    red: f32, green: f32, blue: f32,
+}
+
+shader board_strokes {
+    push cam: BoardView
+    storage strokes: &[BoardStroke]
+
+    vertex corner(id: u32, v: u32) -> Position {
+        let s = strokes[cam.base + id]
+        let pad = cam.pads != 0
+        var owner = id
+        if pad { owner = s.owner }
+        var offset = simd(cam.left, cam.y)
+        if owner >= cam.first && owner < cam.end { offset += simd(cam.dx, cam.dy) }
+        let a = (offset + simd(s.x, s.y) * cam.zoom) * cam.scale
+        var color = simd(s.red, s.green, s.blue)
+        let air = !pad && s.minimum == 0.0
+        if (s.net != 0 && s.net == cam.net) || (air && cam.net == 0) {
+            color = simd(cam.red, cam.green, cam.blue)
+        }
+        var center = a
+        var dir = simd(1.0, 0.0)
+        var half_len = 0.0
+        var half_width = 0.0
+        var radius = 0.0
+        if pad {
+            // A contact record stores centre, size, corner radius and axis.
+            // Drill records follow their pad and have no minimum pixel size.
+            dir = simd(s.cs, s.sn)
+            half_len = max(s.minimum, s.u * cam.zoom) * cam.scale * 0.5
+            half_width = max(s.minimum, s.v * cam.zoom) * cam.scale * 0.5
+            radius = min(s.width * cam.zoom * cam.scale, min(half_len, half_width))
+        } else {
+            let b = (offset + simd(s.u, s.v) * cam.zoom) * cam.scale
+            center = (a + b) * 0.5
+            var thick = max(s.minimum, s.width * cam.zoom)
+            if air {
+                thick = 1.0
+                if s.net == cam.net { thick = 1.6 }
+            }
+            let delta = b - a
+            let len = length(delta)
+            if len > 0.0 { dir = delta / len }
+            half_width = 0.5 * thick * cam.scale
+            half_len = 0.5 * len
+            // A copper stroke extends one cap radius beyond each endpoint.
+            if s.owner != 0 || len == 0.0 { half_len += half_width }
+            radius = min(half_len, half_width)
+        }
+        var x = half_len + 1.0
+        var y = half_width + 1.0
+        if v % 2 == 0 { x = -x }
+        if v < 2 { y = -y }
+        let p = center + dir * x + simd(-dir.y, dir.x) * y
+        var cx = p.x / cam.width * 2.0 - 1.0
+        if s.minimum < 0.0 || (pad && owner == cam.active) { cx = -4.0 }
+        let cy = 1.0 - p.y / cam.height * 2.0
+        Position { clip: simd(cx, cy, 0.0, 1.0), @data: simd(x, y, half_len, half_width), @ink: simd(color.x, color.y, color.z, radius) }
+    }
+
+    fragment paint(pixel: simd<f32, 4>, data: simd<f32, 4>, ink: simd<f32, 4>) -> simd<f32, 4> {
+        if pixel.x >= cam.right || pixel.y < cam.top || pixel.y >= cam.bottom {
+            return simd(0.0, 0.0, 0.0, 0.0)
+        }
+        // Match gfx.line's rounded rectangle, including segments shorter
+        // than their own width and the one-pixel antialiasing fringe.
+        let r = ink.w
+        let q = abs(simd(data.x, data.y)) - simd(data.z, data.w) + r
+        let d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r
+        simd(ink.x, ink.y, ink.z, clamp(0.5 - d, 0.0, 1.0))
+    }
+}
+
+pub affine struct BoardLayer {
+    sh: Shader<board_strokes, Loaded>, strokes: gpu.Buffer<BoardStroke>,
+    revision: u64, view: BoardView, pad_start: usize, legend: f32,
+}
+
+pub fn close_board_layer(dev: &mut gpu.Gpu, layer: Option<BoardLayer>) {
+    if let Some(value) = layer {
+        let BoardLayer { strokes, .. } = value
+        gpu.retire(dev, strokes)
+    }
+}
+
+fn board_stroke(t: pv.Line, minimum: f32) -> BoardStroke {
+    let c = tint(canvas_ink(if minimum == 0.0 { 0x51736B } else { board_ink(t.kind) }))
+    let copper = minimum > 0.0 && (t.kind == pv.FRONT || t.kind == pv.BACK || t.kind == pv.INNER)
+    BoardStroke { x: t.a.x as f32, y: t.a.y as f32, u: t.b.x as f32, v: t.b.y as f32,
+        width: t.width as f32, net: t.net as u32, cs: 0.0, sn: 0.0, owner: if copper { 1 } else { 0 }, red: c.r, green: c.g, blue: c.b,
+        minimum: if t.kind == pv.DELETED { -1.0 } else if t.kind == pv.EDGE { 1.5 } else { minimum } }
+}
+
+fn board_face(p: &pv.Contact, id: usize, drill: bool) -> BoardStroke {
+    let c = tint(if drill { MAP_PAPER } else if p.foot == pv.NO { 0xABBBCD } else if p.back { MAP_BACK } else { MAP_FRONT })
+    let q = if drill { p.anchor } else { p.at }
+    let (sn, cs) = math.sincos_f64(-p.angle)
+    let w = if drill { p.drill_x } else { p.width }
+    let h = if drill { p.drill_y } else { p.height }
+    BoardStroke { x: q.x as f32, y: q.y as f32, u: w as f32, v: h as f32, owner: id as u32,
+        cs: cs as f32, sn: sn as f32, red: c.r, green: c.g, blue: c.b,
+        width: if drill { w.min(h) as f32 * 0.5 } else { p.radius as f32 },
+        minimum: if drill { 0.0 } else { 1.0 }, net: if drill { 0 } else { p.net as u32 } }
+}
+
+fn stage_board(dev: &mut gpu.Gpu, old: Option<BoardLayer>, b: &ed.BoardEditor) -> Option<BoardLayer> {
+    let m = &b.design.map
+    let pad_start = m.lines.len() + b.design.tracks.len() + b.checks.air.len()
+    if pad_start + m.pads.len() < 4096 || pad_start + 2 * m.pads.len() > 1048576 { close_board_layer(dev, old)
+        return None }
+    let sh = match old {
+        Some(layer) => {
+            if layer.revision == b.checks.revision { return Some(layer) }
+            let BoardLayer { sh, strokes, .. } = layer
+            gpu.retire(dev, strokes)
+            sh
+        }
+        None => board_strokes.load(dev),
+    }
+    // Never capture transient coordinates in a newly opened board.
+    if b.drag { return None }
+    var n = pad_start + m.pads.len()
+    for p in &m.pads { if p.drill_x > 0.0 { n += 1 } }
+    var buf = match gpu.buffer<BoardStroke>(dev, n, gpu.Usage.Storage) {
+        Ok(data) => data, Err(_) => return None,
+    }
+    let out = gpu.values_mut(&mut buf)
+    for i in 0..m.lines.len() { out[i] = board_stroke(m.lines[i], 0.9) }
+    let tracks = &b.design.tracks
+    for i in 0..tracks.len() { out[m.lines.len() + i] = board_stroke(tracks[i], 1.0) }
+    for i in 0..b.checks.air.len() { out[m.lines.len() + tracks.len() + i] = board_stroke(b.checks.air[i], 0.0) }
+    var cursor = pad_start
+    var legend: f32 = 0.0
+    for i in 0..m.pads.len() {
+        let p = &m.pads[i]
+        out[cursor] = board_face(p, i, false)
+        cursor += 1
+        var span = p.width.min(p.height)
+        if p.drill_x > 0.0 {
+            span = p.drill_x.min(p.drill_y)
+            out[cursor] = board_face(p, i, true)
+            cursor += 1
+        }
+        if p.number.len() > 0 { legend = legend.max(span as f32 * 0.62) }
+    }
+    Some(BoardLayer { sh: sh, strokes: buf, revision: b.checks.revision, view: undefined,
+        pad_start: pad_start, legend: legend })
+}
+
+fn draw_board_strokes(d: &mut Draw, layer: &mut BoardLayer, b: &ed.BoardEditor, w: f32, h: f32,
+    net: usize, first: usize, end: usize) {
+    // Flush the background, fills and grid before drawing the copper.
+    gfx.end(d.r)
+    let (width, height) = gfx.size(d.r)
+    let c = tint(canvas_ink(MINT))
+    let v = b.view
+    let a = d.scale
+    let moving = first != pv.NO
+    let at = if moving { b.design.map.parts[b.selected].at } else { b.origin }
+    layer.view = BoardView { width: width, height: height, right: w * a, top: ed.TOP * a, bottom: (ed.TOP + h) * a,
+        base: 0, pads: 0, active: 0, left: v.left, y: v.top, zoom: v.zoom, scale: a, net: net as u32, first: first as u32, end: end as u32,
+        dx: (at.x - b.origin.x) as f32 * v.zoom, dy: (at.y - b.origin.y) as f32 * v.zoom,
+        red: c.r, green: c.g, blue: c.b }
+    let n = if b.air && !moving { layer.pad_start } else { b.design.map.lines.len() + b.design.tracks.len() }
+    if n > 0 {
+        layer.sh.bind(cam = &layer.view, strokes = &layer.strokes)
+        layer.sh.draw(corner, paint, instances = n as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
+    }
+}
+
+// Use the original ordered pad/text pass whenever any number could be
+// legible. At overview zoom only the active pad needs a selection halo.
+fn draw_board_faces(d: &mut Draw, layer: &mut BoardLayer, b: &ed.BoardEditor, hot: usize,
+    first: usize, end: usize) -> bool {
+    if layer.legend * b.view.zoom >= 8.5 { return false }
+    let n = gpu.len(&layer.strokes) - layer.pad_start
+    if n == 0 { return true }
+    gfx.end(d.r)
+    let c = tint(MINT)
+    layer.view.red = c.r
+    layer.view.green = c.g
+    layer.view.blue = c.b
+    layer.view.pads = 1
+    layer.view.active = hot as u32
+    layer.view.base = layer.pad_start as u32
+    layer.view.first = first as u32
+    layer.view.end = end as u32
+    layer.sh.bind(cam = &layer.view, strokes = &layer.strokes)
+    layer.sh.draw(corner, paint, instances = n as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
+    true
+}
+
+// Small boards and failed GPU allocations use the clipped immediate path.
+pub fn board_frame(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &ed.BoardWindow,
+    previous: Option<BoardLayer>) -> (Option<BoardLayer>, bool) {
+    match stage_board(gfx.device(r), previous, &e.layout) {
+        Some(cache) => {
+            var layer = cache
+            let ok = draw_board(r, face, fixed, e, Some(&mut layer))
+            (Some(layer), ok)
+        }
+        None => (None, draw_board(r, face, fixed, e)),
+    }
+}

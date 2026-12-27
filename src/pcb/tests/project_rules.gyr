@@ -1,0 +1,139 @@
+use pcb
+use interchange.preview as pv
+use os.file
+use os.temp
+use os.dir
+use str
+use storage.documents
+use encoding.json
+
+fn settings_path(folder: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(folder)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+fn settings_fixture(folder: &[u8]) {
+    var bytes: [u8; >..] = []
+    assert(documents.read_bytes(&mut bytes, "examples/layout/signal-link.kicad_pcb", 100000))
+    file.write_all(&settings_path(folder, "input.kicad_pcb"), &bytes).unwrap()
+    var pro: [u8; >..] = []
+    pro.extend("{\"unknown\":{\"power\": [1, 2.000]},\"board\":{\"design_settings\":{\"rules\":{")
+    pro.extend("\"min_track_width\":0.12,\"min_copper_edge_clearance\":0.3,\"min_clearance\":0.15,\"max_error\":0.009}}},")
+    pro.extend("\"net_settings\":{\"meta\":{\"version\":4},\"classes\":[")
+    pro.extend("{\"name\":\"Default\",\"clearance\":0.2,\"via_diameter\":0.7,\"via_drill\":0.35,\"other\":123},")
+    pro.extend("{\"name\":\"Supply\",\"clearance\":0.43,\"priority\":2,\"track_width\":0.42,\"via_diameter\":0.8,\"diff_pair_gap\":0.6},")
+    pro.extend("{\"name\":\"Input\",\"priority\":0,\"track_width\":0.36,\"diff_pair_width\":0.23,\"via_drill\":0.4},")
+    pro.extend("{\"name\":\"Legacy\",\"nets\":[\"B_OUT\"],\"track_width\":0.31}],")
+    pro.extend("\"netclass_assignments\":{\"A_IN\":[\"Input\",\"Supply\"],\"GND\":\"Supply\"},")
+    pro.extend("\"netclass_patterns\":[{\"netclass\":\"Input\",\"pattern\":\"*_IN\"}]}}")
+    file.write_all(&settings_path(folder, "input.kicad_pro"), &pro).unwrap()
+}
+
+#[test]
+fn pcb_project_rule_import_preserves_unknown_settings_and_inheritance() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-project-rules-", &mut folder).unwrap()
+    settings_fixture(&folder)
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &settings_path(&folder, "input.kicad_pcb")))
+    let a = d.map.pads[0].net
+    let b = d.map.pads[1].net
+    let gnd = d.map.pads[2].net
+    let other = d.map.pads[4].net
+    assert(d.rules.min_width == 0.12 && d.rules.clearance == 0.15 && d.rules.edge == 0.3)
+    let signal = pcb.net_rules(&d, a)
+    assert(signal.clearance == 0.43 && signal.via_size == 0.8 && signal.via_drill == 0.4)
+    assert(pcb.track_width(&d, a, 0.25) == 0.36 && pcb.track_width(&d, b, 0.25) == 0.36)
+    assert(pcb.track_width(&d, other, 0.25) == 0.31 && pcb.track_width(&d, gnd, 0.25) == 0.42)
+    assert(pcb.pair_width(&d, a, 0.25) == 0.23 && pcb.pair_gap(&d, a, 0.25) == 0.6)
+    assert(pcb.net_rules(&d, b).clearance == 0.2 && pcb.net_rules(&d, gnd).via_drill == 0.35)
+    let r = pv.Rules { clearance: 0.53, edge: 0.6, min_width: 0.4, via_size: 0.85, via_drill: 0.43 }
+    assert(pcb.set_net_rules(&mut d, a, r))
+    let copy = settings_path(&folder, "copy.kicad_pcb")
+    assert(pcb.save(&mut d, &copy))
+    var doc = documents.document()
+    let root = documents.read_json(&mut doc, &settings_path(&folder, "copy.kicad_pro"), 100000, 4000).unwrap()
+    assert(str.eq(json.raw(json.get(root, "unknown")), "{\"power\": [1, 2.000]}"))
+    assert(json.eq(json.get(json.get(root, "meta"), "filename"), "copy.kicad_pro"))
+    let classes = json.get(json.get(root, "net_settings"), "classes")
+    assert(json.len(classes) == 5 && json.as_u32(json.get(json.at(classes, 1), "other")).unwrap() == 123)
+    assert(pcb.load(&mut d, &copy) && pcb.custom_rules(&d, a))
+    assert(pcb.net_rules(&d, a).edge == 0.6 && pcb.net_rules(&d, a).via_drill == 0.43)
+    assert(pcb.clear_net_rules(&mut d, a) && pcb.net_rules(&d, a).clearance == 0.43)
+    let cleared = settings_path(&folder, "cleared.kicad_pcb")
+    assert(pcb.save(&mut d, &cleared) && pcb.load(&mut d, &cleared))
+    assert(!pcb.custom_rules(&d, a) && pcb.net_rules(&d, a).via_drill == 0.4)
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb") && pcb.net_rules(&d, a).via_size == 0.6)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn pcb_project_net_rules_history_width_clearance_and_save_guards() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-net-rules-", &mut folder).unwrap()
+    var d = pcb.design()
+    var checks = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let a = d.map.pads[0].net
+    let gnd = d.map.pads[2].net
+    let r = pv.Rules { clearance: 0.37, edge: 0.5, min_width: 0.4, via_size: 0.84, via_drill: 0.42 }
+    let at = pv.xy(107.0, 80.43)
+    assert(pcb.via_check(&d, at, a).len() == 0 && !pcb.set_net_rules(&mut d, 0, r))
+    assert(pcb.set_net_rules(&mut d, gnd, r) && pcb.via_check(&d, at, a).len() > 0)
+    assert(pcb.via(&d, at, gnd).width == 0.84 && pcb.via(&d, at, a).width == 0.6)
+    assert(pcb.pair_clearance(&d, a, gnd) == 0.37 && pcb.pair_clearance(&d, gnd, a) == 0.37)
+    assert(pcb.track_width(&d, gnd, 0.25) == 0.4)
+    pcb.analyze(&d, &mut checks)
+    assert(checks.issues.len() == 1 && checks.issues[0].net == gnd)
+    assert(pcb.undo(&mut d, false) && !d.dirty && pcb.via_check(&d, at, a).len() == 0)
+    var bad = r
+    bad.min_width = 0.05
+    assert(!pcb.set_net_rules(&mut d, gnd, bad) && pcb.undo(&mut d, true))
+    let board = settings_path(&folder, "copy.kicad_pcb")
+    let project = settings_path(&folder, "copy.kicad_pro")
+    let custom = settings_path(&folder, "copy.kicad_dru")
+    file.write_all(&custom, "Do not replace").unwrap()
+    assert(!pcb.save(&mut d, &board) && d.dirty && !file.exists(&project) && !file.exists(&board))
+    file.remove(&custom).unwrap()
+    assert(pcb.save(&mut d, &board) && file.exists(&project) && file.exists(&custom))
+    assert(pcb.load(&mut d, &board) && pcb.net_rules(&d, gnd).edge == 0.5)
+    pcb.analyze(&d, &mut checks)
+    assert(!checks.partial && checks.issues.len() == 1)
+    file.write_all(&project, "{malformed").unwrap()
+    assert(pcb.load(&mut d, &board))
+    pcb.analyze(&d, &mut checks)
+    assert(checks.partial && !pcb.save(&mut d, &settings_path(&folder, "failed.kicad_pcb")))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn pcb_project_rule_custom_expressions_keep_their_order_and_report_partial_checks() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-dru-", &mut folder).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[2].net
+    var r = d.rules
+    r.edge = 0.6
+    let board = settings_path(&folder, "a.kicad_pcb")
+    let dru = settings_path(&folder, "a.kicad_dru")
+    assert(pcb.set_net_rules(&mut d, net, r) && pcb.save(&mut d, &board))
+    let custom = "(rule \"External\" (constraint hole_size (min 0.2mm)))\n"
+    var bytes: [u8; >..] = []
+    assert(documents.read_bytes(&mut bytes, &dru, 8192))
+    bytes.extend(custom)
+    file.write_all(&dru, &bytes).unwrap()
+    assert(pcb.load(&mut d, &board) && pcb.net_rules(&d, net).edge == 0.6)
+    var check = pcb.analysis()
+    pcb.analyze(&d, &mut check)
+    assert(check.partial)
+    r.edge = 0.75
+    assert(pcb.set_net_rules(&mut d, net, r) && pcb.save(&mut d, &settings_path(&folder, "b.kicad_pcb")))
+    var saved: [u8; >..] = []
+    assert(documents.read_bytes(&mut saved, &settings_path(&folder, "b.kicad_dru"), 8192))
+    assert(str.ends_with(&saved, custom) && str.contains(&saved, "(min 0.750000mm)") && !str.contains(&saved, "(min 0.600000mm)"))
+    dir.remove_all(&folder).unwrap()
+}

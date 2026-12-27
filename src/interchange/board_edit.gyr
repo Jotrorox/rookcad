@@ -17,12 +17,15 @@ pub fn read_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], path: &[u8], 
         !layout_features(&mut features, &b) || !zones.try_reserve(features.zones.len()) ||
         !original.try_reserve(b.src.data.len()) || !m.parts.try_reserve(next.parts.len()) ||
         !m.pads.try_reserve(next.pads.len()) || !m.lines.try_reserve(next.lines.len()) ||
+        !m.segments.try_reserve(next.segments.len()) || !m.vias.try_reserve(next.vias.len()) ||
         !m.names.try_reserve(next.names.len()) {
         return fail(r, "Board exceeds the layout editor limits", "")
     }
     pv.reset(m)
     vec.append(&mut m.parts, &next.parts)
     vec.append(&mut m.lines, &next.lines)
+    vec.append(&mut m.segments, &next.segments)
+    vec.append(&mut m.vias, &next.vias)
     vec.append(&mut m.names, &next.names)
     vec.append(&mut m.pads, &next.pads)
     m.bounds = next.bounds
@@ -123,25 +126,19 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
     var edits = patches()
     let t = &b.src.tree
     for i in 0..m.parts.len() {
-        let v = &b.placements[i]
-        let q = board_point(m.parts[i].at)
-        if c.same(q, v.at) { continue }
-        if v.locked || !c.inside(q) { return fail(r, "Invalid footprint move", &v.reference) }
-        let at = sx.child(t, v.node, "at")
-        var data: [u8; >..] = []
-        if q.x != v.at.x {
-            mm(&mut data, q.x)
-            change(&mut edits, t, sx.nth(t, at, 1), &data)
+        if !patch_foot(&mut edits, t, &b.placements[i], &m.parts[i]) {
+            return fail(r, "Cannot transform this footprint", &m.parts[i].reference)
         }
-        if q.y != v.at.y {
-            let start = data.len()
-            mm(&mut data, q.y)
-            change(&mut edits, t, sx.nth(t, at, 2), &data[start..data.len()])
-        }
+    }
+    let removed = match patch_imported_copper(&mut edits, t, m) {
+        Some(n) => n,
+        None => return fail(r, "Cannot change locked or unsupported copper", ""),
     }
     let seed = bytes(1, original)
     var added: [u8; >..] = []
-    let refill = edits.edits.len() != 0 || tracks.len() > 0 || new_vias.len() > 0 || zones_changed ||
+    var count: usize = 0
+    for line in tracks { if line.kind != pv.DELETED { count += 1 } }
+    let refill = edits.edits.len() != 0 || count > 0 || new_vias.len() > 0 || zones_changed ||
         outline_changed || board_nm(rules.clearance) != board_nm(f.rules.clearance)
     // Keep an inferred non-default clearance when deleting the last zone
     // from a file KiCad has resaved without the local settings property.
@@ -158,6 +155,7 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
         return fail(r, "Cannot write copper pours", "")
     }
     for i in 0..tracks.len() {
+        if tracks[i].kind == pv.DELETED { continue }
         if !copper_bytes(&mut added, &b, tracks[i], &handoff.object_uuid(seed, i as u64 + 1, 200)) {
             return fail(r, "Cannot write this copper segment", "")
         }
@@ -172,21 +170,27 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
         insert(&mut edits, t, sx.ROOT, &added)
     }
     var copy = board()
-    let offset = b.uses.len() - f.zones.len() + zones.len()
+    if b.uses.len() < f.zones.len() + removed { return fail(r, "Inconsistent copper sources", "") }
+    let offset = b.uses.len() - f.zones.len() - removed + zones.len()
     if !patch_bytes(&mut edits, original, &mut copy.src.data) || !sx.parse(&mut copy.src.tree, &copy.src.data) ||
         !parse_board(&mut copy, r) || copy.placements.len() != m.parts.len() || copy.pads.len() != b.pads.len() ||
-        copy.uses.len() != offset + tracks.len() + new_vias.len() {
+        copy.uses.len() != offset + count + new_vias.len() {
         return fail(r, "Cannot verify the edited board", "")
     }
     for i in 0..m.parts.len() {
-        if !c.same(copy.placements[i].at, board_point(m.parts[i].at)) {
-            return fail(r, "Footprint position changed during export", &m.parts[i].reference)
+        let v = &copy.placements[i]
+        if !c.same(v.at, board_point(m.parts[i].at)) || v.back != m.parts[i].back ||
+            (v.angle - m.parts[i].angle).abs() > 0.0000005 {
+            return fail(r, "Footprint placement changed during export", &m.parts[i].reference)
         }
     }
     // KiCad 10 assigns net indices in encounter order. Deleting a zone can
     // change the indices without changing any net names.
+    var at = offset
     for i in 0..tracks.len() + new_vias.len() {
-        let item = copy.uses[offset + i]
+        if i < tracks.len() && tracks[i].kind == pv.DELETED { continue }
+        let item = copy.uses[at]
+        at += 1
         let net = if i < tracks.len() { tracks[i].net } else { new_vias[i - tracks.len()].net }
         if !str.eq(net_text(&copy, item.net), &m.names[net]) {
             return fail(r, "Copper changed net during export", "")

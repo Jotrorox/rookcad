@@ -8,6 +8,8 @@ pub const BACK: u8 = 2
 pub const INNER: u8 = 3
 pub const SILK: u8 = 4
 pub const BODY: u8 = 5
+// A removed segment keeps its index for undo and source patching.
+pub const DELETED: u8 = 6
 
 // Preview coordinates are millimetres. Keep nanometre sheet coordinates
 // for selection, independent of presentation zoom and layer visibility.
@@ -25,6 +27,7 @@ pub struct Foot {
     pub reference: [u8; ..32], pub source: [u8; ..32], pub footprint: [u8; ..256],
     pub uuid: [u8; ..36], pub back: bool, pub first: usize, pub end: usize,
     pub locked: bool, pub line_start: usize, pub line_end: usize,
+    pub angle: f64, pub can_flip: bool, // KiCad placement angle in degrees
 }
 pub struct Contact {
     pub foot: usize, pub part: usize, pub schematic: c.Point, pub number: [u8; ..32],
@@ -32,24 +35,37 @@ pub struct Contact {
     pub radius: f64, pub drill_x: f64, pub drill_y: f64,
 }
 pub type NetName = [u8; ..256]
+// Stable references into the immutable source document. Approximations of
+// arcs, artwork and footprint pads have no editable copper source.
+pub struct CopperSource { pub node: usize, pub fixed: bool }
 pub struct BoardMap {
     pub parts: [Foot; >..<], pub pads: [Contact; >..<], pub lines: [Line; >..<],
+    pub segments: [CopperSource; >..<], pub vias: [CopperSource; >..<],
     pub names: [NetName; >..<], pub bounds: Bounds, pub edges: usize, pub partial: bool,
 }
 pub fn xy(x: f64, y: f64) -> XY { XY { x: x, y: y } }
 pub fn box_at(q: XY) -> Bounds { Bounds { x: q.x, y: q.y, u: q.x, v: q.y } }
 fn bounds() -> Bounds { Bounds { x: 1000000.0, y: 1000000.0, u: -1000000.0, v: -1000000.0 } }
 pub fn empty() -> BoardMap {
-    BoardMap { parts: [], pads: [], lines: [], names: [], bounds: bounds(), edges: 0, partial: false }
+    BoardMap { parts: [], pads: [], lines: [], segments: [], vias: [], names: [], bounds: bounds(), edges: 0, partial: false }
 }
 pub fn reset(v: &mut BoardMap) {
     v.parts.clear()
     v.pads.clear()
     v.lines.clear()
+    v.segments.clear()
+    v.vias.clear()
     v.names.clear()
     v.bounds = bounds()
     v.edges = 0
     v.partial = false
+}
+pub fn editable_line(m: &BoardMap, i: usize) -> bool {
+    i < m.lines.len() && (m.lines[i].kind == FRONT || m.lines[i].kind == BACK) &&
+        (i >= m.segments.len() || !m.segments[i].fixed)
+}
+pub fn editable_via(m: &BoardMap, i: usize) -> bool {
+    i < m.pads.len() && m.pads[i].foot == NO && (i >= m.vias.len() || !m.vias[i].fixed)
 }
 pub fn include(b: &mut Bounds, p: XY, radius: f64) {
     b.x = b.x.min(p.x - radius)
@@ -74,41 +90,56 @@ pub fn screen(v: Window, p: XY) -> (f32, f32) {
 // A small pick tolerance keeps sub-pixel pads reachable on a whole board.
 // If several overlap, prefer the nearest copper centre before the body.
 pub fn pick(m: &BoardMap, v: Window, x: f32, y: f32) -> (usize, usize) {
+    pick_near(m, v, x, y, &[], &[])
+}
+
+pub fn pick_near(m: &BoardMap, v: Window, x: f32, y: f32, pads: &[Bounds], feet: &[Bounds]) -> (usize, usize) {
     let q = xy(((x - v.left) / v.zoom) as f64, ((y - v.top) / v.zoom) as f64)
     let reach = 4.0 / v.zoom as f64
     var best: f64 = 100000000000000000000.0
     var foot = NO
     var pad = NO
-    for i in 0..m.pads.len() {
-        let a = &m.pads[i]
-        let dx = q.x - a.at.x
-        let dy = q.y - a.at.y
-        let r = a.width.max(a.height) + reach
-        if dx.abs() > r || dy.abs() > r { continue }
-        let (sn, cs) = math.sincos_f64(a.angle)
-        let u = (dx * cs - dy * sn).abs() - a.width * 0.5
-        let t = (dy * cs + dx * sn).abs() - a.height * 0.5
-        let rx = (u + a.radius).max(0.0)
-        let ry = (t + a.radius).max(0.0)
-        let corner = a.radius + reach
-        let d = dx * dx + dy * dy
-        if u <= reach && t <= reach && rx * rx + ry * ry <= corner * corner && d < best {
-            best = d
-            foot = a.foot
-            pad = i
+    let area = neighbourhood(q, reach)
+    var cursor: usize = 0
+    while cursor < m.pads.len() {
+        let (start, end) = next_block(pads, m.pads.len(), cursor, area)
+        cursor = end
+        for i in start..end {
+            let a = &m.pads[i]
+            let dx = q.x - a.at.x
+            let dy = q.y - a.at.y
+            let r = a.width.max(a.height) + reach
+            if dx.abs() > r || dy.abs() > r { continue }
+            let (sn, cs) = math.sincos_f64(a.angle)
+            let u = (dx * cs - dy * sn).abs() - a.width * 0.5
+            let t = (dy * cs + dx * sn).abs() - a.height * 0.5
+            let rx = (u + a.radius).max(0.0)
+            let ry = (t + a.radius).max(0.0)
+            let corner = a.radius + reach
+            let d = dx * dx + dy * dy
+            if u <= reach && t <= reach && rx * rx + ry * ry <= corner * corner && d < best {
+                best = d
+                foot = a.foot
+                pad = i
+            }
         }
     }
     // A via is a routable contact without a footprint.
     if pad != NO { return (foot, pad) }
-    for i in 0..m.parts.len() {
-        let a = &m.parts[i]
-        let u = q.x - a.at.x
-        let t = q.y - a.at.y
-        let d = u * u + t * t
-        if q.x >= a.bounds.x - reach && q.x <= a.bounds.u + reach &&
-            q.y >= a.bounds.y - reach && q.y <= a.bounds.v + reach && d < best {
-            best = d
-            foot = i
+    cursor = 0
+    while cursor < m.parts.len() {
+        let (start, end) = next_block(feet, m.parts.len(), cursor, area)
+        cursor = end
+        for i in start..end {
+            let a = &m.parts[i]
+            let u = q.x - a.at.x
+            let t = q.y - a.at.y
+            let d = u * u + t * t
+            if q.x >= a.bounds.x - reach && q.x <= a.bounds.u + reach &&
+                q.y >= a.bounds.y - reach && q.y <= a.bounds.v + reach && d < best {
+                best = d
+                foot = i
+            }
         }
     }
     (foot, NO)

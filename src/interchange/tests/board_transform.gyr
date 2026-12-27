@@ -1,0 +1,113 @@
+use interchange as ix
+use interchange.preview as pv
+use os.file
+use os.temp
+use os.dir
+use str
+
+#[test]
+fn layout_transforms_footprint_positions_and_absolute_angles() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-flip-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_pcb")
+    let rotated = exchange_file(&root, "rotated.kicad_pcb")
+    let flipped = exchange_file(&root, "flipped.kicad_pcb")
+    let restored = exchange_file(&root, "restored.kicad_pcb")
+    var src: [u8; >..] = []
+    src.extend("(kicad_pcb(version 20260206)(footprint \"Test\"(layer \"F.Cu\")(at 10 20)")
+    src.extend("(property \"Reference\" \"R1\"(at 0 -2 0)(layer \"F.SilkS\")(effects(font(size 1 1))(justify left)))")
+    src.extend("(fp_line(start -1 -2)(end 2 3)(layer \"F.Fab\"))")
+    src.extend("(fp_arc(start -2 1)(mid 1 2)(end 2 1)(layer \"F.SilkS\"))")
+    src.extend("(fp_poly(pts(xy 0 0)(xy -1 2)(xy 3 4))(layer \"B.CrtYd\"))")
+    src.extend("(pad \"1\" smd rect(at 1 2)(size 1 2)(layers \"F.Cu\" \"F.Mask\" \"F.Paste\")(net \"A\"))")
+    src.extend("(pad \"2\" thru_hole oval(at 3 -1 45)(size 2 3)(drill 1(offset 0.1 0.2))(layers \"*.Cu\" \"*.Mask\"))")
+    src.extend("(model \"unit.step\"(offset(xyz 1 2 3))(rotate(xyz 10 20 30))))")
+    src.extend("(footprint \"Unsupported\"(layer \"F.Cu\")(at 20 30)(property \"Reference\" \"X1\")(pad \"1\" smd custom(at 0 0))))")
+    file.write_all(&path, &src).unwrap()
+    var m = pv.empty()
+    var data: [u8; >..<] = []
+    var r = ix.report()
+    var rules = pv.default_rules()
+    var pours: [pv.Zone; >..<] = []
+    var editable = false
+    assert(ix.read_layout(&mut m, &mut data, &path, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(m.parts[0].can_flip && !m.parts[1].can_flip)
+    m.parts[1].back = true
+    assert(!ix.write_layout(&m, &data, &[], &rotated, &mut r, rules, &[], &[], false, false, false))
+    m.parts[1].back = false
+    m.parts[0].angle = 90.0
+    assert(ix.write_layout(&m, &data, &[], &rotated, &mut r, rules, &[], &[], false, false, false))
+    assert(ix.read_layout(&mut m, &mut data, &rotated, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(m.parts[0].angle == 90.0 && str.contains(&data, "(at 1 2 90)") && str.contains(&data, "(at 3 -1 135)"))
+    let before = m.pads[1].at
+    m.parts[0].back = true
+    m.parts[0].angle = -90.0
+    assert(ix.write_layout(&m, &data, &[], &flipped, &mut r, rules, &[], &[], false, false, false))
+    assert(ix.read_layout(&mut m, &mut data, &flipped, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(m.parts[0].back && m.parts[0].angle == -90.0 && m.pads[0].back && !m.pads[1].back)
+    assert((m.pads[0].at.x - 12.0).abs() < 0.000001 && (m.pads[0].at.y - 21.0).abs() < 0.000001)
+    assert((before.x - m.pads[1].at.x).abs() < 0.000001 && (before.y + m.pads[1].at.y - 40.0).abs() < 0.000001)
+    assert(str.contains(&data, "(at 0 2 90)(layer \"B.SilkS\")") && str.contains(&data, "(justify left mirror)"))
+    assert(str.contains(&data, "(layers \"B.Cu\" \"B.Mask\" \"B.Paste\")") && str.contains(&data, "(offset 0.1 -0.2)"))
+    assert(str.contains(&data, "(start -1 2)(end 2 -3)(layer \"B.Fab\")"))
+    assert(str.contains(&data, "(mid 1 -2)") && str.contains(&data, "(xy 3 -4))(layer \"F.CrtYd\")"))
+    assert(str.contains(&data, "(model \"unit.step\"(offset(xyz 1 2 3))(rotate(xyz 10 20 30)))"))
+    m.parts[0].back = false
+    m.parts[0].angle = 90.0
+    assert(ix.write_layout(&m, &data, &[], &restored, &mut r, rules, &[], &[], false, false, false))
+    assert(ix.read_layout(&mut m, &mut data, &restored, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(!m.parts[0].back && !m.pads[0].back && !str.contains(&data, "mirror"))
+    assert(str.contains(&data, "(at 0 -2 90)(layer \"F.SilkS\")") && str.contains(&data, "(offset 0.1 0.2)"))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn layout_patches_copper_in_place_preserving_uuids_and_locks() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-segment-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_pcb")
+    let output = exchange_file(&root, "output.kicad_pcb")
+    var src: [u8; >..] = []
+    src.extend("(kicad_pcb(version 20260206)(gr_rect(start 0 0)(end 40 40)(layer \"Edge.Cuts\"))")
+    src.extend("(segment(start 2 2)(end 3 3)(width 0.2)(layer \"F.Cu\")(net \"DROPPED\"))")
+    src.extend("(segment(start 3 3)(end 4 4)(width 0.2)(layer \"F.Cu\")(net \"KEEP\")(uuid \"a\")(extension \"xyz\"))")
+    src.extend("(segment(start 4 4)(end 5 5)(width 0.2)(layer \"F.Cu\")(net \"KEEP\")(locked yes))")
+    src.extend("(segment(start 5 5)(end 6 6)(width 0.2)(layer \"B.Cu\")(net \"KEEP\")(uuid \"b\"))")
+    src.extend("(segment(start 6 6)(end 7 7)(width 0.2)(layer \"F.Cu\"))")
+    src.extend("(arc(start 2 7)(mid 3 8)(end 4 7)(width 0.2)(layer \"F.Cu\")(net \"KEEP\"))")
+    src.extend("(via(at 4 4)(size 0.6)(drill 0.3)(net \"KEEP\")(uuid \"c\"))")
+    src.extend("(via(at 5 5)(size 0.6)(drill 0.3)(net \"KEEP\")(uuid \"d\"))")
+    src.extend("(via blind(at 6 6)(size 0.6)(drill 0.3)(net \"KEEP\"))")
+    src.extend("(group \"group\"(members \"b\" \"d\")))")
+    file.write_all(&path, &src).unwrap()
+    var m = pv.empty()
+    var data: [u8; >..<] = []
+    var r = ix.report()
+    var rules = pv.default_rules()
+    var pours: [pv.Zone; >..<] = []
+    var editable = false
+    assert(ix.read_layout(&mut m, &mut data, &path, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(pv.editable_line(&m, 0) && pv.editable_line(&m, 1) && pv.editable_line(&m, 4))
+    assert(!pv.editable_line(&m, 2) && !pv.editable_line(&m, 3) && m.lines[5].kind == pv.FRONT)
+    for i in 5..m.lines.len() { assert(!pv.editable_line(&m, i)) }
+    assert(pv.editable_via(&m, 0) && !pv.editable_via(&m, 1) && !pv.editable_via(&m, 2))
+    m.lines[2].kind = pv.DELETED
+    assert(!ix.write_layout(&m, &data, &[], &output, &mut r, rules, &[], &[], false, false, false))
+    m.lines[2].kind = pv.FRONT
+    m.lines[0].kind = pv.DELETED
+    m.lines[1].kind = pv.BACK
+    m.lines[1].b = pv.xy(9.0, 9.0)
+    m.lines[4].kind = pv.DELETED
+    m.pads[0].at = pv.xy(9.0, 9.0)
+    let added = pv.Line { a: pv.xy(9.0, 9.0), b: pv.xy(10.0, 10.0), width: 0.2, net: 2, kind: pv.FRONT }
+    let tracks = [m.lines[0], added, m.lines[4]]
+    assert(ix.write_layout(&m, &data, &tracks, &output, &mut r, rules, &[], &[], false, false, false))
+    assert(ix.read_layout(&mut m, &mut data, &output, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(m.names.len() == 2 && str.eq(&m.names[1], "KEEP"))
+    assert(m.lines[0].kind == pv.BACK && m.lines[0].b.x == 9.0 && m.lines[0].b.y == 9.0)
+    assert(m.pads[0].at.x == 9.0 && m.pads[0].at.y == 9.0 && m.pads[0].net == 1)
+    assert(str.contains(&data, "(uuid \"a\")(extension \"xyz\")") && str.contains(&data, "(uuid \"c\")"))
+    assert(!str.contains(&data, "DROPPED") && !str.contains(&data, "(end 7 7)"))
+    assert(m.lines[m.lines.len() - 5].b.x == 10.0 && m.lines[m.lines.len() - 5].net == 1)
+    dir.remove_all(&root).unwrap()
+}

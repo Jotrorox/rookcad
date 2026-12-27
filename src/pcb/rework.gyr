@@ -1,0 +1,208 @@
+use interchange.preview as pv
+use collections.vec
+
+// Imported segments retain their source index and UUID. A removal leaves
+// a non-copper slot so later edits and undo still identify the same item.
+// Track indices are valid until the next edit (the outline can grow).
+pub fn track_count(d: &Design) -> usize { d.map.lines.len() + d.tracks.len() }
+
+pub fn track(d: &Design, id: usize) -> pv.Line {
+    if id < d.map.lines.len() { d.map.lines[id] } else { d.tracks[id - d.map.lines.len()] }
+}
+
+fn set_track(d: &mut Design, id: usize, t: pv.Line) {
+    if id < d.map.lines.len() { d.map.lines[id] = t }
+    else { d.tracks[id - d.map.lines.len()] = t }
+}
+
+pub fn track_editable(d: &Design, id: usize) -> bool {
+    if id >= track_count(d) { return false }
+    let t = track(d, id)
+    (t.kind == pv.FRONT || t.kind == pv.BACK) &&
+        (id >= d.map.lines.len() || pv.editable_line(&d.map, id))
+}
+
+pub fn via_editable(d: &Design, id: usize) -> bool {
+    id < d.map.pads.len() && d.map.pads[id].foot == pv.NO &&
+        (id >= d.original_pads || pv.editable_via(&d.map, id))
+}
+
+struct TrackPatch { id: usize, before: pv.Line, after: pv.Line }
+
+// A contact motion (already previewed in the model), changes to existing
+// segments, and any extra elbows or plated transitions form a single step.
+// An empty 'kept' slice means delete all segments in 'ids'.
+fn commit_copper(d: &mut Design, motion: Motion, ids: &[usize], kept: &[pv.Line],
+        path: &[pv.Line], holes: &[pv.Contact]) -> bool {
+    if !d.history.try_reserve(1) || !d.patches.try_reserve(ids.len()) ||
+        !d.tracks.try_reserve(path.len()) || !d.segments.try_reserve(path.len()) ||
+        !d.map.pads.try_reserve(holes.len()) || !d.vias.try_reserve(holes.len()) {
+        return board_error(d, "Cannot reserve copper history")
+    }
+    branch(d)
+    let start = d.patches.len()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let old = track(d, id)
+        var next = old
+        if kept.len() == 0 { next.kind = pv.DELETED } else { next = kept[i] }
+        d.patches.push(TrackPatch { id: id, before: old, after: next })
+        set_track(d, id, next)
+    }
+    record(d, Step.Route { first: d.tracks.len(), count: path.len(), holes: d.vias.len(),
+        added: holes.len(), start: start, end: d.patches.len(), motion: motion })
+    vec.append(&mut d.segments, path)
+    vec.append(&mut d.tracks, path)
+    vec.append(&mut d.vias, holes)
+    vec.append(&mut d.map.pads, holes)
+    extent(d)
+    true
+}
+
+fn proposed_conflict(d: &Design, a: &Shape, b: &Shape) -> bool {
+    if (a.layers & b.layers) == 0 || (a.net == b.net && !(a.pad && b.pad)) { return false }
+    let limit = pair_clearance(d, a.net, b.net)
+    close_boxes(a.bounds, b.bounds, limit) && gap(a, b).size < limit - TOL
+}
+
+// Shove and paired routing can supply several nets and disconnected
+// chains. Check against the board minus displaced copper AND all other
+// proposed conductors. The caller constructs the electrical topology.
+pub fn replacement_check(d: &Design, removed: &[usize], lines: &[pv.Line], vias: &[pv.Contact]) -> &[u8] {
+    if removed.len() == 0 && lines.len() == 0 && vias.len() == 0 { return "Choose a destination" }
+    for i in 0..removed.len() {
+        if !track_editable(d, removed[i]) { return "Locked or unsupported track" }
+        for j in 0..i { if removed[i] == removed[j] { return "Track selected twice" } }
+    }
+    for i in 0..lines.len() {
+        let t = lines[i]
+        if t.net == 0 || t.net >= d.map.names.len() ||
+            (t.kind != pv.FRONT && t.kind != pv.BACK) ||
+            !valid_mm(t.a) || !valid_mm(t.b) || near(t.a, t.b) { return "Invalid track" }
+        if !(t.width >= net_rules(d, t.net).min_width && t.width <= 30.0) {
+            return "Check track width against layout rules"
+        }
+        let a = trace_shape(t)
+        let reason = copper_except(d, &a, removed)
+        if reason.len() != 0 { return reason }
+        for j in 0..i {
+            if lines[j].net == t.net || lines[j].kind != t.kind { continue }
+            if proposed_conflict(d, &a, &trace_shape(lines[j])) { return "New tracks violate clearance" }
+        }
+    }
+    for i in 0..vias.len() {
+        let p = &vias[i]
+        if p.foot != pv.NO || p.net == 0 || p.net >= d.map.names.len() || !valid_mm(p.at) {
+            return "Invalid via"
+        }
+        let a = pad_shape(p)
+        let reason = copper_except(d, &a, removed)
+        if reason.len() != 0 { return reason }
+        for t in lines {
+            if proposed_conflict(d, &a, &trace_shape(t)) { return "New via too close to track" }
+        }
+        for j in 0..i {
+            if proposed_conflict(d, &a, &pad_shape(&vias[j])) { return "New vias too close together" }
+        }
+    }
+    ""
+}
+
+pub fn replace_route(d: &mut Design, removed: &[usize], lines: &[pv.Line], vias: &[pv.Contact]) -> bool {
+    commit_path(d, removed, lines, vias, false)
+}
+
+pub fn remove_track(d: &mut Design, id: usize) -> bool {
+    replace_route(d, &[id], &[], &[])
+}
+
+// An endpoint disc contacts the full pad or track, including its radius.
+// This catches a legitimate off-centre landing on an oblong pad.
+fn endpoint(t: pv.Line, q: pv.XY) -> Shape {
+    var dot = t
+    dot.a = q
+    dot.b = q
+    trace_shape(dot)
+}
+
+fn touches(a: &Shape, b: &Shape) -> bool {
+    close_boxes(a.bounds, b.bounds) && gap(a, b).size <= TOL
+}
+
+fn append_bend(d: &Design, ids: &[usize], t: pv.Line, a: pv.XY, b: pv.XY, lines: &mut [pv.Line; >..<]) -> bool {
+    if near(a, b) { return true }
+    for flip in [false, true] {
+        let path = elbow(a, b, t.net, t.kind, t.width, flip)
+        var clear = true
+        for line in &path.lines {
+            if copper_except(d, &trace_shape(line), ids).len() != 0 { clear = false
+                break }
+        }
+        if clear {
+            if !lines.try_reserve(path.lines.len()) { return false }
+            for line in &path.lines {
+                var seg = line
+                seg.a = on_nm(seg.a)
+                seg.b = on_nm(seg.b)
+                lines.push(seg)
+            }
+            return true
+        }
+    }
+    false
+}
+
+// A dragged segment stays parallel to its source. Keep a fixed junction
+// at each connected end and bridge it to the translated segment. A
+// mid-segment tap cannot be peeled off without splitting the source.
+pub fn move_track(d: &mut Design, id: usize, delta: pv.XY) -> bool {
+    if !track_editable(d, id) { return board_error(d, "Locked or unsupported track") }
+    if !valid_mm(delta) { return board_error(d, "Outside board coordinate range") }
+    if near(on_nm(delta), pv.xy(0.0, 0.0)) { return true }
+    let t = track(d, id)
+    var next = t
+    next.a = on_nm(shift_xy(t.a, delta))
+    next.b = on_nm(shift_xy(t.b, delta))
+    if !valid_mm(next.a) || !valid_mm(next.b) { return board_error(d, "Outside board coordinate range") }
+    // Unassigned tracks have no electrical neighbours to follow. Preserve
+    // the original net token (including its absence) exactly as imported.
+    if t.net == 0 {
+        let reason = copper_except(d, &trace_shape(next), &[id])
+        if reason.len() != 0 { return board_error(d, reason) }
+        return commit_copper(d, Motion.Still, &[id], &[next], &[], &[])
+    }
+    let line = trace_shape(t)
+    let a = endpoint(t, t.a)
+    let b = endpoint(t, t.b)
+    var first = false
+    var last = false
+    for i in 0..track_count(d) + d.map.pads.len() {
+        if i == id { continue }
+        var shape: Shape = undefined
+        if i < track_count(d) {
+            let other = track(d, i)
+            if other.kind != t.kind || other.net != t.net { continue }
+            shape = trace_shape(other)
+        } else {
+            let p = &d.map.pads[i - track_count(d)]
+            if p.net != t.net || (pad_layers(p) & t.kind) == 0 { continue }
+            shape = pad_shape(p)
+        }
+        if !touches(&line, &shape) { continue }
+        let hit_a = touches(&a, &shape)
+        let hit_b = touches(&b, &shape)
+        if !hit_a && !hit_b { return board_error(d, "Split a tapped track before moving it") }
+        first = first || hit_a
+        last = last || hit_b
+    }
+    var lines: [pv.Line; >..<] = []
+    if !lines.try_reserve(1) { return board_error(d, "Cannot reserve track") }
+    lines.push(next)
+    if (first && !append_bend(d, &[id], t, t.a, next.a, &mut lines)) ||
+        (last && !append_bend(d, &[id], t, next.b, t.b, &mut lines)) {
+        return board_error(d, "No clear path to the track ends")
+    }
+    let reason = replacement_check(d, &[id], &lines, &[])
+    if reason.len() > 0 { return board_error(d, reason) }
+    commit_copper(d, Motion.Still, &[id], &[next], &lines[1..lines.len()], &[])
+}

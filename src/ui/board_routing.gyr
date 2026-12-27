@@ -1,0 +1,101 @@
+use editor as ed
+use editor.{BoardWindow, BoardEditor}
+use interchange.preview as pv
+use pcb
+use fmt
+
+fn layout_mode(mode: u8) -> &[u8] {
+    match mode {
+        ed.ROUTE_SHOVE => "Push and shove",
+        ed.ROUTE_PAIR => "Differential pair",
+        ed.ROUTE_TUNE => "Match length",
+        _ => "Single track",
+    }
+}
+
+fn layout_route_control(d: &mut Draw, b: &BoardEditor, r: ed.BoardControl, tint: u32) {
+    let y = r.y + r.h * 0.5 + 4.0
+    if r.code == ed.BOARD_ROUTE_MODE {
+        text(d, r.x + 10.0, y, 13.0, layout_mode(b.route.mode), tint)
+        mono(d, r.x + r.w - 30.0, y, 11.0, "Tab", MUTED, false)
+    } else {
+        mono(d, r.x + r.w * 0.5, y, 14.0, if r.code == ed.BOARD_ROUTE_LESS { "-" } else { "+" }, tint, true)
+    }
+}
+
+fn layout_route_hint(b: &BoardEditor) -> &[u8] {
+    if !ed.board_route_active(b) {
+        return match b.route.mode {
+            ed.ROUTE_SHOVE => "Push and shove    Click a pad or via    Tab  Mode    L  Layer",
+            ed.ROUTE_PAIR => "Differential pair    Click one pad of the pair    Tab  Mode    L  Layer",
+            ed.ROUTE_TUNE => "Match length    Click a track to tune    Tab  Mode    L  Layer",
+            _ => "Click a pad or via to start    Tab  Mode    L  Layer    W  Width    Esc  Select",
+        }
+    }
+    match b.route.mode {
+        ed.ROUTE_SHOVE => "Click a destination pad to route and move copper    Space  Flip    Esc  Cancel",
+        ed.ROUTE_PAIR => "Click the same net at the far end    [ ]  Gap    Space  Flip    Esc  Cancel",
+        ed.ROUTE_TUNE => "Click or Enter  Apply    [ ]  Target    M  Match mate    Space  Flip    Esc  Cancel",
+        _ => "B  Add via and switch layer    Space  Flip    Backspace  Retract    Esc  Cancel",
+    }
+}
+
+fn layout_proposal(d: &mut Draw, b: &BoardEditor, route: &pcb.Routing, bad: bool) {
+    // Dim displaced segments and distinguish the second net from the
+    // selected one. The underlying design is unchanged until the click.
+    for id in &route.removed { trace_line(d, b.view, pcb.track(&b.design, id), DISABLED) }
+    for line in &route.lines {
+        trace_line(d, b.view, line, if bad { RED } else if line.net == b.net { MINT } else { WARM })
+    }
+}
+
+fn layout_route_panel(d: &mut Draw, e: &BoardWindow, x: f32, plan: &pcb.Plan, route: &pcb.Routing) {
+    let b = &e.layout
+    let mode = b.route.mode
+    if !ed.board_route_active(b) {
+        text(d, x, 295.0, 13.0, if mode == ed.ROUTE_TUNE { "Pick a track to tune." } else { "Pick a start pad or via." }, FG)
+        let help: &[u8] = match mode {
+            ed.ROUTE_SHOVE => "Preview displaced tracks.",
+            ed.ROUTE_PAIR => "Use matching +/- or _P/_N nets.",
+            ed.ROUTE_TUNE => "Move to add length or match a mate.",
+            _ => "B  Add via     Space  Flip bend",
+        }
+        fitted_label(d, d.face, 12.0, x, 317.0, 216.0, help, MUTED)
+        text(d, x, 340.0, 12.0, "Tab  Next mode    Shift+Tab  Back", MUTED)
+        return
+    }
+    var buf: [u8; 128] = undefined
+    if mode == ed.ROUTE_PAIR {
+        layout_net_label(d, b, b.net, x, 293.0, 103.0)
+        layout_net_label(d, b, b.route.mate_net, x + 111.0, 293.0, 105.0)
+    } else { layout_net_label(d, b, b.net, x, 293.0, 216.0) }
+    let n = match mode {
+        ed.ROUTE_TUNE => fmt.write(&mut buf, "Current  {:.3} mm", b.route.length).unwrap_or(0),
+        ed.ROUTE_PAIR => fmt.write(&mut buf, "{:.3} / {:.3} mm", route.length, route.other).unwrap_or(0),
+        ed.ROUTE_SHOVE => fmt.write(&mut buf, "Length   {:.3} mm", route.length).unwrap_or(0),
+        _ => fmt.write(&mut buf, "Length   {:.3} mm", pcb.trace_length(&b.path) + pcb.trace_length(&plan.lines)).unwrap_or(0),
+    }
+    fitted_label(d, d.mono, 12.0, x, 314.0, 216.0, &buf[0..n], FG)
+    if mode == ed.ROUTE_PAIR || mode == ed.ROUTE_TUNE {
+        let j = if mode == ed.ROUTE_PAIR { fmt.write(&mut buf, "Gap  {} mm", &ed.board_dimension(b.route.gap)).unwrap_or(0) }
+            else { fmt.write(&mut buf, "Target  {:.3} mm", ed.board_route_goal(e)).unwrap_or(0) }
+        fitted_label(d, d.mono, 12.0, x, 340.0, 146.0, &buf[0..j], if plan.reason.len() > 0 { RED } else { FG })
+    } else if mode == ed.ROUTE_SHOVE {
+        let j = fmt.write(&mut buf, "{} displaced track{}", route.removed.len(), if route.removed.len() == 1 { "" } else { "s" }).unwrap_or(0)
+        text(d, x, 339.0, 12.0, &buf[0..j], if route.removed.len() > 0 { WARM } else { MUTED })
+    } else {
+        let j = fmt.write(&mut buf, "{} segments    {} vias", b.path.len(), b.vias.len()).unwrap_or(0)
+        text(d, x, 339.0, 12.0, &buf[0..j], MUTED)
+    }
+}
+
+fn layout_route_compact(d: &mut Draw, e: &BoardWindow, y: f32) {
+    let b = &e.layout
+    var buf: [u8; 96] = undefined
+    let n = if b.route.track != pv.NO { fmt.write(&mut buf, "Target  {:.3} mm", ed.board_route_goal(e)).unwrap_or(0) }
+        else if b.route.mode == ed.ROUTE_PAIR && b.start != pv.NO {
+            fmt.write(&mut buf, "Pair gap  {} mm", &ed.board_dimension(b.route.gap)).unwrap_or(0)
+        } else { fmt.write(&mut buf, "{}    Tab", layout_mode(b.route.mode)).unwrap_or(0) }
+    rect(d, 12.0, y, 232.0, 26.0, 5.0, PANEL)
+    fitted_label(d, d.face, 12.0, 22.0, y + 17.0, 212.0, &buf[0..n], FG)
+}

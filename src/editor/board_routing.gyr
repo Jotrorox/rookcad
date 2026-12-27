@@ -1,0 +1,226 @@
+use pcb
+use interchange.preview as pv
+use win.Key
+
+pub const BOARD_ROUTE_MODE: u8 = 28
+pub const BOARD_ROUTE_LESS: u8 = 29
+pub const BOARD_ROUTE_MORE: u8 = 30
+
+pub const ROUTE_SINGLE: u8 = 0
+pub const ROUTE_SHOVE: u8 = 1
+pub const ROUTE_PAIR: u8 = 2
+pub const ROUTE_TUNE: u8 = 3
+
+// Keep the in-progress gesture entirely outside the design. A tuning
+// operation replaces a track and has no start pad.
+pub struct BoardRouting {
+    pub mode: u8, pub track: usize, pub gap: f64, pub length: f64,
+    pub mate_net: usize, mate_length: f64,
+    prior_width: f64, anchor: pv.XY, fixed: bool, goal: f64,
+}
+
+fn board_routing() -> BoardRouting {
+    BoardRouting { mode: ROUTE_SINGLE, track: pv.NO, gap: 0.2, length: 0.0, mate_net: pv.NO, mate_length: 0.0,
+        prior_width: 0.0, anchor: pv.xy(0.0, 0.0), fixed: false, goal: 0.0 }
+}
+
+fn board_route_stop(b: &mut BoardEditor) {
+    // A net class can override the width for this gesture only.
+    if b.route.prior_width > 0.0 { b.width = b.route.prior_width }
+    let mode = b.route.mode
+    b.route = board_routing()
+    b.route.mode = mode
+}
+
+pub fn board_route_active(b: &BoardEditor) -> bool {
+    b.start != pv.NO || b.route.track != pv.NO
+}
+
+fn board_route_boxes(controls: &mut BoardControls, b: &BoardEditor, left: f32) {
+    board_box(controls, BOARD_ROUTE_MODE, left, 247.0, 216.0)
+    if board_route_active(b) && (b.route.mode == ROUTE_PAIR || b.route.mode == ROUTE_TUNE) {
+        board_box(controls, BOARD_ROUTE_LESS, left + 152.0, 322.0, 30.0)
+        board_box(controls, BOARD_ROUTE_MORE, left + 186.0, 322.0, 30.0)
+    }
+}
+
+fn board_route_minimum(b: &BoardEditor) -> f64 {
+    if b.start == pv.NO { return b.design.rules.min_width }
+    let minimum = pcb.net_rules(&b.design, b.net).min_width
+    if b.route.mode == ROUTE_PAIR { minimum.max(pcb.net_rules(&b.design, b.route.mate_net).min_width) }
+    else { minimum }
+}
+
+fn board_route_start(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if b.target == pv.NO || !pcb.can_route(&b.design.map.pads[b.target], b.layer) {
+        board_note(e, "Start on a connected pad on the active copper layer.")
+        return
+    }
+    let net = b.design.map.pads[b.target].net
+    if b.route.mode == ROUTE_PAIR {
+        b.route.mate_net = pcb.mate_net(&b.design, net)
+        if b.route.mate_net == pv.NO {
+            board_note(e, "Choose a pair named with +/-, _P/_N or DP/DM.")
+            return
+        }
+    }
+    b.start = b.target
+    b.selected = b.hover
+    b.pad = b.target
+    b.net = net
+    b.route.prior_width = b.width
+    b.width = pcb.track_width(&b.design, net, b.width)
+    if b.route.mode == ROUTE_PAIR {
+        let mate = b.route.mate_net
+        let width = pcb.pair_width(&b.design, mate, b.width)
+        let gap = pcb.pair_gap(&b.design, mate, 0.2)
+        b.width = pcb.pair_width(&b.design, net, width).max(board_route_minimum(b))
+        b.route.gap = pcb.pair_gap(&b.design, net, gap).max(pcb.pair_clearance(&b.design, net, mate))
+    }
+}
+
+fn board_cycle_mode(e: &mut BoardWindow, reverse: bool) {
+    let b = &mut e.layout
+    if board_route_active(b) {
+        board_note(e, "Finish the route or press Escape before changing mode.")
+        return
+    }
+    b.route.mode = (b.route.mode + if reverse { 3 } else { 1 }) % 4
+    b.message.clear()
+    board_hover(e)
+}
+
+// Pointer distance adds copper in grid steps. Keyboard changes and M pin a
+// precise target, so moving to another control cannot change the result.
+pub fn board_route_goal(e: &BoardWindow) -> f64 {
+    let b = &e.layout
+    let r = &b.route
+    if r.fixed || !board_inside(e) { return r.goal }
+    let q = board_point(e)
+    let dx = q.x - r.anchor.x
+    let dy = q.y - r.anchor.y
+    let distance = (dx * dx + dy * dy).sqrt()
+    if distance * (b.view.zoom as f64) < 3.0 { return r.goal }
+    r.length + (distance / b.grid).round() * b.grid
+}
+
+fn board_route_adjust(e: &mut BoardWindow, increase: bool, coarse: bool) {
+    let b = &mut e.layout
+    let step: f64 = if coarse { 0.5 } else { 0.05 }
+    let delta = if increase { step } else { -step }
+    if b.route.mode == ROUTE_PAIR {
+        let limit = pcb.pair_clearance(&b.design, b.net, b.route.mate_net)
+        b.route.gap = (b.route.gap + delta).min(30.0).max(limit)
+    } else {
+        b.route.goal = (board_route_goal(e) + delta).max(b.route.length)
+        b.route.fixed = true
+    }
+    b.message.clear()
+}
+
+fn board_route_action(e: &mut BoardWindow, code: u8) -> bool {
+    let b = &mut e.layout
+    if code == BOARD_ROUTE_MODE { board_cycle_mode(e, false)
+        return true }
+    if code == BOARD_ROUTE_LESS || code == BOARD_ROUTE_MORE {
+        board_route_adjust(e, code == BOARD_ROUTE_MORE, false)
+        return true
+    }
+    if b.route.mode == ROUTE_SINGLE || !board_route_active(b) { return false }
+    if code == BOARD_UNDO { board_stop(b)
+        return true }
+    if code == BOARD_VIA { board_note(e, "Switch to Single track to add vias.")
+        return true }
+    if code == BOARD_AIR || code == BOARD_GRID || code == BOARD_FIT ||
+        (code == BOARD_WIDTH && b.route.mode != ROUTE_TUNE) { return false }
+    board_note(e, "Finish this route or press Escape to cancel it first.")
+    true
+}
+
+fn board_route_key(e: &mut BoardWindow, key: Key, shift: bool) -> bool {
+    let b = &mut e.layout
+    if key == Key.Tab { board_cycle_mode(e, shift)
+        return true }
+    if b.route.mode == ROUTE_SINGLE || !board_route_active(b) { return false }
+    if key == Key.B { return board_route_action(e, BOARD_VIA) }
+    if b.route.mode == ROUTE_SHOVE { return false }
+    if key == Key.LeftBracket || key == Key.RightBracket {
+        board_route_adjust(e, key == Key.RightBracket, shift)
+        return true
+    }
+    if b.route.track == pv.NO { return false }
+    if key == Key.M {
+        if b.route.mate_length <= b.route.length {
+            board_note(e, "Choose the shorter side of a differential pair to match its mate.")
+        } else {
+            b.route.goal = b.route.mate_length
+            b.route.fixed = true
+            b.message.clear()
+        }
+        return true
+    }
+    if key == Key.Backspace { board_stop(b)
+        return true }
+    if key == Key.Return || key == Key.PadEnter {
+        if !e.blocked { board_advanced_press(e) }
+        return true
+    }
+    false
+}
+
+fn board_tune_start(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    let id = b.hover_track
+    if id == pv.NO || !pcb.track_editable(&b.design, id) {
+        board_note(e, "Choose an unlocked track on the active copper layer.")
+        return
+    }
+    let line = pcb.track(&b.design, id)
+    if line.kind != b.layer || line.net == 0 {
+        board_note(e, "Choose a connected track on the active copper layer.")
+        return
+    }
+    b.selected = pv.NO
+    b.pad = pv.NO
+    b.net = line.net
+    b.route.track = id
+    b.route.anchor = board_point(e)
+    b.route.length = pcb.net_length(&b.design, b.net)
+    b.route.mate_net = pcb.mate_net(&b.design, b.net)
+    b.route.mate_length = pcb.net_length(&b.design, b.route.mate_net)
+    b.route.goal = b.route.length.max(b.route.mate_length)
+}
+
+pub fn board_route_preview(e: &BoardWindow) -> pcb.Routing {
+    let b = &e.layout
+    if b.route.mode == ROUTE_TUNE {
+        return pcb.tune_plan(&b.design, b.route.track, board_route_goal(e), b.flip)
+    }
+    let end = board_endpoint(e)
+    if b.route.mode == ROUTE_PAIR {
+        return pcb.pair_plan(&b.design, b.start, b.target, end, b.layer, b.width, b.route.gap, b.flip)
+    }
+    pcb.shove_plan(&b.design, b.start, b.target, end, b.layer, b.width, b.flip)
+}
+
+fn board_advanced_press(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if b.route.mode == ROUTE_TUNE && b.route.track == pv.NO { board_tune_start(e)
+        return }
+    if b.route.mode != ROUTE_TUNE && b.target == pv.NO {
+        board_note(e, "Click the destination pad or via to finish this route.")
+        return
+    }
+    let p = board_route_preview(e)
+    if p.reason.len() > 0 { board_note(e, p.reason)
+        return }
+    if !pcb.apply_routing(&mut b.design, &p) { board_failure(e)
+        return }
+    if b.route.mode != ROUTE_TUNE {
+        b.pad = b.target
+        b.selected = b.design.map.pads[b.target].foot
+    }
+    board_stop(b)
+    board_refresh(e)
+}

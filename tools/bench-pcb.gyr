@@ -1,0 +1,168 @@
+// Exercise the real PCB input and canvas paths on a synthetic, in-memory board.
+// GPU completion is a blocking finish. No display sync or file I/O is timed.
+use collections.vec
+use editor as ed
+use fmt
+use gfx
+use gfx.sysfont
+use gpu
+use interchange.preview as pv
+use os.clock
+use pcb
+use ui
+use scheduling
+use win
+
+const WARM: usize = 24
+const SAMPLES: usize = 240
+
+fn line(a: pv.XY, b: pv.XY, layer: u8, net: usize) -> pv.Line {
+    pv.Line { a: a, b: b, kind: layer, net: net, width: 0.2 }
+}
+
+fn populate(d: &mut pcb.Design, columns: usize, rows: usize) {
+    // Start from embedded geometry so the probe shares the editor's pad
+    // and footprint representation and needs no external part libraries.
+    var sample = pcb.design()
+    assert(pcb.load(&mut sample, "examples/layout/signal-link.kicad_pcb"))
+    let m = &mut d.map
+    m.names.push([])
+    let w = columns as f64 * 10.0
+    let h = rows as f64 * 8.0
+    let corners = [pv.xy(0.0, 0.0), pv.xy(w, 0.0), pv.xy(w, h), pv.xy(0.0, h)]
+    for i in 0..4 { m.lines.push(line(corners[i], corners[(i + 1) % 4], pv.EDGE, 0)) }
+    m.edges = 4
+    m.bounds = pv.Bounds { x: 0.0, y: 0.0, u: w, v: h }
+    for i in 0..columns * rows {
+        let x = (i % columns) as f64 * 10.0 + 5.0
+        let y = (i / columns) as f64 * 8.0 + 4.0
+        var f = sample.map.parts[2]
+        var buf: [u8; 32] = undefined
+        let n = fmt.write(&mut buf, "U{}", i + 1).unwrap()
+        f.source.clear()
+        f.source.extend(&buf[0..n])
+        f.at = pv.xy(x, y)
+        f.caption = None
+        f.bounds = pv.Bounds { x: x - 2.5, u: x + 2.5, y: y - 2.6, v: y + 2.6 }
+        f.first = m.pads.len()
+        f.line_start = m.lines.len()
+        let box = [pv.xy(x - 1.4, y - 2.6), pv.xy(x + 1.4, y - 2.6), pv.xy(x + 1.4, y + 2.6), pv.xy(x - 1.4, y + 2.6)]
+        for j in 0..4 { m.lines.push(line(box[j], box[(j + 1) % 4], pv.BODY, 0)) }
+        f.line_end = m.lines.len()
+        var name: pv.NetName = []
+        name.extend(&f.source)
+        m.names.push(name)
+        for j in 0..8 {
+            let sign: f64 = if j < 4 { -1.0 } else { 1.0 }
+            let t = y - 1.8 + (j % 4) as f64 * 1.2
+            var p = sample.map.pads[6]
+            p.foot = i
+            p.number = [b'1' + j as u8]
+            p.height = 0.7
+            p.at = pv.xy(x + 2.0 * sign, t)
+            p.anchor = p.at
+            p.net = i + 1
+            m.pads.push(p)
+            // The centre package is free to drag on pre-editing builds too.
+            if i == (rows / 2) * columns + columns / 2 { continue }
+            let elbow = pv.xy(x + 3.2 * sign, t)
+            m.lines.push(line(p.at, elbow, pv.FRONT, p.net))
+            d.tracks.push(line(elbow, pv.xy(elbow.x + 0.6 * sign, t + 0.6), pv.FRONT, p.net))
+        }
+        f.end = m.pads.len()
+        m.parts.push(f)
+    }
+}
+
+fn report(label: &[u8], samples: &mut [u64]) {
+    vec.sort(samples, fn(a: u64, b: u64) -> bool { a < b })
+    var missed: usize = 0
+    for ns in samples { if ns > 8333333 { missed += 1 } }
+    let n = samples.len()
+    fmt.println("{} p50 {:.3} p95 {:.3} p99 {:.3} worst {:.3} ms, {} over 8.33 ms", label,
+        samples[(n + 1) / 2 - 1] as f64 / 1000000.0, samples[(n * 95 + 99) / 100 - 1] as f64 / 1000000.0,
+        samples[(n * 99 + 99) / 100 - 1] as f64 / 1000000.0, samples[n - 1] as f64 / 1000000.0, missed)
+}
+
+fn main() {
+    scheduling.interactive_priority()
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 2560, 1440, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var r = gfx.offscreen_with_capacity(&mut dev, 131072).unwrap()
+    var regular: [u8; >..] = []
+    var fixed: [u8; >..] = []
+    let face = sysfont.text(&mut regular)
+    let mono = sysfont.mono(&mut fixed)
+    var layer: Option<ui.BoardLayer> = None
+    var e = ed.board_window()
+    e.w = 2560.0
+    e.h = 1440.0
+    populate(&mut e.layout.design, 64, 48)
+    let t0 = clock.monotonic_ns()
+    ed.board_begin(&mut e)
+    let t1 = clock.monotonic_ns()
+    let m = &e.layout.design.map
+    fmt.println("{} footprints, {} pads, {} imported lines, {} added tracks, {} airwires", m.parts.len(),
+        m.pads.len(), m.lines.len(), e.layout.design.tracks.len(), e.layout.checks.air.len())
+    fmt.println("Initial analysis {:.3} ms, partial {}, issues {}", (t1 - t0) as f64 / 1000000.0,
+        e.layout.checks.partial, e.layout.checks.issues.len())
+    let center = m.parts[24 * 64 + 32].at
+    let fit = e.layout.view
+    fmt.println("{} warmup and {} measured frames per phase, 2560 x 1440", WARM, SAMPLES)
+    assert(!e.layout.checks.partial && e.layout.checks.issues.len() == 0)
+    assert(e.layout.checks.air.len() == 7 * m.parts.len())
+    for phase in 0..4 {
+        let drag = phase == 2
+        e.layout.view = if phase == 0 { fit } else {
+            pv.Window { left: 1156.0 - center.x as f32 * 36.0, top: 720.0 - center.y as f32 * 36.0, zoom: 36.0 }
+        }
+        if drag {
+            let _ = ed.board_event(&mut e, win.Event.MouseDown { button: win.Button.Left, x: 1156.0, y: 720.0, clicks: 1, mods: win.NO_MODS })
+            assert(e.layout.drag)
+        }
+        if phase == 3 {
+            let _ = ed.board_event(&mut e, win.Event.KeyDown { key: win.Key.X, mods: win.NO_MODS, repeat: false })
+            let start = m.parts[24 * 64 + 32].first
+            let (x, y) = pv.screen(e.layout.view, m.pads[start].at)
+            let _ = ed.board_event(&mut e, win.Event.MouseDown { button: win.Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS })
+            assert(e.layout.start == start)
+        }
+        var pick: [u64; SAMPLES] = undefined
+        var cpu: [u64; SAMPLES] = undefined
+        var elapsed: [u64; SAMPLES] = undefined
+        for i in 0..WARM + SAMPLES {
+            let delta = (i % 80) as f32 - 40.0
+            let t = clock.monotonic_ns()
+            if phase < 2 { e.layout.view.left += if i % 80 < 40 { 1.0 } else { -1.0 } }
+            let _ = ed.board_event(&mut e, win.Event.MouseMove { x: 1156.0 + delta, y: 720.0 + delta * 0.5 })
+            let picked = clock.monotonic_ns()
+            gfx.begin(&mut r)
+            gfx.target_size(&mut r, e.w, e.h)
+            let (next, ok) = ui.board_frame(&mut r, &face, &mono, &e, layer)
+            layer = next
+            assert(ok)
+            gfx.end(&mut r)
+            let ready = clock.monotonic_ns()
+            gpu.finish(&mut dev)
+            let end = clock.monotonic_ns()
+            assert(r.dropped == 0)
+            if i >= WARM {
+                pick[i - WARM] = picked - t
+                cpu[i - WARM] = ready - t
+                elapsed[i - WARM] = end - t
+            }
+        }
+        fmt.println("{} ({:.2} px/mm), {} quads on final frame", if phase == 0 { "overview pan" }
+            else if drag { "detail drag" } else if phase == 3 { "route preview" } else { "detail pan" }, e.layout.view.zoom, gfx.quads(&r))
+        report("input", &mut pick)
+        report("through CPU encode", &mut cpu)
+        report("through completion", &mut elapsed)
+        if phase >= 2 { ed.board_interrupt(&mut e) }
+    }
+    ui.close_board_layer(&mut dev, layer)
+    gfx.close(r)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
+}

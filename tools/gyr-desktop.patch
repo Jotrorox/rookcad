@@ -2,32 +2,61 @@
 +++ b/src/stacks.h
 @@ -22 +22 @@
 -#define DS_MAX_STACKS 64      /* data stacks per program */
-+#define DS_MAX_STACKS 224      /* data stacks per program */
++#define DS_MAX_STACKS 255      /* data stacks per program */
 @@ -25,2 +25,2 @@
 -#define DS_MAX_VALUES 512     /* growing arrays per program */
 -#define DS_MAX_FN_VALUES 64   /* growing arrays per function */
 +#define DS_MAX_VALUES 8192     /* growing arrays per program */
-+#define DS_MAX_FN_VALUES 128   /* growing arrays per function */
-@@ -28 +28,2 @@
++#define DS_MAX_FN_VALUES 160   /* growing arrays per function */
+@@ -28 +28,31 @@
 -#define DS_RET 63             /* bit of a function's result in ds_pushed() */
-+typedef __uint128_t ds_mask __attribute__((aligned(8)));
-+#define DS_RET 127             /* bit of a function's result in ds_pushed() */
-@@ -91 +92 @@
++#define DS_RET (DS_MAX_FN_VALUES - 1)  /* last parameter bit is the result */
++
++/* Editor state exceeds 128 slots. Use the same mask for local
++ * arrays and for the slots reached through function parameters. */
++#define DS_WORDS ((DS_MAX_FN_VALUES + 63) / 64)
++typedef struct { uint64_t word[DS_WORDS]; } ds_mask;
++static inline int ds_has(ds_mask m, uint32_t bit)
++{
++	return (int)(m.word[bit >> 6] >> (bit & 63) & 1);
++}
++static inline void ds_set(ds_mask *m, uint32_t bit)
++{
++	m->word[bit >> 6] |= UINT64_C(1) << (bit & 63);
++}
++static inline int ds_any(ds_mask m)
++{
++	for (int k = 0; k < DS_WORDS; k++)
++		if (m.word[k])
++			return 1;
++	return 0;
++}
++static inline int ds_merge(ds_mask *dst, ds_mask src)
++{
++	int changed = 0;
++	for (int k = 0; k < DS_WORDS; k++) {
++		uint64_t prev = dst->word[k];
++		dst->word[k] |= src.word[k];
++		changed |= dst->word[k] != prev;
++	}
++	return changed;
++}
+@@ -91 +121 @@
 -	uint64_t *pmask;
 +	ds_mask *pmask;
-@@ -103 +104 @@
+@@ -103 +133 @@
 -uint64_t ds_pushed(const struct program *p, const struct node *fn);
 +ds_mask ds_pushed(const struct program *p, const struct node *fn);
 --- a/src/guard.h
 +++ b/src/guard.h
 @@ -21 +21 @@
 -#define GUARD_MAX_DATA 64       /* data stacks with a guard (DS_MAX_STACKS) */
-+#define GUARD_MAX_DATA 224       /* data stacks with a guard (DS_MAX_STACKS) */
++#define GUARD_MAX_DATA 255       /* data stacks with a guard (DS_MAX_STACKS) */
 --- a/src/stacks.c
 +++ b/src/stacks.c
 @@ -32 +32 @@
 -#define DS_MAX_PARAMS 63       /* parameters a push can reach through (bit DS_RET is the result) */
-+#define DS_MAX_PARAMS 127       /* parameters a push can reach through (bit DS_RET is the result) */
++#define DS_MAX_PARAMS DS_RET       /* parameters a push can reach through (bit DS_RET is the result) */
 @@ -61,2 +61,2 @@
 -	uint64_t vals;
 -	uint64_t params;       /* bit DS_RET: the returned local */
@@ -51,61 +80,212 @@
 +	ds_mask scope;
 @@ -820 +820 @@
 -			S->scope |= 1ull << k;
-+			S->scope |= (ds_mask)1 << k;
++			ds_set(&S->scope, k);
+@@ -929 +929 @@
+-			S->cur->held |= S->scope;
++			ds_merge(&S->cur->held, S->scope);
 @@ -942 +942 @@
 -		uint64_t save = S->scope;
 +		ds_mask save = S->scope;
 @@ -948 +948 @@
 -		uint64_t save = S->scope;
 +		ds_mask save = S->scope;
+@@ -965 +965 @@
+-		S->cur->held |= S->scope;
++		ds_merge(&S->cur->held, S->scope);
+@@ -1041 +1041 @@
+-	S->scope = 0;
++	S->scope = (ds_mask){0};
+@@ -1291,2 +1291,2 @@
+-	a.vals |= b.vals;
+-	a.params |= b.params;
++	ds_merge(&a.vals, b.vals);
++	ds_merge(&a.params, b.params);
+@@ -1302 +1302 @@
+-	struct sym s = {0, 0, 1, sp};
++	struct sym s = {.bad = 1, .badsp = sp};
+@@ -1324 +1324 @@
+-	struct sym s = {0, 0, 0, {0, 0, 0}};
++	struct sym s = {0};
+@@ -1357 +1357 @@
+-	struct sym s = {0, 0, 0, {0, 0, 0}};
++	struct sym s = {0};
 @@ -1383 +1383 @@
 -			s.vals = 1ull << k;
-+			s.vals = (ds_mask)1 << k;
++			ds_set(&s.vals, k);
 @@ -1387 +1387 @@
 -			s.params = 1ull << DS_RET;
-+			s.params = (ds_mask)1 << DS_RET;
++			ds_set(&s.params, DS_RET);
 @@ -1404 +1404 @@
 -				s.params = 1ull << bit;
-+				s.params = (ds_mask)1 << bit;
-@@ -1546 +1546 @@
--static int popcount64(uint64_t v)
-+static int popcount64(ds_mask v)
-@@ -1662 +1662 @@
++				ds_set(&s.params, bit);
+@@ -1529 +1529 @@
+-			if (s.bad || s.vals || s.params)
++			if (s.bad || ds_any(s.vals) || ds_any(s.params))
+@@ -1550,0 +1551,8 @@
++	return n;
++}
++
++static int ds_count(ds_mask m)
++{
++	int n = 0;
++	for (int k = 0; k < DS_WORDS; k++)
++		n += popcount64(m.word[k]);
+@@ -1662 +1670 @@
 -static vset gscope(struct sctx *S, struct sfn *F, uint64_t m)
 +static vset gscope(struct sctx *S, struct sfn *F, ds_mask m)
-@@ -1689 +1689 @@
+@@ -1667 +1675 @@
+-		if ((m >> k & 1) && F->v[k].g != UINT32_MAX)
++		if (ds_has(m, k) && F->v[k].g != UINT32_MAX)
+@@ -1686 +1694 @@
+-	struct sym s = {0, 0, 0, {0, 0, 0}};
++	struct sym s = {0};
+@@ -1689 +1697 @@
 -			s.vals = 1ull << e->init;
-+			s.vals = (ds_mask)1 << e->init;
-@@ -1702 +1702 @@
++			ds_set(&s.vals, e->init);
+@@ -1691 +1699 @@
+-			s.params = 0;
++			s.params = (ds_mask){0};
+@@ -1702,4 +1710,2 @@
 -	uint64_t old = F->queried;
-+	ds_mask old = F->queried;
-@@ -1722 +1722 @@
+-	F->queried |= s.params;
+-	F->queried_locals |= s.vals;
+-	return F->queried != old;
++	ds_merge(&F->queried_locals, s.vals);
++	return ds_merge(&F->queried, s.params);
+@@ -1720,3 +1726,3 @@
+-				if (e->s.params >> b & 1) {
+-					ch |= !(F->pushed >> b & 1);
 -					F->pushed |= 1ull << b;
-+					F->pushed |= (ds_mask)1 << b;
-@@ -1745 +1745 @@
++				if (ds_has(e->s.params, b)) {
++					ch |= !ds_has(F->pushed, b);
++					ds_set(&F->pushed, b);
+@@ -1735 +1741 @@
+-			if (!(C->pushed >> b & 1))
++			if (!ds_has(C->pushed, b))
+@@ -1738 +1744 @@
+-			if (C->queried >> b & 1)
++			if (ds_has(C->queried, b))
+@@ -1743,3 +1749,3 @@
+-				if (a.params >> pb & 1) {
+-					ch |= !(F->pushed >> pb & 1);
 -					F->pushed |= 1ull << pb;
-+					F->pushed |= (ds_mask)1 << pb;
-@@ -2038 +2038 @@
++				if (ds_has(a.params, pb)) {
++					ch |= !ds_has(F->pushed, pb);
++					ds_set(&F->pushed, pb);
+@@ -1795 +1801 @@
+-		if (!(s.vals >> k & 1) || F->v[k].g == UINT32_MAX)
++		if (!ds_has(s.vals, k) || F->v[k].g == UINT32_MAX)
+@@ -1799 +1805 @@
+-			if (j != k && (wide || (e->scope >> j & 1)) && F->v[j].g != UINT32_MAX)
++			if (j != k && (wide || (ds_has(e->scope, j))) && F->v[j].g != UINT32_MAX)
+@@ -1823 +1829 @@
+-			if (!(C->pushed >> b & 1))
++			if (!ds_has(C->pushed, b))
+@@ -1863 +1869 @@
+-				if (C->pushed >> b & 1)
++				if (ds_has(C->pushed, b))
+@@ -1869 +1875 @@
+-			if (y->bad || (!y->vals && !y->params)) {
++			if (y->bad || (!ds_any(y->vals) && !ds_any(y->params))) {
+@@ -1881 +1887 @@
+-			} else if ((y->vals && y->params) || popcount64(y->params) > 1) {
++			} else if ((ds_any(y->vals) && ds_any(y->params)) || ds_count(y->params) > 1) {
+@@ -1887 +1893 @@
+-			} else if (popcount64(y->vals) > 1) {
++			} else if (ds_count(y->vals) > 1) {
+@@ -1890 +1896 @@
+-					if ((y->vals >> j & 1) && F->v[j].g != UINT32_MAX) {
++					if ((ds_has(y->vals, j)) && F->v[j].g != UINT32_MAX) {
+@@ -1962 +1968 @@
+-		if (!F->held)
++		if (!ds_any(F->held))
+@@ -1965 +1971 @@
+-		while (!(F->held >> k & 1))
++		while (!ds_has(F->held, k))
+@@ -2018 +2024 @@
+-			int held = (A != B) && ((A->held >> S->gloc[v] & 1) || (B->held >> S->gloc[w] & 1));
++			int held = (A != B) && ((ds_has(A->held, S->gloc[v])) || (ds_has(B->held, S->gloc[w])));
+@@ -2038 +2044 @@
 -		uint64_t used = 0;
 +		uint8_t used[DS_MAX_STACKS] = {0};
-@@ -2047 +2047 @@
+@@ -2047 +2053 @@
 -					used |= UINT64_C(1) << S->colour[find(S, w)];
 +					used[S->colour[find(S, w)]] = 1;
-@@ -2051 +2051 @@
+@@ -2051 +2057 @@
 -				used |= UINT64_C(1) << c;
 +				used[c] = 1;
-@@ -2053 +2053 @@
+@@ -2053 +2059 @@
 -		while (c < DS_MAX_STACKS && (used >> c & 1))
 +		while (c < DS_MAX_STACKS && used[c])
-@@ -2229 +2229 @@
+@@ -2109 +2115 @@
+-		if (s.vals >> k & 1)
++		if (ds_has(s.vals, k))
+@@ -2112 +2118 @@
+-		if (s.params >> b & 1)
++		if (ds_has(s.params, b))
+@@ -2219 +2225 @@
+-			if (!(C->pushed >> b & 1))
++			if (!ds_has(C->pushed, b))
+@@ -2221 +2227 @@
+-			struct sym s = a ? res_slot(S, F, a, ps, 0) : (struct sym){0, 0, 0, {0, 0, 0}};
++			struct sym s = a ? res_slot(S, F, a, ps, 0) : (struct sym){0};
+@@ -2226,2 +2232,2 @@
+-	if (C->pushed >> DS_RET & 1) {
+-		struct sym s = {0, 0, 0, {0, 0, 0}};
++	if (ds_has(C->pushed, DS_RET)) {
++		struct sym s = {0};
+@@ -2229 +2235 @@
 -			s.vals = 1ull << init;
-+			s.vals = (ds_mask)1 << init;
-@@ -2813 +2813 @@
++			ds_set(&s.vals, init);
+@@ -2722 +2728 @@
+-	if (s.params >> DS_RET)
++	if (ds_has(s.params, DS_RET))
+@@ -2724 +2730 @@
+-	else if (s.params) {
++	else if (ds_any(s.params)) {
+@@ -2726 +2732 @@
+-		while (!(s.params >> bit & 1))
++		while (!ds_has(s.params, bit))
+@@ -2741 +2747 @@
+-			if (!(s.vals >> i & 1))
++			if (!ds_has(s.vals, i))
+@@ -2786 +2792 @@
+-					     S->mcheck[g], (uint8_t)(F->held >> k & 1), F->v[k].decl->ty->a,
++					     S->mcheck[g], (uint8_t)(ds_has(F->held, k)), F->v[k].decl->ty->a,
+@@ -2806 +2812 @@
+-					if (C->pushed >> bit & 1)
++					if (ds_has(C->pushed, bit))
+@@ -2810 +2816 @@
+-		if (F->pushed) {
++		if (ds_any(F->pushed)) {
+@@ -2813 +2819 @@
 -				uint64_t *pm = arena_alloc(&S->p->a, (ds->npfn + 16) * sizeof *pm);
 +				ds_mask *pm = arena_alloc(&S->p->a, (ds->npfn + 16) * sizeof *pm);
-@@ -3167 +3167 @@
+@@ -2986 +2992 @@
+-				if (e->kind != EV_CALL || e->callee == UINT32_MAX || !e->scope ||
++				if (e->kind != EV_CALL || e->callee == UINT32_MAX || !ds_any(e->scope) ||
+@@ -2990 +2996 @@
+-				while (!(e->scope >> j & 1))
++				while (!ds_has(e->scope, j))
+@@ -3010 +3016,4 @@
+-					vset a = gscope(S, F, ~0ull);
++					vset a = {0};
++					for (uint32_t slot = 0; slot < F->nv; slot++)
++						if (F->v[slot].g != UINT32_MAX)
++							vs_put(&a, F->v[slot].g);
+@@ -3042 +3051 @@
+-						F->cnt[b] = F->pushed >> b & 1 ? DS_INF : 0;
++						F->cnt[b] = ds_has(F->pushed, b) ? DS_INF : 0;
+@@ -3076 +3085 @@
+-			if (S->max[g] && (S->f[S->gfn[g]].queried_locals >> S->gloc[g] & 1))
++			if (S->max[g] && (ds_has(S->f[S->gfn[g]].queried_locals, S->gloc[g])))
+@@ -3167 +3176 @@
 -uint64_t ds_pushed(const struct program *p, const struct node *fn)
 +ds_mask ds_pushed(const struct program *p, const struct node *fn)
+@@ -3173 +3182 @@
+-	return 0;
++	return (ds_mask){0};
 --- a/src/roots.c
 +++ b/src/roots.c
 @@ -32 +32 @@
@@ -127,7 +307,7 @@
 +++ b/src/ir.h
 @@ -445 +445 @@
 -#define IR_MAX_DS 64   /* data stacks: DS_MAX_STACKS (stacks.h) */
-+#define IR_MAX_DS 224   /* data stacks: DS_MAX_STACKS (stacks.h) */
++#define IR_MAX_DS 255   /* data stacks: DS_MAX_STACKS (stacks.h) */
 --- a/src/events.h
 +++ b/src/events.h
 @@ -18,3 +18,3 @@
@@ -172,9 +352,24 @@
 @@ -6259 +6263 @@
 -	uint64_t pushed = ds_pushed(L->p, fnode);
 +	ds_mask pushed = ds_pushed(L->p, fnode);
+@@ -6267 +6271 @@
+-			if (!(pushed >> (pbase + ps) & 1))
++			if (!ds_has(pushed, pbase + ps))
+@@ -6278 +6282 @@
+-	if (pushed >> DS_RET & 1) {
++	if (ds_has(pushed, DS_RET)) {
+@@ -9135 +9139 @@
+-				int last = (ds_pushed(L->p, L->f->fn) >> DS_RET & 1) && L->f->ndskey;
++				int last = ds_has(ds_pushed(L->p, L->f->fn), DS_RET) && L->f->ndskey;
 @@ -9601 +9605 @@
 -	uint64_t pushed = ds_pushed(L->p, fn);
 +	ds_mask pushed = ds_pushed(L->p, fn);
+@@ -9608 +9612 @@
+-			if (!(pushed >> (pbase + ps) & 1))
++			if (!ds_has(pushed, pbase + ps))
+@@ -10282 +10286 @@
+-				    ds_pushed(L->p, x) || has_growing_param(x->decl->ty))
++				    ds_any(ds_pushed(L->p, x)) || has_growing_param(x->decl->ty))
 --- a/src/a64_sel.c
 +++ b/src/a64_sel.c
 @@ -4069 +4069,2 @@
@@ -192,3 +387,8 @@
 @@ -1669 +1669 @@
 -	return NULL;
 +	return (ir_op_flags(in->op) & IR_CMP) ? in->ty : NULL;
+--- a/src/async.h
++++ b/src/async.h
+@@ -25 +25 @@
+-#define ASYNC_MAX_FIELDS 256   /* fields of one state struct */
++#define ASYNC_MAX_FIELDS 384   /* fields of one state struct */

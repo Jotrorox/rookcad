@@ -7,8 +7,8 @@ use circuit as c
 // Route storage follows the displayed track and appended contact prefixes.
 // Large contour snapshots are kept out of the hot move/route history.
 enum Step {
-    Move { foot: usize, before: pv.XY, after: pv.XY },
-    Route { first: usize, count: usize, holes: usize, added: usize },
+    Route { first: usize, count: usize, holes: usize, added: usize, start: usize, end: usize, motion: Motion },
+    NetRules { net: usize, before: Option<pv.Rules>, after: Option<pv.Rules> },
     Rules { before: pv.Rules, after: pv.Rules },
     Outline(usize),
     Pour(usize),
@@ -23,12 +23,14 @@ pub struct Design {
     pub zones: [pv.Zone; >..<], pub editable: bool,
     source: [u8; >..<], history: [Step; >..<], cursor: usize, saved: usize,
     segments: [pv.Line; >..<], vias: [pv.Contact; >..<], original_pads: usize,
+    project: RuleProject, patches: [TrackPatch; >..<],
     outlines: [OutlineEdit; >..<], pours: [PourEdit; >..<],
 }
 
 pub fn design() -> Design {
     Design { map: pv.empty(), tracks: [], path: [], error: [], dirty: false,
         rules: pv.default_rules(), zones: [], editable: true, original_pads: 0,
+        project: empty_project(), patches: [],
         source: [], history: [], segments: [], vias: [], outlines: [], pours: [], cursor: 0, saved: 0 }
 }
 
@@ -50,6 +52,7 @@ pub fn load(d: &mut Design, path: &[u8]) -> bool {
     if d.editable && d.map.edges > 0 && outline_points(&d.map).len() == 0 { d.editable = false }
     d.original_pads = d.map.pads.len()
     d.vias.clear()
+    d.patches.clear()
     d.outlines.clear()
     d.pours.clear()
     d.tracks.clear()
@@ -62,7 +65,7 @@ pub fn load(d: &mut Design, path: &[u8]) -> bool {
     d.saved = 0
     d.dirty = false
     extent(d)
-    true
+    load_project(d, path)
 }
 
 pub fn save(d: &mut Design, path: &[u8]) -> bool {
@@ -73,13 +76,18 @@ pub fn save(d: &mut Design, path: &[u8]) -> bool {
     for i in 0..d.cursor {
         match d.history[i] {
             Step.Outline(_) => { outline = true }
-            Step.Pour(_) => { zones = true }
-            Step.Rules { .. } => { rules = true }
+            Step.Pour(_) | Step.NetRules { .. } => { zones = true }
+            Step.Rules { .. } => {
+                rules = true
+                zones = true
+            }
             _ => {}
         }
     }
+    if !save_project(d, path) { return false }
     if !ix.write_layout(&d.map, &d.source, &d.tracks, path, &mut r, d.rules, &d.zones,
         &d.map.pads[d.original_pads..d.map.pads.len()], outline, zones, rules) {
+        rollback_project(d, path)
         return board_error(d, &r.message)
     }
     d.error.clear()
@@ -134,10 +142,12 @@ fn extent(d: &mut Design) {
         if p.foot == pv.NO { pv.include(&mut box, p.at, p.width * 0.5) }
     }
     for line in &d.map.lines {
+        if line.kind == pv.DELETED { continue }
         pv.include(&mut box, line.a, 0.0)
         pv.include(&mut box, line.b, 0.0)
     }
     for line in &d.tracks {
+        if line.kind == pv.DELETED { continue }
         pv.include(&mut box, line.a, 0.0)
         pv.include(&mut box, line.b, 0.0)
     }
@@ -160,6 +170,7 @@ fn branch(d: &mut Design) {
     if d.saved > d.cursor { d.saved = pv.NO }
     while d.history.len() > d.cursor {
         match d.history.pop().unwrap() {
+            Step.Route { start, .. } => vec.truncate(&mut d.patches, start),
             Step.Outline(_) => { let _ = d.outlines.pop() }
             Step.Pour(_) => { let _ = d.pours.pop() }
             _ => {}
@@ -182,19 +193,15 @@ pub fn move_foot(d: &mut Design, id: usize, at: pv.XY) -> bool {
     let old = d.map.parts[id].at
     let next = on_nm(at)
     if old.x == next.x && old.y == next.y { return true }
-    if attached(d, id) { return board_error(d, "Footprint is connected to routed copper") }
-    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
-    branch(d)
-    record(d, Step.Move { foot: id, before: old, after: next })
-    translate_foot(&mut d.map, id, next)
-    extent(d)
-    true
+    move_contacts(d, d.map.parts[id].first, d.map.parts[id].end,
+        Motion.Place { id: id, before: old, after: next })
 }
 
 pub fn via(d: &Design, at: pv.XY, net: usize) -> pv.Contact {
     let q = on_nm(at)
-    let w = d.rules.via_size
-    let hole = d.rules.via_drill
+    let rules = net_rules(d, net)
+    let w = rules.via_size
+    let hole = rules.via_drill
     pv.Contact { foot: pv.NO, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
         at: q, anchor: q, back: false, width: w, height: w, angle: 0.0, radius: w * 0.5,
         drill_x: hole, drill_y: hole }
@@ -207,12 +214,16 @@ pub fn add_tracks(d: &mut Design, lines: &[pv.Line]) -> bool {
 // A single transaction may add tracks on both layers, a standalone via,
 // or a complete route with several layer transitions.
 pub fn add_route(d: &mut Design, lines: &[pv.Line], vias: &[pv.Contact]) -> bool {
+    commit_path(d, &[], lines, vias, true)
+}
+
+fn commit_path(d: &mut Design, removed: &[usize], lines: &[pv.Line], vias: &[pv.Contact], single: bool) -> bool {
     var path: [pv.Line; >..] = []
     var holes: [pv.Contact; >..] = []
     if !path.try_reserve(lines.len()) || !holes.try_reserve(vias.len()) { return board_error(d, "Cannot reserve route") }
     for line in lines {
         if line.net == 0 || line.net >= d.map.names.len() ||
-            !(line.width >= d.rules.min_width && line.width <= 30.0) ||
+            !(line.width >= net_rules(d, line.net).min_width && line.width <= 30.0) ||
             !valid_mm(line.a) || !valid_mm(line.b) { return board_error(d, "Invalid track") }
         path.push(pv.Line { a: on_nm(line.a), b: on_nm(line.b), kind: line.kind, net: line.net,
             width: (line.width * 1000000.0).round() / 1000000.0 })
@@ -223,20 +234,9 @@ pub fn add_route(d: &mut Design, lines: &[pv.Line], vias: &[pv.Contact]) -> bool
         }
         holes.push(via(d, p.at, p.net))
     }
-    let reason = route_check(d, &path, &holes)
+    let reason = if single { route_check(d, &path, &holes) } else { replacement_check(d, removed, &path, &holes) }
     if reason.len() != 0 { return board_error(d, reason) }
-    if !d.history.try_reserve(1) || !d.tracks.try_reserve(path.len()) || !d.segments.try_reserve(path.len()) ||
-        !d.map.pads.try_reserve(holes.len()) || !d.vias.try_reserve(holes.len()) {
-        return board_error(d, "Cannot reserve route history")
-    }
-    branch(d)
-    record(d, Step.Route { first: d.tracks.len(), count: path.len(), holes: d.vias.len(), added: holes.len() })
-    vec.append(&mut d.segments, &path)
-    vec.append(&mut d.tracks, &path)
-    vec.append(&mut d.vias, &holes)
-    vec.append(&mut d.map.pads, &holes)
-    extent(d)
-    true
+    commit_copper(d, Motion.Still, removed, &[], &path, &holes)
 }
 
 pub fn can_undo(d: &Design, redo: bool) -> bool {
@@ -247,9 +247,9 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
     if !can_undo(d, redo) { return board_error(d, if redo { "Nothing to redo" } else { "Nothing to undo" }) }
     let index = if redo { d.cursor } else { d.cursor - 1 }
     match d.history[index] {
-        Step.Move { foot, before, after } => translate_foot(&mut d.map, foot, if redo { after } else { before }),
+        Step.NetRules { net, before, after } => { d.project.nets[net].custom = if redo { after } else { before } }
         Step.Rules { before, after } => { d.rules = if redo { after } else { before } }
-        Step.Route { first, count, holes, added } => {
+        Step.Route { first, count, holes, added, start, end, motion } => {
             if redo {
                 if !d.tracks.try_reserve(count) || !d.map.pads.try_reserve(added) { return board_error(d, "Cannot restore route") }
                 vec.append(&mut d.tracks, &d.segments[first..first + count])
@@ -257,6 +257,11 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
             } else {
                 vec.truncate(&mut d.tracks, first)
                 vec.truncate(&mut d.map.pads, d.original_pads + holes)
+            }
+            apply_motion(&mut d.map, motion, redo)
+            for i in start..end {
+                let p = d.patches[i]
+                set_track(d, p.id, if redo { p.after } else { p.before })
             }
         }
         Step.Outline(i) => {

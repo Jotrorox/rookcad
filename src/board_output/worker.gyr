@@ -1,0 +1,73 @@
+use thread
+use scheduling
+use assembly
+use fabrication
+use kicad
+
+// A job refers only to the saved copy selected at launch. No preview,
+// later edit or newly opened board is accessible to this thread.
+type Path = [u8; ..2048]
+struct ExportBoard { source: Path, target: Path, view: bool, environment: kicad.Environment }
+pub struct ResultMessage { pub problem: [u8; ..256] }
+pub struct Job { handle: Option<thread.Thread>, pub source: Path, pub target: Path, pub view: bool }
+
+pub fn job() -> Job { Job { handle: None, source: [], target: [], view: false } }
+pub fn busy(j: &Job) -> bool { j.handle.is_some() }
+
+#[thread]
+fn run_export() {
+    scheduling.worker_priority()
+    let req = thread.qget<ExportBoard>()
+    var msg = ResultMessage { problem: [] }
+    if !kicad.restore(&req.environment) {
+        msg.problem.extend("Cannot load KiCad paths in the export worker. Check the length of PATH and KiCad environment variables.")
+    } else if req.view {
+        msg.problem.extend(assembly.write_view(&req.source, &req.target))
+    } else {
+        msg.problem = fabrication.export_board(&req.source, &req.target)
+    }
+    thread.qput(msg)
+}
+
+pub fn start(j: &mut Job, source: &[u8], target: &[u8], view: bool) -> bool {
+    if busy(j) || source.len() > 2048 || target.len() > 2048 { return false }
+    let handle = match thread.spawn(run_export) { Ok(t) => t, Err(_) => return false }
+    j.handle = Some(handle)
+    j.source.clear()
+    j.source.extend(source)
+    j.target.clear()
+    j.target.extend(target)
+    j.view = view
+    thread.qput(ExportBoard { source: j.source, target: j.target, view: view, environment: kicad.environment() })
+    true
+}
+
+pub fn poll(j: &mut Job) -> Option<ResultMessage> {
+    let handle = match j.handle { Some(t) => t, None => return None }
+    var done: ResultMessage = undefined
+    if !thread.qpoll(&mut done) { return None }
+    thread.join(handle)
+    j.handle = None
+    Some(done)
+}
+
+fn wait_for_export(j: &mut Job) -> ResultMessage {
+    if let Some(t) = j.handle {
+        let result = thread.qget<ResultMessage>()
+        thread.join(t)
+        j.handle = None
+        return result
+    }
+    ResultMessage { problem: [] }
+}
+
+// The ZIP writer has static compression state. Keep it confined to
+// run_export, including when a command-line caller waits synchronously.
+pub fn fabricate(source: &[u8], target: &[u8]) -> [u8; ..256] {
+    var j = job()
+    if !start(&mut j, source, target, false) { return "Cannot start the fabrication worker." }
+    wait_for_export(&mut j).problem
+}
+
+// Finish publishing or cleaning up a staged directory before process exit.
+pub fn shutdown(j: &mut Job) { let _ = wait_for_export(j) }

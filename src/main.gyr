@@ -1,4 +1,5 @@
 use presentation
+use board_output as jobs
 use scheduling
 use handoff
 use footprints as fp
@@ -28,6 +29,8 @@ async fn main() -> u8 {
         fmt.println("rookcad [sheet.rooksch | design.rookpro | file.kicad_sch | board.kicad_pcb | --demo | --dense | --stress]")
         fmt.println("rookcad --check INPUT")
         fmt.println("rookcad --board-check BOARD.kicad_pcb")
+        fmt.println("rookcad --fabricate BOARD.kicad_pcb NEW_DIRECTORY")
+        fmt.println("rookcad --board-3d BOARD.kicad_pcb VIEW.html")
         fmt.println("rookcad --capture PNG board BOARD.kicad_pcb")
         fmt.println("rookcad --bundle INPUT NEW_DIRECTORY")
         fmt.println("rookcad --kicad INPUT NEW_SCHEMATIC")
@@ -49,6 +52,8 @@ async fn main() -> u8 {
         return 0
     }
     if str.eq(op, "--board-check") { host.end(check_layout() as i32) }
+    if str.eq(op, "--fabricate") { host.end(fabricate_cli() as i32) }
+    if str.eq(op, "--board-3d") { host.end(board_3d_cli() as i32) }
     if let Some(rc) = drawing_cli(op) { host.end(rc as i32) }
     if let Some(rc) = erc_cli(op) { host.end(rc as i32) }
     if let Some(rc) = symbol_cli(op) { host.end(rc as i32) }
@@ -314,6 +319,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
             if str.eq(&view[0..size_arg], "checks") { ed.action(&mut e, ed.CHECKS) }
         } else { ed.productivity_capture(&mut e, &view[0..size_arg]) }
     }
+    var board_layer: Option<ui.BoardLayer> = None
     var recovery = project.recovery()
     let interactive = !smoke && !capture && !window_trace
     if interactive {
@@ -323,6 +329,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
     let lock = if interactive { project.claim(&mut recovery, &mut e) } else { None }
     if interactive && recovery.name.len() == 0 { ed.note(&mut e, "Recovery storage unavailable. Save changes manually.") }
     var analysis = c.analysis()
+    var output = jobs.job()
     var simulator = sim_session()
     var checker = h.checker()
     if interactive {
@@ -363,7 +370,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
                     if let win.Event.MouseMove { .. } = current {
                         if let Some(win.Event.MouseMove { .. }) = next { skip = true }
                     }
-                    if !skip && (!board.layout.active || !layout_input(board, current)) {
+                    if !skip && (!board.layout.active || !layout_input(board, current, &mut output)) {
                         if !table_handle(&mut e, &mut recovery, &w, current, table) {
                             quit = true
                             break
@@ -425,6 +432,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
             redraw = true
         }
         if interactive && h.poll_project(&mut checker, &mut e, now, &mut deadline) { redraw = true }
+        if layout_output_tick(&mut output, board, &mut e, now, &mut deadline) { redraw = true }
         if sim_tick(&mut simulator, &mut e, now, &mut deadline) { redraw = true }
         if ed.poll_libraries(&mut e, now, &mut deadline) { redraw = true }
         if ed.poll_packages(&mut e, now, &mut deadline) { redraw = true }
@@ -455,6 +463,8 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
             win.set_cursor(&w, cursor)
         }
         if !board.layout.active {
+            ui.close_board_layer(&mut dev, board_layer)
+            board_layer = None
             let a = e.scale
             gpu.scissor(&mut dev, (ed.left(&e) * a) as u32, (ed.TOP * a) as u32, ((ed.width(&e) - ed.left(&e)) * a).max(0.0) as u32, ((e.h - ed.TOP - ed.FOOT) * a).max(0.0) as u32)
             drawing = scene.update(drawing, &mut dev, &e)
@@ -468,9 +478,12 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         }
         if window_trace { window_ui = clock.monotonic_ns() }
         if ed.productivity_menu(e.menu) { ed.refresh_work(&mut e) }
-        let complete = if board.layout.active { ui.draw_board(&mut r, &face, &mono, board) }
-            else if ed.component_active(&e) { ui.draw_components(&mut r, &face, &mono, &e, table) }
-            else { ui.draw(&mut r, &face, &mono, &e, Some(&images)) }
+        let complete = if board.layout.active {
+            let (layer, ok) = ui.board_frame(&mut r, &face, &mono, board, board_layer)
+            board_layer = layer
+            ok
+        } else if ed.component_active(&e) { ui.draw_components(&mut r, &face, &mono, &e, table) }
+        else { ui.draw(&mut r, &face, &mono, &e, Some(&images)) }
         if e.designer.active { ui.symbol_design_ime(&e, &w) } else if e.edit { ui.ime_rect(&e, &w) } else if ed.component_active(&e) || ed.productivity_menu(e.menu) { ui.productivity_ime(&e, &w) } else if e.menu == ed.DRAWING { ui.drawing_ime(&e, &w) }
         gfx.end(&mut r)
         if board.layout.active { board.blocked = !complete || r.dropped > 0 }
@@ -512,9 +525,11 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
     if window_trace && win.is_borderless_fullscreen(&w) { win.set_borderless_fullscreen(&w, false) }
     ed.stop_libraries(&mut e)
     h.stop_checker(&mut checker)
+    jobs.shutdown(&mut output)
     sim_stop(&mut simulator)
     c.stop_analysis(&mut analysis)
     project.release(&mut recovery, lock)
+    ui.close_board_layer(&mut dev, board_layer)
     scene.close(&mut dev, drawing)
     gfx.close(r)
     gpu.retire_texture(&mut dev, images)

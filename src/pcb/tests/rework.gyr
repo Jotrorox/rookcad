@@ -1,0 +1,194 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+use os.file
+
+fn find_trace(d: &pcb.Design, x: f64, y: f64) -> usize {
+    for i in 0..pcb.track_count(d) {
+        let t = pcb.track(d, i)
+        if pcb.track_editable(d, i) && t.a.x == x && t.a.y == y { return i }
+    }
+    pv.NO
+}
+
+fn assert_board_connections(d: &pcb.Design, missing: usize) {
+    var report = pcb.analysis()
+    pcb.analyze(d, &mut report)
+    assert(report.air.len() == missing && report.issues.len() == 0 && !report.partial)
+}
+
+#[test]
+fn track_drag_delete_and_outline_are_independent_history_steps() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    let id = find_trace(&d, 113.2, 76.0)
+    assert(id != pv.NO)
+    assert(pcb.move_track(&mut d, id, pv.xy(0.0, -1.0)))
+    assert(pcb.track(&d, id).a.y == 75.0 && d.tracks.len() == 2)
+    assert(pcb.move_track(&mut d, id, pv.xy(0.0, -0.5)))
+    assert(pcb.track(&d, id).a.y == 74.5)
+    assert_board_connections(&d, 0)
+    let added = d.map.lines.len()
+    let count = d.tracks.len()
+    assert(pcb.remove_track(&mut d, added) && !pcb.track_editable(&d, added))
+    assert(!pcb.remove_track(&mut d, added))
+    assert(pcb.undo(&mut d, false) && pcb.track_editable(&d, added))
+    assert(pcb.set_outline(&mut d, &[pv.xy(99.0, 70.0), pv.xy(125.0, 70.0), pv.xy(125.0, 87.0), pv.xy(99.0, 87.0)]))
+    assert(pcb.remove_track(&mut d, id) && !pcb.track_editable(&d, id))
+    assert_board_connections(&d, 1)
+    assert(pcb.undo(&mut d, false) && pcb.undo(&mut d, false))
+    assert(pcb.track(&d, id).a.y == 74.5 && d.tracks.len() == count)
+    assert(pcb.undo(&mut d, false) && pcb.undo(&mut d, false))
+    assert(!d.dirty && d.tracks.len() == 0 && pcb.track(&d, id).a.y == 76.0)
+    assert(!pcb.move_track(&mut d, id, pv.xy(0.0, -10.0)))
+    for _i in 0..4 { assert(pcb.undo(&mut d, true)) }
+    assert_board_connections(&d, 1)
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-track-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/edited.kicad_pcb")
+    assert(pcb.save(&mut d, &path))
+    assert(pcb.load(&mut d, &path) && d.map.edges == 4)
+    assert_board_connections(&d, 1)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn via_drag_keeps_two_layers_and_drill_with_undo_and_save() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    let id = d.map.pads.len() - 1
+    assert(pcb.via_editable(&d, id) && !pcb.via_editable(&d, id - 1))
+    let point = pv.xy(106.5, 75.25)
+    d.rules.via_size = 1.0
+    assert(!pcb.move_via(&mut d, id, d.map.pads[0].at) && !d.dirty)
+    assert(pcb.move_via(&mut d, id, point))
+    assert(d.map.pads[id].at.y == point.y && d.map.pads[id].anchor.x == point.x)
+    assert(d.map.pads[id].width == 0.8 && d.tracks.len() == 2)
+    assert_board_connections(&d, 0)
+    assert(pcb.undo(&mut d, false) && !d.dirty && d.map.pads[id].at.x == 107.0 && d.tracks.len() == 0)
+    assert(pcb.undo(&mut d, true))
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-via-drag-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/via.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.map.pads[id].at.x == point.x && d.map.pads[id].drill_x == 0.4)
+    assert_board_connections(&d, 0)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn attached_rotation_flip_and_move_follow_both_pad_layers() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let id = find_trace(&d, 113.2, 78.54)
+    let origin = d.map.parts[3].at
+    assert(pcb.move_foot(&mut d, 3, pv.xy(112.5, 79.0)))
+    assert(pcb.track(&d, id).a.y == 79.0 && d.tracks.len() == 1)
+    assert_board_connections(&d, 3)
+    assert(pcb.undo(&mut d, false) && !d.dirty)
+    assert(pcb.rotate_foot(&mut d, 3, false))
+    assert(d.map.parts[3].angle == 90.0 && d.map.pads[9].at.y < origin.y)
+    assert(pcb.flip_foot(&mut d, 3))
+    assert(d.map.parts[3].angle == -90.0 && d.map.parts[3].back)
+    assert(d.map.pads[9].back && d.map.pads[9].at.y > origin.y)
+    assert(pcb.track(&d, id).kind == pv.BACK)
+    assert_board_connections(&d, 3)
+    assert(pcb.undo(&mut d, false) && pcb.undo(&mut d, false) && !d.dirty)
+    assert(!d.map.pads[9].back && d.map.parts[3].angle == 0.0)
+    assert(pcb.undo(&mut d, true) && pcb.undo(&mut d, true))
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-turn-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/flipped.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.map.parts[3].back && d.map.pads[9].back && d.map.parts[3].angle == -90.0)
+    assert(d.map.pads[9].at.y > origin.y && pcb.track(&d, id).kind == pv.BACK)
+    assert_board_connections(&d, 3)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn via_on_flipped_route_stays_connected_to_both_layers() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    let count = d.map.pads.len()
+    let segment = find_trace(&d, 107.0, 76.0)
+    assert(pcb.flip_foot(&mut d, 2))
+    assert(d.map.pads.len() == count + 1 && pcb.via_editable(&d, count))
+    assert(pcb.track(&d, segment).kind == pv.FRONT)
+    assert(d.tracks.len() == 1 && d.tracks[0].kind == pv.BACK)
+    assert_board_connections(&d, 0)
+    assert(pcb.move_via(&mut d, count, pv.xy(109.0, 75.0)))
+    assert_board_connections(&d, 0)
+    assert(pcb.undo(&mut d, false) && pcb.undo(&mut d, false) && !d.dirty)
+    assert(d.tracks.len() == 0 && d.map.pads.len() == count)
+    assert(pcb.undo(&mut d, true) && pcb.undo(&mut d, true))
+    assert(d.map.pads[count].at.y == 75.0)
+    assert_board_connections(&d, 0)
+    assert(pcb.undo(&mut d, false))
+    // Branch before the via move. A stale patch for its back track must
+    // neither reappear on redo nor alter the next copper transaction.
+    let id = d.map.lines.len()
+    assert(pcb.remove_track(&mut d, id) && !pcb.can_undo(&d, true))
+    assert_board_connections(&d, 1)
+    assert(pcb.undo(&mut d, false) && pcb.undo(&mut d, false))
+    assert(pcb.undo(&mut d, true) && pcb.undo(&mut d, true))
+    assert_board_connections(&d, 1)
+}
+
+#[test]
+fn rework_refuses_locked_segments_vias_and_detaching_taps() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-locked-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/input.kicad_pcb")
+    var data: [u8; >..] = []
+    data.extend("(kicad_pcb (version 20260206)(segment(locked yes)(start 0 0)(end 10 0)(width 0.3)(layer \"F.Cu\")(net \"A\"))")
+    data.extend("(via(at 0 0)(size 0.8)(drill 0.4)(layers \"F.Cu\" \"B.Cu\")(net \"A\"))")
+    data.extend("(via(locked yes)(at 10 0)(size 0.8)(drill 0.4)(layers \"F.Cu\" \"B.Cu\")(net \"A\"))")
+    data.extend("(segment(start 0 5)(end 10 5)(width 0.3)(layer \"F.Cu\")(net \"A\"))")
+    data.extend("(segment(start 5 5)(end 5 8)(width 0.3)(layer \"F.Cu\")(net \"A\"))")
+    data.extend("(via(at 0 5)(size 0.8)(drill 0.4)(layers \"F.Cu\" \"B.Cu\")(net \"A\")))")
+    file.write_all(&path, &data).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &path))
+    assert(!pcb.track_editable(&d, 0) && !pcb.remove_track(&mut d, 0))
+    assert(!pcb.move_track(&mut d, 0, pv.xy(0.0, 1.0)))
+    assert(pcb.via_editable(&d, 0) && !pcb.move_via(&mut d, 0, pv.xy(0.0, 1.0)))
+    assert(!pcb.via_editable(&d, 1) && !pcb.move_via(&mut d, 1, pv.xy(10.0, 1.0)))
+    assert(!pcb.move_track(&mut d, 1, pv.xy(0.0, -1.0)))
+    assert(!pcb.move_via(&mut d, 2, pv.xy(0.0, 4.0)))
+    assert(!d.dirty && d.map.pads[2].at.y == 5.0 && !pcb.can_undo(&d, false))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn placement_does_not_peel_apart_crossing_tracks_of_the_same_part() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-cross-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/input.kicad_pcb")
+    var data: [u8; >..] = []
+    data.extend("(kicad_pcb (version 20260206)(footprint \"test:x\" (layer \"F.Cu\")(at 0 0)")
+    data.extend("(property \"Reference\" \"R1\")")
+    data.extend("(pad \"1\" smd rect (at 0 0)(size 1 1)(layers \"F.Cu\")(net \"A\"))")
+    data.extend("(pad \"2\" smd rect (at 5 -5)(size 1 1)(layers \"F.Cu\")(net \"A\")))")
+    data.extend("(segment(start 0 0)(end 10 0)(width 0.3)(layer \"F.Cu\")(net \"A\"))")
+    data.extend("(segment(start 5 -5)(end 5 3)(width 0.3)(layer \"F.Cu\")(net \"A\")))")
+    file.write_all(&path, &data).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &path))
+    assert(!pcb.move_foot(&mut d, 0, pv.xy(11.0, 0.0)))
+    assert(d.map.parts[0].at.x == 0.0 && d.map.pads[1].at.x == 5.0)
+    assert(!d.dirty && d.tracks.len() == 0 && !pcb.can_undo(&d, false))
+    assert(pcb.move_foot(&mut d, 0, pv.xy(1.0, 0.0)))
+    dir.remove_all(&folder).unwrap()
+}

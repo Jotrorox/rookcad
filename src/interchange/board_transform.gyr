@@ -1,0 +1,198 @@
+use interchange.preview as pv
+use sexpr as sx
+use str
+use circuit as c
+
+// A KiCad footprint stores points in a local coordinate system, but the
+// placement, pad and text angles are all absolute. A side flip mirrors the
+// local Y axis, swaps paired layers and toggles the text's mirror flag.
+// Keep unknown metadata and the model's footprint-relative XYZ intact.
+fn can_flip_foot(t: &sx.Tree, foot: usize) -> bool {
+    let layer = attribute(t, foot, "layer")
+    if !str.eq(layer, "F.Cu") && !str.eq(layer, "B.Cu") { return false }
+    var n = sx.first(t, foot)
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        let tag = sx.head(t, k)
+        if str.eq(tag, "pad") {
+            let shape = sx.arg(t, k, 3)
+            if str.eq(shape, "custom") || str.eq(shape, "trapezoid") || str.eq(shape, "chamfered_rect") ||
+                sx.child(t, k, "chamfer") != sx.NONE || sx.child(t, k, "padstack") != sx.NONE { return false }
+        } else if str.starts_with(tag, "fp_") {
+            if !str.eq(tag, "fp_line") && !str.eq(tag, "fp_rect") && !str.eq(tag, "fp_poly") &&
+                !str.eq(tag, "fp_arc") && !str.eq(tag, "fp_circle") && !str.eq(tag, "fp_curve") &&
+                !str.eq(tag, "fp_text") { return false }
+        } else if str.eq(tag, "zone") || str.eq(tag, "rule_area") || str.eq(tag, "dimension") ||
+            str.eq(tag, "image") || str.eq(tag, "table") { return false }
+    }
+    true
+}
+
+fn board_number(edits: &mut Patches, t: &sx.Tree, token: usize, value: i64) {
+    var data: [u8; >..] = []
+    mm(&mut data, value)
+    change(edits, t, token, &data)
+}
+
+fn patch_point(edits: &mut Patches, t: &sx.Tree, node: usize, q: c.Point) -> bool {
+    let old = match vertex_nm(t, node) { Some(p) => p, None => return false }
+    if !c.inside(q) { return false }
+    if q.x != old.x { board_number(edits, t, sx.nth(t, node, 1), q.x) }
+    if q.y != old.y { board_number(edits, t, sx.nth(t, node, 2), q.y) }
+    !edits.failed
+}
+
+fn mirror_point(edits: &mut Patches, t: &sx.Tree, node: usize) {
+    if node == sx.NONE { return }
+    let y = match sx.nm(t, node, 2) { Some(v) => v, None => { edits.failed = true
+        return } }
+    if y < -c.LIMIT || y > c.LIMIT { edits.failed = true
+        return }
+    if y != 0 { board_number(edits, t, sx.nth(t, node, 2), -y) }
+}
+
+fn patch_angle(edits: &mut Patches, t: &sx.Tree, at: usize, degrees: f64) {
+    let token = sx.nth(t, at, 3)
+    let old = sx.number(t, at, 3)
+    if !(degrees.abs() <= 36000.0) { edits.failed = true
+        return }
+    if board_nm(old.unwrap_or(0.0)) == board_nm(degrees) { return }
+    if old.is_some() {
+        board_number(edits, t, token, board_nm(degrees))
+    } else {
+        // An older text position may end in 'unlocked' without an angle.
+        let (start, end) = sx.span(t, sx.nth(t, at, 2))
+        if start >= end { edits.failed = true
+            return }
+        var data: [u8; >..] = []
+        data.push(32)
+        mm(&mut data, board_nm(degrees))
+        replace(edits, end, end, &data)
+    }
+}
+
+fn swap_board_layer(edits: &mut Patches, t: &sx.Tree, token: usize) {
+    let name = sx.text(t, token)
+    if !str.starts_with(name, "F.") && !str.starts_with(name, "B.") { return }
+    var value: [u8; >..] = []
+    value.push(if name[0] == b'F' { b'B' } else { b'F' })
+    value.extend(&name[1..name.len()])
+    set_string(edits, t, token, &value)
+}
+
+fn mirror_text(edits: &mut Patches, t: &sx.Tree, node: usize) {
+    let effects = sx.child(t, node, "effects")
+    if effects == sx.NONE { return }
+    let justify = sx.child(t, effects, "justify")
+    if justify == sx.NONE {
+        insert(edits, t, effects, " (justify mirror)")
+        return
+    }
+    let mirror = flag_node(t, justify, "mirror")
+    if mirror == sx.NONE { insert(edits, t, justify, " mirror") }
+    else if sx.nth(t, justify, 2) == sx.NONE { change(edits, t, justify, "") }
+    else { change(edits, t, mirror, "") }
+}
+
+fn mirror_shape(edits: &mut Patches, t: &sx.Tree, k: usize) {
+    let keys: [&[u8]; 4] = ["start", "mid", "end", "center"]
+    for key in keys { mirror_point(edits, t, sx.child(t, k, key)) }
+    var item = sx.nth(t, sx.child(t, k, "pts"), 1)
+    while item != sx.NONE {
+        if str.eq(sx.head(t, item), "xy") { mirror_point(edits, t, item) }
+        else if str.eq(sx.head(t, item), "arc") {
+            for key in keys { mirror_point(edits, t, sx.child(t, item, key)) }
+        } else { edits.failed = true }
+        item = sx.next(t, item)
+    }
+}
+
+fn patch_foot(edits: &mut Patches, t: &sx.Tree, v: &Placement, foot: &pv.Foot) -> bool {
+    let q = board_point(foot.at)
+    let flip = v.back != foot.back
+    let rotate = foot.angle != v.angle
+    if !flip && !rotate && c.same(q, v.at) { return true }
+    let origin = sx.child(t, v.node, "at")
+    if v.locked || foot.locked || !patch_point(edits, t, origin, q) { return false }
+    if !flip && !rotate { return true }
+    if flip {
+        if !foot.can_flip || !can_flip_foot(t, v.node) { return false }
+        swap_board_layer(edits, t, sx.nth(t, sx.child(t, v.node, "layer"), 1))
+    }
+    patch_angle(edits, t, origin, foot.angle)
+    let delta = if flip { foot.angle + v.angle } else { foot.angle - v.angle }
+    var n = sx.first(t, v.node)
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        let tag = sx.head(t, k)
+        let pad = str.eq(tag, "pad")
+        let lettering = str.eq(tag, "fp_text") || str.eq(tag, "property")
+        if !pad && !lettering && !str.starts_with(tag, "fp_") { continue }
+        if flip {
+            swap_board_layer(edits, t, sx.nth(t, sx.child(t, k, "layer"), 1))
+            if pad {
+                var token = sx.nth(t, sx.child(t, k, "layers"), 1)
+                while token != sx.NONE {
+                    swap_board_layer(edits, t, token)
+                    token = sx.next(t, token)
+                }
+                mirror_point(edits, t, sx.child(t, sx.child(t, k, "drill"), "offset"))
+            } else if lettering { mirror_text(edits, t, k) }
+            else { mirror_shape(edits, t, k) }
+        }
+        let at = sx.child(t, k, "at")
+        if at != sx.NONE && (pad || lettering) {
+            if flip { mirror_point(edits, t, at) }
+            let old = sx.number(t, at, 3).unwrap_or(0.0)
+            let base = if !flip { old } else if lettering { 180.0 - old } else { -old }
+            patch_angle(edits, t, at, base + delta)
+        }
+    }
+    !edits.failed
+}
+
+// A segment with no net has no binding to remove. Count the bindings
+// actually deleted so verification can still locate newly appended copper.
+fn patch_imported_copper(edits: &mut Patches, t: &sx.Tree, m: &pv.BoardMap) -> Option<usize> {
+    if m.segments.len() > m.lines.len() || m.vias.len() > m.pads.len() { return None }
+    var removed: usize = 0
+    for i in 0..m.segments.len() {
+        let source = m.segments[i]
+        let k = source.node
+        let line = m.lines[i]
+        if k == pv.NO {
+            if line.kind == pv.DELETED { return None }
+            continue
+        }
+        if !str.eq(sx.head(t, k), "segment") { return None }
+        if line.kind == pv.DELETED {
+            if source.fixed { return None }
+            change(edits, t, k, "")
+            if sx.child(t, k, "net") != sx.NONE { removed += 1 }
+            continue
+        }
+        let layer = attribute(t, k, "layer")
+        let kind = if str.eq(layer, "F.Cu") { pv.FRONT } else if str.eq(layer, "B.Cu") { pv.BACK } else { pv.INNER }
+        let start = sx.child(t, k, "start")
+        let end = sx.child(t, k, "end")
+        let a = board_point(line.a)
+        let b = board_point(line.b)
+        let before = edits.edits.len()
+        if !patch_point(edits, t, start, a) || !patch_point(edits, t, end, b) { return None }
+        if before == edits.edits.len() && kind == line.kind { continue }
+        if source.fixed || (line.kind != pv.FRONT && line.kind != pv.BACK) || c.same(a, b) { return None }
+        if line.kind != kind { swap_board_layer(edits, t, sx.nth(t, sx.child(t, k, "layer"), 1)) }
+    }
+    for i in 0..m.vias.len() {
+        let source = m.vias[i]
+        if source.node == pv.NO { continue }
+        if !str.eq(sx.head(t, source.node), "via") || m.pads[i].foot != pv.NO { return None }
+        let at = sx.child(t, source.node, "at")
+        let q = board_point(m.pads[i].at)
+        let before = edits.edits.len()
+        if !patch_point(edits, t, at, q) || (source.fixed && before != edits.edits.len()) { return None }
+    }
+    if edits.failed { None } else { Some(removed) }
+}

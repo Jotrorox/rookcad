@@ -3,9 +3,10 @@
 RookCAD is a native schematic and PCB editor written in [Gyr](https://github.com/Jotrorox/gyr).
 It supports hierarchical designs, reusable sheets, electrical checks,
 symbol and footprint libraries, circuit simulation and manufacturing
-documents. Its PCB workspace opens KiCad boards for footprint placement,
-outline editing, two-layer routing with through vias, solid copper pours
-and local checks against editable design rules.
+documents. Its PCB workspace edits KiCad placement and copper, routes
+single tracks and differential pairs on the outer layers, and checks
+clearances against project and net rules. KiCad 10 provides the geometry
+and plotting tools for 3D assembly views and fabrication packages.
 
 ## Build and run
 
@@ -24,7 +25,9 @@ tools/build-gyr.sh .gyr/source
 
 The [build script](tools/build-gyr.sh) makes a local compiler under
 `.gyr/compiler`. The [patch](tools/gyr-desktop.patch) raises the analysis
-limits needed by this application. It also checks for event registrations
+limits needed to keep the PCB and schematic open at the same time. If
+you built an earlier version of RookCAD, rerun `tools/build-gyr.sh` with
+the pinned source path before rebuilding the editor. The patch also checks for event registrations
 and executor spawns before tracing potential waiters through the entire
 call graph. It preserves signed coordinate comparisons in optimized builds
 when the compiler inlines a point on an axis. The original source tree
@@ -56,6 +59,9 @@ shows separate results for the active sheet and the whole circuit.
   follow the [layout exercise](docs/pcb.md). The [routed example](examples/layout/signal-link-routed.kicad_pcb)
   uses a via and a copper pour. Try **B** for a via, **P** for a pour,
   **O** for the board outline and **R** for design rules.
+- The [differential routing exercise](examples/layout/differential.kicad_pcb)
+  has matched pad pairs. Press **X**, then **Tab** to cycle routing modes.
+  Try **3** on the routed Signal link to inspect its STEP models.
 - The [filter project](examples/hierarchy/blocks.rookpro) has two instances
   of one filter, different resistor values and a bus with four signals.
 - The [STM32F405 exercise](examples/controller/README.md) includes USB-C,
@@ -63,8 +69,9 @@ shows separate results for the active sheet and the whole circuit.
   It is an editor test fixture without hardware validation.
 
 The editor reads embedded symbols without a separate library installation.
-Install KiCad libraries for component browsing and PCB creation. Put
-`kicad-cli` on your search path for independent integration checks, and
+Install KiCad libraries for component browsing, PCB creation and STEP models.
+Put KiCad 10's `kicad-cli` on your search path for independent integration
+checks, 3D export and fabrication files, and
 `ngspice` for simulation. Check footprints, pin assignments and electrical
 rules before layout. A generated PCB is an unrouted placement draft.
 
@@ -72,6 +79,8 @@ rules before layout. A generated PCB is an unrouted placement draft.
 ./rookcad --check examples/supply.rooksch
 ./rookcad --project-check examples/hierarchy/blocks.rookpro
 ./rookcad examples/layout/signal-link.kicad_pcb
+./rookcad --board-3d examples/layout/signal-link-routed.kicad_pcb Assembly.html
+./rookcad --fabricate examples/layout/signal-link-routed.kicad_pcb Fabrication
 ./rookcad --project-bundle examples/hierarchy/blocks.rookpro filter-board
 ./rookcad --release examples/controller/f405.rooksch controller-docs examples/controller/assembly.json
 ./rookcad --help
@@ -88,6 +97,9 @@ a pin list, a JSON netlist and a manifest.
 | Place, wire, annotate and edit fields | [Editor](docs/editor-guide.md) · [Bulk editing and shortcuts](docs/productivity.md) |
 | Route schematic wires, pairs and buses | [Routing](docs/routing.md) |
 | Place footprints and route copper | [PCB layout and checks](docs/pcb.md) |
+| Push tracks, route differential pairs and match lengths | [Interactive routing](docs/pcb-routing.md) |
+| Set project and per-net limits | [PCB rules and KiCad round trips](docs/pcb-rules.md) |
+| Review and manufacture a board | [3D viewer](docs/pcb-3d.md) · [Fabrication package](docs/fabrication.md) |
 | Define components and assign packages | [Symbol editor](docs/symbols.md) · [Footprint checks](docs/footprints.md) |
 | Organize and verify a circuit | [Projects, buses and constraints](docs/hierarchy.md) · [Project component table](docs/hierarchy.md#project-component-table) · [Electrical rules](docs/electrical-rules.md) |
 | Exchange design changes | [KiCad import, project updates, PCB comparisons and cross-probing](docs/interchange.md) |
@@ -110,8 +122,10 @@ against KiCad's XML export, run `python3 tools/check-kicad.py examples/exchange`
 with `kicad-cli` on your path.
 Run `python3 tools/check-kicad-pcb.py --rookcad ./rookcad` with KiCad 10 and
 its footprint libraries installed to verify PCB updates after reannotation.
-Run `python3 tools/check-layout.py` to verify a layer change and copper
-pour against KiCad 10's zone refill and design checks.
+Run `python3 tools/check-layout.py` to verify PCB edits, pours and per-net
+limits against KiCad 10's zone refill and design checks. With the standard
+STEP models installed, `node tools/check-assembly.mjs ./rookcad` verifies
+the 3D assembly export and component clearance calculations.
 
 The GPU checks need a graphics session. See [performance tests](docs/performance.md)
 for larger sheets and timing runs. The [original specification](docs/schematic-editor.md)

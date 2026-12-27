@@ -82,14 +82,35 @@ fn board_ink(k: u8) -> u32 {
     }
 }
 
-fn board_lines(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H) -> bool {
-    for s in &m.lines {
-        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
-        let (a, b) = pv.screen(v, s.a)
-        let (u, t) = pv.screen(v, s.b)
-        let w = (s.width as f32 * v.zoom).max(if s.kind == pv.EDGE { 1.5 } else { 0.9 })
-        if a.max(u) + w < x || b.max(t) + w < y || a.min(u) - w > x + viewport_w || b.min(t) - w > y + viewport_h { continue }
-        ln(d, a, b, u, t, w, if s.net != 0 && s.net == net { MINT } else { board_ink(s.kind) })
+// A little extra space covers the minimum pixel widths and screen-space
+// rounding in pv.screen. The inner clip test remains authoritative.
+fn board_area(v: pv.Window, x: f32, y: f32, w: f32, h: f32) -> pv.Bounds {
+    let extra: f32 = 8.0 + (v.left.abs() + v.top.abs()) * 0.000001
+    pv.Bounds { x: ((x - v.left - extra) / v.zoom) as f64, y: ((y - v.top - extra) / v.zoom) as f64,
+        u: ((x + w - v.left + extra) / v.zoom) as f64, v: ((y + h - v.top + extra) / v.zoom) as f64 }
+}
+
+fn board_lines(d: &mut Draw, lines: &[pv.Line], boxes: &[pv.Bounds], v: pv.Window,
+    x: f32, y: f32, net: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H,
+    moving: usize = pv.NO, moving_end: usize = pv.NO, minimum: f32 = 0.9) -> bool {
+    let area = board_area(v, x, y, viewport_w, viewport_h)
+    var cursor: usize = 0
+    while cursor < lines.len() {
+        let (start, end) = pv.next_block(boxes, lines.len(), cursor, area, moving, moving_end)
+        cursor = end
+        for i in start..end {
+            let s = &lines[i]
+            if s.kind == pv.DELETED { continue }
+            let (a, b) = pv.screen(v, s.a)
+            let (u, t) = pv.screen(v, s.b)
+            let w = (s.width as f32 * v.zoom).max(if s.kind == pv.EDGE { 1.5 } else { minimum })
+            if a.max(u) + w < x || b.max(t) + w < y || a.min(u) - w > x + viewport_w || b.min(t) - w > y + viewport_h { continue }
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+            let ink = if s.net != 0 && s.net == net { MINT } else { board_ink(s.kind) }
+            if s.kind == pv.FRONT || s.kind == pv.BACK || s.kind == pv.INNER {
+                copper_line(d, a, b, u, t, w, ink)
+            } else { ln(d, a, b, u, t, w, ink) }
+        }
     }
     true
 }
@@ -97,39 +118,48 @@ fn board_lines(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net:
 fn board_contact(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, radius: f32, angle: f32, color: u32) {
     let a = d.scale
     gfx.turned_rect(d.r, (x - w * 0.5) * a, (y - h * 0.5) * a, w * a, h * a,
-        radius * a, x * a, y * a, angle, gfx.rgb(color))
+        radius * a, x * a, y * a, angle, tint(color))
 }
 
-fn board_pads(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize, active: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H) -> bool {
-    for i in 0..m.pads.len() {
-        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
-        let p = &m.pads[i]
-        let (u, t) = pv.screen(v, p.at)
-        let w = (p.width as f32 * v.zoom).max(1.0)
-        let h = (p.height as f32 * v.zoom).max(1.0)
-        let reach = w.max(h)
-        if u + reach < x || u - reach > x + viewport_w || t + reach < y || t - reach > y + viewport_h { continue }
-        let angle = -p.angle as f32
-        let radius = p.radius as f32 * v.zoom
-        let ink = if p.net == net && net != 0 { MINT } else if p.foot == pv.NO { 0xABBBCD }
-            else if p.back { MAP_BACK } else { MAP_FRONT }
-        if active == i {
-            board_contact(d, u, t, w + 7.0, h + 7.0, radius + 3.5, angle, FG)
-            board_contact(d, u, t, w + 4.0, h + 4.0, radius + 2.0, angle, MAP_PAPER)
-        }
-        board_contact(d, u, t, w, h, radius, angle, ink)
-        var span = w.min(h)
-        if p.drill_x > 0.0 {
-            let a = p.drill_x as f32 * v.zoom
-            let b = p.drill_y as f32 * v.zoom
-            span = a.min(b)
-            let (dx, dy) = pv.screen(v, p.anchor)
-            board_contact(d, dx, dy, a, b, span * 0.5, angle, MAP_PAPER)
-        }
-        if p.number.len() > 0 {
-            let size = (span * 0.62).min(span / p.number.len() as f32).min(14.0)
-            let (sx, sy) = pv.screen(v, if p.drill_x > 0.0 { p.anchor } else { p.at })
-            if size > 8.5 { mono(d, sx, sy + size * 0.32, size, &p.number, if p.drill_x > 0.0 { FG } else { MAP_PAPER }, true) }
+fn board_pads(d: &mut Draw, m: &pv.BoardMap, boxes: &[pv.Bounds], v: pv.Window,
+    x: f32, y: f32, net: usize, active: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H,
+    moving: usize = pv.NO, moving_end: usize = pv.NO, active_only: bool = false) -> bool {
+    let area = board_area(v, x, y, viewport_w, viewport_h)
+    var cursor: usize = 0
+    while cursor < m.pads.len() {
+        let (start, end) = if active_only { (active, active + 1) }
+            else { pv.next_block(boxes, m.pads.len(), cursor, area, moving, moving_end) }
+        cursor = if active_only { m.pads.len() } else { end }
+        for i in start..end {
+            let p = &m.pads[i]
+            let (u, t) = pv.screen(v, p.at)
+            let w = (p.width as f32 * v.zoom).max(1.0)
+            let h = (p.height as f32 * v.zoom).max(1.0)
+            let reach = w.max(h)
+            if u + reach < x || u - reach > x + viewport_w || t + reach < y || t - reach > y + viewport_h { continue }
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+            let angle = -p.angle as f32
+            let radius = p.radius as f32 * v.zoom
+            let ink = if p.net == net && net != 0 { MINT } else if p.foot == pv.NO { 0xABBBCD }
+                else if p.back { MAP_BACK } else { MAP_FRONT }
+            if active == i {
+                board_contact(d, u, t, w + 7.0, h + 7.0, radius + 3.5, angle, FG)
+                board_contact(d, u, t, w + 4.0, h + 4.0, radius + 2.0, angle, MAP_PAPER)
+            }
+            board_contact(d, u, t, w, h, radius, angle, ink)
+            var span = w.min(h)
+            if p.drill_x > 0.0 {
+                let a = p.drill_x as f32 * v.zoom
+                let b = p.drill_y as f32 * v.zoom
+                span = a.min(b)
+                let (dx, dy) = pv.screen(v, p.anchor)
+                board_contact(d, dx, dy, a, b, span * 0.5, angle, MAP_PAPER)
+            }
+            if p.number.len() > 0 {
+                let size = (span * 0.62).min(span / p.number.len() as f32).min(14.0)
+                let (sx, sy) = pv.screen(v, if p.drill_x > 0.0 { p.anchor } else { p.at })
+                if size > 8.5 { mono(d, sx, sy + size * 0.32, size, &p.number, if p.drill_x > 0.0 { FG } else { MAP_PAPER }, true) }
+            }
         }
     }
     true
@@ -179,8 +209,8 @@ fn board_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, foot: usize, pad: usi
     board_grid(d, v, u, t)
     let net: usize = if pad == pv.NO { 0 } else { m.pads[pad].net }
     var partial = m.partial
-    if !board_lines(d, m, v, u, t, net) { partial = true }
-    if !board_pads(d, m, v, u, t, net, pad) { partial = true }
+    if !board_lines(d, &m.lines, &[], v, u, t, net) { partial = true }
+    if !board_pads(d, m, &[], v, u, t, net, pad) { partial = true }
     for i in 0..m.parts.len() {
         if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { partial = true
             break }

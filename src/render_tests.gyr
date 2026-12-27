@@ -8,6 +8,9 @@ use circuit as c
 use editor as ed
 use str
 use os.clock
+use gfx.sysfont
+use interchange.preview as pv
+use pcb
 
 // Use identical camera-local geometry and a matching five-grid phase. A
 // single f32 world coordinate loses the fractional step at the far views.
@@ -159,6 +162,7 @@ fn verify_rendering() {
     retained_page_growth()
     image_orientation_and_wire_order()
     table_underlay()
+    retained_board_strokes()
 }
 
 // Paint a distinctive red quadrant above and below each mirror axis.
@@ -283,6 +287,85 @@ fn table_underlay() {
         assert(pixels[(160 * 256 + 100) * 4 + 1] > 120)
     }
     scene.close(&mut dev, drawing)
+    gpu.target_window(&mut dev)
+    gpu.release_texture(target)
+    gpu.close(dev)
+}
+
+
+// The same canvas and geometry go through both renderers. Only the
+// retained one can skip emitting the copper as individual UI quads.
+fn retained_board_strokes() {
+    var dev = gpu.open_compute().unwrap()
+    let target = gpu.texture(&dev, 256, 256, gpu.Format.U8x4).unwrap()
+    assert(gpu.target(&mut dev, &target))
+    var r = gfx.new_offscreen(&mut dev).unwrap()
+    var regular: [u8; >..] = []
+    var fixed: [u8; >..] = []
+    let face = sysfont.text(&mut regular)
+    let mono = sysfont.mono(&mut fixed)
+    var e = ed.board_window()
+    e.w = 256.0
+    e.h = 256.0
+    let d = &mut e.layout.design
+    d.map.names.push([])
+    d.map.names.push([b'A'])
+    d.map.names.push([b'B'])
+    d.map.bounds = pv.Bounds { x: 0.0, y: 0.0, u: 21.0, v: 16.0 }
+    let outline = [pv.xy(0.0, 0.0), pv.xy(21.0, 0.0), pv.xy(21.0, 16.0), pv.xy(0.0, 16.0)]
+    assert(pcb.set_outline(d, &outline))
+    for i in 0..4096 {
+        let q = pv.xy(52.0, i as f64)
+        d.map.lines.push(pv.Line { a: q, b: pv.xy(53.0, q.y), width: 0.1, kind: pv.SILK, net: 0 })
+    }
+    d.map.pads.push(pcb.via(d, pv.xy(2.0, 6.0), 1))
+    d.tracks.push(pv.Line { a: pv.xy(2.0, 6.0), b: pv.xy(18.0, 6.0), width: 0.6, kind: pv.FRONT, net: 1 })
+    d.tracks.push(pv.Line { a: pv.xy(4.0, 8.0), b: pv.xy(8.0, 12.0), width: 0.4, kind: pv.BACK, net: 2 })
+    ed.board_begin(&mut e)
+    e.layout.view = pv.Window { left: 20.0, top: 68.0, zoom: 10.0 }
+    e.layout.checks.air.push(pv.Line { a: pv.xy(9.0, 9.0), b: pv.xy(18.0, 9.0), width: 0.0, kind: pv.FRONT, net: 2 })
+    var layer: Option<ui.BoardLayer> = None
+    var reference: [u8; 256 * 256 * 4] = undefined
+    var pixels: [u8; 256 * 256 * 4] = undefined
+    for phase in 0..4 {
+        if phase == 1 { e.layout.pad = 0 }
+        if phase == 2 { e.layout.air = false }
+        if phase == 3 {
+            d.tracks[0].kind = pv.DELETED
+            pcb.analyze(d, &mut e.layout.checks)
+        }
+        gfx.begin(&mut r)
+        gfx.target_size(&mut r, e.w, e.h)
+        assert(ui.draw_board(&mut r, &face, &mono, &e))
+        gfx.end(&mut r)
+        gpu.finish(&mut dev)
+        let quads = gfx.quads(&r)
+        gpu.read_texture(&target, &mut dev, &mut reference)
+        gfx.begin(&mut r)
+        gfx.target_size(&mut r, e.w, e.h)
+        let (next, ok) = ui.board_frame(&mut r, &face, &mono, &e, layer)
+        layer = next
+        assert(ok && gfx.quads(&r) < quads)
+        gfx.end(&mut r)
+        gpu.finish(&mut dev)
+        gpu.read_texture(&target, &mut dev, &mut pixels)
+        for y in 105..197 {
+            for x in 30..210 {
+                let j = (256 * y + x) * 4
+                for k in j..j + 3 { assert((pixels[k] as i32 - reference[k] as i32).abs() <= 3) }
+            }
+        }
+        let center = (256 * 128 + 128) * 4
+        if phase == 0 {
+            assert(pixels[center] > 200)
+            // The six-pixel-wide trace ends at x=200, inside its cap.
+            assert(pixels[(256 * 128 + 201) * 4] > 200)
+        }
+        else if phase == 3 { assert(pixels[center + 1] < 60) }
+        else { assert(pixels[center + 1] > 140) }
+    }
+    ui.close_board_layer(&mut dev, layer)
+    gfx.close(r)
     gpu.target_window(&mut dev)
     gpu.release_texture(target)
     gpu.close(dev)

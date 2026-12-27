@@ -1,0 +1,133 @@
+use interchange.preview as pv
+
+// Class dimensions are routing preferences, except for clearance. In
+// particular KiCad's track_width is not a DRC minimum. Resolve memberships
+// once on load so pointer motion only needs indexed reads.
+struct ClassValues {
+    clearance: f64, width: f64, via_size: f64, drill: f64, pair: f64, gap: f64,
+}
+
+const NO_CLASS: ClassValues = ClassValues { clearance: 0.0, width: 0.0, via_size: 0.0, drill: 0.0, pair: 0.0, gap: 0.0 }
+
+struct NetLimits {
+    mate: usize, class: ClassValues, custom: Option<pv.Rules>, original: bool, has_line: bool,
+}
+
+struct RuleSpan { start: usize, end: usize, net: usize }
+
+struct RuleProject {
+    source: [u8; >..<], dru: [u8; >..<], nets: [NetLimits; >..<],
+    defaults: ClassValues, original: pv.Rules, spans: [RuleSpan; >..<],
+    partial: bool, invalid: bool, wrote_pro: bool, wrote_dru: bool,
+}
+
+fn empty_project() -> RuleProject {
+    RuleProject { source: [], dru: [], nets: [], spans: [], defaults: NO_CLASS, original: pv.default_rules(),
+        partial: false, invalid: false, wrote_pro: false, wrote_dru: false }
+}
+
+fn first_value(value: f64, fallback: f64) -> f64 {
+    if value > 0.0 { value } else { fallback }
+}
+
+fn assigned(d: &Design, net: usize) -> ClassValues {
+    if net < d.project.nets.len() { d.project.nets[net].class } else { NO_CLASS }
+}
+
+pub fn inherited_rules(d: &Design, net: usize) -> pv.Rules {
+    let v = assigned(d, net)
+    var r = d.rules
+    // An imported Default class can be stricter than the board floor.
+    // Once explicitly edited, the project field sets both.
+    let standard = if d.rules.clearance == d.project.original.clearance {
+        d.project.defaults.clearance
+    } else { d.rules.clearance }
+    r.clearance = r.clearance.max(first_value(v.clearance, standard))
+    r.via_size = first_value(v.via_size, r.via_size)
+    r.via_drill = first_value(v.drill, r.via_drill)
+    r
+}
+
+pub fn custom_rules(d: &Design, net: usize) -> bool {
+    net < d.project.nets.len() && d.project.nets[net].custom.is_some()
+}
+
+pub fn net_rules(d: &Design, net: usize) -> pv.Rules {
+    if net < d.project.nets.len() {
+        if let Some(value) = d.project.nets[net].custom {
+            var r = value
+            r.clearance = r.clearance.max(d.rules.clearance)
+            r.min_width = r.min_width.max(d.rules.min_width)
+            r.edge = r.edge.max(d.rules.edge)
+            return r
+        }
+    }
+    inherited_rules(d, net)
+}
+
+pub fn pair_clearance(d: &Design, a: usize, b: usize) -> f64 {
+    net_rules(d, a).clearance.max(net_rules(d, b).clearance)
+}
+
+pub fn track_width(d: &Design, net: usize, fallback: f64) -> f64 {
+    let w = first_value(assigned(d, net).width, d.project.defaults.width)
+    first_value(w, fallback).max(net_rules(d, net).min_width)
+}
+
+pub fn pair_width(d: &Design, net: usize, fallback: f64) -> f64 {
+    let w = first_value(assigned(d, net).pair, d.project.defaults.pair)
+    first_value(w, fallback).max(net_rules(d, net).min_width)
+}
+
+pub fn pair_gap(d: &Design, net: usize, fallback: f64) -> f64 {
+    let g = first_value(assigned(d, net).gap, d.project.defaults.gap)
+    first_value(g, fallback).max(net_rules(d, net).clearance)
+}
+
+fn same_rules(a: pv.Rules, b: pv.Rules) -> bool {
+    a.clearance == b.clearance && a.edge == b.edge && a.min_width == b.min_width &&
+        a.via_size == b.via_size && a.via_drill == b.via_drill
+}
+
+fn rounded_rules(r: pv.Rules) -> pv.Rules {
+    pv.Rules { clearance: rule_mm(r.clearance), edge: rule_mm(r.edge), min_width: rule_mm(r.min_width),
+        via_size: rule_mm(r.via_size), via_drill: rule_mm(r.via_drill) }
+}
+
+fn prepare_nets(d: &mut Design) -> bool {
+    if d.project.nets.len() >= d.map.names.len() { return true }
+    if !d.project.nets.try_reserve(d.map.names.len() - d.project.nets.len()) { return false }
+    while d.project.nets.len() < d.map.names.len() {
+        d.project.nets.push(NetLimits { mate: pv.NO, class: NO_CLASS, custom: None, original: false, has_line: false })
+    }
+    true
+}
+
+fn change_net_rules(d: &mut Design, net: usize, after: Option<pv.Rules>) -> bool {
+    if net == 0 || net >= d.map.names.len() || d.map.names[net].len() == 0 {
+        return board_error(d, "Choose a named net.")
+    }
+    if !prepare_nets(d) { return board_error(d, "Cannot reserve net rules.") }
+    let before = d.project.nets[net].custom
+    if after.is_none() && before.is_none() { return true }
+    if let Some(r) = after {
+        if !pv.valid_rules(r) { return board_error(d, pv.rules_error(r)) }
+        if r.clearance < d.rules.clearance || r.edge < d.rules.edge || r.min_width < d.rules.min_width {
+            return board_error(d, "Net minimums cannot be below project minimums.")
+        }
+        if let Some(old) = before { if same_rules(old, r) { return true } }
+    }
+    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+    branch(d)
+    record(d, Step.NetRules { net: net, before: before, after: after })
+    d.project.nets[net].custom = after
+    true
+}
+
+pub fn set_net_rules(d: &mut Design, net: usize, rules: pv.Rules) -> bool {
+    change_net_rules(d, net, Some(rounded_rules(rules)))
+}
+
+pub fn clear_net_rules(d: &mut Design, net: usize) -> bool {
+    change_net_rules(d, net, None)
+}

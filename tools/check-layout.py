@@ -51,6 +51,30 @@ def check_drc(kicad, board, poured):
           f"and {len(data['violations'])} example library warnings", flush=True)
 
 
+def check_net_limit(kicad, board):
+    # A clean board could also mean KiCad silently ignored the assignment.
+    # Tighten only GND on a copy. The moved trace and its two short leads
+    # should fail, while equal-width tracks on other nets should still pass.
+    probe = board.with_name("tight.kicad_pcb")
+    for suffix in [".kicad_pcb", ".kicad_pro"]:
+        shutil.copyfile(board.with_suffix(suffix), probe.with_suffix(suffix))
+    rules = board.with_suffix(".kicad_dru").read_text(encoding="utf-8")
+    probe.with_suffix(".kicad_dru").write_text(
+        rules.replace("track_width (min 0.250000mm)", "track_width (min 0.310000mm)"),
+        encoding="utf-8",
+    )
+    report = probe.with_suffix(".json")
+    run(kicad, "pcb", "drc", "--refill-zones", "--format", "json", "-o", report, probe)
+    data = json.loads(report.read_text(encoding="utf-8"))
+    errors = [v for v in data["violations"] if v["severity"] == "error"]
+    if data["unconnected_items"] or len(errors) != 3 or any(
+        v["type"] != "track_width" or len(v["items"]) != 1
+        or "[GND]" not in v["items"][0]["description"] for v in errors
+    ):
+        raise ValueError(f"Expected width errors only on the three GND segments, got {errors}")
+    print("KiCad applied the tighter limit to all three GND tracks and no others.", flush=True)
+
+
 def check(root, kicad, gyr):
     driver = root / "check-layout"
     run(gyr, "build", "tools/check-layout.gyr", "--host", "native", "--locked", "-o", driver)
@@ -62,9 +86,14 @@ def check(root, kicad, gyr):
     run(driver, "edit", source, edited)
     if source.read_bytes() != SAMPLE.read_bytes():
         raise ValueError("Editing changed the original board")
-    shutil.copyfile(edited, filled)
+    for suffix in [".kicad_pcb", ".kicad_pro", ".kicad_dru"]:
+        shutil.copyfile(edited.with_suffix(suffix), filled.with_suffix(suffix))
     check_drc(kicad, filled, poured=True)
     before = filled.read_bytes()
+    reworked = root / "reworked.kicad_pcb"
+    run(driver, "rework", filled, reworked)
+    check_drc(kicad, reworked, poured=True)
+    check_net_limit(kicad, reworked)
     run(driver, "remove", filled, removed)
     if filled.read_bytes() != before:
         raise ValueError("Removing the zone changed the input board")

@@ -1,0 +1,268 @@
+use interchange.preview as pv
+use math.scalar64 as math
+use collections.vec
+
+enum Motion {
+    Still,
+    Place { id: usize, before: pv.XY, after: pv.XY },
+    Orient { id: usize, mirror: bool, clockwise: bool, before: f64, after: f64 },
+    Via { id: usize, before: pv.XY, after: pv.XY },
+}
+
+// PCB coordinates increase downwards. Mirroring about the horizontal
+// axis also negates the KiCad placement and absolute pad rotations.
+fn oriented(q: pv.XY, origin: pv.XY, mirror: bool, clockwise: bool) -> pv.XY {
+    let x = q.x - origin.x
+    let y = q.y - origin.y
+    if mirror { pv.xy(q.x, origin.y - y) }
+    else if clockwise { pv.xy(origin.x - y, origin.y + x) }
+    else { pv.xy(origin.x + y, origin.y - x) }
+}
+
+fn orient_foot(m: &mut pv.BoardMap, id: usize, mirror: bool, clockwise: bool, angle: f64) {
+    let f = &mut m.parts[id]
+    let origin = f.at
+    f.angle = angle
+    if mirror { f.back = !f.back }
+    if let Some(q) = f.caption { f.caption = Some(oriented(q, origin, mirror, clockwise)) }
+    let a = oriented(pv.xy(f.bounds.x, f.bounds.y), origin, mirror, clockwise)
+    let b = oriented(pv.xy(f.bounds.u, f.bounds.v), origin, mirror, clockwise)
+    f.bounds = pv.box_at(a)
+    pv.include(&mut f.bounds, b, 0.0)
+    for i in f.line_start..f.line_end {
+        let line = &mut m.lines[i]
+        line.a = oriented(line.a, origin, mirror, clockwise)
+        line.b = oriented(line.b, origin, mirror, clockwise)
+    }
+    for i in f.first..f.end {
+        let p = &mut m.pads[i]
+        p.at = oriented(p.at, origin, mirror, clockwise)
+        p.anchor = oriented(p.anchor, origin, mirror, clockwise)
+        if mirror {
+            if p.drill_x <= 0.0 { p.back = !p.back }
+            p.angle = -p.angle
+        } else {
+            p.angle += if clockwise { -0.5 * math.PI_F64 } else { 0.5 * math.PI_F64 }
+        }
+    }
+}
+
+fn apply_motion(m: &mut pv.BoardMap, motion: Motion, redo: bool) {
+    match motion {
+        Motion.Still => {}
+        Motion.Place { id, before, after } => translate_foot(m, id, if redo { after } else { before }),
+        Motion.Orient { id, mirror, clockwise, before, after } =>
+            orient_foot(m, id, mirror, clockwise == redo, if redo { after } else { before }),
+        Motion.Via { id, before, after } => {
+            let at = if redo { after } else { before }
+            m.pads[id].at = at
+            m.pads[id].anchor = at
+        }
+    }
+}
+
+pub fn rotate_foot(d: &mut Design, id: usize, clockwise: bool) -> bool {
+    if locked(d, id) { return board_error(d, "Locked footprint") }
+    let f = &d.map.parts[id]
+    var next = f.angle + if clockwise { -90.0 } else { 90.0 }
+    while next > 180.0 { next -= 360.0 }
+    while next < -180.0 { next += 360.0 }
+    move_contacts(d, f.first, f.end, Motion.Orient { id: id, mirror: false, clockwise: clockwise,
+        before: f.angle, after: next })
+}
+
+pub fn flip_foot(d: &mut Design, id: usize) -> bool {
+    if locked(d, id) { return board_error(d, "Locked footprint") }
+    let f = &d.map.parts[id]
+    if !f.can_flip { return board_error(d, "Unsupported features prevent flipping this footprint") }
+    move_contacts(d, f.first, f.end, Motion.Orient { id: id, mirror: true, clockwise: false,
+        before: f.angle, after: -f.angle })
+}
+
+pub fn move_via(d: &mut Design, id: usize, at: pv.XY) -> bool {
+    if !via_editable(d, id) { return board_error(d, "Locked or unsupported via") }
+    if !valid_mm(at) { return board_error(d, "Outside board coordinate range") }
+    let old = d.map.pads[id].at
+    let next = on_nm(at)
+    if near(old, next) { return true }
+    move_contacts(d, id, id + 1, Motion.Via { id: id, before: old, after: next })
+}
+
+// Capture both ends before changing any pad. Every endpoint in a fanout
+// follows its own pad, even when both belong to the same footprint.
+struct Attachment { a: usize, b: usize }
+
+fn move_contacts(d: &mut Design, first: usize, end: usize, motion: Motion) -> bool {
+    var ids: [usize; >..] = []
+    var ends: [Attachment; >..] = []
+    var pads: [Shape; >..] = []
+    if !pads.try_reserve(end - first) { return board_error(d, "Cannot reserve pad shapes") }
+    for i in first..end {
+        let p = pad_shape(&d.map.pads[i])
+        pads.push(p)
+        if p.net == 0 { continue }
+        // A via in a pad is a direct copper link, even when no segment
+        // ends there. Do not silently detach it from its fixed contact.
+        for j in 0..d.map.pads.len() {
+            if j >= first && j < end { continue }
+            let other = &d.map.pads[j]
+            if other.net == p.net && (p.layers & pad_layers(other)) != 0 &&
+                touches(&p, &pad_shape(other)) {
+                return board_error(d, "Cannot separate overlapping pads or vias")
+            }
+        }
+    }
+    for id in 0..track_count(d) {
+        let t = track(d, id)
+        if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.INNER { continue }
+        var link = Attachment { a: pv.NO, b: pv.NO }
+        for i in first..end {
+            let pad = &pads[i - first]
+            if t.net == 0 || t.net != pad.net || !on_route(t, pad) { continue }
+            if !track_editable(d, id) { return board_error(d, "Connected to locked or unsupported copper") }
+            let a = touches(&endpoint(t, t.a), pad)
+            let b = touches(&endpoint(t, t.b), pad)
+            if (!a && !b) || (a && link.a != pv.NO) || (b && link.b != pv.NO) {
+                return board_error(d, "Cannot move a pad tapped into the middle of a track")
+            }
+            // Very short stubs can end entirely inside the annulus. Move
+            // the nearest end and retain the far end as a fixed joint.
+            let closer_a = separation(t.a, d.map.pads[i].at) <= separation(t.b, d.map.pads[i].at)
+            if a && (!b || closer_a) { link.a = i }
+            if b && (!a || !closer_a) { link.b = i }
+        }
+        if link.a == pv.NO && link.b == pv.NO { continue }
+        if !ids.try_reserve(1) || !ends.try_reserve(1) { return board_error(d, "Cannot reserve connected tracks") }
+        ids.push(id)
+        ends.push(link)
+    }
+    apply_motion(&mut d.map, motion, true)
+    if reroute_contacts(d, motion, first, end, &ids, &ends) { return true }
+    apply_motion(&mut d.map, motion, false)
+    false
+}
+
+fn pad_layer(d: &Design, id: usize, fallback: u8) -> u8 {
+    if id == pv.NO || d.map.pads[id].drill_x > 0.0 { return fallback }
+    if d.map.pads[id].back { pv.BACK } else { pv.FRONT }
+}
+
+// Do not change sides at an existing via. Its remaining conductors
+// might all be on the new layer, leaving a dangling drilled via.
+fn plated_pad(d: &Design, q: pv.XY, net: usize) -> bool {
+    for p in &d.map.pads {
+        if p.foot != pv.NO && p.net == net && p.drill_x > 0.0 && near(p.at, q) { return true }
+    }
+    false
+}
+
+// A flipped SMD may change the whole leg if its far end is plated.
+// Otherwise bridge the outer layers with a checked through via.
+fn stretch_leg(d: &Design, ids: &[usize], t: pv.Line, link: Attachment,
+        path: &mut [pv.Line; >..<], holes: &mut [pv.Contact; >..]) -> bool {
+    let a = if link.a == pv.NO { t.a } else { on_nm(d.map.pads[link.a].at) }
+    let b = if link.b == pv.NO { t.b } else { on_nm(d.map.pads[link.b].at) }
+    var start = t
+    var finish = t
+    start.kind = pad_layer(d, link.a, t.kind)
+    finish.kind = pad_layer(d, link.b, t.kind)
+    if start.kind != finish.kind {
+        if plated_pad(d, a, t.net) { start.kind = finish.kind }
+        else if plated_pad(d, b, t.net) { finish.kind = start.kind }
+    }
+    if start.kind == finish.kind { return append_bend(d, ids, start, a, b, path) }
+    if !holes.try_reserve(1) { return false }
+    let mid = on_nm(pv.xy((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))
+    holes.push(via(d, mid, t.net))
+    append_bend(d, ids, start, a, mid, path) && append_bend(d, ids, finish, mid, b, path)
+}
+
+// Check each replaced leg against its previous neighbours. Endpoint
+// routing alone could otherwise leave a like-net T or crossing behind.
+// Contacts on the moving part have already followed their new landing.
+fn keeps_junctions(d: &Design, old: pv.Line, path: &[pv.Line], first: usize, end: usize,
+        ids: &[usize]) -> bool {
+    let source = trace_shape(old)
+    for i in 0..d.map.pads.len() {
+        if i >= first && i < end { continue }
+        let p = &d.map.pads[i]
+        if p.net != old.net || (pad_layers(p) & old.kind) == 0 { continue }
+        let shape = pad_shape(p)
+        if !touches(&source, &shape) { continue }
+        var kept = false
+        for line in path { if on_route(line, &shape) { kept = true
+            break } }
+        if !kept { return false }
+    }
+    for i in 0..track_count(d) {
+        let t = track(d, i)
+        if t.net != old.net || t.kind != old.kind { continue }
+        let shape = trace_shape(t)
+        if !touches(&source, &shape) { continue }
+        var kept = false
+        for id in ids { if i == id { kept = true
+            break } }
+        if kept { continue }
+        for line in path { if on_route(line, &shape) { kept = true
+            break } }
+        if !kept { return false }
+    }
+    true
+}
+
+fn reroute_contacts(d: &mut Design, motion: Motion, begin: usize, end: usize,
+        ids: &[usize], ends: &[Attachment]) -> bool {
+    if let Motion.Via { id, .. } = motion {
+        let reason = copper_except(d, &pad_shape(&d.map.pads[id]), ids, id)
+        if reason.len() != 0 { return board_error(d, reason) }
+    }
+    var lines: [pv.Line; >..<] = []
+    var holes: [pv.Contact; >..] = []
+    var starts: [usize; >..] = []
+    var kept: [pv.Line; >..] = []
+    var extra: [pv.Line; >..] = []
+    if !kept.try_reserve(ids.len()) || !starts.try_reserve(ids.len()) {
+        return board_error(d, "Cannot reserve rerouted tracks")
+    }
+    for i in 0..ids.len() {
+        let first = lines.len()
+        starts.push(first)
+        let old = track(d, ids[i])
+        if !stretch_leg(d, ids, old, ends[i], &mut lines, &mut holes) || lines.len() == first {
+            return board_error(d, "No clear path for the attached copper")
+        }
+        let path = &lines[first..lines.len()]
+        if !keeps_junctions(d, old, path, begin, end, ids) {
+            return board_error(d, "Move would disconnect a branch or pad")
+        }
+        // Two separate pads on the same part can have crossing tracks.
+        // Neither old track is a stationary obstacle, but the new paths
+        // must still meet if the crossing joined their islands.
+        for j in 0..i {
+            let other = track(d, ids[j])
+            if other.kind != old.kind || other.net != old.net || !touches(&trace_shape(old), &trace_shape(other)) { continue }
+            if !paths_join(path, &lines[starts[j]..starts[j + 1]]) {
+                return board_error(d, "Move would separate connected tracks")
+            }
+        }
+        // Preserve the source identity on each first leg. Extra elbows
+        // can be undone by truncating the appended tracks.
+        kept.push(path[0])
+        if !vec.try_append(&mut extra, &path[1..path.len()]) {
+            return board_error(d, "Cannot reserve rerouted tracks")
+        }
+    }
+    if ids.len() != 0 {
+        let reason = replacement_check(d, ids, &lines, &holes)
+        if reason.len() != 0 { return board_error(d, reason) }
+    }
+    commit_copper(d, motion, ids, &kept, &extra, &holes)
+}
+
+fn paths_join(a: &[pv.Line], b: &[pv.Line]) -> bool {
+    for s in a {
+        let shape = trace_shape(s)
+        for t in b { if on_route(t, &shape) { return true } }
+    }
+    false
+}

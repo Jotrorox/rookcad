@@ -1,0 +1,224 @@
+use interchange.preview as pv
+use interchange as ix
+use hierarchy as h
+use os.file
+use storage.documents
+use encoding.json
+use str
+use str.regex
+use collections.map
+use collections.vec
+use fmt
+
+const RULE_LIMIT: usize = 16777216
+const RULE_NODES: usize = 2000000
+
+fn rule_path(board: &[u8], extension: &[u8]) -> h.Path {
+    var p: h.Path = []
+    let n = board.len()
+    if n <= 10 || n > 2048 || !str.eq_ignore_case(&board[n - 10..n], ".kicad_pcb") { return p }
+    p.extend(&board[0..n - 10])
+    p.extend(extension)
+    p
+}
+
+fn read_dimension(row: json.Value, key: &[u8]) -> f64 {
+    let v = json.get(row, key)
+    if !json.exists(v) || json.is_null(v) { return 0.0 }
+    let mm = json.as_f64(v).unwrap_or(-1.0)
+    if mm == 0.0 { return 0.0 }
+    if mm >= 0.001 && mm <= 30.0 { rule_mm(mm) } else { -1.0 }
+}
+
+fn class_values(row: json.Value) -> ClassValues {
+    ClassValues { clearance: read_dimension(row, "clearance"), width: read_dimension(row, "track_width"),
+        via_size: read_dimension(row, "via_diameter"), drill: read_dimension(row, "via_drill"),
+        pair: read_dimension(row, "diff_pair_width"), gap: read_dimension(row, "diff_pair_gap") }
+}
+
+fn good_class(v: ClassValues) -> bool {
+    v.clearance >= 0.0 && v.width >= 0.0 && v.via_size >= 0.0 && v.drill >= 0.0 && v.pair >= 0.0 && v.gap >= 0.0
+}
+
+fn fill_class(v: &mut ClassValues, src: ClassValues) {
+    v.clearance = first_value(v.clearance, src.clearance)
+    v.via_size = first_value(v.via_size, src.via_size)
+    v.drill = first_value(v.drill, src.drill)
+    v.width = first_value(v.width, src.width)
+    v.pair = first_value(v.pair, src.pair)
+    v.gap = first_value(v.gap, src.gap)
+}
+
+type ClassId = [u8; ..40]
+fn net_class_id(name: &[u8]) -> ClassId {
+    let label = fmt.text(n = 40, "RookCAD_{}", ix.sidecar_revision(name))
+    var id: ClassId = []
+    id.extend(fmt.bytes(&label))
+    id
+}
+
+type NameIndex = [map.Slot<&[u8], usize>; >..]
+struct RuleClass { values: ClassValues, name: h.Path, priority: u32 }
+struct RuleLink { net: usize, class: usize }
+struct ClassTable {
+    rows: [RuleClass; >..], links: [RuleLink; >..], nets: NameIndex, classes: NameIndex,
+}
+
+fn class_link(t: &mut ClassTable, net: usize, name: json.Value) -> bool {
+    if net == pv.NO || net == 0 { return true }
+    let k = match json.decode<h.Path>(name) { Ok(k) => k, Err(_) => return false }
+    if str.eq(&k, "Default") { return true }
+    let id = match map.get(&t.classes, &k) { Some(i) => i, None => return false }
+    t.links.len() < RULE_NODES && vec.try_push(&mut t.links, RuleLink { net: net, class: id })
+}
+
+fn class_links(t: &mut ClassTable, d: &Design, settings: json.Value) -> bool {
+    let direct = json.get(settings, "netclass_assignments")
+    if json.exists(direct) && !json.is_null(direct) && !json.is_object(direct) { return false }
+    var entries = json.iter(direct)
+    while let Some(row) = json.next(&mut entries) {
+        let signal = match json.decode<h.Path>(json.key(row)) { Ok(v) => v, Err(_) => return false }
+        let net = map.get(&t.nets, &signal).unwrap_or(pv.NO)
+        if json.is_array(row) {
+            var names = json.iter(row)
+            while let Some(name) = json.next(&mut names) { if !class_link(t, net, name) { return false } }
+        } else if !class_link(t, net, row) { return false }
+    }
+    var rows = json.iter(json.get(settings, "classes"))
+    while let Some(row) = json.next(&mut rows) {
+        var names = json.iter(json.get(row, "nets"))
+        while let Some(value) = json.next(&mut names) {
+            let signal = match json.decode<h.Path>(value) { Ok(v) => v, Err(_) => return false }
+            if !class_link(t, map.get(&t.nets, &signal).unwrap_or(pv.NO), json.get(row, "name")) { return false }
+        }
+    }
+    let patterns = json.get(settings, "netclass_patterns")
+    if json.exists(patterns) && !json.is_null(patterns) && !json.is_array(patterns) { return false }
+    var items = json.iter(patterns)
+    var budget: usize = 16000000
+    while let Some(row) = json.next(&mut items) {
+        let name = json.get(row, "netclass")
+        let body = match json.decode<h.ExactRule>(json.get(row, "pattern")) { Ok(v) => v, Err(_) => return false }
+        if let Some(signal) = h.exact_target(&body) {
+            if !class_link(t, map.get(&t.nets, &signal).unwrap_or(pv.NO), name) { return false }
+            continue
+        }
+        if body.len() > 512 || d.map.names.len() > budget { return false }
+        budget -= d.map.names.len()
+        var glob: [u8; ..1024] = []
+        for b in &body {
+            if b == 91 || b == 92 { glob.push(92).unwrap() }
+            glob.push(b).unwrap()
+        }
+        let re = regex.compile(n = 768, &body)
+        for i in 1..d.map.names.len() {
+            var matched = str.glob(&glob, &d.map.names[i])
+            if !matched { if let Ok(expr) = re { matched = regex.full_match(&expr, &d.map.names[i]) } }
+            if matched && !class_link(t, i, name) { return false }
+        }
+    }
+    true
+}
+
+fn import_rules(d: &mut Design, root: json.Value) -> bool {
+    if !json.is_object(root) { return false }
+    let rules = json.get(json.get(json.get(root, "board"), "design_settings"), "rules")
+    let width = read_dimension(rules, "min_track_width")
+    let clearance = read_dimension(rules, "min_clearance")
+    let edge = read_dimension(rules, "min_copper_edge_clearance")
+    if width < 0.0 || clearance < 0.0 || edge < 0.0 { return false }
+    let settings = json.get(root, "net_settings")
+    let classes = json.get(settings, "classes")
+    if json.exists(classes) && !json.is_null(classes) && !json.is_array(classes) { return false }
+    var t = ClassTable { rows: [], links: [], nets: [], classes: [] }
+    for i in 1..d.map.names.len() { let _ = map.insert(&mut t.nets, &d.map.names[i], i) }
+    var rows = json.iter(classes)
+    while let Some(row) = json.next(&mut rows) {
+        let k = match json.decode<h.Path>(json.get(row, "name")) { Ok(v) => v, Err(_) => return false }
+        let values = class_values(row)
+        if k.len() == 0 || !good_class(values) || t.rows.len() >= 32768 { return false }
+        let rank = json.as_u32(json.get(row, "priority")).unwrap_or(t.rows.len() as u32)
+        if str.eq(&k, "Default") { d.project.defaults = values }
+        t.rows.push(RuleClass { name: k, values: values, priority: rank })
+    }
+    for i in 0..t.rows.len() {
+        if map.insert(&mut t.classes, &t.rows[i].name, i).is_some() { return false }
+    }
+    if !class_links(&mut t, d, settings) || !assign_mates(d, &t) { return false }
+    let standard = d.project.defaults
+    // A project may specify a zero floor and route a fine-pitch class
+    // below Default. Do not silently clamp that class to Default.
+    var floor = first_value(standard.clearance, d.rules.clearance)
+    if clearance == 0.0 {
+        for row in &t.rows {
+            if row.values.clearance > 0.0 { floor = floor.min(row.values.clearance) }
+        }
+        if standard.clearance == 0.0 { d.project.defaults.clearance = d.rules.clearance }
+    }
+    d.rules.clearance = first_value(clearance, floor)
+    d.rules.min_width = first_value(width, d.rules.min_width)
+    d.rules.edge = first_value(edge, d.rules.edge)
+    d.rules.via_size = first_value(standard.via_size, d.rules.via_size)
+    d.rules.via_drill = first_value(standard.drill, d.rules.via_drill)
+    if !pv.valid_rules(d.rules) { return false }
+    d.project.original = d.rules
+    // A lower priority number wins. Missing fields are inherited from
+    // subsequent matching classes, then Default, one dimension at a time.
+    vec.sort(&mut t.links, fn(a: RuleLink, b: RuleLink) -> bool {
+        let x = t.rows[a.class].priority
+        let y = t.rows[b.class].priority
+        x < y || (x == y && a.class < b.class)
+    })
+    for link in &t.links {
+        let v = &t.rows[link.class]
+        let n = &mut d.project.nets[link.net]
+        if str.eq(&v.name, &net_class_id(&d.map.names[link.net])) {
+            let r = pv.Rules { clearance: v.values.clearance, via_size: v.values.via_size,
+                via_drill: v.values.drill, min_width: v.values.width, edge: d.rules.edge }
+            if !pv.valid_rules(r) { return false }
+            n.custom = Some(r)
+        } else { fill_class(&mut n.class, v.values) }
+    }
+    true
+}
+
+fn load_project(d: &mut Design, board: &[u8]) -> bool {
+    d.project.nets.clear()
+    d.project.source.clear()
+    d.project.dru.clear()
+    d.project.spans.clear()
+    d.project.defaults = NO_CLASS
+    d.project.partial = false
+    d.project.invalid = false
+    let fallback = d.rules
+    let pro = rule_path(board, ".kicad_pro")
+    let dru = rule_path(board, ".kicad_dru")
+    if pro.len() != 0 && (file.exists(&pro) || file.is_link(&pro)) {
+        if !prepare_nets(d) { return board_error(d, "Cannot reserve board net rules.") }
+        var doc = documents.document()
+        if !file.is_link(&pro) && file.is_file(&pro) {
+            if let Some(root) = documents.read_json(&mut doc, &pro, RULE_LIMIT, RULE_NODES) {
+                if !import_rules(d, root) || !vec.try_append(&mut d.project.source, &doc.bytes) { d.project.invalid = true }
+            } else { d.project.invalid = true }
+        } else { d.project.invalid = true }
+    }
+    if dru.len() != 0 && (file.exists(&dru) || file.is_link(&dru)) {
+        if file.is_link(&dru) || !file.is_file(&dru) || !read_custom_file(d, &dru) { d.project.invalid = true }
+    }
+    if d.project.invalid {
+        // Keep a malformed project inspectable, flag incomplete checks
+        // and never replace its settings with silently guessed defaults.
+        d.rules = fallback
+        d.project.partial = true
+        d.project.defaults = NO_CLASS
+        d.project.nets.clear()
+    }
+    d.project.original = d.rules
+    for i in 0..d.project.nets.len() {
+        let n = &mut d.project.nets[i]
+        n.original = n.custom.is_some()
+        if n.original && !n.has_line { d.project.partial = true }
+        if !pv.valid_rules(net_rules(d, i)) { d.project.partial = true }
+    }
+    true
+}

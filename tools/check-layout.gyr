@@ -21,6 +21,8 @@ fn edit(d: &mut pcb.Design) {
     check_layout(d, 3)
     let rules = pv.Rules { clearance: 0.25, edge: 0.3, min_width: 0.15, via_size: 0.8, via_drill: 0.4 }
     assert(pcb.set_rules(d, rules))
+    assert(pcb.set_net_rules(d, d.map.pads[2].net, pv.Rules { clearance: 0.3,
+        edge: 0.4, min_width: 0.25, via_size: 0.9, via_drill: 0.45 }))
     let outline = [pv.xy(100.0, 71.0), pv.xy(124.0, 71.0), pv.xy(124.0, 84.0),
         pv.xy(122.0, 86.0), pv.xy(102.0, 86.0), pv.xy(100.0, 84.0)]
     assert(pcb.set_outline(d, &outline))
@@ -47,6 +49,25 @@ fn edit(d: &mut pcb.Design) {
 
 fn close_to(x: f64, expected: f64) -> bool { (x - expected).abs() < 0.000001 }
 
+// Name lookup matters after KiCad reorders the net table. Width and edge
+// minima live in the custom rule file, via dimensions in the project.
+fn check_rules(d: &pcb.Design) {
+    let r = d.rules
+    assert(close_to(r.clearance, 0.25) && close_to(r.edge, 0.3) && close_to(r.min_width, 0.15))
+    assert(close_to(r.via_size, 0.8) && close_to(r.via_drill, 0.4))
+    var found = false
+    for i in 1..d.map.names.len() {
+        let ground = str.eq(&d.map.names[i], "GND")
+        assert(pcb.custom_rules(d, i) == ground)
+        if !ground { continue }
+        found = true
+        let g = pcb.net_rules(d, i)
+        assert(close_to(g.clearance, 0.3) && close_to(g.edge, 0.4) && close_to(g.min_width, 0.25))
+        assert(close_to(g.via_size, 0.9) && close_to(g.via_drill, 0.45))
+    }
+    assert(found)
+}
+
 fn check_saved(d: &pcb.Design) {
     assert(d.map.parts.len() == 4 && d.map.pads.len() == 11 && d.map.edges == 6 && d.editable)
     let hole = d.map.pads[10]
@@ -60,7 +81,7 @@ fn check_saved(d: &pcb.Design) {
     assert(layers == (pv.FRONT | pv.BACK))
     assert(d.zones.len() == 1 && d.zones[0].layer == pv.FRONT && d.zones[0].points.len() == 4)
     assert(str.eq(&d.map.names[d.zones[0].net], "B_IN"))
-    assert(close_to(d.rules.clearance, 0.25))
+    check_rules(d)
     check_layout(d, 0)
 }
 
@@ -68,7 +89,8 @@ fn main() -> u8 {
     var cmd: [u8; 32] = undefined
     let k = env.arg(1, &mut cmd).unwrap()
     let create = str.eq(&cmd[0..k], "edit")
-    assert(create || str.eq(&cmd[0..k], "remove"))
+    let rework = str.eq(&cmd[0..k], "rework")
+    assert(create || rework || str.eq(&cmd[0..k], "remove"))
     var d = pcb.design()
     var source: [u8; 2048] = undefined
     let n = env.arg(2, &mut source).unwrap()
@@ -79,11 +101,43 @@ fn main() -> u8 {
     if create {
         edit(&mut d)
         assert(pcb.save(&mut d, dest) && pcb.load(&mut d, dest))
-        let r = d.rules
-        assert(close_to(r.edge, 0.3) && close_to(r.min_width, 0.15))
-        assert(close_to(r.via_size, 0.8) && close_to(r.via_drill, 0.4))
         check_saved(&d)
         fmt.println("RookCAD saved and reopened the outline, rules, via and copper pour")
+    } else if rework {
+        check_saved(&d)
+        var r1 = pv.NO
+        for i in 0..d.map.parts.len() {
+            if str.eq(&d.map.parts[i].source, "R1") { r1 = i }
+        }
+        assert(r1 != pv.NO)
+        if !pcb.flip_foot(&mut d, r1) || !pcb.rotate_foot(&mut d, r1, false) ||
+            !pcb.move_via(&mut d, 10, pv.xy(107.5, 76.0)) {
+            fmt.println("R1 and via edit failed. {}", &d.error)
+            return 1
+        }
+        var moved = false
+        for i in 0..d.map.lines.len() {
+            let t = d.map.lines[i]
+            if t.kind == pv.BACK && str.eq(&d.map.names[t.net], "GND") {
+                moved = pcb.move_track(&mut d, i, pv.xy(0.0, 1.5))
+                break
+            }
+        }
+        assert(moved)
+        check_layout(&d, 0)
+        assert(pcb.save(&mut d, dest) && pcb.load(&mut d, dest))
+        check_rules(&d)
+        assert(d.map.parts[r1].back && close_to(d.map.parts[r1].angle, 90.0))
+        assert(close_to(d.map.pads[10].at.x, 107.5))
+        var shifted = false
+        for line in &d.map.lines {
+            if line.kind == pv.BACK && str.eq(&d.map.names[line.net], "GND") &&
+                close_to(line.a.y, 82.58) && close_to(line.b.y, 82.58) &&
+                close_to((line.a.x - line.b.x).abs(), 18.0) { shifted = true }
+        }
+        assert(shifted)
+        check_layout(&d, 0)
+        fmt.println("Reopened rotated and flipped R1, a moved via and rerouted copper")
     } else {
         // KiCad's save rewrites the document. Remove the refilled zone and
         // check that the cached copper disappears with its parent.
@@ -91,6 +145,7 @@ fn main() -> u8 {
         assert(pcb.remove_zone(&mut d, 0))
         check_layout(&d, 1)
         assert(pcb.save(&mut d, dest) && pcb.load(&mut d, dest))
+        check_rules(&d)
         check_layout(&d, 1)
         fmt.println("RookCAD reopened KiCad's refill and detected the missing B_IN connection after removal")
     }

@@ -1,0 +1,110 @@
+use encoding.json
+use kicad
+use os.clock
+use os.dir
+use os.file
+use os.path
+use os.process
+use os.temp
+use storage.documents
+use str
+
+type Message = [u8; ..256]
+type Path = [u8; ..4096]
+
+fn joined(folder: &[u8], name: &[u8]) -> Path {
+    var p: Path = []
+    if folder.len() + name.len() + 1 <= 4096 {
+        p.extend(folder)
+        p.push(b'/')
+        p.extend(name)
+    }
+    p
+}
+
+struct Job { tool: &[u8], board: &[u8], scratch: &[u8], deadline: u64 }
+
+fn run(j: &Job, log: &[u8], args: &[&flash [u8]], dest: &[u8]) -> bool {
+    var cmd = process.command(j.tool)
+    process.args(&mut cmd, args)
+    process.arg(&mut cmd, "-o")
+    process.arg(&mut cmd, dest)
+    process.arg(&mut cmd, j.board)
+    kicad.run(&mut cmd, &joined(j.scratch, log), dest, MAX_FILE, j.deadline)
+}
+
+// Read the full report so a successful export still includes warnings.
+fn check_drc(report: &[u8]) -> Message {
+    var doc = documents.document()
+    let root = match documents.read_json(&mut doc, report, 64 * 1024 * 1024, 2000000) {
+        Some(v) => v, None => return "KiCad did not produce a readable DRC report.",
+    }
+    let issues = json.get(root, "violations")
+    let open = json.get(root, "unconnected_items")
+    var checked = false
+    var severity = json.iter(json.get(root, "included_severities"))
+    while let Some(v) = severity.next() { if json.eq(v, "error") { checked = true } }
+    if !checked || !json.is_array(issues) || !json.is_array(open) { return "Incomplete KiCad DRC report." }
+    if json.len(open) > 0 { return "KiCad found unrouted connections. Complete the board before fabrication." }
+    var rows = json.iter(issues)
+    while let Some(v) = rows.next() {
+        if !json.eq(json.get(v, "severity"), "warning") {
+            var detail: [u8; 224] = undefined
+            if let Some(text) = json.text(json.get(v, "description"), &mut detail) {
+                if text.len() > 0 && text.len() <= 224 {
+                    var message: Message = "KiCad DRC stopped export. "
+                    for ch in text { message.push(if ch < 32 || ch == 127 { b' ' } else { ch }) }
+                    return message
+                }
+            }
+            return "KiCad found design errors. Run its PCB design checks with zone refill for details."
+        }
+    }
+    []
+}
+
+fn generate(cli: &[u8], source: &[u8], dest: &[u8], scratch: &[u8]) -> Message {
+    let output = joined(scratch, "files")
+    let board = joined(scratch, path.basename(source))
+    if !kicad.snapshot(source, scratch) || dir.create(&output).is_err() {
+        return "Cannot stage the PCB and its project rules for fabrication."
+    }
+    // Only the private snapshot is rewritten. All four commands see the
+    // same project settings, board name and freshly refilled copper.
+    let job = Job { tool: cli, board: &board, scratch: scratch, deadline: clock.monotonic_us() + 120000000 }
+    let report = joined(&output, "drc.json")
+    if !run(&job, "drc.log", &["pcb", "drc", "--refill-zones", "--save-board", "--format", "json"], &report) {
+        return "KiCad could not check and refill the board. Verify the PCB and KiCad 10 installation."
+    }
+    let problem = check_drc(&report)
+    if problem.len() != 0 { return problem }
+    if !run(&job, "gerbers.log", &["pcb", "export", "gerbers", "--no-protel-ext", "--check-zones", "--layers",
+        "*.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,Edge.Cuts"], &output) {
+        return "KiCad could not export the Gerber layers."
+    }
+    if !run(&job, "drill.log", &["pcb", "export", "drill", "--format", "excellon", "--excellon-units", "mm",
+        "--excellon-separate-th"], &output) {
+        return "KiCad could not export Excellon drill files."
+    }
+    if !run(&job, "pos.log", &["pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
+        "--exclude-dnp"], &joined(&output, "placement.csv")) {
+        return "KiCad could not export component placements."
+    }
+    package(&output, dest)
+}
+
+pub fn export_board(source: &[u8], dest: &[u8]) -> [u8; ..256] {
+    if !str.eq_ignore_case(path.ext(source), "kicad_pcb") || !file.is_file(source) {
+        return "Choose a saved .kicad_pcb file."
+    }
+    if dest.len() == 0 || dest.len() > 2048 || file.exists(dest) || file.is_link(dest) {
+        return "Choose a new folder for the fabrication files."
+    }
+    let cli = kicad.executable()
+    if cli.len() == 0 { return "Install KiCad 10 and put kicad-cli on PATH to export fabrication files." }
+    var scratch: [u8; >..] = []
+    if temp.create_dir("rook-fab-", &mut scratch).is_err() { return "Cannot create a temporary fabrication folder." }
+    let problem = generate(&cli, source, dest, &scratch)
+    let _ = dir.remove_all(&scratch)
+    problem
+}

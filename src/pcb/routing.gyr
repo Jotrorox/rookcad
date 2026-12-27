@@ -1,0 +1,124 @@
+use interchange.preview as pv
+
+// Preview and commit use the same rounded geometry. The board remains
+// immutable until the whole set of insertions and removals passes DRC.
+pub struct Routing {
+    pub lines: [pv.Line; ..128], pub removed: [usize; ..16],
+    pub reason: &[u8], pub length: f64, pub other: f64,
+}
+
+pub fn routing(reason: &[u8]) -> Routing {
+    Routing { lines: [], removed: [], reason: reason, length: 0.0, other: 0.0 }
+}
+
+pub fn apply_routing(d: &mut Design, r: &Routing) -> bool {
+    if r.reason.len() > 0 { return board_error(d, r.reason) }
+    if r.lines.len() == 0 { return board_error(d, "Choose a destination.") }
+    replace_route(d, &r.removed, &r.lines, &[])
+}
+
+fn route_end_error(d: &Design, start: usize, target: usize, layer: u8) -> &[u8] {
+    if start >= d.map.pads.len() || !can_route(&d.map.pads[start], layer) {
+        return "Choose a connected pad on the active layer."
+    }
+    if target != pv.NO {
+        if target >= d.map.pads.len() || !can_route(&d.map.pads[target], layer) {
+            return "End pad unavailable on this layer."
+        }
+        if target == start || d.map.pads[target].net != d.map.pads[start].net {
+            return "Choose another pad on the starting net."
+        }
+    }
+    ""
+}
+
+// Along and normal distances in the local frame of a straight segment.
+struct Axis { at: pv.XY, u: f64, v: f64, length: f64 }
+
+fn axis(a: pv.XY, b: pv.XY) -> Axis {
+    let len = separation(a, b).sqrt()
+    Axis { at: a, u: (b.x - a.x) / len.max(TOL), v: (b.y - a.y) / len.max(TOL), length: len }
+}
+
+fn along(f: Axis, p: pv.XY) -> f64 { (p.x - f.at.x) * f.u + (p.y - f.at.y) * f.v }
+fn normal(f: Axis, p: pv.XY) -> f64 { (p.y - f.at.y) * f.u - (p.x - f.at.x) * f.v }
+fn local_point(f: Axis, x: f64, y: f64) -> pv.XY {
+    pv.xy(f.at.x + x * f.u - y * f.v, f.at.y + x * f.v + y * f.u)
+}
+
+fn route_to(r: &mut Routing, t: pv.Line, prev: &mut pv.XY, end: pv.XY) {
+    let q = on_nm(end)
+    if near(prev, q) { return }
+    r.lines.push(pv.Line { a: prev, b: q, width: t.width, kind: t.kind, net: t.net }).unwrap()
+    prev = q
+}
+
+pub fn trace_length(lines: &[pv.Line]) -> f64 {
+    var total: f64 = 0.0
+    for t in lines { total += separation(t.a, t.b).sqrt() }
+    total
+}
+
+pub fn net_length(d: &Design, net: usize) -> f64 {
+    if net == 0 || net >= d.map.names.len() { return 0.0 }
+    var total: f64 = 0.0
+    for i in 0..track_count(d) {
+        let t = track(d, i)
+        if t.net == net && (t.kind == pv.FRONT || t.kind == pv.BACK || t.kind == pv.INNER) {
+            total += separation(t.a, t.b).sqrt()
+        }
+    }
+    total
+}
+
+fn mid_contact(t: pv.Line, path: &Shape, other: &Shape) -> bool {
+    touches(path, other) && !touches(&endpoint(t, t.a), other) && !touches(&endpoint(t, t.b), other)
+}
+
+// Both endpoints stay fixed. A pad, via or branch touching only the
+// interior would be left floating if that interior were replaced.
+fn detour_error(d: &Design, id: usize) -> &[u8] {
+    if id >= track_count(d) || !track_editable(d, id) { return "Choose an unlocked straight track." }
+    let t = track(d, id)
+    if t.net == 0 || t.net >= d.map.names.len() || near(t.a, t.b) || (t.kind != pv.FRONT && t.kind != pv.BACK) {
+        return "Choose a routed net on an outer layer."
+    }
+    let path = trace_shape(t)
+    for p in &d.map.pads {
+        if p.net == t.net && can_route(&p, t.kind) && mid_contact(t, &path, &pad_shape(&p)) {
+            return "A pad or via is attached inside this segment."
+        }
+    }
+    for i in 0..track_count(d) {
+        let line = track(d, i)
+        if i != id && line.net == t.net && line.kind == t.kind && mid_contact(t, &path, &trace_shape(line)) {
+            return "A branch is attached inside this segment."
+        }
+    }
+    ""
+}
+
+// A length-tuning jog must not make a bypass via adjacent like-net
+// copper. Only the original endpoint contacts can survive in the preview.
+fn new_contact(old: pv.Line, t: pv.Line, path: &Shape, other: &Shape) -> bool {
+    if !touches(path, other) { return false }
+    if near(old.a, t.a) && touches(&endpoint(old, old.a), other) { return false }
+    if near(old.b, t.b) && touches(&endpoint(old, old.b), other) { return false }
+    true
+}
+
+fn shortcut(d: &Design, id: usize, lines: &[pv.Line]) -> bool {
+    let old = track(d, id)
+    for p in &d.map.pads {
+        if p.net != old.net || !can_route(&p, old.kind) { continue }
+        let pad = pad_shape(&p)
+        for t in lines { if new_contact(old, t, &trace_shape(t), &pad) { return true } }
+    }
+    for i in 0..track_count(d) {
+        let other = track(d, i)
+        if i == id || old.net != other.net || old.kind != other.kind { continue }
+        let s = trace_shape(other)
+        for t in lines { if new_contact(old, t, &trace_shape(t), &s) { return true } }
+    }
+    false
+}

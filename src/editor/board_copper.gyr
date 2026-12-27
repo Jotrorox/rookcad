@@ -1,0 +1,71 @@
+use pcb
+use interchange.preview as pv
+
+// Pick against the trace capsule in board coordinates. A pad or a via
+// always wins at a junction. At a crossover prefer the active layer,
+// then the closest centreline. Locked traces remain inspectable.
+fn board_track_hover(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    b.hover_track = pv.NO
+    let tuning = b.tool == BOARD_ROUTE && b.route.mode == ROUTE_TUNE
+    if (b.tool != BOARD_MOVE && !tuning) || b.target != pv.NO || b.hover_zone != pv.NO ||
+        b.hover_vertex != pv.NO || !board_inside(e) { return }
+    let at = board_point(e)
+    let reach = 4.0 / b.view.zoom as f64
+    var best: f64 = 0.0
+    var active = false
+    var cursor: usize = 0
+    while cursor < pcb.track_count(&b.design) {
+        let (start, end) = pcb.track_block(&b.design, &b.checks, cursor, at, reach)
+        cursor = end
+        for i in start..end {
+            let t = pcb.track(&b.design, i)
+            if t.kind != pv.FRONT && t.kind != pv.BACK { continue }
+            let on_layer = t.kind == b.layer
+            if !on_layer && active { continue }
+            let r = reach + 0.5 * t.width
+            if at.x < t.a.x.min(t.b.x) - r || at.x > t.a.x.max(t.b.x) + r ||
+                at.y < t.a.y.min(t.b.y) - r || at.y > t.a.y.max(t.b.y) + r { continue }
+            let dx = t.b.x - t.a.x
+            let dy = t.b.y - t.a.y
+            let u = at.x - t.a.x
+            let v = at.y - t.a.y
+            let f = ((u * dx + v * dy) / (dx * dx + dy * dy).max(0.000000000001)).min(1.0).max(0.0)
+            let x = u - f * dx
+            let y = v - f * dy
+            let dist = x * x + y * y
+            if dist <= r * r && (b.hover_track == pv.NO || active != on_layer || dist < best) {
+                best = dist
+                active = on_layer
+                b.hover_track = i
+            }
+        }
+    }
+    if b.hover_track != pv.NO { b.hover = pv.NO }
+}
+
+// Keep tracks and vias in place until the drop. The ghost uses a snapped
+// displacement for tracks, preserving off-grid endpoints, and an absolute
+// centre for vias. No speculative reroute can leak into history on cancel.
+fn board_pick_copper(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if b.pad != pv.NO {
+        if !pcb.via_editable(&b.design, b.pad) {
+            board_note(e, "This via is locked or unsupported.")
+            return
+        }
+        b.origin = b.design.map.pads[b.pad].at
+    } else if b.hover_track != pv.NO {
+        b.track = b.hover_track
+        let net = pcb.track(&b.design, b.track).net
+        if net != 0 { b.net = net }
+        if !pcb.track_editable(&b.design, b.track) {
+            board_note(e, "This track is locked or unsupported.")
+            return
+        }
+        b.origin = pv.xy(0.0, 0.0)
+    } else { return }
+    b.grab = board_point(e)
+    b.drop_at = b.origin
+    b.drag = true
+}

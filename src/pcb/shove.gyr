@@ -1,0 +1,161 @@
+use interchange.preview as pv
+
+// Project the blocking copper into the displaced segment's own frame.
+// The straight middle of the bypass clears the full expanded interval.
+// Its ramps sit outside that interval, keeping both terminals fixed.
+struct Corridor { left: f64, right: f64, low: f64, high: f64 }
+
+fn expand_corridor(box: &mut Corridor, f: Axis, s: &Shape, extra: f64) {
+    let r = s.radius + extra + 0.000002
+    for p in &s.vertices {
+        let x = along(f, p)
+        let y = normal(f, p)
+        box.left = box.left.min(x - r)
+        box.right = box.right.max(x + r)
+        box.low = box.low.min(y - r)
+        box.high = box.high.max(y + r)
+    }
+}
+
+fn shove_corridor(d: &Design, f: Axis, t: pv.Line, lines: &[pv.Line]) -> Corridor {
+    var box = Corridor { left: f.length, right: 0.0, low: 0.0, high: 0.0 }
+    let old = trace_shape(t)
+    for line in lines {
+        if line.net == t.net || line.kind != t.kind { continue }
+        let path = trace_shape(line)
+        if !proposed_conflict(d, &old, &path) { continue }
+        let extra = t.width * 0.5 + pair_clearance(d, t.net, line.net)
+        expand_corridor(&mut box, f, &path, extra)
+        // A crossing can push a track around a terminal of the new route.
+        // Include the complete contact, even if wider than the new track.
+        for p in &d.map.pads {
+            if p.net == line.net && can_route(&p, line.kind) && (near(p.at, line.a) || near(p.at, line.b)) {
+                expand_corridor(&mut box, f, &pad_shape(&p), extra)
+            }
+        }
+    }
+    box
+}
+
+fn bypass(r: &mut Routing, t: pv.Line, f: Axis, box: Corridor, height: f64) {
+    let corner = height.abs().min(box.left).min(f.length - box.right) * 0.5
+    let rise = if height < 0.0 { -corner } else { corner }
+    var prev = t.a
+    route_to(r, t, &mut prev, local_point(f, box.left - 2.0 * corner, 0.0))
+    route_to(r, t, &mut prev, local_point(f, box.left - corner, rise))
+    route_to(r, t, &mut prev, local_point(f, box.left - corner, height - rise))
+    route_to(r, t, &mut prev, local_point(f, box.left, height))
+    route_to(r, t, &mut prev, local_point(f, box.right, height))
+    route_to(r, t, &mut prev, local_point(f, box.right + corner, height - rise))
+    route_to(r, t, &mut prev, local_point(f, box.right + corner, rise))
+    route_to(r, t, &mut prev, local_point(f, box.right + 2.0 * corner, 0.0))
+    route_to(r, t, &mut prev, t.b)
+}
+
+// Reject remote conductors once for the complete candidate. The box is
+// inflated by the route's clearances, then by the obstacle's clearance.
+// The narrow test below uses the actual maximum for the individual pair.
+fn shove_area(d: &Design, lines: &[pv.Line]) -> pv.Bounds {
+    var area = pv.box_at(lines[0].a)
+    for t in lines {
+        let pad = t.width * 0.5 + net_rules(d, t.net).clearance
+        pv.include(&mut area, t.a, pad)
+        pv.include(&mut area, t.b, pad)
+    }
+    area
+}
+
+// A second pad in the same connector can obstruct the return ramp.
+// Widen just that candidate's bypass and retry without moving any pads.
+fn include_obstructions(d: &Design, f: Axis, t: pv.Line, lines: &[pv.Line], box: &mut Corridor) -> bool {
+    var blocked = false
+    let area = shove_area(d, lines)
+    for p in &d.map.pads {
+        if p.net == t.net || (pad_layers(&p) & t.kind) == 0 { continue }
+        let reach = p.width.max(p.height) + net_rules(d, p.net).clearance
+        if !close_boxes(area, pv.box_at(p.at), reach) { continue }
+        let pad = pad_shape(&p)
+        for seg in lines {
+            if proposed_conflict(d, &pad, &trace_shape(seg)) {
+                expand_corridor(box, f, &pad, t.width * 0.5 + pair_clearance(d, t.net, p.net))
+                blocked = true
+                break
+            }
+        }
+    }
+    blocked
+}
+
+fn displaced(r: &Routing, i: usize) -> bool {
+    for id in &r.removed { if i == id { return true } }
+    false
+}
+
+fn next_shove(d: &Design, r: &Routing) -> usize {
+    let area = shove_area(d, &r.lines)
+    for i in 0..track_count(d) {
+        let t = track(d, i)
+        if t.kind != r.lines[0].kind { continue }
+        let old = trace_shape(t)
+        if !close_boxes(area, old.bounds, net_rules(d, t.net).clearance) || displaced(r, i) { continue }
+        for line in &r.lines {
+            if line.net != t.net && proposed_conflict(d, &old, &trace_shape(line)) { return i }
+        }
+    }
+    pv.NO
+}
+
+// New bypasses can themselves hit movable copper. Try the shorter side
+// first, backtrack on a blocked exit and cap work per pointer sample.
+// At most 2 initial segments + 14 * 9 replacements fit the preview.
+#[recursive(max_depth = 16)]
+fn push_aside(d: &Design, r: &mut Routing, budget: &mut usize) -> &[u8] {
+    if budget == 0 { return "Shove search limit reached. Choose another bend." }
+    budget -= 1
+    let id = next_shove(d, r)
+    if id == pv.NO { return replacement_check(d, &r.removed, &r.lines, &[]) }
+    if r.removed.len() >= 14 { return "Too many tracks in the way." }
+    let reason = detour_error(d, id)
+    if reason.len() != 0 { return reason }
+    let old = track(d, id)
+    let f = axis(old.a, old.b)
+    let box = shove_corridor(d, f, old, &r.lines)
+    if box.left <= TOL || box.right >= f.length - TOL { return "Cannot shove a fixed track endpoint." }
+    let first = r.lines.len()
+    r.removed.push(id).unwrap()
+    var failure: &[u8] = "Shove would create a shortcut."
+    let sides = if box.high <= -box.low { [box.high, box.low] } else { [box.low, box.high] }
+    for direction in sides {
+        var area = box
+        for _attempt in 0..4 {
+            if area.left <= TOL || area.right >= f.length - TOL { break }
+            bypass(r, old, f, area, if direction > 0.0 { area.high } else { area.low })
+            let blocked = include_obstructions(d, f, old, &r.lines[first..r.lines.len()], &mut area)
+            if blocked { failure = "A pad or via blocks the shove." }
+            else if !shortcut(d, id, &r.lines[first..r.lines.len()]) {
+                failure = push_aside(d, r, budget)
+                if failure.len() == 0 { return "" }
+            }
+            while r.lines.len() > first { let _ = r.lines.pop() }
+            if !blocked { break }
+        }
+    }
+    let _ = r.removed.pop()
+    failure
+}
+
+pub fn shove_plan(d: &Design, start: usize, target: usize, end: pv.XY, layer: u8,
+        width: f64, flip: bool) -> Routing {
+    let reason = route_end_error(d, start, target, layer)
+    if reason.len() != 0 { return routing(reason) }
+    let pad = &d.map.pads[start]
+    let q = if target == pv.NO { end } else { d.map.pads[target].at }
+    let path = elbow(on_nm(pad.at), on_nm(q), pad.net, layer, width, flip)
+    if path.lines.len() == 0 { return routing("Choose a different destination.") }
+    var r = routing("")
+    for t in &path.lines { r.lines.push(t).unwrap() }
+    r.length = trace_length(&r.lines)
+    var budget: usize = 32
+    r.reason = push_aside(d, &mut r, &mut budget)
+    r
+}

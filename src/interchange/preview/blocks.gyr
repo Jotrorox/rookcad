@@ -1,0 +1,68 @@
+// Source order determines which pad wins a tie and how copper overlaps
+// on screen. Reject whole runs without reordering primitives or allocating
+// candidates on pointer motion. A missing directory means a linear scan.
+const BLOCK: usize = 32
+pub struct Blocks {
+    pub pads: [Bounds; >..<], pub feet: [Bounds; >..<],
+    pub lines: [Bounds; >..<], pub tracks: [Bounds; >..<],
+}
+
+pub fn blocks() -> Blocks { Blocks { pads: [], feet: [], lines: [], tracks: [] } }
+
+fn block_count(n: usize) -> usize { (n + BLOCK - 1) / BLOCK }
+
+fn line_boxes(boxes: &mut [Bounds; >..<], lines: &[Line]) {
+    boxes.clear()
+    if !boxes.try_reserve(block_count(lines.len())) { return }
+    for i in 0..lines.len() {
+        let t = &lines[i]
+        if i % BLOCK == 0 { boxes.push(box_at(t.a)) }
+        // Cover the full width used by the renderer's conservative clip.
+        include(&mut boxes[i / BLOCK], t.a, t.width)
+        include(&mut boxes[i / BLOCK], t.b, t.width)
+    }
+}
+
+pub fn index_board(b: &mut Blocks, m: &BoardMap, tracks: &[Line]) {
+    line_boxes(&mut b.lines, &m.lines)
+    line_boxes(&mut b.tracks, tracks)
+    b.pads.clear()
+    b.feet.clear()
+    if b.pads.try_reserve(block_count(m.pads.len())) {
+        for i in 0..m.pads.len() {
+            let p = &m.pads[i]
+            if i % BLOCK == 0 { b.pads.push(box_at(p.at)) }
+            include(&mut b.pads[i / BLOCK], p.at, p.width.max(p.height))
+        }
+    }
+    if b.feet.try_reserve(block_count(m.parts.len())) {
+        for i in 0..m.parts.len() {
+            let f = &m.parts[i]
+            if i % BLOCK == 0 { b.feet.push(f.bounds) }
+            include(&mut b.feet[i / BLOCK], xy(f.bounds.x, f.bounds.y), 0.0)
+            include(&mut b.feet[i / BLOCK], xy(f.bounds.u, f.bounds.v), 0.0)
+        }
+    }
+}
+
+// Bypass the cached box for records in a live placement preview. The
+// original boxes become valid again on cancellation, or rebuild on drop.
+pub fn next_block(boxes: &[Bounds], n: usize, first: usize, area: Bounds,
+    moving: usize = NO, moving_end: usize = NO, right_ray: bool = false) -> (usize, usize) {
+    if boxes.len() != block_count(n) { return (first, n) }
+    var start = first
+    while start < n {
+        let box = boxes[start / BLOCK]
+        let end = ((start / BLOCK + 1) * BLOCK).min(n)
+        if (moving < end && start < moving_end) ||
+            ((right_ray || box.x <= area.u) && area.x <= box.u && box.y <= area.v && area.y <= box.v) {
+            return (start, end)
+        }
+        start = end
+    }
+    (n, n)
+}
+
+pub fn neighbourhood(q: XY, radius: f64) -> Bounds {
+    Bounds { x: q.x - radius, y: q.y - radius, u: q.x + radius, v: q.y + radius }
+}
