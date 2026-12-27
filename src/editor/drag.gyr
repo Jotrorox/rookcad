@@ -9,7 +9,7 @@ const MOVE_Y: u8 = 2
 const MOVE_XY: u8 = 3
 pub struct Lead {
     pub id: usize, pub a: Point, pub b: Point, pub move_a: u8, pub move_b: u8, pub vertical: bool,
-    pub path: c.Route, pub replaced: [usize; ..2],
+    pub path: c.Route, pub replaced: [usize; ..c.ROUTE_POINTS - 2],
 }
 
 fn draft_arm(leads: &mut [Lead; >..<], link: usize, w: c.Wire, at: Point, axes: u8) {
@@ -28,23 +28,40 @@ pub fn lead_point(q: Point, axes: u8, d: Point) -> Point {
         if axes & MOVE_Y != 0 { q.y + d.y } else { q.y })
 }
 
-// Recognize a two-corner detour only if the current obstacle search
-// reproduces it exactly. A hand-routed jog on a clear span stays intact.
+// Retract only an automatic detour reproduced exactly by the route
+// planner. Stop at a fixed pin or junction and keep manual jogs intact.
 fn detour(e: &Editor, link: usize, anchor: Point, corner: Point, arm: usize) -> Option<Lead> {
-    let v = e.base.wires[arm]
-    let turn = other_end(v, corner)
-    let (degree, next) = incident(e, turn, c.PARTS + arm)
-    if degree != 1 { return None }
-    let w = e.base.wires[next]
-    if !c.can_slide(&e.base, &e.base.parts[e.selected], v, turn, w) { return None }
-    let far = other_end(w, turn)
-    let (more, _) = incident(e, far, c.PARTS + next)
-    if more == 1 { return None }
-    let vertical = v.a.x == v.b.x
-    let path = wire_path(e, far, anchor, vertical, c.ORTHOGONAL, true)
-    if path.len() != 4 || !same(path[1], turn) || !same(path[2], corner) { return None }
-    Some(Lead { id: c.PARTS + link, a: far, b: anchor, move_a: 0, move_b: MOVE_XY, vertical: vertical,
-        path: path, replaced: [c.PARTS + arm, c.PARTS + next] })
+    var reverse: c.Route = [anchor, corner]
+    var ids: [usize; ..c.ROUTE_POINTS - 2] = []
+    var current = arm
+    var prev = corner
+    loop {
+        let w = e.base.wires[current]
+        let q = other_end(w, prev)
+        if ids.push(c.PARTS + current).is_none() || reverse.push(q).is_none() { return None }
+        let (degree, next) = incident(e, q, c.PARTS + current)
+        if degree != 1 { break }
+        if !c.can_slide(&e.base, &e.base.parts[e.selected], w, q, e.base.wires[next]) { return None }
+        prev = q
+        current = next
+    }
+    if reverse.len() < 4 { return None }
+    let far = reverse[reverse.len() - 1]
+    let vertical = e.base.wires[arm].a.x == e.base.wires[arm].b.x
+    for v in [vertical, !vertical] {
+        let path = wire_path(e, far, anchor, v, c.ORTHOGONAL, true)
+        if path.len() != reverse.len() { continue }
+        var matched = true
+        for i in 0..path.len() {
+            if !same(path[i], reverse[path.len() - i - 1]) { matched = false
+                break }
+        }
+        if matched {
+            return Some(Lead { id: c.PARTS + link, a: far, b: anchor, move_a: 0, move_b: MOVE_XY, vertical: v,
+                path: path, replaced: ids })
+        }
+    }
+    None
 }
 
 fn draft_leads(e: &mut Editor) {

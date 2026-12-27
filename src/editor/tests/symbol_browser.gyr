@@ -1,0 +1,119 @@
+use editor as ed
+use circuit as c
+use footprints as fp
+use symbols as sy
+use os.file
+use os.temp
+use os.dir
+use os.path
+use str
+use win
+
+#[test]
+fn symbol_search_ranks_literals_above_abbreviations() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-browser-search-", &mut root).unwrap()
+    var name: [u8; >..] = []
+    path.join(&mut name, &root, "Local.kicad_sym")
+    file.write_all(&name, "(kicad_symbol_lib (symbol \"STM32F405RGTx\" (property \"Description\" \"Controller\")) (symbol \"STM405\") (symbol \"STM405Q\"))").unwrap()
+    var catalog = sy.catalog()
+    assert(sy.discover(&mut catalog, &name) && sy.index_all(&mut catalog))
+    assert(sy.search(&mut catalog, "stm405") == 3)
+    assert(catalog.results[0] == 1 && catalog.results[1] == 2 && catalog.results[2] == 0)
+    assert(sy.search(&mut catalog, "stm405 controller") == 1 && catalog.results[0] == 0)
+    assert(sy.search(&mut catalog, "sx405") == 0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn sidebar_favorites_and_recents_persist_without_affecting_the_document() {
+    var e = ed.init()
+    ed.resize(&mut e, 1200.0, 800.0, 1.0)
+    ed.reset(&mut e)
+    ed.open_library(&mut e)
+    ed.type_text(&mut e, "rstr")
+    let resistor = c.PARTS + c.RES as usize
+    assert(ed.library_results(&e).len() == 1 && ed.library_results(&e)[0] == resistor)
+    ed.motion(&mut e, ed.RAIL + ed.SIDE - 24.0, ed.LIBRARY_TOP + 20.0)
+    ed.library_press(&mut e)
+    assert(ed.favorite(&e, resistor) && !ed.dirty(&e))
+    ed.open_library(&mut e)
+    ed.browser_scope(&mut e, ed.FAVORITES)
+    assert(ed.library_results(&e).len() == 1 && ed.library_results(&e)[0] == resistor)
+    ed.library_press(&mut e)
+    assert(ed.library_results(&e).len() == 0 && !ed.dirty(&e))
+    ed.toggle_favorite(&mut e, resistor)
+    ed.placing(&mut e, c.IC)
+    ed.cancel(&mut e)
+    ed.browser_scope(&mut e, ed.RECENT)
+    assert(ed.library_results(&e).len() == 0)
+    ed.cancel(&mut e)
+    var x: f32 = 420.0
+    for kind in [c.RES, c.CAP, c.RES] {
+        ed.placing(&mut e, kind)
+        ed.motion(&mut e, x, 350.0)
+        ed.press(&mut e, 1, false)
+        x += 170.0
+    }
+    assert(e.sheet.parts.len() == 3)
+    var data: [u8; 65536] = undefined
+    let n = ed.symbol_choices_data(&e, &mut data).unwrap()
+    ed.reset(&mut e)
+    assert(ed.apply_symbol_choices(&mut e, "{\"version\":1,\"favorites\":[],\"recent\":[]}"))
+    assert(!ed.favorite(&e, resistor))
+    assert(ed.apply_symbol_choices(&mut e, &data[0..n]))
+    assert(!ed.apply_symbol_choices(&mut e, "{\"version\":1,\"favorites\":[\"R\",\"R\"],\"recent\":[]}"))
+    assert(ed.favorite(&e, resistor))
+    ed.open_library(&mut e)
+    ed.browser_scope(&mut e, ed.RECENT)
+    let list = ed.library_results(&e)
+    assert(list.len() == 2 && list[0] == resistor && list[1] == c.PARTS + c.CAP as usize)
+    assert(!ed.dirty(&e))
+}
+
+#[test]
+fn library_symbol_and_project_footprint_preview_stay_in_sync() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-browser-preview-", &mut root).unwrap()
+    var name: [u8; >..] = []
+    path.join(&mut name, &root, "Test.kicad_sym")
+    var packages: [u8; >..] = []
+    path.join(&mut packages, &root, "Demo.pretty")
+    dir.create(&packages).unwrap()
+    var package: [u8; >..] = []
+    path.join(&mut package, &packages, "Contact.kicad_mod")
+    file.write_all(&package, "(footprint \"Contact\" (pad \"1\" smd rect (at 0 0) (size 1 1) (layers F.Cu)))").unwrap()
+    file.write_all(&name, "(kicad_symbol_lib (symbol \"Socket\" (property \"Reference\" \"J\") (property \"Footprint\" \"Demo:Contact\") (symbol \"Socket_1_1\" (pin passive line (at 0 0 0) (length 1.27) (number \"1\")))) (symbol \"Other\" (symbol \"Other_1_1\" (pin passive line (at 0 0 0) (length 1.27) (number \"2\")))))").unwrap()
+    var e = ed.init()
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    ed.reset(&mut e)
+    e.path.extend(&root)
+    e.path.extend("/demo.rooksch")
+    assert(ed.browser_fixture(&mut e, &name, ""))
+    var mods = win.NO_MODS
+    mods.ctrl = true
+    let _ = ed.key(&mut e, win.Key.D, mods)
+    assert(ed.favorite(&e, ed.LIBRARY_ID))
+    let _ = ed.key(&mut e, win.Key.P, mods)
+    assert(e.browser.footprint && e.browser.footprint_error == fp.OK && e.packages.model.pads.len() == 1)
+    ed.browser_pick(&mut e, 1)
+    assert(e.browser.footprint_error == fp.MISSING_ID && !e.packages.model.loaded)
+    ed.browser_scope(&mut e, ed.FAVORITES)
+    assert(ed.browser_total(&e) == 1 && str.eq(&e.browser.id, "Test:Socket") && e.packages.model.loaded)
+    assert(!ed.dirty(&e))
+    ed.browser_accept(&mut e, false)
+    ed.motion(&mut e, 320.0, 350.0)
+    ed.press(&mut e, 1, false)
+    assert(e.sheet.parts.len() == 1)
+    ed.open_browser(&mut e, ed.SYMBOLS)
+    ed.browser_scope(&mut e, ed.RECENT)
+    assert(ed.browser_total(&e) == 1 && str.eq(&e.browser.id, "Test:Socket"))
+    ed.cancel(&mut e)
+    ed.open_library(&mut e)
+    ed.browser_scope(&mut e, ed.FAVORITES)
+    assert(ed.library_results(&e).len() == 1 && ed.library_results(&e)[0] == ed.LIBRARY_ID)
+    ed.motion(&mut e, ed.RAIL + 30.0, ed.LIBRARY_TOP + 20.0)
+    ed.library_press(&mut e)
+    assert(e.menu == ed.SYMBOLS && e.tool == ed.SELECT && str.eq(&e.browser.id, "Test:Socket"))
+    dir.remove_all(&root).unwrap()
+}

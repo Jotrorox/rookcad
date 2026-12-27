@@ -25,8 +25,10 @@ async fn main() -> u8 {
     let n = env.arg(1, &mut arg).unwrap_or(0)
     let op = &arg[0..n]
     if str.eq(op, "--help") || str.eq(op, "-h") {
-        fmt.println("rookcad [sheet.rooksch | design.rookpro | file.kicad_sch | --demo | --dense | --stress]")
+        fmt.println("rookcad [sheet.rooksch | design.rookpro | file.kicad_sch | board.kicad_pcb | --demo | --dense | --stress]")
         fmt.println("rookcad --check INPUT")
+        fmt.println("rookcad --board-check BOARD.kicad_pcb")
+        fmt.println("rookcad --capture PNG board BOARD.kicad_pcb")
         fmt.println("rookcad --bundle INPUT NEW_DIRECTORY")
         fmt.println("rookcad --kicad INPUT NEW_SCHEMATIC")
         fmt.println("rookcad --bom INPUT NEW_CSV")
@@ -42,10 +44,11 @@ async fn main() -> u8 {
         sim_help()
         managed_help()
         fmt.println("INPUT accepts a .rooksch file or --demo")
-        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|context|properties|smart-wire|checks|rules|pin-matrix|issues|exclusions|commands|library|symbols [QUERY]|designer [defaults]|drawing|drawing-image [FILE [trace]]|drawing-table [SHEET_OR_CSV [text|lines]]|drawing-box|drawing-style|drawing-fill|class-flag|component-flag|rule-area [flags|polygon]|find|table [SHEET]|navigator|annotate|array|filters|shortcuts|appearance|paper|sheet FILE [REF[.PIN] [fields [NAME]]|label=NAME|publishing]]")
+        fmt.println("rookcad --benchmark | --stress-benchmark | --trace | --trace-short | --trace-window [--fastest] [--fullscreen] | --smoke | --gpu-test | --capture PNG [inspector|context|properties|smart-wire|checks|rules|pin-matrix|issues|feedback|exclusions|commands|library|symbols [QUERY [LIBRARY [footprint]]]|designer [defaults]|drawing|drawing-image [FILE [trace]]|drawing-table [SHEET_OR_CSV [text|lines]]|drawing-box|drawing-style|drawing-fill|class-flag|component-flag|rule-area [flags|polygon]|find|table [SHEET]|navigator|annotate|array|filters|shortcuts|appearance|paper|sheet FILE [REF[.PIN] [fields [NAME]]|label=NAME|publishing]]")
         fmt.println("rookcad --capture PNG [project|project-actions|project-rules|project-rule-class|project-rule-targets|project-rule-appearance|project-rule-assignment|project-rule-pair|project-rule-policy|project-rule-remove|project-checks|project-waive|project-exclusions|project-restore|ports|project-canvas|project-table DESIGN [CSV]|project-extract|project-pcb DESIGN [BOARD]|project-eco DESIGN [BOARD]|pcb|eco|footprints|footprint-checks|simulation|simulation-project|simulation-devices|simulation-pins [DESIGN ID SETUP]|publishing|catalog|review]")
         return 0
     }
+    if str.eq(op, "--board-check") { host.end(check_layout() as i32) }
     if let Some(rc) = drawing_cli(op) { host.end(rc as i32) }
     if let Some(rc) = erc_cli(op) { host.end(rc as i32) }
     if let Some(rc) = symbol_cli(op) { host.end(rc as i32) }
@@ -71,12 +74,13 @@ async fn main() -> u8 {
         return 0
     }
     var table = ed.component_panel()
-    await desktop(arg, n, &mut table)
+    var board = ed.board_window()
+    await desktop(arg, n, &mut table, &mut board)
 }
 
 // Keep the project-wide grid's variable-size buffers separate from the
 // window's local stacks. Both survive while switching to the canvas.
-async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPanel) -> u8 {
+async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPanel, board: &mut ed.BoardWindow) -> u8 {
     var arg = initial_arg
     let op = &arg[0..n]
     let window_trace = str.eq(op, "--trace-window")
@@ -157,10 +161,16 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         large_sheet(&mut e, str.eq(&arg[0..n], "--stress"))
     }
     if small {
-        if str.eq(&view[0..size_arg], "symbols") {
+        if str.eq(&view[0..size_arg], "board") {
+            if !open_layout(board, &mut e, &symbol_arg(4)) {
+                fmt.println("RookCAD: cannot open PCB layout. {}", &e.note)
+                host.end(2)
+            }
+        } else if str.eq(&view[0..size_arg], "symbols") {
             let query = symbol_arg(4)
             let term: &[u8] = if query.len() > 0 { &query } else { "STM32F405RGTx" }
             let _ = ed.browser_fixture(&mut e, &symbol_arg(5), term)
+            if str.eq(&symbol_arg(6), "footprint") { ed.browser_footprint(&mut e, true) }
         } else if str.eq(&view[0..size_arg], "sheet") || (str.eq(&view[0..size_arg], "table") && symbol_arg(4).len() > 0) {
             let path = symbol_arg(4)
             if path.len() > 2048 || !project.load(&mut e.sheet, &path) {
@@ -201,7 +211,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
                 host.end(2)
             }
         } else if str.eq(&view[0..size_arg], "rules") || str.eq(&view[0..size_arg], "pin-matrix") ||
-            str.eq(&view[0..size_arg], "issues") || str.eq(&view[0..size_arg], "exclusions") {
+            str.eq(&view[0..size_arg], "issues") || str.eq(&view[0..size_arg], "exclusions") || str.eq(&view[0..size_arg], "feedback") {
             electrical_capture(&mut e, &view[0..size_arg])
         } else if str.eq(&view[0..size_arg], "drawing") {
             ed.graphic_command(&mut e, ed.DRAWING)
@@ -306,7 +316,10 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
     }
     var recovery = project.recovery()
     let interactive = !smoke && !capture && !window_trace
-    if interactive { ed.load_preferences(&mut e) }
+    if interactive {
+        ed.load_preferences(&mut e)
+        ed.load_symbol_choices(&mut e)
+    }
     let lock = if interactive { project.claim(&mut recovery, &mut e) } else { None }
     if interactive && recovery.name.len() == 0 { ed.note(&mut e, "Recovery storage unavailable. Save changes manually.") }
     var analysis = c.analysis()
@@ -314,7 +327,9 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
     var checker = h.checker()
     if interactive {
         if n > 0 && !ed.dirty(&e) && !str.eq(op, "--demo") && !str.eq(op, "--dense") && !str.eq(op, "--stress") {
-            if symbol_drop(&mut e, op) {
+            if str.ends_with(op, ".kicad_pcb") {
+                let _ = open_layout(board, &mut e, op)
+            } else if symbol_drop(&mut e, op) {
                 ed.fit(&mut e)
             } else if is_project(op) {
                 let _ = open_project(&mut e, &mut recovery, op)
@@ -338,11 +353,38 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         var redraw = true
         if interactive && !initial {
             if let Some(first) = await next_input(&mut w, deadline) {
-                if !drain(&mut e, &mut recovery, &mut w, first, table) { break }
+                // Collapse only adjacent pointer moves. A command can change
+                // which document receives the next event in this batch.
+                var current = first
+                var quit = false
+                loop {
+                    let next = w.poll()
+                    var skip = false
+                    if let win.Event.MouseMove { .. } = current {
+                        if let Some(win.Event.MouseMove { .. }) = next { skip = true }
+                    }
+                    if !skip && (!board.layout.active || !layout_input(board, current)) {
+                        if !table_handle(&mut e, &mut recovery, &w, current, table) {
+                            quit = true
+                            break
+                        }
+                        if e.board_path.len() > 0 {
+                            let path = e.board_path
+                            e.board_path.clear()
+                            let _ = open_layout(board, &mut e, &path)
+                        }
+                        if board.layout.active { layout_size(board, &e) }
+                    }
+                    current = match next { Some(ev) => ev, None => break }
+                }
+                if quit { break }
             } else { redraw = false }
             if win.dropped(&w) != dropped {
                 dropped = win.dropped(&w)
-                if ed.component_active(&e) {
+                if board.layout.active {
+                    ed.board_interrupt(board)
+                    ed.board_note(board, "Input interrupted. Check your last PCB edit.")
+                } else if ed.component_active(&e) {
                     table.drag = false
                     table.bar = false
                     e.selecting_text = false
@@ -406,28 +448,33 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         }
         ed.resize(&mut e, width, height, win.scale(&w))
         if smoke { smoke_step(&mut e, &mut recovery, &w, frame) }
-        let next = if ed.component_active(&e) { ui.component_cursor(&e, table) } else { refresh_pointer(&mut e) }
+        if board.layout.active { layout_size(board, &e) }
+        let next = if board.layout.active { ed.board_cursor(board) } else if ed.component_active(&e) { ui.component_cursor(&e, table) } else { refresh_pointer(&mut e) }
         if cursor != next {
             cursor = next
             win.set_cursor(&w, cursor)
         }
-        let a = e.scale
-        gpu.scissor(&mut dev, (ed.left(&e) * a) as u32, (ed.TOP * a) as u32, ((ed.width(&e) - ed.left(&e)) * a).max(0.0) as u32, ((e.h - ed.TOP - ed.FOOT) * a).max(0.0) as u32)
-        drawing = scene.update(drawing, &mut dev, &e)
-        if window_trace { window_draw = clock.monotonic_ns() }
-        scene.draw_paper(&mut drawing, &e)
-        ui.canvas_images(&mut r, &images, &e)
-        scene.draw_ink(&mut drawing)
-        if drawing.failed { ed.note(&mut e, "GPU buffer allocation failed. Save before closing.") }
-        if smoke { scene.verify(&drawing, &e) }
-        gpu.scissor_reset(&mut dev)
+        if !board.layout.active {
+            let a = e.scale
+            gpu.scissor(&mut dev, (ed.left(&e) * a) as u32, (ed.TOP * a) as u32, ((ed.width(&e) - ed.left(&e)) * a).max(0.0) as u32, ((e.h - ed.TOP - ed.FOOT) * a).max(0.0) as u32)
+            drawing = scene.update(drawing, &mut dev, &e)
+            if window_trace { window_draw = clock.monotonic_ns() }
+            scene.draw_paper(&mut drawing, &e)
+            ui.canvas_images(&mut r, &images, &e)
+            scene.draw_ink(&mut drawing)
+            if drawing.failed { ed.note(&mut e, "GPU buffer allocation failed. Save before closing.") }
+            if smoke { scene.verify(&drawing, &e) }
+            gpu.scissor_reset(&mut dev)
+        }
         if window_trace { window_ui = clock.monotonic_ns() }
         if ed.productivity_menu(e.menu) { ed.refresh_work(&mut e) }
-        let complete = if ed.component_active(&e) { ui.draw_components(&mut r, &face, &mono, &e, table) }
+        let complete = if board.layout.active { ui.draw_board(&mut r, &face, &mono, board) }
+            else if ed.component_active(&e) { ui.draw_components(&mut r, &face, &mono, &e, table) }
             else { ui.draw(&mut r, &face, &mono, &e, Some(&images)) }
         if e.designer.active { ui.symbol_design_ime(&e, &w) } else if e.edit { ui.ime_rect(&e, &w) } else if ed.component_active(&e) || ed.productivity_menu(e.menu) { ui.productivity_ime(&e, &w) } else if e.menu == ed.DRAWING { ui.drawing_ime(&e, &w) }
         gfx.end(&mut r)
-        e.blocked = drawing.failed || !complete || r.dropped > 0
+        if board.layout.active { board.blocked = !complete || r.dropped > 0 }
+        else { e.blocked = drawing.failed || !complete || r.dropped > 0 }
         if e.blocked && (e.dragging || e.start.is_some() || e.box_start.is_some()) { ed.cancel(&mut e) }
         if r.dropped > 0 {
             fmt.println("RookCAD: {} UI quads dropped, {:?}", r.dropped, r.error)

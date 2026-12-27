@@ -5,6 +5,27 @@ that object and highlight the net. **Review and configure** or **Tab** opens
 the full panel. You can also search **Commands** for *electrical rules*,
 *pin conflict matrix*, *review and exclude*, or *electrical exclusions*.
 
+## Feedback on the sheet
+
+Hover a wire, pin or signal label to highlight its net. A selected wire or
+a net highlighted with **H** takes priority. Starting a wire on a conductor
+keeps that net highlighted while you route. Crossing another conductor
+does not join it.
+
+Zoom in with the selection tool active to see red error badges and orange
+warning badges. Hover **!** for the target, rule and suggested next step.
+Click the badge to open **Issues** at that result. Nearby results share a
+badge, with errors first. The canvas shows up to 128 badges at once and
+hides them during edits and while analysis is pending. **I** lists all
+active results, including those outside the current view.
+
+Both result lists show a suggestion for the selected rule. In **Issues**,
+choose the relevant button or press **F2** when offered to start a wire
+at a flagged connection, edit a reference, value or signal name, or
+choose a footprint. The editor focuses the exact target and opens its
+normal tool. Finish the edit to apply it or press **Escape** to cancel.
+Opening a tool leaves the issue active until the checks pass.
+
 ## Review a design
 
 1. On **Issues**, select **All issues**, **Errors**, or **Warnings**. Select

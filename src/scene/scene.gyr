@@ -6,7 +6,9 @@ use editor.Editor
 
 // Each owner page is padded to the next 64-record draw block. Full
 // wire pages need no padding. Reserve a tail for a ghost or drag leads.
-const EXTRA: usize = c.MAX_STROKES + 2 * c.MAX_PINS
+// Up to two moving arms per pin. Each path consumes at most
+// ROUTE_POINTS - 1 temporary records when it has no original slot.
+const EXTRA: usize = c.MAX_STROKES + 2 * c.MAX_PINS * (c.ROUTE_POINTS - 1)
 const CAPACITY: usize = WIRES * 3 + c.SYMBOL_BUDGET + PARTS + 64 + EXTRA
 
 const WORDS: usize = (NONE + 32) / 32
@@ -172,7 +174,7 @@ shader copper {
             if cam.theme == 3 { color = simd(0.56, 0.007, 0.29) }
             radius += 0.5 * cam.scale
         }
-        if style < 9 && s.owner == cam.hover {
+        if style < 9 && s.owner == cam.hover && !(style < 8 && s.net != 0 && s.net == cam.net) {
             color = simd(0.85, 0.93, 1.0)
             if cam.theme == 0 { color = simd(0.95597, 0.95597, 0.95597) }
             if cam.theme == 3 { color = simd(0.005, 0.34, 0.85) }
@@ -343,7 +345,10 @@ fn prepare(scene: &mut Scene, slot: &mut Slot, prior: &mut [Stroke], restore: &m
         scene.uploaded += restore.len() + n - slot.count
     }
     if e.tool == ed.PLACE && ed.canvas(e) {
-        symbol(&mut scratch, &mut n, &e.sheet, &e.ghost, NONE + 1, 4)
+        if c.signal_caption(&e.ghost) {
+            let label = ed.placement(e)
+            symbol(&mut scratch, &mut n, &e.sheet, &label, NONE + 1, 4)
+        } else { symbol(&mut scratch, &mut n, &e.sheet, &e.ghost, NONE + 1, 4) }
         for i in slot.count..n { mutbuf[i] = scratch[i] }
         scene.uploaded += n - slot.count
     }
@@ -401,7 +406,11 @@ fn ensure(slot: Slot, dev: &mut gpu.Gpu, n: usize) -> Slot {
 fn resize(input: Scene, dev: &mut gpu.Gpu, e: &Editor) -> Scene {
     let Scene { a, b, second, sh, paper_sh, view, serial, revision, epoch, pending, packed, growths, allocated, .. } = input
     let ghost = if e.tool == ed.PLACE && e.ghost.symbol != 0 { c.entry(&e.sheet, &e.ghost).strokes } else { 32 }
-    let n = packed + ghost.max(e.leads.len() * 3)
+    var arms: usize = 0
+    if e.preview && e.valid {
+        for lead in &e.leads { arms += lead.path.len() - 1 }
+    }
+    let n = packed + ghost.max(arms)
     let left = if second { a } else { ensure(a, dev, n) }
     let right = if second { ensure(b, dev, n) } else { b }
     let bytes = (gpu.len(&left.buf) + gpu.len(&right.buf)) * 32 + (gpu.len(&left.directory) + gpu.len(&right.directory)) * 4
@@ -447,9 +456,7 @@ pub fn draw_paper(scene: &mut Scene, e: &Editor) {
     let y = (-oy / (CELL * z)).floor()
     let major = spacing * period
     var net: u32 = 0
-    if let Some(q) = e.highlight { net = c.net(q) } else if e.selected >= PARTS && e.selected < PARTS + e.sheet.wires.len() {
-        net = c.net(e.sheet.wires[e.selected - PARTS].a)
-    }
+    if let Some(q) = ed.lit_point(e) { net = c.net(q) }
     scene.view = View {
         width: e.w * e.scale, height: e.h * e.scale,
         ox: (ox + x * CELL * z) as f32, oy: (oy + y * CELL * z) as f32,

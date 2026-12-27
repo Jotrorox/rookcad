@@ -1,0 +1,105 @@
+use interchange.preview as pv
+
+pub struct Plan { pub lines: [pv.Line; ..3], pub reason: &[u8] }
+pub struct Issue { pub at: pv.XY, pub reason: &[u8], pub net: usize }
+pub struct Analysis { pub air: [pv.Line; >..<], pub issues: [Issue; >..<], pub partial: bool }
+pub fn analysis() -> Analysis { Analysis { air: [], issues: [], partial: false } }
+
+pub fn can_route(p: &pv.Contact, layer: u8) -> bool {
+    (layer == pv.FRONT || layer == pv.BACK) && p.net != 0 &&
+        (p.drill_x > 0.0 || p.foot == pv.NO || p.back == (layer == pv.BACK))
+}
+
+fn crosses_ray(q: pv.XY, line: pv.Line) -> bool {
+    let a = line.a
+    let b = line.b
+    if (a.y > q.y) == (b.y > q.y) { return false }
+    q.x < a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y)
+}
+
+fn near(a: pv.XY, b: pv.XY) -> bool { separation(a, b) < TOL * TOL }
+
+fn track_conflict(path: &Shape, line: pv.Line) -> &[u8] {
+    if line.kind != pv.EDGE && (line.kind != path.layers || line.net == path.net) { return "" }
+    let obstacle = trace_shape(line)
+    if !close_boxes(path.bounds, obstacle.bounds) || gap(path, &obstacle).size >= CLEARANCE - TOL { return "" }
+    if line.kind == pv.EDGE { "Too close to the board edge" } else { "Too close to another track" }
+}
+
+// Check every leg again when committing a multi-click path. Same-net
+// copper can overlap and crossings on opposite layers are insulated.
+pub fn track_check(d: &Design, lines: &[pv.Line]) -> &[u8] {
+    if lines.len() == 0 { return "Choose a destination" }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.net == 0 || line.net != lines[0].net { return "Choose pads on the same net" }
+        if (line.kind != pv.FRONT && line.kind != pv.BACK) || line.kind != lines[0].kind {
+            return "Use one outer copper layer"
+        }
+        if !(line.width >= MIN_WIDTH && line.width <= 30.0) { return "Width must be 0.1 to 30 mm" }
+        if near(line.a, line.b) { return "Choose a different destination" }
+        if i > 0 && !near(lines[i - 1].b, line.a) { return "Track segments must meet" }
+        let path = trace_shape(line)
+        for p in &d.map.pads {
+            if p.net == line.net || (pad_layers(p) & line.kind) == 0 { continue }
+            let reach = p.width + p.height + CLEARANCE
+            if p.at.x < path.bounds.x - reach || p.at.x > path.bounds.u + reach ||
+                p.at.y < path.bounds.y - reach || p.at.y > path.bounds.v + reach { continue }
+            let pad = pad_shape(&p)
+            if gap(&path, &pad).size < CLEARANCE - TOL { return "Too close to another pad or via" }
+        }
+        var inside = false
+        for t in &d.map.lines {
+            if t.kind == pv.EDGE && crosses_ray(line.a, t) { inside = !inside }
+            let error = track_conflict(&path, t)
+            if error.len() != 0 { return error }
+        }
+        if d.map.edges >= 3 && !inside { return "Track outside board outline" }
+        for t in &d.tracks {
+            let error = track_conflict(&path, t)
+            if error.len() != 0 { return error }
+        }
+    }
+    ""
+}
+
+// Orthogonal + 45 degree legs. Try the opposite elbow if the preferred
+// orientation would violate clearance. Retain the failed preview in red.
+fn elbow(a: pv.XY, b: pv.XY, net: usize, layer: u8, width: f64, flip: bool) -> Plan {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let step = dx.abs().min(dy.abs())
+    let u = if dx < 0.0 { -step } else { step }
+    let v = if dy < 0.0 { -step } else { step }
+    let mid = if flip { pv.xy(a.x + u, a.y + v) } else { pv.xy(b.x - u, b.y - v) }
+    var path = Plan { lines: [], reason: "" }
+    if !near(a, mid) { path.lines.push(pv.Line { a: a, b: mid, kind: layer, width: width, net: net }).unwrap() }
+    if !near(mid, b) { path.lines.push(pv.Line { a: mid, b: b, kind: layer, width: width, net: net }).unwrap() }
+    path
+}
+
+pub fn leg(d: &Design, start: pv.XY, end: pv.XY, net: usize, layer: u8, width: f64, flip: bool) -> Plan {
+    var path = elbow(start, end, net, layer, width, flip)
+    path.reason = track_check(d, &path.lines)
+    if path.reason.len() > 0 && path.lines.len() == 2 {
+        let other = elbow(start, end, net, layer, width, !flip)
+        if track_check(d, &other.lines).len() == 0 { return other }
+    }
+    path
+}
+
+pub fn preview(d: &Design, a: usize, q: pv.XY, layer: u8, width: f64, flip: bool) -> Plan {
+    if a >= d.map.pads.len() { return Plan { lines: [], reason: "Choose a start pad" } }
+    let p = &d.map.pads[a]
+    if !can_route(p, layer) { return Plan { lines: [], reason: "Choose a connected pad on this layer" } }
+    leg(d, p.at, q, p.net, layer, width, flip)
+}
+
+pub fn plan(d: &Design, a: usize, b: usize, layer: u8, width: f64, flip: bool) -> Plan {
+    if b >= d.map.pads.len() { return Plan { lines: [], reason: "Choose an end pad" } }
+    let p = &d.map.pads[b]
+    var path = preview(d, a, p.at, layer, width, flip)
+    if a < d.map.pads.len() && p.net != d.map.pads[a].net { path.reason = "Choose pads on the same net" }
+    else if !can_route(p, layer) { path.reason = "End pad unavailable on this layer" }
+    path
+}

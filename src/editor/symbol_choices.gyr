@@ -1,0 +1,168 @@
+use circuit as c
+use symbols as sy
+use collections.map
+use encoding.json
+use os.path
+use os.file
+use os.dir
+use str
+
+// Built-ins have stable names. Library entries include their nickname so
+// two libraries can both provide a part such as "R" without sharing a star.
+type ChoiceID = [u8; ..256]
+struct SymbolChoices {
+    version: u8, favorites: [ChoiceID; ..64], recent: [ChoiceID; ..24],
+}
+const NO_CHOICES: SymbolChoices = SymbolChoices { version: 1, favorites: [], recent: [] }
+pub const ALL_SYMBOLS: u8 = 0
+pub const FAVORITES: u8 = 1
+pub const RECENT: u8 = 2
+
+fn symbol_id(db: &sy.Catalog, id: usize) -> ChoiceID {
+    var key: ChoiceID = []
+    if id >= LIBRARY_ID {
+        if id - LIBRARY_ID >= db.entries.len() { return key }
+        let v = &db.entries[id - LIBRARY_ID]
+        let lib = &db.libraries[v.library].name
+        if lib.len() + 1 + v.name.len() > 256 { return key }
+        key.extend(lib)
+        key.extend(":")
+        key.extend(&v.name)
+    } else if id >= c.PARTS { key.extend(c.name((id - c.PARTS) as u8)) }
+    key
+}
+
+fn choice_position(list: &[ChoiceID], key: &[u8]) -> usize {
+    for i in 0..list.len() {
+        if str.eq(&list[i], key) { return i }
+    }
+    list.len()
+}
+
+pub fn favorite(e: &Editor, id: usize) -> bool {
+    let list = &e.library.choices.favorites
+    choice_position(list, &symbol_id(&e.browser.catalog, id)) < list.len()
+}
+
+// Keep each filtered view in saved order even while library files finish
+// indexing in the background. Entries that are offline stay in the file.
+fn saved_symbols(e: &mut Editor, scope: u8) {
+    let choices = &e.library.choices
+    let list: &[ChoiceID] = if scope == FAVORITES { &choices.favorites } else { &choices.recent }
+    var order: [map.Slot<&[u8], usize>; >..] = []
+    var visible: [usize; 64] = [0; 64]
+    for i in 0..list.len() { let _ = map.insert(&mut order, &list[i], i) }
+    let db = &mut e.browser.catalog
+    if list.len() != 0 {
+        for index in &db.results {
+            let key = symbol_id(db, LIBRARY_ID + index)
+            if let Some(at) = map.get(&order, &key) { visible[at] = index + 1 }
+        }
+    }
+    db.results.clear()
+    for i in 0..list.len() {
+        if visible[i] != 0 { db.results.push(visible[i] - 1) }
+    }
+}
+
+pub fn symbol_choices_data(e: &Editor, out: &mut [u8]) -> Option<usize> {
+    var w = json.pretty(out, 2)
+    json.encode(&mut w, &e.library.choices)
+    match w.finish() { Ok(n) => Some(n), Err(_) => None }
+}
+
+pub fn apply_symbol_choices(e: &mut Editor, bytes: &[u8]) -> bool {
+    var tape: [json.Node; 160] = [json.NODE; 160]
+    let root = match json.parse(bytes, &mut tape) { Ok(v) => v, Err(_) => return false }
+    let choices = match json.decode<SymbolChoices>(root) { Ok(v) => v, Err(_) => return false }
+    if choices.version != 1 { return false }
+    for scope in [FAVORITES, RECENT] {
+        let items: &[ChoiceID] = if scope == FAVORITES { &choices.favorites } else { &choices.recent }
+        for i in 0..items.len() {
+            if items[i].len() == 0 || choice_position(items, &items[i]) != i { return false }
+        }
+    }
+    e.library.choices = choices
+    found_project = 0
+    true
+}
+
+fn symbol_file(name: &mut [u8; >..], create: bool) -> bool {
+    if path.home_dir(name).is_none() { return false }
+    name.extend("/.rookcad")
+    if create && dir.create_all(name).is_err() { return false }
+    name.extend("/symbols.json")
+    true
+}
+
+// Only the interactive app calls this. CLI captures and test fixtures use
+// private in-memory lists and never touch the user's files.
+pub fn load_symbol_choices(e: &mut Editor) {
+    var name: [u8; >..] = []
+    if !symbol_file(&mut name, false) { return }
+    if file.exists(&name) {
+        var f = match file.open(&name) { Ok(h) => h, Err(_) => return }
+        var bytes: [u8; 65537] = undefined
+        let n = file.read_all(&mut f, &mut bytes).unwrap_or(bytes.len())
+        let _ = file.close(f)
+        if n == bytes.len() || !apply_symbol_choices(e, &bytes[0..n]) {
+            note(e, "Could not read ~/.rookcad/symbols.json. Favorites will stay in this session.")
+            return
+        }
+    }
+    e.library.persistent = true
+}
+
+fn write_symbol_choices(e: &mut Editor) {
+    found_project = 0
+    if !e.library.persistent { return }
+    var name: [u8; >..] = []
+    var data: [u8; 65536] = undefined
+    let n = symbol_choices_data(e, &mut data).unwrap_or(0)
+    if n == 0 || !symbol_file(&mut name, true) || file.write_atomic_mode(&name, &data[0..n], 0x180).is_err() {
+        note(e, "Could not save ~/.rookcad/symbols.json")
+    }
+}
+
+pub fn toggle_favorite(e: &mut Editor, id: usize) {
+    let key = symbol_id(&e.browser.catalog, id)
+    if key.len() == 0 { return }
+    let list = &mut e.library.choices.favorites
+    let at = choice_position(list, &key)
+    if at < list.len() {
+        for i in at..list.len() - 1 { list[i] = list[i + 1] }
+        let _ = list.pop()
+    } else if list.push(key).is_none() {
+        note(e, "Remove a favorite before adding another")
+        return
+    }
+    write_symbol_choices(e)
+    let modal = symbol_menu(e.menu)
+    if (if modal { e.browser.scope } else { e.library.scope }) == FAVORITES {
+        browser_search(e, false)
+        if !modal { e.library.row = e.library.row.min(library_results(e).len().max(1) - 1) }
+    }
+}
+
+// Record a real placement once, never a cancelled preview or a rotation.
+fn remember_symbol(e: &mut Editor) {
+    let p = &e.ghost
+    var key: ChoiceID = []
+    if p.symbol != 0 { key = c.entry(&e.sheet, p).meta.id }
+    else {
+        for kind in KINDS { if p.kind == kind { key.extend(c.name(kind)) } }
+    }
+    if key.len() == 0 { return }
+    let list = &mut e.library.choices.recent
+    let at = choice_position(list, &key)
+    if at == 0 && list.len() != 0 { return }
+    if at == list.len() && list.len() < 24 { list.push(key).unwrap() }
+    var i = at.min(list.len() - 1)
+    while i > 0 {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[0] = key
+    write_symbol_choices(e)
+    if e.library.open && e.library.scope == RECENT { browser_search(e, true) }
+}

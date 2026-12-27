@@ -1,0 +1,111 @@
+use circuit as c
+use editor as ed
+use editor.{Editor, BoardWindow}
+use pcb
+use project
+use win
+use str
+use fmt
+use os.env
+
+// The PCB has its own document and undo stack. Keep the current schematic,
+// including unsaved edits, in place while the layout owns the window.
+fn layout_size(b: &mut BoardWindow, e: &Editor) {
+    b.w = e.w
+    b.h = e.h
+    b.scale = e.scale
+}
+
+fn open_layout(b: &mut BoardWindow, e: &mut Editor, path: &[u8]) -> bool {
+    if path.len() == 0 || path.len() > 2048 || b.layout.active { return false }
+    if !pcb.load(&mut b.layout.design, path) {
+        ed.note(e, &b.layout.design.error)
+        return false
+    }
+    ed.cancel(e)
+    e.modifier = false
+    e.skip_text = false
+    e.hover = c.NONE
+    layout_size(b, e)
+    b.mx = e.mx
+    b.my = e.my
+    ed.board_begin(b)
+    true
+}
+
+fn choose_layout(e: &mut Editor, r: &mut project.Recovery) {
+    project.flush(r, e)
+    if e.menu == ed.REVIEW_PCB && !e.exchange.creating && e.exchange.path.len() > 0 {
+        e.board_path = e.exchange.path
+        e.menu = 0
+        return
+    }
+    var buf: [u8; 2048] = undefined
+    let n = win.open_file_dialog("Open KiCad PCB layout", &mut buf)
+    if n > 0 {
+        e.board_path.clear()
+        e.board_path.extend(&buf[0..n])
+    }
+}
+
+fn save_layout(e: &mut BoardWindow) {
+    var buf: [u8; 2048] = undefined
+    let n = win.save_file_dialog("Save PCB layout to a new file", "Layout.kicad_pcb", &mut buf)
+    if n == 0 { return }
+    var path: [u8; ..2048] = []
+    path.extend(&buf[0..n])
+    let suffix = ".kicad_pcb"
+    if !str.ends_with(&path, suffix) {
+        if path.len() + suffix.len() > 2048 { ed.board_note(e, "Choose a shorter file name.")
+            return }
+        path.extend(suffix)
+    }
+    if pcb.save(&mut e.layout.design, &path) {
+        ed.board_note(e, "Saved PCB copy. Run the full design checks in KiCad.")
+    } else {
+        let why = e.layout.design.error
+        ed.board_note(e, &why)
+    }
+}
+
+fn discard_layout(e: &BoardWindow) -> bool {
+    !e.layout.design.dirty || win.confirm("Discard unsaved PCB edits?",
+        "Use Save copy to keep your placement and routing changes.", "Discard PCB edits", "Keep editing")
+}
+
+fn layout_input(e: &mut BoardWindow, event: win.Event) -> bool {
+    let code = ed.board_event(e, event)
+    if code == ed.BOARD_PASS {
+        match event {
+            win.Event.Close | win.Event.Quit => return !discard_layout(e),
+            _ => return false,
+        }
+    }
+    if code == ed.BOARD_SAVE { save_layout(e) }
+    if code == ed.BOARD_CLOSE && discard_layout(e) {
+        e.layout.active = false
+    }
+    true
+}
+
+// Report unconnected spans separately from copper violations. Incomplete
+// geometry must not be reported as a clean check.
+fn check_layout() -> u8 {
+    if env.count() != 3 || env.arg_len(2).unwrap_or(0) > 2048 {
+        fmt.println("Expected --board-check BOARD.kicad_pcb")
+        return 2
+    }
+    var d = pcb.design()
+    if !pcb.load(&mut d, &exchange_arg(2)) {
+        fmt.println("Cannot read PCB. {}", &d.error)
+        return 2
+    }
+    var report = pcb.analysis()
+    pcb.analyze(&d, &mut report)
+    fmt.println("{} footprints, {} unrouted connections, {} layout issues", d.map.parts.len(), report.air.len(), report.issues.len())
+    for item in &report.issues {
+        fmt.println("  {:.3}, {:.3} mm    {}", item.at.x, item.at.y, item.reason)
+    }
+    if report.partial { fmt.println("Partial layout check. Run KiCad DRC for complete verification.") }
+    if report.issues.len() > 0 || report.air.len() > 0 || report.partial { 1 } else { 0 }
+}

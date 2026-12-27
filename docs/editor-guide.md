@@ -201,8 +201,8 @@ status 0. Check or export failures exit with 1. Unreadable native input exits wi
   checks the connections before accepting the move.
 - Routing, geometry normalization and the initial snapshot copy still use
   the input thread. For circuit analysis, see [simulation](simulation.md).
-  The PCB workflow creates placement drafts and reviews changes. Complete
-  placement, routing and board verification in a PCB editor.
+  Use the [PCB editor](pcb.md) to move free footprints, route copper and
+  check local clearances. Use KiCad for the outline and full board checks.
 
 ## Testing large sheets
 

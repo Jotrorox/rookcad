@@ -5,11 +5,34 @@ Open **Commands** with Cmd+K on macOS or Ctrl+K elsewhere. In this guide,
 
 ## Find a library symbol
 
+Press **A** to search the sidebar. Click the star beside a built-in or
+library symbol to add it to **Favorites**. **Recent** lists the last 24
+distinct symbols you placed, newest first. Cancelling placement leaves the
+list unchanged. Use Tab in the sidebar search to cycle through **All**,
+**Favorites** and **Recent**. The search applies to the current list.
+
+Click **KiCad…** in the sidebar for the full library browser. Click the
+magnifying glass beside a library result to preview that specific part.
+Clicking the name places single-unit symbols directly. The browser lists
+include only symbols from the loaded libraries. Cmd+D toggles the star
+on the selected result. RookCAD saves up to 64 favorites and the recent
+list in `~/.rookcad/symbols.json`. Symbols are identified by library
+nickname and symbol name. If a custom library is unavailable, its entries
+reappear when you load it again.
+
+Searches accept abbreviations of at least three characters in order.
+Try `rstr` for Resistor in the sidebar or `stm405` for STM32F405 in
+the library browser. Literal matches appear first in the library browser.
+
 1. Choose **Browse KiCad symbol libraries**. Type a few words from the library,
    symbol name, description, keywords or footprint. Try `74xx 7400` or
    `opamp dual`. Results appear as each library finishes indexing.
 2. Select a result with Up and Down. Use Left and Right for the unit and
    Cmd+Left or Cmd+Right for the body style. Check the preview and pin count.
+   Click **Footprint** or press Cmd+P to inspect the default package. Scroll
+   to zoom, drag to pan and click **Fit** to reset the view. Choose **Symbol**
+   or press Cmd+P again to return to the drawing. If the package is missing
+   or unassigned you can still place the symbol and assign a footprint later.
 3. Press Enter to place the selected unit or Cmd+E to edit the library symbol.
    To change an existing part, select it on the sheet and choose **Compare and
    update selected symbol**. Review the pin changes before applying them.

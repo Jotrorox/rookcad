@@ -1,0 +1,107 @@
+use editor as ed
+use circuit as c
+use circuit.{pt, same}
+use drawing as dr
+use win
+
+#[test]
+fn route_through_multiple_obstacles_retracts_as_one_step() {
+    var e = ed.init()
+    smart_view(&mut e)
+    assert(c.place(&mut e.sheet, c.part(c.REG, 1, pt(0, 0))))
+    // Both vertical exits at the first anchor are blocked. The wire must
+    // first move horizontally, step around the regulator and return.
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(-15, -5))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, pt(-15, 5))))
+    ed.reset(&mut e)
+    e.zoom = 16.0
+    e.ox = 480.0
+    e.oy = 400.0
+    let a = pt(-15, 0)
+    let b = pt(14, 0)
+    let path = ed.wire_path(&e, a, b, false, c.ORTHOGONAL, false)
+    assert(path.len() >= 5 && same(path[0], a) && same(path[path.len() - 1], b))
+    assert(path[1].y == 0)
+    ed.action(&mut e, ed.DRAW)
+    tap_at(&mut e, a)
+    tap_at(&mut e, b)
+    assert(e.bends.len() == 1 && e.sheet.wires.len() == path.len() - 1)
+    let _ = ed.key(&mut e, win.Key.Backspace, win.NO_MODS)
+    assert(e.sheet.wires.len() == 0 && same(e.start.unwrap(), a))
+    tap_at(&mut e, b)
+    let _ = ed.key(&mut e, win.Key.Return, win.NO_MODS)
+    assert(c.valid(&e.sheet) && e.current == 1)
+    c.rebuild(&e.sheet)
+    assert(c.net(a) == c.net(b) && c.net(a) != c.net(pt(-7, 0)))
+    ed.undo(&mut e, false)
+    assert(c.append(&mut e.sheet, pt(-15, -1), pt(-15, 1)))
+    assert(c.append(&mut e.sheet, pt(13, 0), pt(15, 0)))
+    ed.reset(&mut e)
+    // Keep interior targets exact through the screen-to-nanometre conversion.
+    e.zoom = 16.0
+    e.ox = 480.0
+    e.oy = 400.0
+    ed.action(&mut e, ed.DRAW)
+    tap_at(&mut e, a)
+    tap_at(&mut e, b)
+    c.rebuild(&e.sheet)
+    assert(c.valid(&e.sheet) && c.degree(a) == 3 && c.degree(b) == 3 && c.net(a) == c.net(b))
+}
+
+#[test]
+fn parallel_pair_offsets_corners_and_rolls_back_an_external_short() {
+    var e = ed.init()
+    smart_view(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    let _ = ed.key(&mut e, win.Key.Tab, win.NO_MODS)
+    assert(e.route_kind == ed.PARALLEL_WIRES)
+    let (a, b) = ed.bundle_paths(&e, pt(0, 0), pt(8, 6))
+    assert(a.len() == 3 && b.len() == 3 && same(b[1], pt(7, 1)))
+    tap_at(&mut e, pt(0, 0))
+    tap_at(&mut e, pt(8, 6))
+    assert(c.valid(&e.sheet) && e.sheet.wires.len() == 4 && e.current == 1)
+    c.rebuild(&e.sheet)
+    assert(c.net(a[0]) == c.net(a[2]) && c.net(b[0]) == c.net(b[2]) && c.net(a[0]) != c.net(b[0]))
+    ed.undo(&mut e, false)
+    assert(e.sheet.wires.len() == 0 && e.route_kind == ed.SINGLE_WIRE)
+    assert(c.append(&mut e.sheet, pt(0, 0), pt(0, 1)))
+    ed.reset(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    let _ = ed.key(&mut e, win.Key.Tab, win.NO_MODS)
+    tap_at(&mut e, pt(0, 0))
+    tap_at(&mut e, pt(8, 0))
+    assert(!ed.dirty(&e) && e.sheet.wires.len() == 1 && e.start.is_some())
+    var mods = win.NO_MODS
+    mods.shift = true
+    let _ = ed.key(&mut e, win.Key.Tab, mods)
+    tap_at(&mut e, pt(8, 0))
+    assert(e.sheet.wires.len() == 3 && ed.dirty(&e))
+}
+
+#[test]
+fn bus_routes_entries_and_rejects_unattached_taps() {
+    var e = ed.init()
+    smart_view(&mut e)
+    ed.action(&mut e, ed.DRAW)
+    for _i in 0..2 { let _ = ed.key(&mut e, win.Key.Tab, win.NO_MODS) }
+    assert(e.route_kind == ed.BUS_TRUNK)
+    tap_at(&mut e, pt(0, 0))
+    tap_at(&mut e, pt(10, 4))
+    assert(c.valid(&e.sheet) && e.sheet.wires.len() == 0 && e.sheet.parts.len() == 2)
+    assert(dr.bus_item(&e.sheet.parts[0]) == dr.BUS_RUN)
+    let (overlap, _) = ed.bundle_paths(&e, pt(1, 0), pt(9, 0))
+    assert(overlap.len() == 0)
+    let _ = ed.key(&mut e, win.Key.Tab, win.NO_MODS)
+    assert(e.route_kind == ed.BUS_TAP)
+    tap_at(&mut e, pt(4, 0))
+    tap_at(&mut e, pt(6, 2))
+    assert(e.sheet.parts.len() == 3 && e.current == 2 && dr.bus_item(&e.sheet.parts[2]) == dr.BUS_ENTRY)
+    assert(e.sheet.parts[0].group != 0 && e.sheet.parts[0].group == e.sheet.parts[2].group)
+    tap_at(&mut e, pt(2, 4))
+    tap_at(&mut e, pt(4, 6))
+    assert(e.current == 2 && e.sheet.parts.len() == 3)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 2)
+    ed.undo(&mut e, false)
+    assert(e.sheet.parts.len() == 0)
+}

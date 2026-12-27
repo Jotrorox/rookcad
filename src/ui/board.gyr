@@ -1,0 +1,274 @@
+use editor as ed
+use editor.{BoardWindow, BoardEditor, TOP, FOOT}
+use interchange.preview as pv
+use pcb
+use gfx
+use gfx.font.Font
+use fmt
+use os.path as fs_path
+
+// While dragging we leave connectivity analysis unchanged until release.
+// Move only the ratsnest endpoints belonging to the grabbed footprint.
+fn air_position(b: &BoardEditor, p: pv.XY) -> pv.XY {
+    if !b.drag { return p }
+    let f = &b.design.map.parts[b.selected]
+    let center = pv.xy(p.x + f.at.x - b.origin.x, p.y + f.at.y - b.origin.y)
+    if center.x < f.bounds.x || center.y < f.bounds.y || center.x > f.bounds.u || center.y > f.bounds.v { return p }
+    for i in f.first..f.end {
+        let q = b.design.map.pads[i].at
+        if (center.x - q.x).abs() < 0.000001 && (center.y - q.y).abs() < 0.000001 { return q }
+    }
+    p
+}
+
+fn trace_line(d: &mut Draw, v: pv.Window, line: pv.Line, ink: u32) {
+    let (x, y) = pv.screen(v, line.a)
+    let (u, t) = pv.screen(v, line.b)
+    ln(d, x, y, u, t, (line.width as f32 * v.zoom).max(1.0), ink)
+}
+
+fn layout_ink(d: &mut Draw, e: &BoardWindow, w: f32, h: f32, plan: &pcb.Plan) -> bool {
+    let b = &e.layout
+    let m = &b.design.map
+    let v = b.view
+    let pad = if b.start != pv.NO { b.start } else if b.target != pv.NO { b.target } else { b.pad }
+    let net: usize = if pad < m.pads.len() { m.pads[pad].net } else { 0 }
+    board_grid(d, v, 0.0, TOP, w, h, b.grid as f32)
+    if !board_lines(d, m, v, 0.0, TOP, net, w, h) { return false }
+    for line in &b.design.tracks {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+        trace_line(d, v, line, if net == line.net { MINT } else { board_ink(line.kind) })
+    }
+    if b.air {
+        for line in &b.checks.air {
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+            let (x, y) = pv.screen(v, air_position(b, line.a))
+            let (u, t) = pv.screen(v, air_position(b, line.b))
+            if x.max(u) < 0.0 || x.min(u) > w || y.max(t) < TOP || y.min(t) > TOP + h { continue }
+            let marked = line.net == net || net == 0
+            ln(d, x, y, u, t, if line.net == net { 1.6 } else { 1.0 }, if marked { MINT } else { 0x51736B })
+        }
+    }
+    // Keep drill holes and pin numbers readable while picking a destination.
+    layout_routing(d, e, plan)
+    let hot = if b.target != pv.NO { b.target } else { b.pad }
+    if !board_pads(d, m, v, 0.0, TOP, net, hot, w, h) { return false }
+    for i in 0..m.parts.len() {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+        let f = &m.parts[i]
+        let (x, y) = pv.screen(v, f.at)
+        if i == b.selected || i == b.hover || (x >= 0.0 && x < w && y >= TOP && y < TOP + h) {
+            board_mark(d, v, f, i == b.selected || i == b.hover, 0.0, TOP, w, h)
+        }
+    }
+    if !b.drag {
+        for i in 0..b.checks.issues.len() {
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+            let (x, y) = pv.screen(v, b.checks.issues[i].at)
+            if x < -16.0 || x > w + 16.0 || y < TOP - 16.0 || y > TOP + h + 16.0 { continue }
+            let a = d.scale
+            gfx.ring(d.r, x * a, y * a, 8.0 * a, 2.0 * a, gfx.rgb(RED))
+            if i == b.issue { gfx.ring(d.r, x * a, y * a, 13.0 * a, 1.5 * a, gfx.rgb(RED)) }
+        }
+    }
+    true
+}
+
+fn layout_routing(d: &mut Draw, e: &BoardWindow, plan: &pcb.Plan) {
+    let b = &e.layout
+    for line in &b.path { trace_line(d, b.view, line, MINT) }
+    if !b.routing || b.pan || !ed.board_inside(e) { return }
+    let bad = plan.reason.len() > 0 && (b.start != b.target || b.path.len() != 0)
+    let ink = if bad { RED } else { MINT }
+    for line in &plan.lines { trace_line(d, b.view, line, ink) }
+    if b.target != pv.NO { return }
+    let (x, y) = pv.screen(b.view, ed.board_endpoint(e))
+    ln(d, x - 12.0, y, x + 12.0, y, 1.0, ink)
+    ln(d, x, y - 12.0, x, y + 12.0, 1.0, ink)
+    gfx.ring(d.r, x * d.scale, y * d.scale, 7.0 * d.scale, 1.6 * d.scale, gfx.rgb(ink))
+}
+
+fn layout_issue(d: &mut Draw, b: &BoardEditor, r: ed.BoardControl, hot: bool) {
+    let i = b.first + (r.code - ed.BOARD_ISSUE) as usize
+    let item = &b.checks.issues[i]
+    if hot || i == b.issue { rect(d, r.x, r.y, r.w, r.h, 4.0, if i == b.issue { ACTIVE } else { HOVER }) }
+    rect(d, r.x + 5.0, r.y + 11.0, 6.0, 6.0, 3.0, RED)
+    fitted_label(d, d.face, 12.0, r.x + 18.0, r.y + 17.0, 199.0, item.reason, FG)
+    var buf: [u8; 80] = undefined
+    let n = fmt.write(&mut buf, "{:.2}, {:.2} mm", item.at.x, item.at.y).unwrap_or(0)
+    mono(d, r.x + 18.0, r.y + 31.0, 11.0, &buf[0..n], MUTED, false)
+}
+
+fn layout_control(d: &mut Draw, b: &BoardEditor, r: ed.BoardControl, hot: bool) {
+    let k = r.code
+    if k >= ed.BOARD_ISSUE { layout_issue(d, b, r, hot)
+        return }
+    let y = r.y + r.h * 0.5
+    let x = r.x + r.w * 0.5
+    let active = match k {
+        ed.BOARD_MOVE => !b.routing, ed.BOARD_ROUTE => b.routing, ed.BOARD_FRONT => b.layer == pv.FRONT,
+        ed.BOARD_BACK => b.layer == pv.BACK, ed.BOARD_AIR => b.air, _ => false,
+    }
+    let disabled = (k == ed.BOARD_UNDO || k == ed.BOARD_REDO) && !pcb.can_undo(&b.design, k == ed.BOARD_REDO)
+    let tint = if disabled { DISABLED } else if active { MINT } else if hot { BRIGHT } else { FG }
+    let primary = k == ed.BOARD_SAVE
+    if !disabled && (hot || active || primary || k >= ed.BOARD_FRONT) {
+        let bg = if primary { if hot { 0xAAF4DE } else { MINT } }
+            else if active { TOOL_BG } else if hot { ACTIVE } else { FIELD }
+        rect(d, r.x, r.y, r.w, r.h, 5.0, bg)
+    }
+    if k == ed.BOARD_UNDO || k == ed.BOARD_REDO || k == ed.BOARD_FIT {
+        icon(d, x, y, if k == ed.BOARD_UNDO { ed.BACK } else if k == ed.BOARD_REDO { ed.FORWARD } else { ed.FIT }, tint)
+        return
+    }
+    if k == ed.BOARD_MOVE || k == ed.BOARD_ROUTE {
+        icon(d, r.x + 17.0, y, if k == ed.BOARD_MOVE { ed.PICK } else { ed.DRAW }, tint)
+        text(d, r.x + 32.0, y + 4.5, 13.0, if k == ed.BOARD_MOVE { "Select" } else { "Route" }, tint)
+        return
+    }
+    if k == ed.BOARD_FRONT || k == ed.BOARD_BACK {
+        rect(d, r.x + 13.0, y - 4.5, 9.0, 9.0, 2.0, if k == ed.BOARD_FRONT { MAP_FRONT } else { MAP_BACK })
+        text(d, r.x + 32.0, y + 4.0, 13.0, if k == ed.BOARD_FRONT { "Front" } else { "Back" }, tint)
+        return
+    }
+    var buf: [u8; 64] = undefined
+    if k == ed.BOARD_WIDTH || k == ed.BOARD_GRID {
+        let n = fmt.write(&mut buf, "{:.2} mm", if k == ed.BOARD_GRID { b.grid } else { b.width }).unwrap_or(0)
+        mono(d, x, y + 4.0, 12.0, &buf[0..n], tint, true)
+        return
+    }
+    if k == ed.BOARD_AIR {
+        let n = fmt.write(&mut buf, "Ratsnest   {}", b.checks.air.len()).unwrap_or(0)
+        text(d, r.x + 10.0, y + 4.0, 12.0, &buf[0..n], tint)
+        text(d, r.x + 183.0, y + 4.0, 12.0, if b.air { "On" } else { "Off" }, tint)
+        return
+    }
+    let label: &[u8] = match k {
+        ed.BOARD_SAVE => "Save copy", ed.BOARD_CLOSE => "Close", ed.BOARD_FRAME => "Focus",
+        _ => if b.checks.issues.len() == 0 { "Check" } else { "Next" },
+    }
+    draw_run(d.r, d.face, 13.0 * d.scale, x * d.scale, (y + 4.0) * d.scale, label, if primary { PANEL } else { tint }, true)
+}
+
+fn layout_panel(d: &mut Draw, e: &BoardWindow, side: f32) {
+    let x = side + 16.0
+    let b = &e.layout
+    let m = &b.design.map
+    rect(d, side, TOP, e.w - side, e.h - TOP, 0.0, PANEL)
+    rect(d, side, TOP, 1.0, e.h - TOP, 0.0, EDGE)
+    text(d, x, 74.0, 14.0, "Copper layer", BRIGHT)
+    mono(d, x + 203.0, 74.0, 11.0, "L", DIM, false)
+    text(d, x, 148.0, 13.0, "Track width", FG)
+    text(d, x, 183.0, 13.0, "Snap grid", FG)
+    let dividers: [f32; 2] = [240.0, 358.0]
+    for y in dividers { rect(d, side, y, e.w - side, 1.0, 0.0, EDGE) }
+    var buf: [u8; 384] = undefined
+    if b.selected < m.parts.len() {
+        let f = &m.parts[b.selected]
+        fitted_label(d, d.face, 15.0, x, 266.0, 148.0, &f.source, BRIGHT)
+        fitted_label(d, d.face, 12.0, x, 289.0, 216.0, &f.footprint, MUTED)
+        let n = fmt.write(&mut buf, "{:.2}, {:.2} mm   {}", f.at.x, f.at.y, if f.back { "B.Cu" } else { "F.Cu" }).unwrap_or(0)
+        mono(d, x, 311.0, 11.5, &buf[0..n], FG, false)
+        if b.pad < m.pads.len() {
+            let pad = &m.pads[b.pad]
+            let j = if pad.net == 0 { fmt.write(&mut buf, "Pad {}   Unassigned", &pad.number).unwrap_or(0) }
+                else { fmt.write(&mut buf, "Pad {}   {}", &pad.number, &m.names[pad.net]).unwrap_or(0) }
+            fitted_label(d, d.mono, 12.0, x, 336.0, 216.0, &buf[0..j], MINT)
+        } else { text(d, x, 336.0, 12.0, if f.locked { "Locked" } else { "F  Focus footprint" }, MUTED) }
+    } else {
+        text(d, x, 266.0, 14.0, "Board", BRIGHT)
+        let n = fmt.write(&mut buf, "{} footprints      {} nets", m.parts.len(), m.names.len().max(1) - 1).unwrap_or(0)
+        text(d, x, 291.0, 13.0, &buf[0..n], FG)
+        let z = fmt.write(&mut buf, "{} unrouted connections", b.checks.air.len()).unwrap_or(0)
+        text(d, x, 314.0, 13.0, &buf[0..z], if b.checks.air.len() > 0 { WARM } else { MINT })
+        text(d, x, 338.0, 12.0, "Click a pad to highlight its net.", MUTED)
+    }
+    let count = b.checks.issues.len()
+    let n = fmt.write(&mut buf, "Layout checks   {}", count).unwrap_or(0)
+    text(d, x, 387.0, 14.0, &buf[0..n], if count > 0 { RED } else { BRIGHT })
+    if count == 0 {
+        text(d, x, 428.0, 13.0, if b.checks.partial { "Partial check" } else { "No local conflicts found" }, if b.checks.partial { WARM } else { MINT })
+        text(d, x, 451.0, 12.0, "Run full DRC in KiCad.", MUTED)
+    }
+}
+
+fn layout_hint(k: u8) -> &[u8] {
+    match k {
+        ed.BOARD_MOVE => "V   Select or drag a free footprint",
+        ed.BOARD_ROUTE => "X   Route between two pads on the same net",
+        ed.BOARD_UNDO => "Undo the last placement or track",
+        ed.BOARD_REDO => "Redo the last placement or track",
+        ed.BOARD_FIT => "Home   Fit the board",
+        ed.BOARD_FRAME => "F   Focus the selected footprint",
+        ed.BOARD_WIDTH => "W   Cycle track width",
+        ed.BOARD_GRID => "G   Cycle snap grid",
+        ed.BOARD_AIR => "N   Show or hide unrouted connections",
+        ed.BOARD_FRONT | ed.BOARD_BACK => "L   Switch copper layer",
+        ed.BOARD_SAVE => "Write the edited layout to a new KiCad PCB file",
+        ed.BOARD_CLOSE => "Return to the schematic",
+        _ => "",
+    }
+}
+
+fn layout_status(d: &mut Draw, e: &BoardWindow, plan: &pcb.Plan, complete: bool) {
+    let b = &e.layout
+    let hint = layout_hint(ed.board_hit(e))
+    let y = e.h - FOOT
+    rect(d, 0.0, y, e.w, FOOT, 0.0, PANEL)
+    rect(d, 0.0, y, e.w, 1.0, 0.0, EDGE)
+    let bad = plan.reason.len() > 0 && (b.start != b.target || b.path.len() != 0)
+    let status: &[u8] = if !complete { "View limit reached. Zoom in to see more detail." }
+        else if bad { plan.reason }
+        else if b.drag { "Release to place footprint    Esc to cancel" }
+        else if hint.len() != 0 { hint }
+        else if b.start != pv.NO { "Click to add a bend or finish at a pad    Space  Flip    Backspace  Retract    Esc  Cancel" }
+        else if b.routing { "Click a pad to start a track    L  Layer    W  Width    Esc  Select" }
+        else { "Drag a free footprint to move    X  Route    N  Ratsnest    Home  Fit" }
+    if b.message.len() > 0 && !bad && complete {
+        fitted_label(d, d.face, 12.0, 12.0, y + 17.0, e.w - 255.0, &b.message, FG)
+    } else { fitted_label(d, d.face, 12.0, 12.0, y + 17.0, e.w - 255.0, status, if bad || !complete { RED } else { FG }) }
+    if ed.board_inside(e) {
+        let p = ed.board_point(e)
+        var buf: [u8; 80] = undefined
+        let n = fmt.write(&mut buf, "X {:.3}   Y {:.3} mm", p.x, p.y).unwrap_or(0)
+        mono(d, e.w - 124.0, y + 17.0, 11.5, &buf[0..n], MUTED, true)
+    }
+}
+
+fn board_canvas(d: &mut Draw, e: &BoardWindow) -> bool {
+    let b = &e.layout
+    let w = ed.board_width(e)
+    let h = (e.h - TOP - FOOT).max(1.0)
+    let a = d.scale
+    rect(d, 0.0, 0.0, e.w, e.h, 0.0, CANVAS)
+    gfx.push_clip(d.r, 0.0, TOP * a, w * a, h * a)
+    var plan = pcb.Plan { lines: [], reason: "" }
+    if b.start != pv.NO && ed.board_inside(e) && !b.pan { plan = ed.board_plan(e) }
+    let complete = layout_ink(d, e, w, h, &plan)
+    if b.checks.partial || b.design.map.partial || b.design.map.edges == 0 {
+        let warning: &[u8] = if b.checks.partial || b.design.map.partial { "Partial layout · Check in KiCad" }
+            else { "No outline · Edge checks unavailable" }
+        rect(d, 12.0, TOP + 12.0, 232.0, 28.0, 5.0, WARNING_BG)
+        text(d, 22.0, TOP + 31.0, 12.0, warning, WARM)
+    }
+    gfx.pop_clip(d.r)
+    rect(d, 0.0, 0.0, e.w, TOP, 0.0, BAR)
+    rect(d, 0.0, TOP - 1.0, e.w, 1.0, 0.0, EDGE)
+    if e.w >= 660.0 {
+        mark(d, 10.0)
+        text(d, 41.0, 27.0, 14.0, "PCB", BRIGHT)
+        rect(d, 88.0, 12.0, 1.0, 20.0, 0.0, EDGE)
+        fitted_label(d, d.face, 13.0, 400.0, 26.0, e.w - 586.0, fs_path.basename(&b.design.path), FG)
+        if b.design.dirty { rect(d, 387.0, 19.0, 6.0, 6.0, 3.0, WARM) }
+    }
+    if w < e.w { layout_panel(d, e, w) }
+    let hot = ed.board_hit(e)
+    for r in ed.board_controls(e) { layout_control(d, b, r, hot == r.code) }
+    layout_status(d, e, &plan, complete)
+    complete
+}
+
+pub fn draw_board(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &BoardWindow) -> bool {
+    var d = Draw { r: r, face: face, mono: fixed, images: None, scale: e.scale, entry: None, target: ed.board_neutral_snap() }
+    board_canvas(&mut d, e)
+}

@@ -1,4 +1,5 @@
 use symbols as sy
+use footprints as fp
 use circuit as c
 use str
 use fmt
@@ -16,6 +17,7 @@ pub const SYMBOL_BUILTINS: u8 = 102
 pub const LIBRARY_ID: usize = c.PARTS + 256
 pub const SYMBOL_COMMANDS: [u8; 5] = [SYMBOLS, SYMBOL_FILE, SYMBOL_REPLACE, SYMBOL_FUNCTIONS, SYMBOL_SCAN]
 pub const QUICK_MATCHES: usize = 96
+pub const BROWSER_ROWS: f32 = 128.0
 
 pub fn symbol_title(k: u8) -> &[u8] {
     match k {
@@ -34,6 +36,7 @@ pub struct SymbolBrowser {
     pub catalog: sy.Catalog, worker: sy.Indexer, pub sample: sy.Symbol,
     pub source: [u8; ..4096], pub query: [u8; ..192],
     pub message: [u8; ..160], pub id: [u8; ..256],
+    pub scope: u8, compact: bool, pub footprint: bool, pub footprint_error: u8,
     pub active: bool, pub scanning: bool, pub loaded: bool,
     pub target: usize, pub row: usize, pub unit: u16, pub style: u16,
     pub added: usize, pub removed: usize, pub moved: usize, pub changed: usize,
@@ -44,6 +47,7 @@ pub struct SymbolBrowser {
 
 fn browser() -> SymbolBrowser {
     SymbolBrowser { catalog: sy.catalog(), worker: sy.indexer(), sample: sy.empty(),
+        scope: ALL_SYMBOLS, compact: false, footprint: false, footprint_error: 0,
         source: [], query: [], message: [], id: [], active: false, scanning: false, loaded: false,
         target: c.NONE, row: 0, unit: 1, style: 1, added: 0, removed: 0, moved: 0, changed: 0,
         matches: [], zoom: 1.0, px: 0.0, py: 0.0, preview_pan: false, last_x: 0.0, last_y: 0.0,
@@ -100,7 +104,7 @@ pub struct BrowserFrame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub sp
 pub fn browser_frame(e: &Editor) -> BrowserFrame {
     let w = (e.w - 56.0).max(744.0).min(1060.0)
     let h = (e.h - 56.0).max(470.0).min(752.0)
-    BrowserFrame { x: (e.w - w) * 0.5, y: (e.h - h) * 0.5, w: w, h: h, split: w * 0.432, rows: ((h - 176.0) / 42.0) as usize }
+    BrowserFrame { x: (e.w - w) * 0.5, y: (e.h - h) * 0.5, w: w, h: h, split: w * 0.432, rows: ((h - 80.0 - BROWSER_ROWS) / 42.0) as usize }
 }
 
 pub fn browser_total(e: &Editor) -> usize {
@@ -150,6 +154,26 @@ fn reset_preview(b: &mut SymbolBrowser) {
     b.preview_pan = false
 }
 
+// Use the same model, project search roots and pad renderer as the
+// footprint inspector. Resolve only on demand so typing stays inexpensive.
+fn preview_default_footprint(e: &mut Editor) {
+    package_fit(e)
+    e.packages.model.loaded = false
+    e.packages.issue.code = fp.OK
+    let id = &e.browser.sample.footprint
+    if id.len() == 0 { e.browser.footprint_error = fp.MISSING_ID
+        return }
+    let roots = fp.libraries(&e.hierarchy.manifest, &e.path)
+    e.browser.footprint_error = fp.load(&mut e.packages.model, &roots, id)
+}
+
+pub fn browser_footprint(e: &mut Editor, show: bool) {
+    if !e.browser.loaded || show == e.browser.footprint { return }
+    e.browser.footprint = show
+    e.browser.preview_pan = false
+    if show { preview_default_footprint(e) }
+}
+
 fn preview_entry(e: &mut Editor) {
     let b = &mut e.browser
     let db = &b.catalog
@@ -175,6 +199,7 @@ fn preview_entry(e: &mut Editor) {
     b.message.clear()
     if !b.loaded { browser_note(b, "The library changed or this symbol is unreadable. Refresh to retry.") }
     if e.menu == SYMBOL_REPLACE { comparison(b, &e.sheet) }
+    if b.loaded && b.footprint { preview_default_footprint(e) }
 }
 
 fn find_functions(e: &mut Editor) {
@@ -202,14 +227,19 @@ fn browser_search(e: &mut Editor, start: bool) {
         return }
     let b = &mut e.browser
     let compact = e.menu != SYMBOLS && e.menu != SYMBOL_REPLACE
+    b.compact = compact
+    found_project = 0
+    let scope = if compact { e.library.scope } else { b.scope }
     b.filter.clear()
     if compact { b.filter.extend(&e.library.query) } else { b.filter = b.query }
     b.sampled = b.catalog.entries.len()
     b.pending = false
-    if compact && b.filter.len() == 0 { b.catalog.results.clear()
+    if compact && scope == ALL_SYMBOLS && b.filter.len() == 0 { b.catalog.results.clear()
         return }
-    let count = sy.search(&mut b.catalog, &b.filter)
+    let _ = sy.search(&mut b.catalog, &b.filter)
+    if scope != ALL_SYMBOLS { saved_symbols(e, scope) }
     if compact { return }
+    let count = b.catalog.results.len()
     if start { b.row = 0 } else { b.row = b.row.min(count.max(1) - 1) }
     if count == 0 || start || b.catalog.results[b.row] != b.current { preview_entry(e) }
 }
@@ -227,7 +257,7 @@ pub fn poll_libraries(e: &mut Editor, now: u64, deadline: &mut u64) -> bool {
     if b.scanning && (deadline == 0 || deadline > now + 8000) { deadline = now + 8000 }
     let typed = if show { !str.eq(&b.query, &b.filter) } else { quick && !str.eq(&e.library.query, &b.filter) }
     let more = b.sampled != b.catalog.entries.len() && (!b.scanning || now >= b.last_scan + 120000)
-    if (show || quick) && (typed || more || b.pending) {
+    if (show || quick) && (typed || more || b.pending || b.compact != quick) {
         b.last_scan = now
         browser_search(e, typed)
         return true
@@ -249,6 +279,8 @@ pub fn open_browser(e: &mut Editor, code: u8) {
     cancel(e)
     e.menu = code
     let b = &mut e.browser
+    b.scope = ALL_SYMBOLS
+    b.footprint = false
     b.target = if code == SYMBOLS { c.NONE } else { target }
     b.query.clear()
     b.message.clear()
@@ -270,6 +302,20 @@ pub fn open_browser(e: &mut Editor, code: u8) {
         } else { b.query = p.value }
     } else if e.library.open { b.query.extend(&e.library.query) }
     if !b.active { start_libraries(b) }
+    browser_search(e, true)
+}
+
+pub fn browser_scope(e: &mut Editor, scope: u8) {
+    if scope > RECENT { return }
+    if e.menu == SYMBOLS || e.menu == SYMBOL_REPLACE {
+        e.browser.scope = scope
+        e.browser.message.clear()
+    } else {
+        e.library.scope = scope
+        e.library.first = 0
+        e.library.row = 0
+        e.menu = SEARCH
+    }
     browser_search(e, true)
 }
 
@@ -333,7 +379,8 @@ pub fn browser_accept(e: &mut Editor, design: bool) {
     if design {
         if design_dirty(&e.designer) && !win.confirm("Discard symbol changes?", "The current draft has unsaved edits.", "Discard", "Cancel") { return }
         let idx = b.catalog.results[b.row]
-        if design_catalog(&mut e.designer, &b.catalog, idx, b.sample.unit, b.sample.style, &b.id) {
+        let id = b.id
+        if design_catalog(&mut e.designer, &b.catalog, idx, b.sample.unit, b.sample.style, &id) {
             e.menu = 0
             design_fit(&mut e.designer, e.w, e.h)
         } else { browser_note(&mut e.browser, "Cannot open this symbol. Refresh if the library changed.") }
@@ -378,6 +425,10 @@ fn browser_key(e: &mut Editor, k: Key, mods: win.Mods) -> u8 {
             let n = win.clipboard_get(&mut data)
             type_text(e, str.trim(&data[0..n]))
         },
+        Key.D => if command && e.menu != SYMBOL_FUNCTIONS && e.browser.loaded {
+            toggle_favorite(e, LIBRARY_ID + e.browser.current)
+        },
+        Key.P => if command && e.menu != SYMBOL_FUNCTIONS { browser_footprint(e, !e.browser.footprint) },
         Key.E => if command { browser_accept(e, true) },
         Key.R => if command { return SYMBOL_SCAN },
         Key.O => if command { return SYMBOL_FILE },

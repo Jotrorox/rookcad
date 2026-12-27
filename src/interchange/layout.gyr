@@ -5,9 +5,8 @@ use sexpr as sx
 use math.scalar64 as math
 use collections.map
 
-// The PCB view is a read-only projection of the parsed file. Routing,
-// drawings and actual pad locations stay in board coordinates. A click
-// maps back to one native part or pin via the same match used by the ECO.
+// Project source geometry into board coordinates before matching any
+// schematic. The PCB editor also uses this projection without an ECO.
 const TURN: f64 = 2.0 * math.PI_F64
 struct Frame { at: pv.XY, sn: f64, cs: f64 }
 fn frame(v: &Placement) -> Frame {
@@ -66,7 +65,9 @@ fn preview_shape(m: &mut pv.BoardMap, t: &sx.Tree, k: usize, f: Frame, net: usiz
     var kind = pv.BODY
     if copper {
         kind = if str.eq(layer, "F.Cu") { pv.FRONT } else if str.eq(layer, "B.Cu") { pv.BACK } else { pv.INNER }
-    } else if str.eq(layer, "Edge.Cuts") { kind = pv.EDGE }
+    } else if str.ends_with(layer, ".Cu") { m.partial = true
+        return }
+    else if str.eq(layer, "Edge.Cuts") { kind = pv.EDGE }
     else if str.ends_with(layer, ".SilkS") { kind = pv.SILK }
     else if !str.ends_with(layer, ".Fab") { return }
     let stroke = sx.child(t, k, "stroke")
@@ -140,25 +141,34 @@ fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Conta
 fn map_art(m: &mut pv.BoardMap, b: &Board) {
     let t = &b.src.tree
     let ident = Frame { at: pv.xy(0.0, 0.0), sn: 0.0, cs: 1.0 }
+    // Bindings are recorded in source order. Walk the actual copper too,
+    // since an unassigned track or via can lack a net node altogether.
+    var link: usize = 0
     var n = sx.first(t, sx.ROOT)
     while n != sx.NONE {
-        if str.starts_with(sx.head(t, n), "gr_") { preview_shape(m, t, n, ident, 0) }
+        let k = n
         n = sx.next(t, n)
-    }
-    for link in &b.uses {
-        let k = link.owner
         let tag = sx.head(t, k)
+        if str.starts_with(tag, "gr_") { preview_shape(m, t, k, ident, 0) }
+        if !str.eq(tag, "via") && !str.eq(tag, "segment") && !str.eq(tag, "arc") { continue }
+        while link < b.uses.len() && b.uses[link].owner < k { link += 1 }
+        let net = if link < b.uses.len() && b.uses[link].owner == k { b.uses[link].net } else { 0 }
         if str.eq(tag, "via") {
             if m.pads.len() >= 500000 || !m.pads.try_reserve(1) { m.partial = true
                 continue }
-            let via = contact(t, k, ident, link.net, pv.NO)
+            let via = contact(t, k, ident, net, pv.NO)
             pv.include(&mut m.bounds, via.at, via.width * 0.5)
             m.pads.push(via)
-        } else if str.eq(tag, "segment") || str.eq(tag, "arc") { preview_shape(m, t, k, ident, link.net) }
+            if flag_node(t, k, "blind") != sx.NONE || flag_node(t, k, "micro") != sx.NONE { m.partial = true }
+        } else {
+            let count = m.lines.len()
+            preview_shape(m, t, k, ident, net)
+            if count == m.lines.len() { m.partial = true }
+        }
     }
 }
 
-fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
+fn geometry_map(m: &mut pv.BoardMap, b: &Board) -> bool {
     if !m.parts.try_reserve(b.placements.len()) || !m.names.try_reserve(b.nets.len()) { return false }
     for i in 0..b.nets.len() {
         let text = net_text(b, i)
@@ -167,29 +177,14 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
         name.extend(text)
         m.names.push(name)
     }
-    var pins: [map.Slot<PinKey, usize>; >..] = []
-    if p.creating {
-        for i in 0..p.pins.len() {
-            let pin = p.pins[i]
-            let lead = p.packages[pin.part].lead
-            let _ = map.insert(&mut pins, pin_key(lead, number_of(s, pin)), i)
-        }
-    }
     for i in 0..b.placements.len() {
         let v = &b.placements[i]
         let f = frame(v)
-        let owner = if p.creating { p.additions[i].part } else { p.owners[i] }
-        let part = if owner < s.parts.len() { owner } else { c.NONE }
-        var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: part, schematic: c.nm(0, 0), caption: None,
+        var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: c.NONE, schematic: c.nm(0, 0), caption: None,
             reference: v.reference, source: v.reference, footprint: v.footprint, uuid: v.uuid, back: v.back,
-            first: m.pads.len(), end: m.pads.len() }
+            first: m.pads.len(), end: m.pads.len(), locked: v.locked, line_start: m.lines.len(), line_end: m.lines.len() }
         pv.include(&mut m.bounds, f.at, 0.6)
         pv.include(&mut foot.bounds, f.at, 0.6)
-        if part < s.parts.len() {
-            foot.schematic = source_position(p, part, s.parts[part].at)
-            foot.reference = ref_name(&s.parts[part])
-        }
-        let start = m.lines.len()
         var n = sx.first(&b.src.tree, v.node)
         while n != sx.NONE {
             let tag = sx.head(&b.src.tree, n)
@@ -199,7 +194,8 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
             }
             n = sx.next(&b.src.tree, n)
         }
-        for j in start..m.lines.len() {
+        foot.line_end = m.lines.len()
+        for j in foot.line_start..foot.line_end {
             pv.include(&mut foot.bounds, m.lines[j].a, 0.0)
             pv.include(&mut foot.bounds, m.lines[j].b, 0.0)
         }
@@ -212,11 +208,6 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
             if str.eq(shape, "custom") || str.eq(shape, "trapezoid") || str.eq(shape, "chamfered_rect") { m.partial = true }
             var q = contact(&b.src.tree, pad.node, f, pad.net, i)
             if num.len() <= 32 { q.number.extend(num) }
-            let pin = if p.creating { map.get(&pins, pin_key(part, num)).unwrap_or(sx.NONE) } else { p.pads[j] }
-            if pin != sx.NONE {
-                q.part = p.pins[pin].part
-                q.schematic = source_position(p, q.part, c.pin_at(s, &s.parts[q.part], p.pins[pin].number))
-            }
             let radius = q.width.max(q.height) * 0.7
             pv.include(&mut foot.bounds, q.at, radius)
             pv.include(&mut m.bounds, q.at, radius)
@@ -226,6 +217,38 @@ fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
         m.parts.push(foot)
     }
     map_art(m, b)
+    true
+}
+
+fn board_map(m: &mut pv.BoardMap, b: &Board, p: &Plan, s: &c.Sheet) -> bool {
+    if !geometry_map(m, b) { return false }
+    var pins: [map.Slot<PinKey, usize>; >..] = []
+    if p.creating {
+        for i in 0..p.pins.len() {
+            let pin = p.pins[i]
+            let lead = p.packages[pin.part].lead
+            let _ = map.insert(&mut pins, pin_key(lead, number_of(s, pin)), i)
+        }
+    }
+    for i in 0..m.parts.len() {
+        let foot = &mut m.parts[i]
+        let owner = if p.creating { p.additions[i].part } else { p.owners[i] }
+        let part = if owner < s.parts.len() { owner } else { c.NONE }
+        foot.part = part
+        if part < s.parts.len() {
+            foot.schematic = source_position(p, part, s.parts[part].at)
+            foot.reference = ref_name(&s.parts[part])
+        }
+        for j in foot.first..foot.end {
+            let q = &mut m.pads[j]
+            let num = pad_number(b, j)
+            let pin = if p.creating { map.get(&pins, pin_key(part, num)).unwrap_or(sx.NONE) } else { p.pads[j] }
+            if pin != sx.NONE {
+                q.part = p.pins[pin].part
+                q.schematic = source_position(p, q.part, c.pin_at(s, &s.parts[q.part], p.pins[pin].number))
+            }
+        }
+    }
     true
 }
 

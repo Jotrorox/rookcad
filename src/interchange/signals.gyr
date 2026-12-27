@@ -6,7 +6,7 @@ use sexpr as sx
 use collections.map
 
 struct PinKey { part: usize, number: [u8; 32] }
-struct Original { group: usize, divided: bool, unknown: bool }
+struct Original { group: usize, divided: bool, unknown: bool, generated: bool }
 
 fn pin_key(part: usize, number: &[u8]) -> PinKey {
     var key = PinKey { part: part, number: [0; 32] }
@@ -93,7 +93,7 @@ fn signal_pads(p: &mut Plan, s: &c.Sheet, pins: &[map.Slot<PinKey, usize>; >..],
     if !old.try_reserve(p.board.nets.len()) || !p.pads.try_reserve(p.board.pads.len()) {
         return fail(&mut p.report, "Too many board nets or pads", "")
     }
-    for _i in 0..p.board.nets.len() { old.push(Original { group: sx.NONE, divided: false, unknown: false }) }
+    for _i in 0..p.board.nets.len() { old.push(Original { group: sx.NONE, divided: false, unknown: false, generated: false }) }
     for i in 0..p.board.pads.len() {
         let pad = p.board.pads[i]
         let lead = p.owners[pad.owner]
@@ -138,7 +138,7 @@ fn signal_pads(p: &mut Plan, s: &c.Sheet, pins: &[map.Slot<PinKey, usize>; >..],
 // KiCad prefers a unique pin function over a generic pad number. Repeated
 // functions on one package and isolated pins need a pad suffix. Intern
 // pin names so the two passes stay linear even on large multi-unit parts.
-fn generated_names(p: &mut Plan, s: &c.Sheet) {
+fn generated_names(p: &mut Plan, s: &c.Sheet, old: &[Original], previous: bool) {
     var functions: [map.Slot<&[u8], usize>; >..] = []
     var counts: [map.Slot<(usize, usize), usize>; >..] = []
     for pin in &p.pins {
@@ -154,7 +154,8 @@ fn generated_names(p: &mut Plan, s: &c.Sheet) {
         let pack = p.packages[p.packages[pin.part].lead]
         // Keep intentionally unassigned pads on an existing board intact.
         let isolated = g.pins == 1
-        if isolated && (pack.match_id != sx.NONE || pack.missing) { continue }
+        if isolated && !old[g.old].generated && (pack.match_id != sx.NONE || pack.missing) { continue }
+        if previous && (!old[g.old].generated || pin.pad == sx.NONE) { continue }
         let v = &s.parts[pin.part]
         let function = c.terminal_name(s, v, pin.number)
         let number = number_of(s, pin)
@@ -164,7 +165,8 @@ fn generated_names(p: &mut Plan, s: &c.Sheet) {
         if rank < g.priority { continue }
         var name: [u8; ..256] = []
         name.extend(if isolated { "unconnected-(" } else { "Net-(" })
-        name.extend(&ref_name(v))
+        if previous { name.extend(&p.board.placements[pack.match_id].reference) }
+        else { name.extend(&ref_name(v)) }
         if named {
             name.push(b'-').unwrap()
             name.extend(function)
@@ -181,6 +183,33 @@ fn generated_names(p: &mut Plan, s: &c.Sheet) {
     }
 }
 
+// Reconstruct each anonymous net with the board's old references. Only
+// an exact match is safe to regenerate. The winning pin can change after
+// reannotation, so a textual replacement of the old reference is not enough.
+fn identify_generated(p: &mut Plan, s: &c.Sheet, old: &mut [Original; >..]) {
+    var changed = false
+    for pin in &p.pins {
+        let group = p.groups[pin.group]
+        if group.labeled || group.old == 0 || pin.pad == sx.NONE { continue }
+        let placement = p.packages[p.packages[pin.part].lead].match_id
+        if !str.eq(&ref_name(&s.parts[pin.part]), &p.board.placements[placement].reference) {
+            old[group.old].generated = true
+            changed = true
+        }
+    }
+    if !changed { return }
+    generated_names(p, s, old, true)
+    for i in 0..p.groups.len() {
+        let group = &mut p.groups[i]
+        if group.labeled { continue }
+        let net = group.old
+        if old[net].generated && (group.split || old[net].divided || old[net].unknown ||
+            !str.eq(net_text(&p.board, net), &group.name)) { old[net].generated = false }
+        group.priority = 0
+        group.name.clear()
+    }
+}
+
 fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
     var names: [map.Slot<&[u8], usize>; >..] = []
     for i in 1..p.board.nets.len() {
@@ -188,7 +217,7 @@ fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
         if name.len() > 256 || !one_line(name) { return fail(&mut p.report, "Invalid or oversized board net name", name) }
         let _ = map.insert(&mut names, name, i)
     }
-    generated_names(p, s)
+    generated_names(p, s, old, false)
     for i in 0..p.groups.len() {
         var v = p.groups[i]
         let existing = net_text(&p.board, v.old)
@@ -201,9 +230,14 @@ fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
                 v.name.extend(&name)
             }
         } else if v.old != 0 && !divided && !v.split {
-            // Generated net names belong to the PCB if the partition agrees.
-            v.name.clear()
-            v.name.extend(existing)
+            // Keep board-specific names intact. A swap between two generated
+            // nets is safe provided both renames are applied together.
+            if !old[v.old].generated {
+                v.name.clear()
+                v.name.extend(existing)
+            } else if let Some(target) = map.get(&names, &v.name) {
+                if !old[target].generated { v.conflict = true }
+            }
         } else if v.name.len() != 0 && map.contains(&names, &v.name) {
             let pin = p.pins[v.first]
             let part = &s.parts[pin.part]
@@ -234,11 +268,11 @@ fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
             name.extend(prior)
             if !record_change(p, MERGE, pin.part, &ref_name(item), number_of(s, pin), &v.name, &name, false, false, v.old, i) { return false }
         } else if v.old != 0 && !old[v.old].divided && !old[v.old].unknown && !v.split &&
-            v.labeled && !map.contains(&names, &v.name) && !str.eq(prior, &v.name) {
+            ((v.labeled && !map.contains(&names, &v.name)) || old[v.old].generated) && !str.eq(prior, &v.name) {
             // A one-to-one rename updates every pad, track, via and zone
             // together. A routed net is never split by this operation.
             let prefix: usize = if v.local { 1 } else { 0 }
-            let reverse = !h.mapped(&p.sources) && v.editable && str.starts_with(prior, "/") == v.local && prior.len() > prefix &&
+            let reverse = v.labeled && !h.mapped(&p.sources) && v.editable && str.starts_with(prior, "/") == v.local && prior.len() > prefix &&
                 prior.len() - prefix <= 192 && !str.starts_with(prior, "Net-(") &&
                 !str.starts_with(prior, "unconnected-(")
             var name: [u8; ..256] = []
@@ -252,7 +286,9 @@ fn prepare_names(p: &mut Plan, s: &c.Sheet, old: &[Original]) -> bool {
 
 fn compare_signals(p: &mut Plan, s: &c.Sheet, pins: &mut [map.Slot<PinKey, usize>; >..]) -> bool {
     var old: [Original; >..] = []
-    if !signal_pins(p, s, pins) || !signal_pads(p, s, pins, &mut old) || !prepare_names(p, s, &old) { return false }
+    if !signal_pins(p, s, pins) || !signal_pads(p, s, pins, &mut old) { return false }
+    identify_generated(p, s, &mut old)
+    if !prepare_names(p, s, &old) { return false }
     var renamed: [bool; >..] = []
     for _i in 0..p.board.nets.len() { renamed.push(false) }
     for v in &p.changes { if v.kind == RENAME_NET { renamed[v.target] = true } }

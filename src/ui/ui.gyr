@@ -149,24 +149,26 @@ fn labels(d: &mut Draw, e: &Editor, p: &Part, selected: bool, area: u8) -> bool 
     let move_value = moving && e.tool == ed.MOVE_VALUE
     let ra = if move_ref { ed.caption_target(e) } else { a }
     let va = if move_value { ed.caption_target(e) } else { b }
+    let ref_size = ed.caption_size(c.FIELD_REF, e.zoom) as f32
+    let value_size = ed.caption_size(c.FIELD_VALUE, e.zoom) as f32
     let rx = screen_x(e, ra.x)
-    let ry = screen_y(e, ra.y) + fs * 0.34
+    let ry = screen_y(e, ra.y) + ref_size * 0.34
     let vx = screen_x(e, va.x)
     // Give automatic captions above a box room for descenders. Explicit
     // positions and their drag previews always use the precise anchor.
     let boxed = p.symbol == 0 && (p.kind == c.IC || p.kind == c.REG || p.kind == c.JACK)
     let above = boxed && p.turn % 2 == 0 && !p.captions.value.fixed && !move_value
-    let vy = screen_y(e, va.y) + fs * if above { 0.10 } else { 0.32 }
+    let vy = screen_y(e, va.y) + value_size * if above { 0.08 } else { 0.32 }
     let gap = if editing && (rx - vx).abs() < fs * 2.0 { (19.0 - (vy - ry).abs()).max(0.0) } else { 0.0 }
     let shift = if ry < vy { gap } else { -gap }
     if editing && e.property == ed.REF { d.entry = Some((rx, ry, true)) }
     else if !p.captions.reference.hidden && !move_ref {
         let n = refdes(p, &mut buf)
-        mono(d, rx, if e.property == ed.VALUE { ry - shift } else { ry }, fs, &buf[0..n], WARM, true)
+        mono(d, rx, if e.property == ed.VALUE { ry - shift } else { ry }, ref_size, &buf[0..n], WARM, true)
     }
     if editing && e.property == ed.VALUE { d.entry = Some((vx, vy, true)) }
     else if !p.captions.value.hidden && !move_value {
-        mono(d, vx, if e.property == ed.REF { vy + shift } else { vy }, fs * 0.94, &p.value, if selected { WARM } else { FG }, true)
+        mono(d, vx, if e.property == ed.REF { vy + shift } else { vy }, value_size, &p.value, if selected { WARM } else { FG }, true)
     }
     true
 }
@@ -185,7 +187,7 @@ fn caption_preview(d: &mut Draw, e: &Editor) {
     let q = ed.caption_target(e)
     let x = screen_x(e, q.x)
     let y = screen_y(e, q.y)
-    let fs = (0.9 * e.zoom as f32).min(42.0).max(10.0)
+    let fs = ed.caption_size(ed.moving_slot(e), e.zoom) as f32
     var buf: [u8; 40] = undefined
     let n = refdes(p, &mut buf)
     let text: &[u8] = if e.tool == ed.MOVE_REFERENCE { &buf[0..n] } else { &p.value }
@@ -196,25 +198,30 @@ fn caption_preview(d: &mut Draw, e: &Editor) {
 }
 
 fn callout(d: &mut Draw, e: &Editor) {
-    if e.grouped > 1 || e.selected >= e.sheet.parts.len() { return }
-    let p = &e.sheet.parts[e.selected]
+    let hover = component_hover(e)
+    if !hover && (e.grouped > 1 || e.selected >= e.sheet.parts.len()) { return }
+    let p = &e.sheet.parts[if hover { e.hover } else { e.selected }]
     let x = screen_x(e, p.at.x)
     let y = screen_y(e, p.at.y)
     if x < ed.left(e) || x >= ed.width(e) || y < TOP || y >= e.h - FOOT { return }
-    var buf: [u8; 64] = undefined
+    var buf: [u8; 320] = undefined
     let n = if c.sheet_contact(p) {
         let title = dr.pin_title(&e.sheet, p)
         fmt.write(&mut buf, "{}  {}", &title.sheet, &title.description).unwrap_or(0)
     } else if c.physical(p.kind) {
-        fmt.write(&mut buf, "{}{}  {}", c.ref_prefix(p), p.number, &p.value).unwrap_or(0)
+        let m = refdes(p, &mut buf)
+        m + fmt.write(&mut buf[m..buf.len()], "  {}", &p.value).unwrap_or(0)
     } else { fmt.write(&mut buf, "{}", &p.value).unwrap_or(0) }
     if n == 0 { return }
-    let w = run_width(d.mono, 12.0 * d.scale, &buf[0..n]) / d.scale + 18.0
+    let w = (run_width(d.mono, 12.0 * d.scale, &buf[0..n]) / d.scale + 18.0).min(336.0).min(ed.width(e) - ed.left(e) - 12.0)
+    if w < 36.0 { return }
     let u = (x - w * 0.5).min(ed.width(e) - w - 5.0).max(ed.left(e) + 5.0)
-    let v = if y - TOP < 45.0 { y + 12.0 } else { y - 40.0 }
-    rect(d, u, v, w, 25.0, 5.0, EDGE)
+    let gap: f32 = if hover { 20.0 } else { 12.0 }
+    let at = if hover { e.my } else { y }
+    let v = if at - TOP < gap + 30.0 { at + gap } else { at - gap - 25.0 }
+    rect(d, u, v, w, 25.0, 5.0, if hover { BLUE } else { FRAME })
     rect(d, u + 1.0, v + 1.0, w - 2.0, 23.0, 4.0, PANEL)
-    mono(d, u + 9.0, v + 17.0, 12.0, &buf[0..n], WARM, false)
+    fitted_label(d, d.mono, 12.0, u + 9.0, v + 17.0, w - 17.0, &buf[0..n], if hover { BLUE_HOVER } else { WARM })
 }
 
 // Separate reveal and hide thresholds prevent label flicker at the boundary.
@@ -284,19 +291,29 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
         let y = screen_y(e, b.y)
         if ed.moving_caption(e) { caption_preview(d, e) }
         else if e.tool == ed.PLACE {
-            if !labels(d, e, &e.ghost, true, 0) { complete = false }
+            let preview = ed.placement(e)
+            if !labels(d, e, &preview, true, 0) { complete = false }
         } else {
-            let arms = if e.tool == ed.WIRE { ed.wire_target(e, b) } else { 0 }
+            let arms = if e.tool == ed.WIRE && e.route_kind < ed.BUS_TRUNK { ed.wire_target(e, b) } else { 0 }
             var tint = if arms > 1 { RED } else if d.target.kind != ed.SNAP_GRID { MINT } else { WARM }
             if let Some(start) = e.start {
-                let path = ed.wire_path(e, start, b, e.vertical, e.route_mode, false)
+                let empty: c.Route = []
+                let (path, twin) = if e.route_kind == ed.SINGLE_WIRE {
+                    (ed.wire_path(e, start, b, e.vertical, e.route_mode, false), empty)
+                } else { ed.bundle_paths(e, start, b) }
                 if path.len() == 0 {
                     tint = RED
                     ln(d, screen_x(e, start.x), screen_y(e, start.y), x, y, 1.0, RED)
                 } else {
                     for i in 1..path.len() {
                         ln(d, screen_x(e, path[i - 1].x), screen_y(e, path[i - 1].y),
-                            screen_x(e, path[i].x), screen_y(e, path[i].y), 2.0, WARM)
+                            screen_x(e, path[i].x), screen_y(e, path[i].y),
+                            if e.route_kind == ed.BUS_TRUNK { 3.5 } else { 2.0 },
+                            if e.route_kind >= ed.BUS_TRUNK { BLUE } else { WARM })
+                    }
+                    for i in 1..twin.len() {
+                        ln(d, screen_x(e, twin[i - 1].x), screen_y(e, twin[i - 1].y),
+                            screen_x(e, twin[i].x), screen_y(e, twin[i].y), 2.0, MINT)
                     }
                 }
             }
@@ -309,6 +326,7 @@ fn overlay(d: &mut Draw, e: &Editor) -> bool {
         }
     }
     canvas_theme = 0
+    electrical_feedback(d, e)
     selection_bar(d, e)
     if !draw_edit_overlay(d, e) { complete = false }
     gfx.pop_clip(d.r)

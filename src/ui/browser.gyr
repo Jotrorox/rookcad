@@ -2,6 +2,7 @@ use editor as ed
 use editor.Editor
 use circuit as c
 use symbols as sy
+use footprints as fp
 use gfx
 use fmt
 use str
@@ -129,8 +130,12 @@ fn browser_panel(d: &mut Draw, e: &Editor) {
     else { mono(d, start, f.y + 71.0, 13.0, &b.query, FG, false) }
     rect(d, start + caret + 1.0, f.y + 58.0, 1.0, 16.0, 0.0, MINT)
     gfx.pop_clip(d.r)
+    if !functions {
+        symbol_tabs(d, e, f.x + 16.0, f.y + 92.0, f.split - 32.0, b.scope, false)
+    }
+    let top: f32 = if functions { 96.0 } else { ed.BROWSER_ROWS }
     for i in first..(first + f.rows).min(n) {
-        let y = f.y + 96.0 + (i - first) as f32 * 42.0
+        let y = f.y + top + (i - first) as f32 * 42.0
         let active = i == b.row
         let hot = e.my >= y && e.my < y + 42.0 && e.mx >= f.x && e.mx < f.x + f.split
         if hot || active { rect(d, f.x + 12.0, y, f.split - 24.0, 40.0, 5.0, if active { ACTIVE } else { HOVER }) }
@@ -142,14 +147,15 @@ fn browser_panel(d: &mut Draw, e: &Editor) {
             text(d, f.x + 24.0, y + 33.0, 11.5, c.role_name(c.terminal_role(&e.sheet, p, j)), MUTED)
         } else {
             let v = &db.entries[db.results[i]]
-            symbol_clip(d, f.x + 24.0, y + 17.0, f.split - 52.0, 13.5, &v.name, if active { MINT } else { FG })
-            symbol_clip(d, f.x + 24.0, y + 33.0, f.split - 52.0, 11.5, &db.libraries[v.library].name, MUTED)
+            symbol_star(d, e, ed.LIBRARY_ID + db.results[i], f.x + f.split - 32.0, y + 20.0)
+            symbol_clip(d, f.x + 24.0, y + 17.0, f.split - 80.0, 13.5, &v.name, if active { MINT } else { FG })
+            symbol_clip(d, f.x + 24.0, y + 33.0, f.split - 80.0, 11.5, &db.libraries[v.library].name, MUTED)
         }
     }
     if n > f.rows {
         let total = f.rows as f32 * 42.0
         let thumb = (total * f.rows as f32 / n as f32).max(12.0)
-        let y = f.y + 96.0 + (total - thumb) * first as f32 / (n - f.rows) as f32
+        let y = f.y + top + (total - thumb) * first as f32 / (n - f.rows) as f32
         rect(d, f.x + f.split - 7.0, y, 3.0, thumb, 1.5, MUTED)
     }
     if functions {
@@ -159,17 +165,27 @@ fn browser_panel(d: &mut Draw, e: &Editor) {
         if b.loaded {
             symbol_clip(d, x, f.y + 31.0, w - 26.0, 16.0, &b.id, FG)
             symbol_clip(d, x, f.y + 55.0, w, 12.5, &b.sample.description, MUTED)
-            let size = fmt.write(&mut buf, "{} pins     {} fields     {} alternatives", b.sample.pins.len(), b.sample.fields.len(), b.sample.alternates.len()).unwrap()
-            symbol_clip(d, x, f.y + 76.0, w, 12.0, &buf[0..size], BLUE)
-            symbol_preview(d, e, x, f.y + 94.0, w, f.h - 274.0)
+            let size = if b.footprint && b.footprint_error == fp.OK {
+                fmt.write(&mut buf, "{} pins    {} pads", b.sample.pins.len(), e.packages.model.pads.len()).unwrap()
+            } else { fmt.write(&mut buf, "{} pins    {} fields", b.sample.pins.len(), b.sample.fields.len()).unwrap() }
+            symbol_clip(d, x, f.y + 80.0, w - 178.0, 12.0, &buf[0..size], BLUE)
+            symbol_tabs(d, e, x + w - 170.0, f.y + 62.0, 170.0, if b.footprint { 1 } else { 0 }, true)
+            if !b.footprint { symbol_preview(d, e, x, f.y + 94.0, w, f.h - 274.0) }
+            else if b.footprint_error == fp.OK {
+                let _ = footprint_preview(d, e, x, f.y + 94.0, w, f.h - 274.0)
+            } else {
+                rect(d, x, f.y + 94.0, w, f.h - 274.0, 5.0, CANVAS)
+                let hint: &[u8] = if b.footprint_error == fp.MISSING_ID { "No default footprint" } else { fp.message(b.footprint_error) }
+                symbol_clip(d, x + 20.0, f.y + (f.h - 86.0) * 0.5, w - 40.0, 13.0, hint, MUTED)
+            }
             let line = f.y + f.h - 149.0
             let nu = fmt.write(&mut buf, "Unit {} / {}", b.unit, b.sample.units).unwrap()
             symbol_button(d, e, x, line - 18.0, 112.0, &buf[0..nu], false)
             let ns = fmt.write(&mut buf, "Style {} / {}", b.style, b.sample.styles).unwrap()
             symbol_button(d, e, x + 122.0, line - 18.0, 112.0, &buf[0..ns], false)
             symbol_button(d, e, x + w - 66.0, line - 18.0, 66.0, "Fit", false)
-            let fp: &[u8] = if b.sample.footprint.len() > 0 { &b.sample.footprint } else { "No default footprint" }
-            symbol_clip(d, x, line + 40.0, w, 12.0, fp, MUTED)
+            let package_name: &[u8] = if b.sample.footprint.len() > 0 { &b.sample.footprint } else { "No default footprint" }
+            symbol_clip(d, x, line + 40.0, w, 12.0, package_name, MUTED)
             if update {
                 let cnt = fmt.write(&mut buf, "{} added   {} removed   {} moved   {} changed", b.added, b.removed, b.moved, b.changed).unwrap()
                 symbol_clip(d, x, line + 64.0, w, 12.0, &buf[0..cnt], if b.moved + b.removed > 0 { WARM } else { MINT })
@@ -177,7 +193,11 @@ fn browser_panel(d: &mut Draw, e: &Editor) {
             symbol_button(d, e, f.x + f.w - 270.0, foot, 118.0, "Open editor", false)
             symbol_button(d, e, f.x + f.w - 142.0, foot, 122.0, if update { "Apply update" } else { "Place symbol" }, true)
         } else {
-            text(d, x, f.y + 68.0, 15.0, if b.scanning { "Reading symbol libraries…" } else { "No matching symbol" }, MUTED)
+            let hint: &[u8] = if b.scanning { "Reading symbol libraries…" }
+                else if b.scope == ed.FAVORITES && b.query.len() == 0 { "Star a library symbol to save it here" }
+                else if b.scope == ed.RECENT && b.query.len() == 0 { "No recent library symbols" }
+                else { "No matching symbol" }
+            text(d, x, f.y + 68.0, 15.0, hint, MUTED)
         }
         symbol_button(d, e, f.x + 18.0, foot, 126.0, "Open library…", false)
         symbol_button(d, e, f.x + 154.0, foot, 88.0, "Refresh", false)
@@ -205,8 +225,14 @@ fn browser_click(e: &mut Editor) -> u8 {
         else if x >= 154.0 && x < 242.0 { return ed.SYMBOL_SCAN }
         else if x >= 252.0 && x < 356.0 && e.browser.source.len() > 0 { return ed.SYMBOL_BUILTINS }
     } else if x < f.split {
-        if y >= 96.0 && y < 96.0 + f.rows as f32 * 42.0 {
-            ed.browser_pick(e, ed.browser_first(e) + ((y - 96.0) / 42.0) as usize)
+        let top: f32 = if functions { 96.0 } else { ed.BROWSER_ROWS }
+        if !functions && y >= 92.0 && y < 120.0 && x >= 16.0 && x < f.split - 16.0 {
+            ed.browser_scope(e, ((x - 16.0) * 3.0 / (f.split - 32.0)) as u8)
+        } else if y >= top && y < top + f.rows as f32 * 42.0 {
+            let at = ed.browser_first(e) + ((y - top) / 42.0) as usize
+            if !functions && at < ed.browser_total(e) && x >= f.split - 50.0 {
+                ed.toggle_favorite(e, ed.LIBRARY_ID + e.browser.catalog.results[at])
+            } else { ed.browser_pick(e, at) }
         }
     } else if functions {
         if y >= 84.0 && e.browser.row < e.browser.matches.len() {
@@ -224,10 +250,13 @@ fn browser_click(e: &mut Editor) -> u8 {
                 }
             }
         }
+    } else if y >= 62.0 && y < 90.0 && x >= f.w - 190.0 && x < f.w - 20.0 {
+        ed.browser_footprint(e, x >= f.w - 105.0)
     } else if y >= f.h - 167.0 && y <= f.h - 135.0 {
         if x < f.split + 132.0 { ed.browser_preview(e, false, false) }
         else if x >= f.split + 142.0 && x < f.split + 254.0 { ed.browser_preview(e, true, false) }
-        else if x >= f.w - 86.0 { e.browser.zoom = 1.0
+        else if x >= f.w - 86.0 { ed.package_fit(e)
+            e.browser.zoom = 1.0
             e.browser.px = 0.0
             e.browser.py = 0.0 }
     }

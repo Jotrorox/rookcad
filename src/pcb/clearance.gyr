@@ -1,0 +1,179 @@
+use interchange.preview as pv
+use math.scalar64 as math
+
+// Distances in mm. The outline is a cut on its centreline, independent
+// of the width KiCad uses to display it.
+pub const CLEARANCE: f64 = 0.2
+pub const MIN_WIDTH: f64 = 0.1
+const TOL: f64 = 0.0000005
+
+// Every copper primitive is a segment or an oriented rectangle swept by
+// a disc. This also covers oval, roundrect and rotated rectangular pads.
+struct Shape {
+    vertices: [pv.XY; ..4], radius: f64, bounds: pv.Bounds,
+    layers: u8, net: usize, foot: usize, pad: bool, body: bool,
+}
+
+fn pad_layers(p: &pv.Contact) -> u8 {
+    if p.drill_x > 0.0 || p.foot == pv.NO { 3 }
+    else if p.back { pv.BACK } else { pv.FRONT }
+}
+
+fn trace_shape(t: pv.Line) -> Shape {
+    let edge = t.kind == pv.EDGE
+    let r: f64 = if edge { 0.0 } else { t.width * 0.5 }
+    var box = pv.box_at(t.a)
+    pv.include(&mut box, t.a, r)
+    pv.include(&mut box, t.b, r)
+    Shape { vertices: [t.a, t.b], radius: r, bounds: box, layers: t.kind, net: t.net, foot: pv.NO, pad: false, body: false }
+}
+
+fn pad_shape(p: &pv.Contact) -> Shape {
+    let (sn, cs) = math.sincos_f64(p.angle)
+    let w = p.width * 0.5 - p.radius
+    let h = p.height * 0.5 - p.radius
+    var pts: [pv.XY; ..4] = []
+    for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
+        pts.push(pv.xy(p.at.x + cs * x + sn * y, p.at.y - sn * x + cs * y)).unwrap()
+    }
+    if w <= 0.0 || h <= 0.0 { pts = [pts[0], pts[2]] }
+    var bounds = pv.box_at(p.at)
+    for q in &pts { pv.include(&mut bounds, q, p.radius) }
+    Shape { vertices: pts, radius: p.radius, bounds: bounds, layers: pad_layers(p), net: p.net, foot: p.foot, pad: true, body: false }
+}
+
+fn separation(a: pv.XY, b: pv.XY) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    x * x + y * y
+}
+
+fn contains_point(s: &Shape, p: pv.XY) -> bool {
+    if s.vertices.len() != 4 { return false }
+    for i in 0..4 {
+        let a = s.vertices[i]
+        let b = s.vertices[(i + 1) % 4]
+        if (b.x - a.x) * (p.y - a.y) < (b.y - a.y) * (p.x - a.x) { return false }
+    }
+    true
+}
+
+struct Gap { at: pv.XY, size: f64 }
+
+fn closer(g: &mut Gap, p: pv.XY, a: pv.XY, b: pv.XY) {
+    let u = b.x - a.x
+    let v = b.y - a.y
+    let t = (((p.x - a.x) * u + (p.y - a.y) * v) / (u * u + v * v).max(0.000000000000000000000001)).min(1.0).max(0.0)
+    let q = pv.xy(a.x + t * u, a.y + t * v)
+    let sq = separation(p, q)
+    if sq < g.size {
+        g.size = sq
+        g.at = pv.xy((p.x + q.x) * 0.5, (p.y + q.y) * 0.5)
+    }
+}
+
+// Report the closest point for a DRC marker, including mid-segment
+// intersections where no endpoint of either primitive is near the other.
+fn gap(a: &Shape, b: &Shape) -> Gap {
+    let r = a.radius + b.radius
+    if contains_point(a, b.vertices[0]) { return Gap { at: b.vertices[0], size: -r } }
+    if contains_point(b, a.vertices[0]) { return Gap { at: a.vertices[0], size: -r } }
+    var g = Gap { at: a.vertices[0], size: 1000000000000000000.0 }
+    let n = a.vertices.len()
+    let m = b.vertices.len()
+    for i in 0..n {
+        let p = a.vertices[i]
+        let q = a.vertices[(i + 1) % n]
+        let u = q.x - p.x
+        let v = q.y - p.y
+        for j in 0..m {
+            let x = b.vertices[j]
+            let y = b.vertices[(j + 1) % m]
+            let s = y.x - x.x
+            let t = y.y - x.y
+            let det = u * t - v * s
+            if det.abs() > 0.000000000000000001 {
+                let f = ((x.x - p.x) * t - (x.y - p.y) * s) / det
+                let h = ((x.x - p.x) * v - (x.y - p.y) * u) / det
+                if f >= 0.0 && f <= 1.0 && h >= 0.0 && h <= 1.0 {
+                    return Gap { at: pv.xy(p.x + f * u, p.y + f * v), size: -r }
+                }
+            }
+            closer(&mut g, p, x, y)
+            closer(&mut g, x, p, q)
+        }
+    }
+    g.size = g.size.sqrt() - r
+    g
+}
+
+fn close_boxes(a: pv.Bounds, b: pv.Bounds) -> bool {
+    a.x <= b.u + CLEARANCE && b.x <= a.u + CLEARANCE &&
+    a.y <= b.v + CLEARANCE && b.y <= a.v + CLEARANCE
+}
+
+fn on_route(t: pv.Line, pad: &Shape) -> bool {
+    if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.INNER { return false }
+    if t.kind == pv.INNER {
+        if pad.layers != 3 { return false }
+    } else if (t.kind & pad.layers) == 0 { return false }
+    let path = trace_shape(t)
+    close_boxes(path.bounds, pad.bounds) && gap(&path, pad).size <= TOL
+}
+
+pub fn attached(d: &Design, id: usize) -> bool {
+    if id >= d.map.parts.len() { return false }
+    let f = &d.map.parts[id]
+    for i in f.first..f.end {
+        let pad = pad_shape(&d.map.pads[i])
+        for t in &d.map.lines { if on_route(t, &pad) { return true } }
+        for t in &d.tracks { if on_route(t, &pad) { return true } }
+    }
+    false
+}
+
+// A single, closed, convex four-sided fabrication outline identifies a
+// component body. Ignore complex artwork and avoid treating the selection
+// rectangle or protruding pads as a component courtyard.
+fn package_body(m: &pv.BoardMap, id: usize) -> Option<Shape> {
+    let f = &m.parts[id]
+    var points: [pv.XY; ..4] = []
+    var end = f.at
+    for i in f.line_start..f.line_end {
+        let t = m.lines[i]
+        if t.kind != pv.BODY { continue }
+        if points.len() == 4 || (points.len() > 0 && !near(end, t.a)) { return None }
+        points.push(t.a).unwrap()
+        end = t.b
+    }
+    if points.len() != 4 || !near(end, points[0]) { return None }
+    var box = pv.box_at(points[0])
+    var turn: f64 = 0.0
+    for i in 0..4 {
+        let a = points[i]
+        let b = points[(i + 1) % 4]
+        let q = points[(i + 2) % 4]
+        let cross = (b.x - a.x) * (q.y - b.y) - (b.y - a.y) * (q.x - b.x)
+        if cross.abs() < TOL || turn * cross < 0.0 { return None }
+        turn = cross
+        pv.include(&mut box, a, 0.0)
+    }
+    if turn < 0.0 { points = [points[0], points[3], points[2], points[1]] }
+    Some(Shape { vertices: points, radius: 0.0, bounds: box, layers: if f.back { pv.BACK } else { pv.FRONT },
+        net: 0, foot: id, pad: false, body: true })
+}
+
+// Separating axis test for rotated bodies. Abutting edges are allowed.
+fn separated(a: &Shape, b: &Shape) -> bool {
+    for i in 0..4 {
+        let p = a.vertices[i]
+        let q = a.vertices[(i + 1) % 4]
+        var outside = true
+        for v in &b.vertices {
+            if (q.x - p.x) * (v.y - p.y) - (q.y - p.y) * (v.x - p.x) > TOL { outside = false
+                break }
+        }
+        if outside { return true }
+    }
+    false
+}

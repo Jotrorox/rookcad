@@ -30,6 +30,10 @@ Each paste, fill or replacement is one undo step. Invalid data, a duplicate refe
 
 ## Selection and arrangement
 
+Point at a component to highlight its body. At overview zoom a callout
+shows the reference and value. Zoom in and point at a field to underline
+the text that a drag or double-click will target.
+
 Right-click a symbol, a wire or empty space for actions at that location. Use the arrow keys and Enter to choose an action, or Escape to dismiss the menu. Drag with the right button to pan. During wiring or a move, right-click still cancels the gesture.
 
 Corner marks show the selected component. Rings mark a selected wire's endpoints. The floating toolbar at the bottom of the canvas changes with the selection. For multiple symbols, **Align X** puts centers in one column and **Align Y** puts them in one row. Dashed guides show exact alignment with nearby component centers while placing or dragging. They leave the snap grid and grab point unchanged.
@@ -48,17 +52,29 @@ Use the alignment commands on two or more symbols and distribution on three or m
 
 Press **W** to draw a wire and **Shift+Space** to change its angle. The status bar shows **Wire 90°**, **Wire 45°** or **Wire free**. Space swaps the order of the two legs of a bend. In free mode each click adds one straight segment. A route can mix all three modes. Backspace removes the last click and Enter finishes the route as a single undo step. **Cycle wire routing angle** also appears in Commands and can be bound to a shortcut. Save preferences to keep the current mode for future sessions.
 
-In 90° mode the preview tries the preferred elbow, the opposite elbow and short detours around symbol bodies. The search handles up to two turns per click. A red preview means you should add a waypoint or change the angle. Backspace removes the entire last section, including automatic turns. The 45° and free modes follow your explicit geometry.
+In 90° mode the preview tries both elbows, short detours and then a path between multiple obstacles. A near-horizontal or near-vertical wire snaps to its starting axis within six logical pixels. A red preview means you should add a waypoint or change the angle. Backspace removes the entire last section, including automatic turns. The 45° and free modes follow your explicit geometry.
+
+Before adding a segment, press **Tab** to cycle between a single wire, a parallel pair, a bus trunk and a bus entry. **Shift+Tab** flips the side of a pair. Each pair, trunk or entry takes two clicks and one undo step. See [Routing wires and buses](routing.md) for examples and limits.
 
 - End a wire on a single conductor to make a T. The green dot previews the contact. Crossing two interiors keeps them insulated. At a red crossing, right-click to cancel wiring, then right-click the crossing and choose **Join crossing**. Use **Separate crossing** to reverse it.
-- Place a two-pin symbol with both terminals on one continuous wire to insert it in series. Two green rings preview the cut. The editor leaves the conductor intact and rejects insertion across an intervening branch or label. Undo restores the original wire in one step.
+- Place a two-pin symbol with both terminals on one continuous wire to insert it in series. Both pins can snap to a straight off-grid wire up to six logical pixels away, limited to half a grid step. Two green rings preview the cut. The editor leaves the conductor intact and rejects insertion across an intervening branch or label. Undo restores the original wire in one step.
 - A red ring during a connected drag warns about possible pin contact with another net. The full connectivity check runs on drop. Moving several components together carries unbranched wire runs between their pins, including bends.
 
 Drag a wire segment to slide it perpendicular to its direction. Drag near a free end or a bend to reposition it. **Add wire jog** and **Add opposite wire jog** offset a section of a selected wire by two grid steps in either direction. An angled jog needs two distinct interior points on the nanometre grid. Choose the middle segment and run **Remove wire jog** to restore a straight path. **Flip wire bend** switches an isolated elbow to the opposite corner. Pins and branches constrain which bends can move. Connected moves are checked against the original pin connectivity. Escape cancels an active drag or pending check. F4 repeats the most recent repeatable tool, arrangement or duplicate operation. This includes drawing lines, arrows, shapes, text and text boxes.
 
-When you drag a single component, the nearest free right-angle bend on each lead slides with its pin. The wire straightens when the pin lines up again. A two-turn detour that matches the automatic route can straighten once the obstacle clears. Bends at labels, other pins and branches stay fixed.
+When you drag a single component, the nearest free right-angle bend on each lead slides with its pin. The wire straightens when the pin lines up again. A detour that matches the automatic route can straighten once the obstacle clears. Bends at labels, other pins and branches stay fixed.
 
 ## Placing component fields
+
+The placement preview tries to keep the new reference and value together
+in clear space around the symbol. It checks nearby components, captions
+and wires. Existing parts and manually positioned fields stay in place.
+If every position is blocked, the original field positions are retained.
+Repeat placement calculates the spacing again for each new component.
+
+New net labels prefer horizontal text and try other directions to avoid
+nearby objects. The first value edit checks the new text's width. Press
+**R** while placing to choose a direction and keep it through that edit.
 
 At a readable zoom, drag any visible field separately from its component.
 The initial grab point stays under the pointer. Double-click to edit the

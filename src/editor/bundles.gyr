@@ -1,0 +1,151 @@
+use circuit as c
+use circuit.{Point, same}
+use drawing as dr
+
+pub const SINGLE_WIRE: u8 = 0
+pub const PARALLEL_WIRES: u8 = 1
+pub const BUS_TRUNK: u8 = 2
+pub const BUS_TAP: u8 = 3
+
+fn cycle_bundle(e: &mut Editor, reverse: bool) {
+    if e.bends.len() != 0 { note(e, "Press Enter to finish this wire first")
+        return }
+    e.note.clear()
+    if reverse && e.route_kind == PARALLEL_WIRES {
+        e.reverse_pair = !e.reverse_pair
+    } else {
+        e.route_kind = (e.route_kind + 1) % 4
+        if e.route_kind == BUS_TRUNK { e.start = None }
+    }
+}
+
+// Include wires and component pins close to both ends of a generated
+// path. Long detours and spans outside the working area use a full scan.
+fn lane_clear(e: &Editor, path: &c.Route) -> bool {
+    if path.len() < 2 { return false }
+    var lo = path[0]
+    var hi = path[0]
+    for q in path {
+        lo = c.nm(lo.x.min(q.x), lo.y.min(q.y))
+        hi = c.nm(hi.x.max(q.x), hi.y.max(q.y))
+    }
+    if hi.x - lo.x + hi.y - lo.y > 512 * c.GRID { return c.lane_clear(&e.sheet, path, None) }
+    let ids = nearby(e, c.units(lo.x) - 7.0, c.units(lo.y) - 7.0, c.units(hi.x) + 7.0, c.units(hi.y) + 7.0)
+    c.lane_clear(&e.sheet, path, Some(ids))
+}
+
+// A trunk can meet an existing trunk at either segment's endpoint.
+// Perpendicular interior crossings stay independent. A point query
+// (a == b) finds the group under one end of an entry.
+fn bus_group(e: &Editor, a: Point, b: Point, initial: u64) -> Option<u64> {
+    let line = c.Wire { uid: 0, a: a, b: b }
+    let query = same(a, b)
+    let far = (a.x - b.x).abs() + (a.y - b.y).abs() > 512 * c.GRID
+    let local: Option<&[usize]> = if far { None } else { Some(nearby(e, c.units(a.x.min(b.x)), c.units(a.y.min(b.y)),
+        c.units(a.x.max(b.x)), c.units(a.y.max(b.y)))) }
+    let n = if let Some(ids) = local { ids.len() } else { e.sheet.parts.len() }
+    var group = initial
+    for i in 0..n {
+        let id = if let Some(ids) = local { ids[i] } else { i }
+        if id >= c.PARTS { continue }
+        let p = &e.sheet.parts[id]
+        if dr.bus_item(p) != dr.BUS_RUN { continue }
+        let (u, v) = match c.bus_segment(&e.sheet, p) { Some(span) => span, None => continue }
+        let old = c.Wire { uid: 0, a: u, b: v }
+        if !c.on(old, a) && (query || (!c.on(old, b) && !c.on(line, u) && !c.on(line, v))) { continue }
+        if !query && c.side_of(a, b, u) == 0 && c.side_of(a, b, v) == 0 &&
+            (c.interior(line, u) || c.interior(line, v) || c.interior(old, a) || c.interior(old, b) ||
+                (c.on(old, a) && c.on(old, b))) { return None }
+        if p.locked || p.group == 0 || (group != 0 && group != p.group) { return None }
+        group = p.group
+    }
+    Some(group)
+}
+
+fn bus_route_group(e: &Editor, path: &c.Route) -> Option<u64> {
+    if e.route_kind == BUS_TAP {
+        let x = match bus_group(e, path[0], path[0], 0) { Some(g) => g, None => return None }
+        let y = match bus_group(e, path[1], path[1], 0) { Some(g) => g, None => return None }
+        if (x == 0) == (y == 0) { return None }
+        let end = if x == 0 { path[0] } else { path[1] }
+        if wire_target(e, end) != 0 { return None }
+        return Some(x.max(y))
+    }
+    var group: u64 = 0
+    for i in 1..path.len() {
+        group = match bus_group(e, path[i - 1], path[i], group) { Some(g) => g, None => return None }
+    }
+    Some(group)
+}
+
+// A pair, trunk or entry is one two-click gesture. Build the exact same
+// paths for the canvas and the eventual transaction.
+pub fn bundle_paths(e: &Editor, a: Point, b: Point) -> (c.Route, c.Route) {
+    if same(a, b) { return ([], []) }
+    if e.route_kind == BUS_TAP {
+        let tap: c.Route = [a, b]
+        if (a.x - b.x).abs() != (a.y - b.y).abs() || bus_route_group(e, &tap).is_none() { return ([], []) }
+        return (tap, [])
+    }
+    let path = wire_path(e, a, b, e.vertical, c.ORTHOGONAL, false)
+    if path.len() == 0 { return ([], []) }
+    if e.route_kind == BUS_TRUNK {
+        if bus_route_group(e, &path).is_none() { return ([], []) }
+        return (path, [])
+    }
+    let pitch = if e.reverse_pair { -e.sheet.grid } else { e.sheet.grid }
+    let twin = c.parallel_path(&path, pitch)
+    if !lane_clear(e, &path) || !lane_clear(e, &twin) { return ([], []) }
+    (path, twin)
+}
+
+fn place_bus(e: &mut Editor, path: &c.Route) -> bool {
+    var group = match bus_route_group(e, path) { Some(g) => g, None => return false }
+    if group == 0 { group = c.fresh() }
+    let tap = e.route_kind == BUS_TAP
+    var line = dr.spec(dr.LINE)
+    line.style.color = 0x78BAFF
+    line.style.width = if tap { 203200 } else { 304800 }
+    for i in 1..path.len() {
+        let a = path[i - 1]
+        let b = path[i]
+        line.delta = c.nm(b.x - a.x, b.y - a.y)
+        var item = match dr.make(&mut e.sheet, &line, c.fresh(), a) { Some(p) => p, None => return false }
+        item.value.clear()
+        item.value.extend(dr.bus_tag(if tap { dr.BUS_ENTRY } else { dr.BUS_RUN }))
+        item.group = group
+        if !c.place(&mut e.sheet, item) { return false }
+    }
+    true
+}
+
+fn bundle_commit(e: &mut Editor, a: Point, b: Point) {
+    let (path, twin) = bundle_paths(e, a, b)
+    if path.len() == 0 {
+        note(e, match e.route_kind {
+            BUS_TAP => "Use a 45° entry with one end on an unlocked bus.",
+            BUS_TRUNK => "Choose a clear path on a single unlocked bus.",
+            _ => "No clearance for both wires. Shift+Tab flips the pair.",
+        })
+        return
+    }
+    if e.route_kind == PARALLEL_WIRES {
+        if !c.apply_path(&mut e.sheet, &path) || !c.apply_path(&mut e.sheet, &twin) { commit(e, false)
+            return }
+        // Check the final electrical graph too. Existing connections
+        // elsewhere on the sheet could short the two lanes together.
+        var graph = c.graph()
+        c.update_graph(&mut graph, &e.sheet)
+        if c.graph_net(&mut graph, path[0]) == c.graph_net(&mut graph, twin[0]) {
+            rollback(e)
+            note(e, "These endpoints would join both wires of the pair.")
+            return
+        }
+        c.simplify(&mut e.sheet)
+    } else if !place_bus(e, &path) {
+        commit(e, false)
+        return
+    }
+    commit(e, true)
+    e.start = None
+}

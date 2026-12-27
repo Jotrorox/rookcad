@@ -1,9 +1,10 @@
 # RookCAD
 
-RookCAD is a native schematic editor written in [Gyr](https://github.com/Jotrorox/gyr).
+RookCAD is a native schematic and PCB editor written in [Gyr](https://github.com/Jotrorox/gyr).
 It supports hierarchical designs, reusable sheets, electrical checks,
 symbol and footprint libraries, circuit simulation and manufacturing
-documents. It exchanges schematics and board changes with KiCad.
+documents. Its PCB workspace opens KiCad boards for footprint placement,
+two-layer routing and local clearance checks.
 
 ## Build and run
 
@@ -37,9 +38,11 @@ signed for local use on macOS 14 or later. Launch it with
 `open build/RookCAD.app`.
 
 Press **Cmd+K** on macOS or **Ctrl+K** elsewhere to search commands.
-**A** opens the symbol sidebar, **W** starts a wire and **Shift+Space**
-switches between 90°, 45° and free-angle wiring. **I** lists electrical
-checks and **Home** fits the sheet. Use **Project navigator** for sheets,
+**A** opens the symbol sidebar. Use **Shift+A** for the full browser with
+symbol and footprint previews. **W** starts a wire. **Tab** cycles between
+single wires, pairs, buses and entries. **Shift+Space** switches between
+90°, 45° and free-angle wiring. Click a warning on the sheet to inspect it
+or use **I** to list checks. **Home** fits the sheet. Use **Project navigator** for sheets,
 nets, components, ports, checks, exclusions and [rules](docs/hierarchy.md#rules-and-checks).
 In a project, the footer
 shows separate results for the active sheet and the whole circuit.
@@ -47,6 +50,9 @@ shows separate results for the active sheet and the whole circuit.
 ## Try a design
 
 - The [3.3 V supply](examples/supply.rooksch) is a small single sheet.
+- The [Signal link PCB](examples/layout/signal-link.kicad_pcb) has three
+  connections left to route. Open it with **File → Open PCB layout…** and
+  follow the [layout exercise](docs/pcb.md).
 - The [filter project](examples/hierarchy/blocks.rookpro) has two instances
   of one filter, different resistor values and a bus with four signals.
 - The [STM32F405 exercise](examples/controller/README.md) includes USB-C,
@@ -62,6 +68,7 @@ rules before layout. A generated PCB is an unrouted placement draft.
 ```sh
 ./rookcad --check examples/supply.rooksch
 ./rookcad --project-check examples/hierarchy/blocks.rookpro
+./rookcad examples/layout/signal-link.kicad_pcb
 ./rookcad --project-bundle examples/hierarchy/blocks.rookpro filter-board
 ./rookcad --release examples/controller/f405.rooksch controller-docs examples/controller/assembly.json
 ./rookcad --help
@@ -76,6 +83,8 @@ a pin list, a JSON netlist and a manifest.
 | Workflow | Guide |
 | --- | --- |
 | Place, wire, annotate and edit fields | [Editor](docs/editor-guide.md) · [Bulk editing and shortcuts](docs/productivity.md) |
+| Route schematic wires, pairs and buses | [Routing](docs/routing.md) |
+| Place footprints and route copper | [PCB layout and checks](docs/pcb.md) |
 | Define components and assign packages | [Symbol editor](docs/symbols.md) · [Footprint checks](docs/footprints.md) |
 | Organize and verify a circuit | [Projects, buses and constraints](docs/hierarchy.md) · [Project component table](docs/hierarchy.md#project-component-table) · [Electrical rules](docs/electrical-rules.md) |
 | Exchange design changes | [KiCad import, project updates, PCB comparisons and cross-probing](docs/interchange.md) |
@@ -96,6 +105,8 @@ ROOKCAD_TEST_BIN="$PWD/rookcad" .gyr/compiler/build/gyr test --locked --until 18
 To [compare the imported pin connections](docs/interchange.md#compare-imported-connectivity)
 against KiCad's XML export, run `python3 tools/check-kicad.py examples/exchange`
 with `kicad-cli` on your path.
+Run `python3 tools/check-kicad-pcb.py --rookcad ./rookcad` with KiCad 10 and
+its footprint libraries installed to verify PCB updates after reannotation.
 
 The GPU checks need a graphics session. See [performance tests](docs/performance.md)
 for larger sheets and timing runs. The [original specification](docs/schematic-editor.md)

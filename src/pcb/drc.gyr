@@ -1,0 +1,186 @@
+use interchange.preview as pv
+use collections.vec
+
+// The first nodes correspond exactly to map.pads. Track segments and board
+// edges follow. Keep each electrical island independent until copper touches.
+fn island(parent: &mut [usize], id: usize) -> usize {
+    var i = id
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, reason: &[u8]) {
+    if r.issues.len() >= 4096 || !r.issues.try_reserve(1) { r.partial = true
+        return }
+    r.issues.push(Issue { at: at, reason: reason, net: net })
+}
+
+fn check_pair(a: &Shape, b: &Shape, r: &mut Analysis) -> bool {
+    let edge = a.layers == pv.EDGE || b.layers == pv.EDGE
+    if edge && a.layers == b.layers { return false }
+    if !edge && (a.layers & b.layers) == 0 { return false }
+    if !close_boxes(a.bounds, b.bounds) { return false }
+    if a.body || b.body {
+        if a.body && b.body && !separated(a, b) && !separated(b, a) {
+            let at = pv.xy((a.bounds.x.max(b.bounds.x) + a.bounds.u.min(b.bounds.u)) * 0.5,
+                (a.bounds.y.max(b.bounds.y) + a.bounds.v.min(b.bounds.v)) * 0.5)
+            report_issue(r, at, 0, "Footprint bodies overlap")
+        }
+        return false
+    }
+    let g = gap(a, b)
+    if g.size >= CLEARANCE - TOL { return false }
+    if edge {
+        report_issue(r, g.at, a.net.max(b.net), "Copper too close to board edge")
+        return false
+    }
+    let contact = g.size <= TOL
+    if a.net == b.net && a.net != 0 {
+        if contact && a.pad && b.pad && a.foot != pv.NO && b.foot != pv.NO && a.foot != b.foot {
+            report_issue(r, g.at, a.net, "Footprint pads overlap")
+        }
+        return contact
+    }
+    if contact && a.net != 0 && b.net != 0 {
+        report_issue(r, g.at, a.net, "Short between different nets")
+    } else {
+        report_issue(r, g.at, a.net.max(b.net), "Copper clearance below 0.2 mm")
+    }
+    false
+}
+
+fn check_islands(shapes: &[Shape], parents: &mut [usize], r: &mut Analysis) {
+    var order: [usize; >..] = []
+    if !order.try_reserve(shapes.len()) { r.partial = true
+        return }
+    for i in 0..shapes.len() { order.push(i) }
+    vec.sort(&mut order, fn(i: usize, j: usize) -> bool { shapes[i].bounds.x < shapes[j].bounds.x })
+    // Sweep by left edge. Bound work for malformed boards with thousands
+    // of shapes superimposed at the origin and flag incomplete checks.
+    var budget: usize = 16000000
+    for i in 0..order.len() {
+        let a = order[i]
+        let right = shapes[a].bounds.u + CLEARANCE
+        for j in i + 1..order.len() {
+            let b = order[j]
+            if shapes[b].bounds.x > right { break }
+            if budget == 0 { r.partial = true
+                return }
+            budget -= 1
+            if check_pair(&shapes[a], &shapes[b], r) {
+                let x = island(parents, a)
+                let y = island(parents, b)
+                parents[x] = y
+            }
+        }
+    }
+}
+
+struct Pin { at: pv.XY, net: usize, root: usize, best: f64, next: usize, used: bool }
+
+fn airwire(r: &mut Analysis, a: Pin, b: Pin) {
+    r.air.push(pv.Line { a: a.at, b: b.at, net: a.net, kind: pv.FRONT, width: 0.0 })
+}
+
+// Prim's algorithm on pad centres with zero-cost links inside routed
+// islands. Keep the best endpoint per pin without allocating all pairs.
+fn connect_pins(pins: &mut [Pin], parents: &mut [usize], r: &mut Analysis) {
+    if pins.len() > 2048 {
+        // For giant power nets, chain the remaining islands in X order.
+        vec.sort(pins, fn(a: Pin, b: Pin) -> bool { a.at.x < b.at.x })
+        for i in 1..pins.len() {
+            let a = island(parents, pins[i - 1].root)
+            let b = island(parents, pins[i].root)
+            if a != b {
+                airwire(r, pins[i - 1], pins[i])
+                parents[a] = b
+            }
+        }
+        return
+    }
+    var cursor: usize = 0
+    for k in 0..pins.len() {
+        pins[cursor].used = true
+        let a = pins[cursor]
+        if k != 0 && pins[a.next].root != a.root { airwire(r, a, pins[a.next]) }
+        var best: f64 = 10000000000000000.0
+        var next = cursor
+        for i in 0..pins.len() {
+            if pins[i].used { continue }
+            let cost: f64 = if a.root == pins[i].root { -1.0 } else { separation(a.at, pins[i].at) }
+            if cost < pins[i].best {
+                pins[i].best = cost
+                pins[i].next = cursor
+            }
+            if pins[i].best < best {
+                next = i
+                best = pins[i].best
+            }
+        }
+        cursor = next
+    }
+}
+
+fn ratsnest(m: &pv.BoardMap, parents: &mut [usize], r: &mut Analysis) {
+    var pins: [Pin; >..] = []
+    if !pins.try_reserve(m.pads.len()) || !r.air.try_reserve(m.pads.len()) { r.partial = true
+        return }
+    for i in 0..m.pads.len() {
+        let p = &m.pads[i]
+        if p.net == 0 || p.foot == pv.NO { continue }
+        pins.push(Pin { at: p.at, net: p.net, root: island(parents, i), best: 10000000000000000.0, used: false, next: 0 })
+    }
+    vec.sort(&mut pins, fn(a: Pin, b: Pin) -> bool { a.net < b.net })
+    var start: usize = 0
+    while start < pins.len() {
+        var end = start + 1
+        while end < pins.len() && pins[end].net == pins[start].net { end += 1 }
+        if end > start + 1 { connect_pins(&mut pins[start..end], parents, r) }
+        start = end
+    }
+}
+
+fn check_outline(edges: &[pv.Line], at: pv.XY, net: usize, r: &mut Analysis) {
+    if edges.len() < 3 { return }
+    var inside = false
+    for edge in edges { if crosses_ray(at, edge) { inside = !inside } }
+    if !inside { report_issue(r, at, net, "Copper outside board outline") }
+}
+
+pub fn analyze(d: &Design, r: &mut Analysis) {
+    r.air.clear()
+    r.issues.clear()
+    r.partial = d.map.partial
+    var shapes: [Shape; >..] = []
+    var parents: [usize; >..] = []
+    var edges: [pv.Line; >..<] = []
+    let n = d.map.pads.len() + d.map.lines.len() + d.tracks.len()
+    if !shapes.try_reserve(n) || !parents.try_reserve(n) || !edges.try_reserve(d.map.edges) { r.partial = true
+        return }
+    for line in &d.map.lines { if line.kind == pv.EDGE { edges.push(line) } }
+    if edges.len() < 3 { r.partial = true }
+    if edges.len() * n > 16000000 { edges.clear()
+        r.partial = true }
+    for p in &d.map.pads {
+        shapes.push(pad_shape(&p))
+        check_outline(&edges, p.at, p.net, r)
+    }
+    for i in 0..d.map.lines.len() + d.tracks.len() {
+        let t = if i < d.map.lines.len() { d.map.lines[i] } else { d.tracks[i - d.map.lines.len()] }
+        if t.kind == pv.INNER { r.partial = true }
+        if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.EDGE { continue }
+        shapes.push(trace_shape(t))
+        if t.kind == pv.EDGE { continue }
+        if t.width < MIN_WIDTH - TOL { report_issue(r, t.a, t.net, "Track narrower than 0.1 mm") }
+        check_outline(&edges, t.a, t.net, r)
+    }
+    for i in 0..d.map.parts.len() {
+        if let Some(body) = package_body(&d.map, i) { shapes.push(body) }
+    }
+    for i in 0..shapes.len() { parents.push(i) }
+    check_islands(&shapes, &mut parents, r)
+    ratsnest(&d.map, &mut parents, r)
+}

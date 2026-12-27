@@ -1,0 +1,144 @@
+use pcb
+use interchange.preview as pv
+use str
+use os.temp
+use os.file
+use os.dir
+
+fn layout_fixture(data: &mut [u8; >..], numbered: bool) {
+    data.extend("(kicad_pcb ")
+    if numbered { data.extend("(version 20241229)(net 0 \"\")(net 5 \"GND\")") }
+    else { data.extend("(version 20260206)") }
+    let net: &[u8] = if numbered { "(net 5 \"GND\")" } else { "(net \"GND\")" }
+    data.extend("(footprint \"test:x\" (layer \"F.Cu\")(at 1.25 -2.54 90)")
+    data.extend("(property \"Reference\" \"R1\" (at 0 -3 90))(vendor_extension \"untouched\")")
+    data.extend("(fp_line(start 0 0)(end 2 0)(layer \"F.Fab\"))")
+    data.extend("(pad \"1\" smd rect (at 1 0 90)(size 1 1)(layers \"F.Cu\")")
+    data.extend(net)
+    data.extend("))(footprint \"test:y\" (layer \"F.Cu\")(locked yes)(at 18 2)")
+    data.extend("(property \"Reference\" \"J1\") (pad \"1\" smd rect (at 0 0)(size 1 1)(layers \"F.Cu\")")
+    data.extend(net)
+    data.extend("))(segment (start 40 20)  (end 50 30) (width 0.3)(layer \"B.Cu\")")
+    if numbered { data.extend("(net 5)") } else { data.extend(net) }
+    data.extend("))")
+}
+
+fn read_layout_file(path: &[u8], out: &mut [u8]) -> usize {
+    var f = file.open(path).unwrap()
+    let n = file.read_all(&mut f, out).unwrap()
+    file.close(f).unwrap()
+    n
+}
+
+#[test]
+fn editor_board_preserves_placement_and_copper() {
+    var d = pcb.design()
+    var copy = pcb.design()
+    for numbered in [false, true] {
+        var folder: [u8; >..] = []
+        temp.create_dir("rook-placement-", &mut folder).unwrap()
+        var path: [u8; >..] = []
+        path.extend(&folder)
+        path.extend("/input.kicad_pcb")
+        var dest: [u8; >..] = []
+        dest.extend(&folder)
+        dest.extend("/output.kicad_pcb")
+        var data: [u8; >..] = []
+        layout_fixture(&mut data, numbered)
+        file.write_all(&path, &data).unwrap()
+        assert(pcb.load(&mut d, &path))
+        assert(!d.dirty && d.map.parts.len() == 2 && d.map.lines.len() == 2)
+        assert(!pcb.locked(&d, 0) && pcb.locked(&d, 1))
+        assert(!pcb.preview_foot(&mut d, 1, pv.xy(0.0, 0.0)) && !pcb.move_foot(&mut d, 1, pv.xy(0.0, 0.0)))
+        assert(!pcb.move_foot(&mut d, 0, pv.xy(100000.0, 0.0)) && !d.dirty)
+        let old = d.map.parts[0].at
+        let q = pv.xy(5.5, 3.0)
+        assert(pcb.preview_foot(&mut d, 0, q))
+        assert(!d.dirty && d.map.parts[0].at.x == q.x && d.map.parts[0].at.y == q.y)
+        assert((d.map.pads[0].at.y - 2.0).abs() < 0.000001 && (d.map.pads[0].anchor.x - 5.5).abs() < 0.000001)
+        assert((d.map.parts[0].caption.unwrap().x - 2.5).abs() < 0.000001)
+        assert((d.map.lines[0].a.x - 5.5).abs() < 0.000001 && (d.map.lines[0].b.y - 1.0).abs() < 0.000001)
+        assert(d.map.lines[1].a.x == 40.0 && d.map.lines[1].b.y == 30.0)
+        assert(pcb.preview_foot(&mut d, 0, old) && !pcb.undo(&mut d, false))
+        assert(pcb.move_foot(&mut d, 0, q) && d.dirty)
+        assert(pcb.undo(&mut d, false) && !d.dirty && d.map.parts[0].at.y == old.y)
+        assert(pcb.undo(&mut d, true) && d.dirty && d.map.parts[0].at.x == q.x)
+        let r = pcb.plan(&d, 0, 1, pv.FRONT, 0.25, false)
+        assert(r.reason.len() == 0 && r.lines.len() == 1)
+        assert(pcb.add_tracks(&mut d, &r.lines) && d.tracks.len() == 1)
+        assert(!pcb.move_foot(&mut d, 0, old))
+        assert(!pcb.save(&mut d, &path) && d.dirty && str.eq(&d.path, &path))
+        var bytes: [u8; 4096] = undefined
+        let n = read_layout_file(&path, &mut bytes)
+        assert(str.eq(&bytes[0..n], &data))
+        assert(!pcb.load(&mut d, &dest) && d.tracks.len() == 1 && d.dirty)
+        // The original can go offline without invalidating the working copy.
+        file.remove(&path).unwrap()
+        assert(pcb.save(&mut d, &dest) && !d.dirty && str.eq(&d.path, &dest))
+        let size = read_layout_file(&dest, &mut bytes)
+        let output = &bytes[0..size]
+        assert(str.contains(output, "(at 5.5 3 90)") && str.contains(output, "(vendor_extension \"untouched\")"))
+        assert(str.contains(output, "(segment (start 40 20)  (end 50 30) (width 0.3)"))
+        assert(str.contains(output, if numbered { "(net 5) (uuid " } else { "(net \"GND\") (uuid " }))
+        assert(pcb.load(&mut copy, &dest) && copy.tracks.len() == 0 && copy.map.lines.len() == 3)
+        assert(copy.map.parts[0].at.x == 5.5 && copy.map.parts[0].at.y == 3.0)
+        let saved = copy.map.lines[2]
+        assert(saved.kind == pv.FRONT && saved.width == 0.25 && saved.net == copy.map.pads[0].net)
+        assert(saved.a.x == 5.5 && saved.a.y == 2.0 && saved.b.x == 18.0 && saved.b.y == 2.0)
+        assert(!pcb.move_foot(&mut copy, 0, old))
+        assert(pcb.undo(&mut d, false) && d.tracks.len() == 0 && d.dirty)
+        assert(pcb.undo(&mut d, true) && d.tracks.len() == 1 && !d.dirty)
+        assert(pcb.undo(&mut d, false) && pcb.move_foot(&mut d, 0, old))
+        assert(d.dirty && !pcb.undo(&mut d, true) && d.tracks.len() == 0)
+        dir.remove_all(&folder).unwrap()
+    }
+}
+
+#[test]
+fn editor_board_reopens_multi_segment_routes() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    assert(pcb.move_foot(&mut d, 2, pv.xy(111.75, 75.5)))
+    let pairs: [(usize, usize); 3] = [(0, 6), (7, 3), (1, 8)]
+    for (a, b) in pairs {
+        let path = pcb.plan(&d, a, b, pv.FRONT, 0.25, false)
+        assert(path.reason.len() == 0 && pcb.add_tracks(&mut d, &path.lines))
+    }
+    assert(d.tracks.len() == 5 && pcb.undo(&mut d, false) && d.tracks.len() == 4)
+    assert(pcb.undo(&mut d, false) && d.tracks.len() == 2)
+    assert(pcb.undo(&mut d, true) && pcb.undo(&mut d, true) && d.tracks.len() == 5)
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-route-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/edited.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(!d.dirty && d.tracks.len() == 0 && pcb.attached(&d, 2))
+    var check = pcb.analysis()
+    pcb.analyze(&d, &mut check)
+    assert(check.air.len() == 0 && check.issues.len() == 0 && !check.partial)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn editor_board_unassigned_tracks_and_vias_are_obstacles() {
+    var d = pcb.design()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-obstacles-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/input.kicad_pcb")
+    var data: [u8; >..] = []
+    data.extend("(kicad_pcb (version 20260206)(segment(start 0 0)(end 4 0)(width 0.4)(layer \"F.Cu\"))")
+    data.extend("(via(at 6 0)(size 1)(drill 0.5))(segment(start 8 0)(end 9 0)(width 0.3)(layer \"F.Cu\")(net \"A\")))")
+    file.write_all(&path, &data).unwrap()
+    assert(pcb.load(&mut d, &path))
+    assert(d.map.lines.len() == 2 && d.map.pads.len() == 1 && d.map.pads[0].net == 0)
+    assert(d.map.lines[0].net == 0 && d.map.lines[1].net == 1)
+    let xs: [f64; 2] = [2.0, 6.0]
+    for x in xs {
+        let t = pv.Line { a: pv.xy(x, -2.0), b: pv.xy(x, 2.0), net: 1, kind: pv.FRONT, width: 0.2 }
+        assert(!pcb.add_tracks(&mut d, &[t]) && !d.dirty)
+    }
+    dir.remove_all(&folder).unwrap()
+}

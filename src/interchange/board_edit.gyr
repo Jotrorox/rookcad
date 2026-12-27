@@ -1,0 +1,123 @@
+use interchange.preview as pv
+use circuit as c
+use handoff
+use sexpr as sx
+use str
+use collections.vec
+
+// A failed open must leave the current board and its undo history usable.
+// Parse and project into temporary storage before replacing either half.
+pub fn read_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], path: &[u8], r: &mut Report) -> bool {
+    var b = board()
+    if !read_board(&mut b, path, r) { return false }
+    var next = pv.empty()
+    if !geometry_map(&mut next, &b) || next.pads.len() < b.pads.len() ||
+        !original.try_reserve(b.src.data.len()) || !m.parts.try_reserve(next.parts.len()) ||
+        !m.pads.try_reserve(next.pads.len()) || !m.lines.try_reserve(next.lines.len()) ||
+        !m.names.try_reserve(next.names.len()) {
+        return fail(r, "Board exceeds the layout editor limits", "")
+    }
+    pv.reset(m)
+    vec.append(&mut m.parts, &next.parts)
+    vec.append(&mut m.lines, &next.lines)
+    vec.append(&mut m.names, &next.names)
+    vec.append(&mut m.pads, &next.pads)
+    m.bounds = next.bounds
+    m.edges = next.edges
+    m.partial = next.partial || sx.child(&b.src.tree, sx.ROOT, "zone") != sx.NONE
+    original.clear()
+    original.extend(&b.src.data)
+    true
+}
+
+fn board_nm(x: f64) -> i64 { (x * 1000000.0).round() as i64 }
+
+fn board_point(q: pv.XY) -> c.Point {
+    c.nm(board_nm(q.x), board_nm(q.y))
+}
+
+fn copper_bytes(out: &mut [u8; >..], b: &Board, t: pv.Line, uid: &[u8]) -> bool {
+    if t.net == 0 || t.net >= b.nets.len() || (t.kind != pv.FRONT && t.kind != pv.BACK) ||
+        !(t.width >= 0.000001 && t.width <= 30.0) || !out.try_reserve(800) { return false }
+    let a = board_point(t.a)
+    let z = board_point(t.b)
+    if !c.inside(a) || !c.inside(z) || c.same(a, z) { return false }
+    out.extend("\n\t(segment (start ")
+    mm(out, a.x)
+    out.push(32)
+    mm(out, a.y)
+    out.extend(") (end ")
+    mm(out, z.x)
+    out.push(32)
+    mm(out, z.y)
+    out.extend(") (width ")
+    mm(out, board_nm(t.width))
+    out.extend(") (layer ")
+    quote(out, if t.kind == pv.FRONT { "F.Cu" } else { "B.Cu" })
+    out.extend(") (net ")
+    if b.numeric { str.push_i64(out, b.nets[t.net].id as i64) }
+    else { quote(out, net_text(b, t.net)) }
+    out.extend(if b.version >= 20240101 { ") (uuid " } else { ") (tstamp " })
+    quote(out, uid)
+    out.extend("))")
+    true
+}
+
+// Only replace x and y tokens, preserving the original rotation, comments,
+// locked items, fields, nested graphics and all existing copper byte for byte.
+pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: &[u8], r: &mut Report) -> bool {
+    var b = board()
+    if !sx.parse(&mut b.src.tree, original) || !str.eq(sx.head(&b.src.tree, sx.ROOT), "kicad_pcb") ||
+        !parse_board(&mut b, r) || b.placements.len() != m.parts.len() || b.nets.len() != m.names.len() {
+        return fail(r, "Cannot verify the original board", "")
+    }
+    var edits = patches()
+    let t = &b.src.tree
+    for i in 0..m.parts.len() {
+        let v = &b.placements[i]
+        let q = board_point(m.parts[i].at)
+        if c.same(q, v.at) { continue }
+        if v.locked || !c.inside(q) { return fail(r, "Invalid footprint move", &v.reference) }
+        let at = sx.child(t, v.node, "at")
+        var data: [u8; >..] = []
+        if q.x != v.at.x {
+            mm(&mut data, q.x)
+            change(&mut edits, t, sx.nth(t, at, 1), &data)
+        }
+        if q.y != v.at.y {
+            let start = data.len()
+            mm(&mut data, q.y)
+            change(&mut edits, t, sx.nth(t, at, 2), &data[start..data.len()])
+        }
+    }
+    if tracks.len() > 0 {
+        var copper: [u8; >..] = []
+        let seed = bytes(1, original)
+        for i in 0..tracks.len() {
+            if !copper_bytes(&mut copper, &b, tracks[i], &handoff.object_uuid(seed, i as u64 + 1, 200)) {
+                return fail(r, "Cannot write this copper segment", "")
+            }
+        }
+        copper.push(10)
+        insert(&mut edits, t, sx.ROOT, &copper)
+    }
+    var copy = board()
+    if !patch_bytes(&mut edits, original, &mut copy.src.data) || !sx.parse(&mut copy.src.tree, &copy.src.data) ||
+        !parse_board(&mut copy, r) || copy.placements.len() != m.parts.len() || copy.pads.len() != b.pads.len() ||
+        copy.uses.len() != b.uses.len() + tracks.len() {
+        return fail(r, "Cannot verify the edited board", "")
+    }
+    for i in 0..m.parts.len() {
+        if !c.same(copy.placements[i].at, board_point(m.parts[i].at)) {
+            return fail(r, "Footprint position changed during export", &m.parts[i].reference)
+        }
+    }
+    for i in 0..tracks.len() {
+        let item = copy.uses[b.uses.len() + i]
+        if item.net != tracks[i].net || !str.eq(net_text(&copy, item.net), &m.names[item.net]) {
+            return fail(r, "Track changed net during export", "")
+        }
+    }
+    if !write_new(path, &copy.src.data) { return fail(r, "Choose a new writable output path", path) }
+    true
+}

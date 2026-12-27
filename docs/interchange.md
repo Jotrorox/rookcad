@@ -2,8 +2,8 @@
 
 RookCAD reads modern KiCad schematic and board files directly. Keep the
 originals. The file writers in this guide create new outputs and refuse
-existing paths. You only need KiCad for the optional independent checks and
-for board layout.
+existing paths. The independent verification steps use KiCad CLI. The
+import and review commands run directly in RookCAD.
 
 ## Try a complete review
 
@@ -126,7 +126,9 @@ setting, simulation exclusion or assigned component class.
 
 ## Start a board
 
-Use **Create KiCad PCB from assigned footprints** or run
+Choose **File → Create PCB layout…** to review the current sheet or
+project. Save the draft to open it in the [PCB editor](pcb.md). For a
+standalone sheet you can also run the following command.
 
 ```sh
 ./rookcad --create-pcb "$sample.kicad_sch" "$work/staged.kicad_pcb"
@@ -139,13 +141,18 @@ A new board requires every footprint and every conflict to be resolved.
 For a `.rooksch` or `.rookpro` input, new footprints include the hidden
 library ID and MPN fields used by the matching RookCAD schematic export.
 Creating a board directly from a KiCad schematic keeps its property set.
-The KiCad 10 draft uses a two-layer, 1.6 mm board setup. Define the outline,
-place the components and route the board in KiCad before manufacturing.
+The KiCad 10 draft uses a two-layer, 1.6 mm board setup. You can place
+footprints and route copper in RookCAD. Define the outline and verify the
+completed layout in KiCad before manufacturing.
 
 On a new board, unlabeled connections receive KiCad-style names based on
 pin functions and pad numbers. Isolated pins get individual `unconnected-`
-nets. During review, existing names for unlabeled connections stay in
-place when the pin groups agree. To try this on a larger design, follow
+nets. During reannotation, RookCAD reconstructs each affected generated
+name using the old PCB references. When the original name matches exactly
+and the pin groups agree, the ECO offers **Rename net** rows for the new
+references. Select those rows together with the corresponding **Reference**
+changes. Custom board names, intentionally unassigned pads and explicitly
+labeled nets keep their existing behavior. To try this on a larger design, follow
 the [STM32F405 example](../examples/controller/README.md) with the KiCad
 footprint libraries installed.
 
@@ -187,6 +194,39 @@ instance-specific reference, value, footprint, DNP, BOM and property
 overrides. This leaves shared drawings and sibling instances alone.
 Change port connections or net names in the schematic. A changed project,
 drawing, library or board can invalidate a pending review.
+
+## Verify physical continuity through reannotation
+
+With a built RookCAD executable, Python 3, KiCad 10 and its footprint
+libraries installed, run the following command from the repository root.
+
+```sh
+python3 tools/check-kicad-pcb.py
+```
+
+Add `--keep build/pcb-check` to retain the projects, board copies, KiCad
+position files and JSON reports in a new directory. The tool copies the
+examples before editing and lets KiCad save the first board in each pair.
+It exercises both ways to start layout.
+
+- The two-channel filter starts from a blank board saved by KiCad. An ECO
+  adds eight footprints. Resetting the project annotation changes four
+  references, including R201 to R2 in the second filter.
+- The STM32F405 project starts with **Create KiCad PCB**. Replacing U1
+  with U91 in the project changes the generated names on its anonymous
+  connections and isolated pads. The tool checks all 35 placements.
+
+For both projects the check requires an empty ECO and zero KiCad schematic
+parity issues before and after the edit, including warnings. It compares
+KiCad's placement exports, cross-probes a renamed pad by its new reference
+and checks its package UUID, instance, position and net. Applying the
+original references must recover KiCad's saved board byte for byte.
+
+Both checks passed with KiCad CLI 10.0.9. The example boards are unrouted
+and have no outline. Their reports still list unconnected items and an
+outline error. This check covers the command-line handoff and does not
+exercise KiCad's graphical **Update PCB from Schematic** dialog or
+establish manufacturing readiness.
 
 ## Import an entire schematic hierarchy
 

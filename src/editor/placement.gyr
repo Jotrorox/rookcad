@@ -1,0 +1,140 @@
+use circuit as c
+use circuit.{Point, Envelope, Part, Sheet, GRID, PARTS}
+
+fn overlap_box(a: Envelope, b: Envelope) -> bool {
+    a.low.x <= b.high.x && a.high.x >= b.low.x && a.low.y <= b.high.y && a.high.y >= b.low.y
+}
+
+fn label_box(p: &Part) -> Envelope {
+    // Match the canvas legend, including subscript and superscript runs.
+    let em: f64 = if p.kind == c.LABEL { 0.8 } else { 0.9 }
+    let v = c.signal_layout(p, c.signal_cells(p) * em * 0.62, em)
+    let k = GRID as f64
+    Envelope { low: c.nm((v.left * k).floor() as i64, (v.top * k).floor() as i64),
+        high: c.nm((v.right * k).ceil() as i64, (v.bottom * k).ceil() as i64) }
+}
+
+fn caption_conflict(s: &Sheet, p: &Part, box: Envelope) -> bool {
+    if c.signal_caption(p) && overlap_box(box, label_box(p)) { return true }
+    if p.kind == c.NOTE {
+        let v = Envelope { low: c.nm(p.at.x, p.at.y - GRID), high: c.nm(p.at.x + p.value.len() as i64 * GRID * 7 / 10, p.at.y + GRID / 3) }
+        return overlap_box(box, v)
+    }
+    let (a, b) = part_bounds(s, p)
+    if overlap_box(box, Envelope { low: a, high: b }) { return true }
+    if !c.physical(p.kind) {
+        if c.named(p.kind) && !c.signal_caption(p) {
+            let at = c.world(p, 0, if p.kind == c.GND { 3 } else { -2 })
+            let w = c.field_half_width(p, false)
+            let x = if at.x == p.at.x { at.x } else if at.x < p.at.x { at.x - w } else { at.x + w }
+            return overlap_box(box, Envelope { low: c.nm(x - w, at.y - GRID), high: c.nm(x + w, at.y + GRID / 2) })
+        }
+        return false
+    }
+    for k in 0..2 {
+        let item = c.field_layout(s, p, k)
+        if !item.anchor.hidden && (k == 0 || p.value.len() != 0) && overlap_box(box, c.display_bounds(s, p, &item)) { return true }
+    }
+    reserved_ink(s, p, box)
+}
+
+// Query only the area the text would occupy. Small sheets and oversized
+// property strings are cheaper to scan directly than to reindex or tile.
+fn room_for_text(e: &Editor, uid: u64, box: Envelope) -> bool {
+    if !c.inside(box.low) || !c.inside(box.high) { return false }
+    let s = &e.sheet
+    let n = s.parts.len() + s.wires.len()
+    let scan = n <= 128 || box.high.x - box.low.x > 256 * GRID || box.high.y - box.low.y > 256 * GRID
+    let local: Option<&[usize]> = if scan { None } else {
+        Some(nearby(e, c.units(box.low.x) - 24.0, c.units(box.low.y) - 12.0,
+            c.units(box.high.x) + 24.0, c.units(box.high.y) + 12.0))
+    }
+    let count = if let Some(ids) = local { ids.len() } else { n }
+    for i in 0..count {
+        let id = if let Some(ids) = local { ids[i] } else if i < s.parts.len() { i } else { PARTS + i - s.parts.len() }
+        if id >= PARTS {
+            if c.crosses_box(s.wires[id - PARTS], box.low, box.high) { return false }
+        } else {
+            let p = &s.parts[id]
+            if p.uid != uid && caption_conflict(s, p, box) { return false }
+        }
+    }
+    true
+}
+
+// Prefer horizontal reading order on a newly placed net label. Rotation
+// or mirroring explicitly chosen by the user always wins.
+fn orient_label(e: &Editor, p: &mut Part) {
+    let angles: [u8; 4] = [1, 3, 0, 2]
+    for turn in angles {
+        let old = p.turn
+        p.turn = turn
+        if room_for_text(e, p.uid, label_box(p)) { return }
+        p.turn = old
+    }
+}
+
+fn movable_caption(item: &c.FieldLayout) -> bool {
+    !item.anchor.hidden && !item.anchor.fixed && !item.style.manual
+}
+
+fn field_box(s: &Sheet, p: &Part, slot: usize) -> Option<Envelope> {
+    let v = c.field_layout(s, p, slot)
+    if !movable_caption(&v) || (slot == c.FIELD_VALUE && p.value.len() == 0) { return None }
+    Some(c.display_bounds(s, p, &v))
+}
+
+fn shift_caption(p: &Part, q: Point, d: Point) -> c.FieldAnchor {
+    c.position_field(p, c.nm(q.x + d.x, q.y + d.y))
+}
+
+fn reserved_ink(s: &Sheet, p: &Part, box: Envelope) -> bool {
+    for v in c.field_layouts(s, p) {
+        if v.slot >= c.FIELD_FOOTPRINT && !v.anchor.hidden && overlap_box(box, c.display_bounds(s, p, &v)) { return true }
+    }
+    false
+}
+
+// Translate the visible pair as a unit. Retain the native automatic
+// anchors when there is no conflict or no clear alternative. Never move a
+// previously placed part, or carry one placement's offsets into repeats.
+pub fn placement(e: &Editor) -> Part {
+    var p = e.ghost
+    if c.signal_caption(&p) && !e.label_oriented { orient_label(e, &mut p) }
+    if !c.physical(p.kind) || p.locked { return p }
+    let s = &e.sheet
+    let ra = field_box(s, &p, c.FIELD_REF)
+    let va = field_box(s, &p, c.FIELD_VALUE)
+    if ra.is_none() && va.is_none() { return p }
+    var box = if let Some(r) = ra { r } else { va.unwrap() }
+    if let Some(v) = va {
+        box.low = c.nm(box.low.x.min(v.low.x), box.low.y.min(v.low.y))
+        box.high = c.nm(box.high.x.max(v.high.x), box.high.y.max(v.high.y))
+    }
+    let (lo, hi) = part_bounds(s, &p)
+    let cx = (lo.x + hi.x - box.low.x - box.high.x) / 2
+    let cy = (lo.y + hi.y - box.low.y - box.high.y) / 2
+    let gap = GRID / 2
+    let left = c.nm(lo.x - gap - box.high.x, cy)
+    let right = c.nm(hi.x + gap - box.low.x, cy)
+    let top = c.nm(cx, lo.y - gap - box.high.y)
+    let bottom = c.nm(cx, hi.y + gap - box.low.y)
+    let portrait = hi.y - lo.y > hi.x - lo.x
+    let offsets = [c.nm(0, 0), if portrait { left } else { top }, if portrait { right } else { bottom },
+        if portrait { top } else { right }, if portrait { bottom } else { left },
+        c.nm(left.x, top.y), c.nm(right.x, top.y), c.nm(left.x, bottom.y), c.nm(right.x, bottom.y)]
+    for d in offsets {
+        let moved = Envelope { low: shift(box.low, d), high: shift(box.high, d) }
+        if overlap_box(moved, Envelope { low: lo, high: hi }) || reserved_ink(s, &p, moved) || !room_for_text(e, p.uid, moved) { continue }
+        if ra.is_none() || va.is_none() {
+            let other = c.field_layout(s, &p, if ra.is_none() { c.FIELD_REF } else { c.FIELD_VALUE })
+            if !other.anchor.hidden && (other.slot == c.FIELD_REF || p.value.len() > 0) && overlap_box(moved, c.display_bounds(s, &p, &other)) { continue }
+        }
+        if d.x == 0 && d.y == 0 { return p }
+        let (r, v) = c.caption_centers(s, &p)
+        if ra.is_some() { p.captions.reference = shift_caption(&p, r, d) }
+        if va.is_some() { p.captions.value = shift_caption(&p, v, d) }
+        break
+    }
+    p
+}

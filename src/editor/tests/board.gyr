@@ -1,0 +1,118 @@
+use editor as ed
+use interchange.preview as pv
+use pcb
+use win
+use win.{Event, Button, Key}
+
+fn load_layout(e: &mut ed.BoardWindow) {
+    e.scale = 2.0
+    assert(pcb.load(&mut e.layout.design, "examples/layout/signal-link.kicad_pcb"))
+    ed.board_begin(e)
+    assert(e.layout.active && !e.layout.design.dirty && e.layout.checks.air.len() == 3)
+}
+
+fn layout_key(e: &mut ed.BoardWindow, key: Key, ctrl: bool = false) -> u8 {
+    var mods = win.NO_MODS
+    mods.ctrl = ctrl
+    ed.board_event(e, Event.KeyDown { key: key, mods: mods, repeat: false })
+}
+
+fn layout_mouse(e: &mut ed.BoardWindow, q: pv.XY, down: bool) {
+    let (a, b) = pv.screen(e.layout.view, q)
+    let x = a * e.scale
+    let y = b * e.scale
+    let event = if down { Event.MouseDown { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS } }
+        else { Event.MouseUp { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS } }
+    assert(ed.board_event(e, event) == 0)
+}
+
+fn layout_click(e: &mut ed.BoardWindow, q: pv.XY) {
+    layout_mouse(e, q, true)
+    layout_mouse(e, q, false)
+}
+
+#[test]
+fn layout_drag_cancel_zoom_and_history() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let old = pv.xy(112.0, 76.0)
+    let moved = pv.xy(113.0, 75.0)
+    let (x, y) = pv.screen(e.layout.view, moved)
+    layout_mouse(&mut e, old, true)
+    assert(e.layout.selected == 2 && e.layout.drag)
+    let _ = ed.board_event(&mut e, Event.MouseMove { x: x * 2.0, y: y * 2.0 })
+    assert(e.layout.design.map.parts[2].at.x == moved.x && !e.layout.design.dirty)
+    let _ = ed.board_event(&mut e, Event.Focus(false))
+    assert(!e.layout.drag && e.layout.design.map.parts[2].at.x == old.x && !e.layout.design.dirty)
+    let z = e.layout.view.zoom
+    let _ = ed.board_event(&mut e, Event.Scroll { dx: 0.0, dy: 1.0, precise: false })
+    let q = ed.board_point(&e)
+    assert(e.layout.view.zoom > z && (q.x - moved.x).abs() < 0.0001 && (q.y - moved.y).abs() < 0.0001)
+    layout_mouse(&mut e, old, true)
+    layout_mouse(&mut e, moved, false)
+    assert(e.layout.design.map.parts[2].at.y == moved.y && e.layout.design.dirty)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.map.parts[2].at.y == old.y && !e.layout.design.dirty)
+    let _ = layout_key(&mut e, Key.Y, true)
+    assert(e.layout.design.map.parts[2].at.y == moved.y && e.layout.design.dirty)
+    assert(layout_key(&mut e, Key.S, true) == ed.BOARD_SAVE)
+    assert(layout_key(&mut e, Key.W, true) == ed.BOARD_CLOSE)
+}
+
+#[test]
+fn layout_route_waypoints_and_insulated_drop() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let a = pv.xy(113.2, 76.0)
+    let b = pv.xy(121.0, 76.0)
+    let bend = pv.xy(116.0, 75.0)
+    // Try the same SMD pad on the wrong and then the correct layer.
+    let _ = layout_key(&mut e, Key.X)
+    let _ = layout_key(&mut e, Key.L)
+    layout_click(&mut e, a)
+    assert(e.layout.start == pv.NO)
+    let _ = layout_key(&mut e, Key.L)
+    layout_click(&mut e, a)
+    assert(e.layout.start == 7)
+    layout_click(&mut e, pv.xy(121.0, 78.54))
+    assert(e.layout.start == 7 && !e.layout.design.dirty && e.layout.message.len() != 0)
+    layout_click(&mut e, bend)
+    assert(e.layout.path.len() == 2 && e.layout.design.tracks.len() == 0)
+    let _ = layout_key(&mut e, Key.Backspace)
+    assert(e.layout.start == 7 && e.layout.path.len() == 0)
+    layout_click(&mut e, bend)
+    layout_click(&mut e, b)
+    assert(e.layout.start == pv.NO && e.layout.design.tracks.len() == 4 && e.layout.checks.air.len() == 2)
+    let _ = layout_key(&mut e, Key.V)
+    layout_mouse(&mut e, a, true)
+    assert(!e.layout.drag && e.layout.selected == 2)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.tracks.len() == 0 && e.layout.checks.air.len() == 3 && !e.layout.design.dirty)
+}
+
+#[test]
+fn layout_controls_focus_issues_and_respect_render_limits() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let old = pv.xy(112.0, 76.0)
+    let overlap = pv.xy(112.0, 78.54)
+    e.blocked = true
+    layout_mouse(&mut e, old, true)
+    assert(!e.layout.drag)
+    e.blocked = false
+    layout_mouse(&mut e, old, true)
+    layout_mouse(&mut e, overlap, false)
+    assert(e.layout.design.dirty && e.layout.checks.issues.len() > 0)
+    for r in ed.board_controls(&e) {
+        e.mx = r.x + r.w * 0.5
+        e.my = r.y + r.h * 0.5
+        assert(ed.board_hit(&e) == r.code)
+    }
+    let _ = layout_key(&mut e, Key.D)
+    assert(e.layout.issue == 0 && e.layout.message.len() != 0)
+    let (x, y) = pv.screen(e.layout.view, e.layout.checks.issues[0].at)
+    assert((x - ed.board_width(&e) * 0.5).abs() < 0.01)
+    assert((y - (e.h + ed.TOP - ed.FOOT) * 0.5).abs() < 0.01)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.checks.issues.len() == 0 && e.layout.issue == pv.NO)
+}

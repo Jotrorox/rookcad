@@ -1,0 +1,137 @@
+use pcb
+use interchange.preview as pv
+use circuit as c
+
+fn copper_pad(d: &mut pcb.Design, x: f64, y: f64, net: usize, back: bool) {
+    d.map.pads.push(pv.Contact { foot: d.map.pads.len(), part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
+        at: pv.xy(x, y), anchor: pv.xy(x, y), back: back, width: 1.0, height: 1.0, angle: 0.0, radius: 0.5,
+        drill_x: 0.0, drill_y: 0.0 })
+}
+
+#[test]
+fn copper_routes_join_only_pads_of_the_same_net_and_layer() {
+    var d = pcb.design()
+    copper_pad(&mut d, 0.0, 0.0, 1, false)
+    copper_pad(&mut d, 10.0, 4.0, 1, false)
+    copper_pad(&mut d, 10.0, 0.0, 2, false)
+    let p = pcb.plan(&d, 0, 1, pv.FRONT, 0.25, false)
+    assert(p.reason.len() == 0 && p.lines.len() == 2)
+    assert(pcb.plan(&d, 0, 2, pv.FRONT, 0.25, false).reason.len() > 0)
+    assert(pcb.plan(&d, 0, 1, pv.BACK, 0.25, false).reason.len() > 0)
+}
+
+fn conductor_line(a: pv.XY, b: pv.XY, layer: u8, net: usize) -> pv.Line {
+    pv.Line { a: a, b: b, kind: layer, width: 0.25, net: net }
+}
+
+#[test]
+fn copper_real_board_rechecks_airwires_after_each_edit() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/exchange/divider.kicad_pcb"))
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 0 && r.issues.len() == 0 && !r.partial)
+    assert(pcb.attached(&d, 0) && pcb.attached(&d, 2))
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 3 && r.issues.len() == 0 && !r.partial)
+    assert(!pcb.attached(&d, 2) && pcb.attached(&d, 3))
+    let point = d.map.parts[2].at
+    assert(pcb.move_foot(&mut d, 2, d.map.parts[3].at))
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() > 0)
+    assert(pcb.undo(&mut d, false) && d.map.parts[2].at.y == point.y)
+    let pairs: [(usize, usize); 3] = [(0, 6), (7, 3), (1, 8)]
+    for (a, b) in pairs {
+        let path = pcb.plan(&d, a, b, pv.FRONT, 0.25, false)
+        assert(path.reason.len() == 0 && path.lines.len() == 1)
+        assert(pcb.add_tracks(&mut d, &path.lines))
+    }
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 0 && r.issues.len() == 0)
+    assert(pcb.undo(&mut d, false))
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 1 && r.air[0].net == d.map.pads[1].net)
+    assert(pcb.undo(&mut d, true))
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 0 && r.issues.len() == 0)
+}
+
+#[test]
+fn copper_crossings_must_share_a_layer_and_vias_bridge_layers() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    copper_pad(&mut d, -2.0, 0.0, 1, false)
+    copper_pad(&mut d, 0.0, 2.0, 1, true)
+    let front = conductor_line(pv.xy(-2.0, 0.0), pv.xy(2.0, 0.0), pv.FRONT, 1)
+    let back = conductor_line(pv.xy(0.0, -2.0), pv.xy(0.0, 2.0), pv.BACK, 1)
+    d.map.lines.push(front)
+    d.map.lines.push(back)
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 1 && r.issues.len() == 0)
+    copper_pad(&mut d, 0.0, 0.0, 1, false)
+    d.map.pads[2].foot = pv.NO
+    d.map.pads[2].drill_x = 0.2
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 0 && r.issues.len() == 0)
+    d.map.pads.clear()
+    d.map.lines[1].kind = pv.FRONT
+    d.map.lines[1].net = 2
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 0 && r.issues.len() == 1)
+    assert(r.issues[0].at.x == 0.0 && r.issues[0].at.y == 0.0)
+    let _ = d.map.lines.pop()
+    var path = back
+    path.net = 2
+    assert(pcb.track_check(&d, &[path]).len() == 0)
+    path.kind = pv.FRONT
+    assert(pcb.track_check(&d, &[path]).len() > 0)
+}
+
+#[test]
+fn copper_ratsnest_connects_existing_islands_by_closest_pad() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    let xs: [f64; 4] = [0.0, 8.0, 10.0, 20.0]
+    for x in xs { copper_pad(&mut d, x, 0.0, 1, false) }
+    d.map.lines.push(conductor_line(pv.xy(0.0, 0.0), pv.xy(8.0, 0.0), pv.FRONT, 1))
+    d.map.lines.push(conductor_line(pv.xy(10.0, 0.0), pv.xy(20.0, 0.0), pv.FRONT, 1))
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 1 && r.issues.len() == 0)
+    assert((r.air[0].a.x - r.air[0].b.x).abs() == 2.0)
+}
+
+#[test]
+fn copper_rotated_pad_clearance_preferred_elbow_and_edge_limits() {
+    var d = pcb.design()
+    copper_pad(&mut d, 0.0, 0.0, 1, false)
+    copper_pad(&mut d, 8.0, 4.0, 1, false)
+    copper_pad(&mut d, 3.0, 1.0, 2, false)
+    d.map.pads[2].width = 2.0
+    d.map.pads[2].height = 0.4
+    d.map.pads[2].angle = 1.57079632679
+    d.map.pads[2].radius = 0.0
+    let route = pcb.plan(&d, 0, 1, pv.FRONT, 0.25, false)
+    assert(route.reason.len() == 0 && route.lines[0].b.y == 4.0)
+    assert(pcb.preview(&d, 0, pv.xy(4.0, 0.0), pv.FRONT, 0.25, false).reason.len() > 0)
+    assert(pcb.preview(&d, 0, pv.xy(1.0, 0.0), pv.FRONT, 0.05, false).reason.len() > 0)
+    let edge = conductor_line(pv.xy(-1.0, -1.0), pv.xy(2.0, -1.0), pv.EDGE, 0)
+    d.map.lines.push(edge)
+    assert(pcb.preview(&d, 0, pv.xy(0.0, -0.75), pv.FRONT, 0.25, false).reason.len() > 0)
+    assert(pcb.preview(&d, 0, pv.xy(0.0, -0.5), pv.FRONT, 0.25, false).reason.len() == 0)
+}
+
+#[test]
+fn copper_detects_same_side_body_overlap_without_pad_contact() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    // Stagger the pads to maintain their 0.2 mm clearance even though
+    // the two fabrication rectangles now overlap by 0.8 x 0.2 mm.
+    assert(pcb.move_foot(&mut d, 2, pv.xy(113.2, 77.44)))
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 1)
+    d.map.parts[2].back = true
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0)
+}

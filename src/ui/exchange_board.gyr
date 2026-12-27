@@ -38,6 +38,7 @@ fn board_click(e: &mut Editor, x: f32, y: f32) -> u8 {
     } else if y >= REVIEW_FOOT + 32.0 && y <= REVIEW_FOOT + 66.0 {
         if x >= 18.0 && x < 100.0 { e.menu = 0 }
         if x >= 108.0 && x < 245.0 { e.exchange.zoomed = !e.exchange.zoomed }
+        if x >= 254.0 && x < 382.0 && !e.exchange.creating && e.exchange.path.len() > 0 { return ed.OPEN_BOARD }
         if x >= 392.0 && x < 505.0 { ed.exchange_cycle(e, false) }
         if x >= 513.0 && x < 626.0 { ed.exchange_cycle(e, true) }
         if x >= 634.0 && x < 798.0 && can_locate(e) { return ed.FOCUS_PCB }
@@ -45,16 +46,24 @@ fn board_click(e: &mut Editor, x: f32, y: f32) -> u8 {
     0
 }
 
-fn board_grid(d: &mut Draw, v: pv.Window, x: f32, y: f32) {
+fn board_grid(d: &mut Draw, v: pv.Window, x: f32, y: f32, w: f32 = MAP_W, h: f32 = MAP_H, pitch: f32 = 0.0) {
     var step = v.zoom
     if step <= 0.0 { return }
-    while step < 20.0 { step *= 10.0 }
-    while step > 52.0 { step *= 0.5 }
+    if pitch > 0.0 {
+        // The layout editor hides intermediate points at low zoom while
+        // keeping every displayed dot on the selected placement grid.
+        step *= pitch
+        while step < 15.0 { step *= 2.0 }
+    } else {
+        while step < 20.0 { step *= 10.0 }
+        while step > 52.0 { step *= 0.5 }
+    }
     let y0 = v.top + ((y - v.top) / step).ceil() * step
     var u = v.left + ((x - v.left) / step).ceil() * step
-    while u < x + MAP_W {
+    while u < x + w {
         var t = y0
-        while t < y + MAP_H {
+        while t < y + h {
+            if gfx.quads(d.r) >= gfx.capacity(d.r) / 4 { return }
             rect(d, u - 0.8, t - 0.8, 1.6, 1.6, 0.8, FRAME)
             t += step
         }
@@ -73,13 +82,13 @@ fn board_ink(k: u8) -> u32 {
     }
 }
 
-fn board_lines(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize) -> bool {
+fn board_lines(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H) -> bool {
     for s in &m.lines {
         if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
         let (a, b) = pv.screen(v, s.a)
         let (u, t) = pv.screen(v, s.b)
         let w = (s.width as f32 * v.zoom).max(if s.kind == pv.EDGE { 1.5 } else { 0.9 })
-        if a.max(u) + w < x || b.max(t) + w < y || a.min(u) - w > x + MAP_W || b.min(t) - w > y + MAP_H { continue }
+        if a.max(u) + w < x || b.max(t) + w < y || a.min(u) - w > x + viewport_w || b.min(t) - w > y + viewport_h { continue }
         ln(d, a, b, u, t, w, if s.net != 0 && s.net == net { MINT } else { board_ink(s.kind) })
     }
     true
@@ -91,7 +100,7 @@ fn board_contact(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, radius: f32, angl
         radius * a, x * a, y * a, angle, gfx.rgb(color))
 }
 
-fn board_pads(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize, active: usize) -> bool {
+fn board_pads(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: usize, active: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H) -> bool {
     for i in 0..m.pads.len() {
         if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
         let p = &m.pads[i]
@@ -99,7 +108,7 @@ fn board_pads(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: 
         let w = (p.width as f32 * v.zoom).max(1.0)
         let h = (p.height as f32 * v.zoom).max(1.0)
         let reach = w.max(h)
-        if u + reach < x || u - reach > x + MAP_W || t + reach < y || t - reach > y + MAP_H { continue }
+        if u + reach < x || u - reach > x + viewport_w || t + reach < y || t - reach > y + viewport_h { continue }
         let angle = -p.angle as f32
         let radius = p.radius as f32 * v.zoom
         let ink = if p.net == net && net != 0 { MINT } else if p.foot == pv.NO { 0xABBBCD }
@@ -126,7 +135,7 @@ fn board_pads(d: &mut Draw, m: &pv.BoardMap, v: pv.Window, x: f32, y: f32, net: 
     true
 }
 
-fn board_mark(d: &mut Draw, v: pv.Window, f: &pv.Foot, active: bool, left: f32, top: f32) {
+fn board_mark(d: &mut Draw, v: pv.Window, f: &pv.Foot, active: bool, left: f32, top: f32, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H) {
     let (a, b) = pv.screen(v, pv.xy(f.bounds.x, f.bounds.y))
     let (u, t) = pv.screen(v, pv.xy(f.bounds.u, f.bounds.v))
     if active {
@@ -145,7 +154,7 @@ fn board_mark(d: &mut Draw, v: pv.Window, f: &pv.Foot, active: bool, left: f32, 
         var y = b - 15.0
         if let Some(q) = f.caption {
             let (cx, cy) = pv.screen(v, q)
-            if cx > left + width * 0.5 && cx < left + MAP_W - width * 0.5 && cy >= top + 10.0 && cy <= top + MAP_H - 10.0 &&
+            if cx > left + width * 0.5 && cx < left + viewport_w - width * 0.5 && cy >= top + 10.0 && cy <= top + viewport_h - 10.0 &&
                 (cy < b - 9.0 || cy > t + 9.0 || cx < a - width * 0.5 || cx > u + width * 0.5) { x = cx
                 y = cy }
         }
@@ -240,6 +249,7 @@ fn board_panel(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     text(d, x + 20.0, y0 + 20.0, 12.0, "Click a pad to trace its net      Left / Right   Cycle pads      Tab   Review changes      Enter   Locate", MUTED)
     review_button(d, x + 18.0, y0 + 32.0, 82.0, "Close", false)
     review_button(d, x + 108.0, y0 + 32.0, 137.0, if e.exchange.zoomed { "Fit board" } else { "Fit footprint" }, false)
+    if !e.exchange.creating && e.exchange.path.len() > 0 { review_button(d, x + 254.0, y0 + 32.0, 128.0, "Edit layout", false) }
     review_button(d, x + 392.0, y0 + 32.0, 113.0, "Previous pad", false)
     review_button(d, x + 513.0, y0 + 32.0, 113.0, "Next pad", false)
     review_button(d, x + 634.0, y0 + 32.0, 164.0, "Locate schematic", can_locate(e))

@@ -349,7 +349,7 @@ near opposite sheet edges.
 - Verify display timing, physical input latency, idle window behavior,
   a readable 20 × 12 block view, first glyph costs, native Vulkan on Linux
   and Windows. MoltenVK ran on macOS.
-- Update a blank PCB and repeat after reannotation to confirm physical
-  footprint continuity. The KiCad project manager previously timed out
-  during graphical automation.
+- Repeat the [verified CLI reannotation workflow](interchange.md#verify-physical-continuity-through-reannotation)
+  through the KiCad graphical project manager. The previous graphical
+  automation timed out.
 - Exercise actual full-volume failures, including failed sync and rename.

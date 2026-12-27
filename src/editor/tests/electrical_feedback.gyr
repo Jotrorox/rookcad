@@ -1,0 +1,157 @@
+use editor as ed
+use circuit as c
+use circuit.{pt, same}
+use str
+use win
+
+fn feedback_view(e: &mut ed.Editor) {
+    ed.resize(e, 2400.0, 1600.0, 2.0)
+    ed.reset(e)
+    e.zoom = 16.0
+    e.ox = 480.0
+    e.oy = 400.0
+    let _ = c.check(&e.sheet)
+}
+
+#[test]
+fn electrical_badges_focus_the_exact_pin_and_start_a_cancelable_route() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    feedback_view(&mut e)
+    assert(ed.erc_marker_count(&e) == 2)
+    let mark = ed.erc_marker_at(1)
+    let issue = c.issue(mark.row)
+    ed.motion(&mut e, ed.screen_x(&e, issue.at.x), ed.screen_y(&e, issue.at.y))
+    assert(!ed.erc_marker_click(&mut e))
+    assert(same(ed.lit_point(&e).unwrap(), issue.at))
+    ed.motion(&mut e, mark.x, mark.y)
+    assert(ed.erc_marker_click(&mut e))
+    assert(e.menu == ed.ERC_REVIEW && e.row == mark.row && ed.erc_marker_count(&e) == 0)
+    assert(str.eq(ed.erc_tool_label(&e, &issue), "Start wire"))
+    let _ = ed.key(&mut e, win.Key.F2, win.NO_MODS)
+    assert(e.tool == ed.WIRE && same(e.start.unwrap(), issue.at) && !ed.dirty(&e))
+    ed.cancel(&mut e)
+    assert(!ed.dirty(&e) && e.sheet.wires.len() == 0)
+    assert(ed.erc_marker_count(&e) == 2)
+    let refocused = ed.erc_marker_at(1)
+    e.ox += 25.0
+    assert(ed.erc_marker_count(&e) == 2)
+    assert(ed.erc_marker_at(1).x == refocused.x + 25.0)
+    e.zoom = 3.0
+    assert(ed.erc_marker_count(&e) == 0)
+    e.zoom = 16.0
+    assert(c.configure(&mut e.sheet.policy, c.OPEN_PIN, c.IGNORE))
+    let _ = c.check(&e.sheet)
+    assert(ed.erc_marker_count(&e) == 0)
+}
+
+#[test]
+fn electrical_repair_honors_the_filter_and_never_waives_or_edits_automatically() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    assert(c.place(&mut e.sheet, c.part(c.RES, 2, pt(10, 0))))
+    e.sheet.parts[1].number = 1
+    feedback_view(&mut e)
+    ed.open_rules(&mut e, ed.ERC_REVIEW)
+    assert(c.report().errors > 0 && c.report().warnings == 4)
+    ed.erc_filter(&mut e, 2)
+    e.row = 2
+    let issue = c.issue(ed.erc_index(&e, e.row))
+    assert(issue.code == c.OPEN_PIN && issue.id == 1)
+    let f = ed.erc_frame(&e)
+    ed.motion(&mut e, f.x + 390.0, f.y + f.h - 62.0)
+    let _ = ed.erc_click(&mut e)
+    assert(e.tool == ed.WIRE && same(e.start.unwrap(), issue.at))
+    ed.cancel(&mut e)
+    ed.open_rules(&mut e, ed.ERC_REVIEW)
+    ed.erc_filter(&mut e, 1)
+    let duplicate = c.issue(ed.erc_index(&e, 0))
+    assert(duplicate.code == c.DUP_REF)
+    let _ = ed.key(&mut e, win.Key.F2, win.NO_MODS)
+    assert(e.edit && e.selected == duplicate.id && e.property == ed.REF)
+    ed.cancel(&mut e)
+    assert(!ed.dirty(&e) && e.sheet.policy.count == 0 && e.sheet.parts[1].number == 1)
+    for code in 1..c.RULES + 1 {
+        assert(ed.erc_advice(code as u8).len() > 0 && !str.eq(ed.erc_advice(code as u8), ed.erc_advice(0)))
+    }
+}
+
+#[test]
+fn hovering_and_routing_on_wire_interiors_follow_the_correct_net() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    assert(c.append(&mut e.sheet, pt(-8, 0), pt(8, 0)))
+    assert(c.append(&mut e.sheet, pt(0, -8), pt(0, 8)))
+    feedback_view(&mut e)
+    let horizontal = c.net(pt(-8, 0))
+    let vertical = c.net(pt(0, -8))
+    assert(horizontal != 0 && vertical != 0 && horizontal != vertical)
+    ed.motion(&mut e, 480.0 + 48.0, 400.0)
+    assert(c.net(ed.lit_point(&e).unwrap()) == horizontal)
+    assert(e.highlight.is_none() && e.selected == c.NONE)
+    ed.motion(&mut e, 480.0, 400.0 + 48.0)
+    assert(c.net(ed.lit_point(&e).unwrap()) == vertical)
+    e.highlight = Some(pt(-8, 0))
+    assert(c.net(ed.lit_point(&e).unwrap()) == horizontal)
+    e.highlight = None
+    e.selected = c.PARTS
+    assert(c.net(ed.lit_point(&e).unwrap()) == horizontal)
+    e.selected = c.NONE
+    ed.action(&mut e, ed.DRAW)
+    ed.press(&mut e, 1, false)
+    ed.release(&mut e)
+    assert(same(e.start.unwrap(), pt(0, 3)))
+    ed.motion(&mut e, 480.0 + 48.0, 400.0)
+    assert(c.net(ed.lit_point(&e).unwrap()) == vertical)
+    ed.cancel(&mut e)
+    ed.motion(&mut e, 610.0, 575.0)
+    assert(ed.lit_point(&e).is_none() && !ed.dirty(&e))
+}
+
+#[test]
+fn electrical_badges_merge_overlapping_diagnostics_and_keep_the_highest_severity() {
+    var e = ed.init()
+    ed.start(&mut e)
+    c.clear(&mut e.sheet)
+    assert(c.place(&mut e.sheet, c.part(c.RES, 1, pt(0, 0))))
+    e.sheet.parts[0].value.clear()
+    e.sheet.parts[0].footprint.clear()
+    feedback_view(&mut e)
+    assert(c.report().errors == 1 && c.report().warnings == 3)
+    assert(ed.erc_marker_count(&e) > 0)
+    let mark = ed.erc_marker_at(0)
+    assert(mark.count == 2 && c.issue(mark.row).code == c.MISSING)
+    ed.motion(&mut e, mark.x, mark.y)
+    assert(ed.erc_marker_click(&mut e) && e.row == 0)
+    assert(str.eq(ed.erc_tool_label(&e, &c.issue(0)), "Choose footprint…"))
+    ed.erc_filter(&mut e, 2)
+    let _ = ed.key(&mut e, win.Key.F2, win.NO_MODS)
+    assert(e.edit && e.selected == 0 && e.property == ed.VALUE)
+    assert(!ed.dirty(&e))
+}
+
+#[test]
+fn electrical_supply_advice_preserves_wiring_until_the_user_places_a_wire() {
+    var e = ed.init()
+    ed.start(&mut e)
+    e.sheet.parts[0].external = false
+    ed.resize(&mut e, 900.0, 640.0, 1.0)
+    ed.reset(&mut e)
+    let report = c.check(&e.sheet)
+    assert(report.errors == 0 && report.warnings > 0 && ed.erc_marker_count(&e) > 0)
+    let m = ed.erc_marker_at(0)
+    let issue = c.issue(m.row)
+    assert(issue.code == c.UNPOWERED && issue.id == 2)
+    ed.motion(&mut e, m.x, m.y)
+    assert(same(ed.lit_point(&e).unwrap(), issue.at))
+    assert(ed.erc_under_pointer(&e).unwrap() == m.row && ed.erc_marker_click(&mut e))
+    let _ = ed.key(&mut e, win.Key.F2, win.NO_MODS)
+    assert(e.tool == ed.WIRE && same(e.start.unwrap(), issue.at))
+    ed.cancel(&mut e)
+    assert(!e.sheet.parts[0].external && !ed.dirty(&e))
+}

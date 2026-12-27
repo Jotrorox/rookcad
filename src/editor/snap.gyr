@@ -47,10 +47,64 @@ fn grid_target(e: &Editor) -> Snap {
 }
 
 pub fn target(e: &Editor) -> Snap {
+    if e.tool == WIRE && e.route_kind == BUS_TRUNK { return grid_target(e) }
     if canvas(e) && (e.tool == WIRE || e.tool == JOIN || e.tool == NC || (e.tool == PLACE && c.named(e.ghost.kind))) {
         return smart_snap(e)
     }
+    if e.tool == PLACE && canvas(e) && e.sheet.wires.len() > 0 && c.physical(e.ghost.kind) && c.count(&e.ghost) == 2 {
+        return inline_target(e)
+    }
     grid_target(e)
+}
+
+// Keep the grid along the wire but allow a two-pin symbol to straddle
+// an off-grid conductor. Never infer this from just one terminal.
+fn inline_target(e: &Editor) -> Snap {
+    var best = grid_target(e)
+    var p = e.ghost
+    p.at = best.at
+    let a = c.pin_at(&e.sheet, &p, 0)
+    let b = c.pin_at(&e.sheet, &p, 1)
+    if (a.x != b.x && a.y != b.y) || c.same(a, b) { return best }
+    let x = c.units(a.x)
+    let y = c.units(a.y)
+    let vertical = a.x == b.x
+    let step = (e.sheet.grid / 2).min(c.GRID / 2)
+    var distance = RADIUS
+    for id in nearby(e, x - 1.0, y - 1.0, x + 1.0, y + 1.0) {
+        if id < PARTS { continue }
+        let w = e.sheet.wires[id - PARTS]
+        if c.diagonal(w) || (w.a.x == w.b.x) != vertical { continue }
+        let offset = if vertical { c.nm(w.a.x - a.x, 0) } else { c.nm(0, w.a.y - a.y) }
+        if offset.x.abs() + offset.y.abs() > step ||
+            !c.on(w, shift(a, offset)) || !c.on(w, shift(b, offset)) { continue }
+        let q = shift(p.at, offset)
+        if !c.inside(q) { continue }
+        let delta = if vertical { (e.ox + c.units(q.x) * e.zoom - e.mx as f64).abs() }
+            else { (e.oy + c.units(q.y) * e.zoom - e.my as f64).abs() }
+        if delta > distance || (delta == distance && best.id != NONE && best.id < id) { continue }
+        best.at = q
+        best.id = id
+        distance = delta
+    }
+    best
+}
+
+// A near miss on the source axis should not leave a tiny elbow at an
+// off-grid pin. Preserve explicit contacts and never slide a wire target
+// past an endpoint, onto another segment or off its original conductor.
+fn straight_snap(e: &Editor, best: &mut Snap, x: f64, y: f64) {
+    let a = match e.start { Some(q) => q, None => return }
+    let dx = (x - c.units(a.x)).abs() * e.zoom
+    let dy = (y - c.units(a.y)).abs() * e.zoom
+    let reach = (e.zoom * c.units(e.sheet.grid) * 0.5).min(RADIUS)
+    if dx.min(dy) > reach || dx.max(dy) <= RADIUS { return }
+    let q = if dx < dy { c.nm(a.x, best.at.y) } else { c.nm(best.at.x, a.y) }
+    if c.same(q, best.at) || c.same(a, q) { return }
+    if best.kind == SNAP_WIRE {
+        if !c.interior(e.sheet.wires[best.id - PARTS], q) || squared(e, q) > RADIUS * RADIUS || wire_target(e, q) != 1 { return }
+    }
+    best.at = q
 }
 
 pub fn smart_snap(e: &Editor) -> Snap {
@@ -111,6 +165,9 @@ pub fn smart_snap(e: &Editor) -> Snap {
             let q = c.closest_anchor(w, c.nm(px, py))
             consider(&mut best, q, squared(e, q), SNAP_WIRE, id, NONE)
         }
+    }
+    if e.tool == WIRE && e.route_kind != BUS_TAP && e.route_mode == c.ORTHOGONAL && (best.kind == SNAP_GRID || best.kind == SNAP_WIRE) {
+        straight_snap(e, &mut best, x, y)
     }
     best
 }

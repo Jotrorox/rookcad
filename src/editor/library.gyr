@@ -1,16 +1,18 @@
 use circuit as c
+use symbols as sy
 use str
 use win.Key
 
 // Search state belongs to the left panel, independent of the command
 // palette, inspector and selected object. SEARCH means keyboard focus.
 pub struct Library {
+    pub scope: u8, choices: SymbolChoices, persistent: bool,
     pub open: bool, pub query: [u8; ..48], pub row: usize, first: usize,
 }
 
-fn library() -> Library { Library { open: false, query: [], row: 0, first: 0 } }
+fn library() -> Library { Library { scope: ALL_SYMBOLS, choices: NO_CHOICES, persistent: false, open: false, query: [], row: 0, first: 0 } }
 
-pub const LIBRARY_TOP: f32 = TOP + 84.0
+pub const LIBRARY_TOP: f32 = TOP + 116.0
 pub const LIBRARY_ROW: f32 = 43.0
 
 pub fn over_library(e: &Editor) -> bool {
@@ -20,6 +22,8 @@ pub fn over_library(e: &Editor) -> bool {
 pub fn open_library(e: &mut Editor) {
     if !e.library.open { e.ox += SIDE as f64 * 0.5 }
     found_project = 0
+    e.library.scope = ALL_SYMBOLS
+    e.browser.pending = true
     e.library.open = true
     e.library.query.clear()
     e.library.row = 0
@@ -42,6 +46,13 @@ fn symbol_match(kind: u8, query: &[u8]) -> bool {
     // The label tool generates the next free name. A query for an exact
     // existing name must instead select that instance's electrical value.
     kind != c.LABEL && kind != c.GLOBAL_LABEL && kind != c.PORT && matches(&builtin(kind).value, query)
+}
+
+// Short tool names have very little context. Require the initial so
+// searching for "net" cannot suggest an unrelated Connector.
+fn abbreviated_kind(kind: u8, query: &[u8]) -> bool {
+    let name = c.name(kind)
+    query.len() >= 3 && str.lower(query[0]) == str.lower(name[0]) && sy.fuzzy(name, query)
 }
 
 // Entries below PARTS are templates from the committed sheet. References,
@@ -127,7 +138,8 @@ static var found_state: u64 = 0
 static var found_revision: u64 = 0
 
 fn sidebar_catalog(e: &Editor) -> bool {
-    e.library.query.len() != 0 && !symbol_menu(e.menu) && str.eq(&e.library.query, &e.browser.filter)
+    (e.library.query.len() != 0 || e.library.scope != ALL_SYMBOLS) && e.browser.compact &&
+        !symbol_menu(e.menu) && str.eq(&e.library.query, &e.browser.filter)
 }
 
 fn reuse_results(e: &Editor) -> bool {
@@ -153,10 +165,38 @@ pub fn library_results(e: &Editor) -> &[usize] {
     found_project = s.project
     found_query = e.library.query
     results.clear()
+    if e.library.scope != ALL_SYMBOLS {
+        let saved = &e.library.choices
+        let list: &[ChoiceID] = if e.library.scope == FAVORITES { &saved.favorites } else { &saved.recent }
+        for item in list {
+            if str.contains(&item, ":") {
+                if found_source {
+                    for index in &e.browser.catalog.results {
+                        if str.eq(&symbol_id(&e.browser.catalog, LIBRARY_ID + index), &item) {
+                            results.push(LIBRARY_ID + index).unwrap()
+                            break
+                        }
+                    }
+                }
+            } else {
+                for k in KINDS {
+                    if str.eq(c.name(k), &item) && (symbol_match(k, q) || abbreviated_kind(k, q)) {
+                        results.push(c.PARTS + k as usize).unwrap()
+                    }
+                }
+            }
+        }
+        return &results
+    }
     for k in KINDS {
         if symbol_match(k, q) { results.push(c.PARTS + k as usize).unwrap() }
     }
     if q.len() == 0 { return &results }
+    // Keep literal and alias matches ahead of abbreviated built-in names.
+    var fuzzy: [usize; ..13] = []
+    for k in KINDS {
+        if !symbol_match(k, q) && abbreviated_kind(k, q) { fuzzy.push(c.PARTS + k as usize).unwrap() }
+    }
     var buckets: usize = 32
     while buckets < 2 * s.parts.len() { buckets *= 2 }
     for i in 0..buckets { distinct[i] = c.NONE }
@@ -173,6 +213,7 @@ pub fn library_results(e: &Editor) -> &[usize] {
         distinct[k] = i
         results.push(i).unwrap()
     }
+    results.extend(&fuzzy)
     if found_source {
         for i in 0..e.browser.catalog.results.len().min(QUICK_MATCHES) {
             results.push(LIBRARY_ID + e.browser.catalog.results[i]).unwrap()
@@ -210,6 +251,21 @@ fn navigate_library(e: &mut Editor, key: Key) {
     e.library.first = library_first(e, last + 1).min(e.library.row)
 }
 
+// The preview icon opens the full browser on this result. A normal row
+// click still places single-unit symbols immediately.
+fn inspect_symbol(e: &mut Editor, wanted: usize, quick: bool) {
+    open_browser(e, SYMBOLS)
+    if e.menu != SYMBOLS { return }
+    for i in 0..e.browser.catalog.results.len() {
+        if e.browser.catalog.results[i] != wanted { continue }
+        browser_pick(e, i)
+        if quick && e.browser.loaded && e.browser.sample.units == 1 && e.browser.sample.styles == 1 {
+            browser_accept(e, false)
+        }
+        break
+    }
+}
+
 fn choose_library(e: &mut Editor, row: usize) -> u8 {
     let list = library_results(e)
     if row >= list.len() || e.blocked { return 0 }
@@ -217,17 +273,7 @@ fn choose_library(e: &mut Editor, row: usize) -> u8 {
     e.library.row = row
     e.menu = 0
     if id >= LIBRARY_ID {
-        let wanted = id - LIBRARY_ID
-        open_browser(e, SYMBOLS)
-        for i in 0..e.browser.catalog.results.len() {
-            if e.browser.catalog.results[i] == wanted {
-                browser_pick(e, i)
-                if e.browser.loaded && e.browser.sample.units == 1 && e.browser.sample.styles == 1 {
-                    browser_accept(e, false)
-                }
-                break
-            }
-        }
+        inspect_symbol(e, id - LIBRARY_ID, true)
         return 0
     }
     if id >= c.PARTS { return (id - c.PARTS) as u8 }
@@ -250,7 +296,11 @@ pub fn library_press(e: &mut Editor) {
         e.library.open = false
         e.ox -= SIDE as f64 * 0.5
         e.menu = 0
-    } else if e.my >= TOP + 39.0 && e.my < LIBRARY_TOP {
+    } else if e.my >= TOP + 80.0 && e.my < LIBRARY_TOP {
+        if e.mx < RAIL + 12.0 || e.mx >= RAIL + SIDE - 12.0 { return }
+        cancel(e)
+        browser_scope(e, ((e.mx - RAIL - 12.0) * 3.0 / (SIDE - 24.0)) as u8)
+    } else if e.my >= TOP + 39.0 && e.my < TOP + 80.0 {
         cancel(e)
         e.menu = SEARCH
         if e.mx >= RAIL + SIDE - 42.0 {
@@ -262,6 +312,17 @@ pub fn library_press(e: &mut Editor) {
         let row = ((e.my - LIBRARY_TOP) / LIBRARY_ROW) as usize
         if row >= library_capacity(e) { return }
         let first = library_first(e, library_results(e).len())
+        let items = library_results(e)
+        if first + row >= items.len() { return }
+        let id = items[first + row]
+        if id >= LIBRARY_ID && e.mx < RAIL + 46.0 {
+            inspect_symbol(e, id - LIBRARY_ID, false)
+            return
+        }
+        if id >= c.PARTS && e.mx >= RAIL + SIDE - 39.0 {
+            toggle_favorite(e, id)
+            return
+        }
         let code = choose_library(e, first + row)
         if code != 0 { action(e, code) }
     }
@@ -270,6 +331,7 @@ pub fn library_press(e: &mut Editor) {
 fn library_key(e: &mut Editor, k: Key) -> u8 {
     match k {
         Key.Escape => { e.menu = 0 }
+        Key.Tab => browser_scope(e, (e.library.scope + 1) % 3),
         Key.Return | Key.PadEnter => return choose_library(e, e.library.row),
         Key.Up | Key.Down | Key.Home | Key.End => navigate_library(e, k),
         Key.Backspace | Key.Delete => {

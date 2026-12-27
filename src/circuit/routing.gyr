@@ -1,6 +1,7 @@
 // One click is a single undo/retract unit, including any automatic turns.
 // Paths include both endpoints. An empty path means no clear local route.
-pub type Route = [Point; ..4]
+pub const ROUTE_POINTS: usize = 12
+pub type Route = [Point; ..ROUTE_POINTS]
 struct Obstacle { lo: Point, hi: Point }
 
 fn body_box(s: &Sheet, p: &Part) -> Obstacle {
@@ -39,14 +40,22 @@ fn stray_contact(path: &Route, q: Point) -> bool {
 
 // A deliberately drawn straight span still picks up pins along its length.
 // Generated bends must never silently turn a crossing into a junction.
-fn obstruction(s: &Sheet, path: &Route, local: Option<&[usize]>, moving: bool) -> Option<Obstacle> {
-    let contacts = path.len() > 2 && !moving
+fn obstruction(s: &Sheet, path: &Route, local: Option<&[usize]>, moving: bool, strict: bool = false) -> Option<Obstacle> {
+    let contacts = (strict || path.len() > 2) && !moving
+    var lo = path[0]
+    var hi = path[0]
+    for q in path {
+        lo = nm(lo.x.min(q.x), lo.y.min(q.y))
+        hi = nm(hi.x.max(q.x), hi.y.max(q.y))
+    }
     let n = if let Some(ids) = local { ids.len() } else { s.parts.len() + if contacts { s.wires.len() } else { 0 } }
     for i in 0..n {
         let id = if let Some(ids) = local { ids[i] } else if i < s.parts.len() { i } else { PARTS + i - s.parts.len() }
         if id >= PARTS {
             if !contacts { continue }
             let w = s.wires[id - PARTS]
+            if w.a.x.min(w.b.x) > hi.x || w.a.x.max(w.b.x) < lo.x ||
+                w.a.y.min(w.b.y) > hi.y || w.a.y.max(w.b.y) < lo.y { continue }
             for k in 1..path.len() - 1 {
                 let q = path[k]
                 if on(w, q) { return Some(Obstacle { lo: q, hi: q }) }
@@ -70,7 +79,7 @@ fn obstruction(s: &Sheet, path: &Route, local: Option<&[usize]>, moving: bool) -
                 }
                 if !terminal { return Some(box) }
             }
-            if path.len() == 4 && !moving {
+            if path.len() >= 4 && !moving {
                 for j in 0..2 {
                     let field = field_layout(s, p, j)
                     if field.anchor.hidden { continue }
@@ -103,7 +112,7 @@ pub fn direct_path(a: Point, b: Point, vertical: bool, mode: u8) -> Route {
 pub fn smart_path(s: &Sheet, a: Point, b: Point, vertical: bool, mode: u8, local: Option<&[usize]>, moving: bool) -> Route {
     let direct = direct_path(a, b, vertical, mode)
     if mode != ORTHOGONAL || same(a, b) { return direct }
-    var blocks: [Obstacle; ..8] = []
+    var blocks: Blocks = []
     if let Some(box) = obstruction(s, &direct, local, moving) { blocks.push(box).unwrap() }
     else { return direct }
     if direct.len() == 3 {
@@ -114,7 +123,7 @@ pub fn smart_path(s: &Sheet, a: Point, b: Point, vertical: bool, mode: u8, local
     var best: Route = []
     var length = 16 * LIMIT
     var i: usize = 0
-    while i < blocks.len() {
+    while i < blocks.len() && i < 8 {
         let box = blocks[i]
         i += 1
         for v in [vertical, !vertical] {
@@ -145,7 +154,22 @@ pub fn smart_path(s: &Sheet, a: Point, b: Point, vertical: bool, mode: u8, local
             }
         }
     }
-    best
+    if best.len() != 0 { return best }
+    // Learn additional obstacles lazily. Each candidate is checked against
+    // the actual sheet before use, not only against the compressed grid.
+    loop {
+        let path = escape_route(a, b, &blocks, s.grid, vertical)
+        if path.len() == 0 { return [] }
+        let ids = route_scope(&path, local)
+        let hit = match obstruction(s, &path, ids, moving) {
+            Some(box) => box,
+            None => return path,
+        }
+        for old in &blocks {
+            if same(old.lo, hit.lo) && same(old.hi, hit.hi) { return [] }
+        }
+        if blocks.push(hit).is_none() { return [] }
+    }
 }
 
 pub fn apply_path(s: &mut Sheet, path: &Route) -> bool {

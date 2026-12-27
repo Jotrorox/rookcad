@@ -1,0 +1,222 @@
+use circuit as c
+
+// A wire interior has no graph node. Use that wire's own endpoint, even
+// at an insulated crossing. Explicit highlights and selections stay pinned.
+pub fn lit_point(e: &Editor) -> Option<c.Point> {
+    if c.pending() || e.designer.active { return None }
+    if e.highlight.is_some() { return e.highlight }
+    if e.selected >= c.PARTS && e.selected - c.PARTS < e.sheet.wires.len() {
+        return Some(e.sheet.wires[e.selected - c.PARTS].a)
+    }
+    if !canvas(e) || e.menu != 0 || e.context.items.len() != 0 || e.dragging || e.pan || e.edit ||
+        e.verifying || e.box_start.is_some() || e.work.lasso || e.blocked { return None }
+    if e.tool == WIRE {
+        if e.route_kind == BUS_TRUNK { return None }
+        if let Some(start) = e.start {
+            if c.net(start) != 0 { return Some(start) }
+            // The first click on an interior does not split it until commit.
+            let x = c.units(start.x)
+            let y = c.units(start.y)
+            var source: Option<c.Point> = None
+            for id in nearby(e, x, y, x, y) {
+                if id < c.PARTS { continue }
+                let w = e.sheet.wires[id - c.PARTS]
+                if !c.interior(w, start) { continue }
+                if source.is_some() { return None }
+                source = Some(w.a)
+            }
+            return source
+        }
+    } else if e.tool == SELECT {
+        if let Some(row) = erc_under_pointer(e) {
+            let v = c.issue(row)
+            if v.pin_index != c.NONE || v.id >= c.PARTS || (v.id < e.sheet.parts.len() && c.named(e.sheet.parts[v.id].kind)) { return Some(v.at) }
+            return None
+        }
+        // The pointer pass already picked a wire, including a consistent
+        // tie-break at insulated crossings. Reuse it for both canvas and footer.
+        if e.hover >= c.PARTS && e.hover - c.PARTS < e.sheet.wires.len() {
+            return Some(e.sheet.wires[e.hover - c.PARTS].a)
+        }
+        if e.hover < e.sheet.parts.len() && c.named(e.sheet.parts[e.hover].kind) {
+            return Some(e.sheet.parts[e.hover].at)
+        }
+        // Individual pins are indistinguishable at overview scale.
+        if e.zoom < 5.0 { return None }
+    } else { return None }
+    let hit = smart_snap(e)
+    if hit.kind == SNAP_GRID { return None }
+    if hit.kind == SNAP_WIRE { return Some(e.sheet.wires[hit.id - c.PARTS].a) }
+    Some(hit.at)
+}
+
+pub fn erc_advice(code: u8) -> &[u8] {
+    match code {
+        c.DUP_REF => "Give each physical component a unique reference.",
+        c.DUP_PIN => "Check pad numbers in the symbol against the footprint.",
+        c.SHORT => "Trace the net and separate unintended joins or correct its labels.",
+        c.NC_USED => "Remove the connection or correct the no-connect mark.",
+        c.DRIVERS => "Trace each output and separate competing drivers.",
+        c.MISSING => "Choose a footprint and check its pads against the pins.",
+        c.UNKNOWN => "Resolve the symbol in its library or replace it.",
+        c.DANGLING => "Extend the wire to a pin or remove the unused stub.",
+        c.OPEN_PIN => "Wire this pin or press Q to mark an intentional open.",
+        c.UNPOWERED => "Connect a power output or flag a verified external supply.",
+        c.NO_VALUE => "Enter the component value in Properties.",
+        c.UNIT_CONFLICT => "Match the package, value and footprint across all units.",
+        c.MISSING_UNIT => "Place the missing unit of this package.",
+        c.INPUT_FLOATING => "Add the intended driver or bias network to this input.",
+        c.PIN_CONFLICT => "Trace the net and verify the pin roles of each driver.",
+        c.OFF_GRID => "Move the symbol origin onto the active grid.",
+        c.UNATTACHED => "Move the label anchor onto a wire or pin.",
+        c.UNDEFINED_TYPE => "Set the electrical role of this pin in the symbol.",
+        c.UNCONNECTED_FLAG => "Place the flag on the externally powered net.",
+        c.DETACHED_NC => "Move the cross to the unused pin or wire end.",
+        c.PAIR_LIMIT => "Check the severity limit and the pin conflict matrix.",
+        c.ISOLATED_WIRE => "Connect this run to terminals or remove it.",
+        c.OFF_GRID_ENDPOINT => "Align this endpoint with the connection grid.",
+        c.FOUR_WAY => "Check the join and stagger branches into two T junctions.",
+        c.LABEL_NO_PIN => "Trace this label to a pin or sheet port.",
+        c.ISOLATED_PIN => "Check the other end of the net and its label spelling.",
+        c.SINGLE_GLOBAL => "Check the name on other sheets or use a local label.",
+        c.SCOPE_COLLISION => "Check label scope and rename independent signals.",
+        c.SIMILAR_LABELS | c.SIMILAR_RAILS | c.SIMILAR_LABEL_RAIL => "Check capitalization and give separate nets distinct names.",
+        _ => "Inspect this connection on the sheet.",
+    }
+}
+
+fn erc_tool(e: &Editor, v: &c.Issue) -> u8 {
+    if v.id >= c.PARTS {
+        let i = v.id - c.PARTS
+        if v.code == c.DANGLING && i < e.sheet.wires.len() && e.sheet.wires[i].uid == v.uid { return DRAW }
+        return 0
+    }
+    if v.id >= e.sheet.parts.len() { return 0 }
+    let p = &e.sheet.parts[v.id]
+    if p.uid != v.uid || c.sheet_contact(p) { return 0 }
+    if v.code == c.UNPOWERED || v.code == c.INPUT_FLOATING || v.code == c.UNCONNECTED_FLAG { return DRAW }
+    if c.named(p.kind) {
+        return match v.code {
+            c.UNATTACHED => DRAW,
+            c.SHORT | c.SINGLE_GLOBAL | c.SCOPE_COLLISION | c.SIMILAR_LABELS |
+            c.SIMILAR_RAILS | c.SIMILAR_LABEL_RAIL => VALUE,
+            _ => 0,
+        }
+    }
+    if !c.physical(p.kind) { return 0 }
+    match v.code {
+        c.DUP_REF => REF,
+        c.NO_VALUE => VALUE,
+        c.MISSING => FP_BROWSE,
+        c.OPEN_PIN => DRAW,
+        _ => 0,
+    }
+}
+
+pub fn erc_tool_label(e: &Editor, v: &c.Issue) -> &[u8] {
+    match erc_tool(e, v) {
+        REF => "Edit reference", VALUE => if v.code == c.NO_VALUE { "Edit value" } else { "Edit label" },
+        FP_BROWSE => "Choose footprint…", DRAW => "Start wire", _ => "",
+    }
+}
+
+// Open a normal editor gesture. The user still chooses whether to commit.
+// Choose the real issue index first so the warning filter cannot redirect it.
+fn erc_repair(e: &mut Editor) {
+    if e.menu != ERC_REVIEW || e.rules.editing || e.blocked || c.pending() || e.row >= erc_total(e) { return }
+    let v = c.issue(erc_index(e, e.row))
+    let cmd = erc_tool(e, &v)
+    if cmd == 0 { return }
+    erc_activate(e)
+    if e.menu != 0 || e.selected != v.id { return }
+    action(e, cmd)
+    if cmd == DRAW { e.start = Some(v.at) }
+}
+
+pub struct ErcMarker { pub x: f32, pub y: f32, pub row: usize, pub count: usize }
+
+// Project a bounded set of visible badges once per analysis or camera
+// change. Cursor motion and picking share the projection without scanning
+// the report. Earlier results win collisions (errors precede warnings).
+static var markers: [ErcMarker; ..128] = []
+static var marker_epoch: u32 = 0
+static var marker_revision: u64 = 0
+static var marker_view: [f64; 6] = [0.0; 6]
+
+fn mark_issue(e: &Editor, i: usize, v: &c.Issue) {
+    var x = screen_x(e, v.at.x)
+    var y = screen_y(e, v.at.y)
+    if v.id < e.sheet.parts.len() {
+        let p = &e.sheet.parts[v.id]
+        if p.uid != v.uid { return }
+        if v.pin_index == c.NONE && c.physical(p.kind) {
+            let (lo, hi) = c.symbol_bounds(&e.sheet, p)
+            x = screen_x(e, hi.x)
+            y = screen_y(e, lo.y)
+        }
+        if v.at.x < p.at.x { x -= 22.0 }
+        if v.at.y > p.at.y { y += 20.0 }
+    } else if v.id < c.PARTS || v.id - c.PARTS >= e.sheet.wires.len() || e.sheet.wires[v.id - c.PARTS].uid != v.uid {
+        return
+    }
+    x += 11.0
+    y -= 10.0
+    if x < left(e) + 7.0 || x >= width(e) - 7.0 || y < TOP + 7.0 || y >= e.h - FOOT - 7.0 { return }
+    for j in 0..markers.len() {
+        if (markers[j].x - x).abs() < 14.0 && (markers[j].y - y).abs() < 14.0 {
+            markers[j].count += 1
+            return
+        }
+    }
+    markers.push(ErcMarker { x: x, y: y, row: i, count: 1 }).unwrap()
+}
+
+fn project_issues(e: &Editor) {
+    let view: [f64; 6] = [e.ox, e.oy, e.zoom, left(e) as f64, width(e) as f64, e.h as f64]
+    var update = marker_epoch != c.epoch() || marker_revision != e.revision
+    for i in 0..view.len() { if marker_view[i] != view[i] { update = true } }
+    if update {
+        marker_view = view
+        marker_epoch = c.epoch()
+        marker_revision = e.revision
+        markers.clear()
+        let r = c.report()
+        for i in 0..r.errors + r.warnings {
+            mark_issue(e, i, &c.issue(i))
+            if markers.len() == 128 { break }
+        }
+    }
+}
+
+pub fn erc_marker_count(e: &Editor) -> usize {
+    let active = e.zoom >= 9.0 && e.tool == SELECT && e.menu == 0 && e.context.items.len() == 0 && !e.edit &&
+        !e.dragging && !e.verifying && !e.pan && !e.work.lasso && e.box_start.is_none() && !e.blocked && !c.pending()
+    if active { project_issues(e) }
+    if active { markers.len() } else { 0 }
+}
+
+pub fn erc_marker_at(i: usize) -> ErcMarker { markers[i] }
+
+pub fn erc_marker_hot(e: &Editor, mark: ErcMarker) -> bool {
+    let x = e.mx - mark.x
+    let y = e.my - mark.y
+    x * x + y * y <= 49.0
+}
+
+pub fn erc_under_pointer(e: &Editor) -> Option<usize> {
+    if !canvas(e) { return None }
+    for i in 0..erc_marker_count(e) {
+        let mark = erc_marker_at(i)
+        if erc_marker_hot(e, mark) { return Some(mark.row) }
+    }
+    None
+}
+
+pub fn erc_marker_click(e: &mut Editor) -> bool {
+    if let Some(row) = erc_under_pointer(e) {
+        open_rules(e, ERC_REVIEW)
+        if row < erc_total(e) { e.row = row }
+        return true
+    }
+    false
+}

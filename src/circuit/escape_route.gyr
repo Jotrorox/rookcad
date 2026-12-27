@@ -1,0 +1,101 @@
+use collections.heap
+
+// Orthogonal A* on the coordinates next to the encountered obstacles.
+// Each state can turn along one axis. Expanding it considers every visible
+// stop on that line, so the cost includes a turn penalty but no grid steps.
+// Neither physical distance nor a finer snap grid allocates extra cells.
+const ROUTE_BLOCKS: usize = 12
+const LANES: usize = ROUTE_BLOCKS * 2 + 2
+const STATES: usize = LANES * LANES * 2
+type Blocks = [Obstacle; ..ROUTE_BLOCKS]
+type Lanes = [i64; ..LANES]
+struct RouteStep { id: usize, score: i64, estimate: i64 }
+
+fn prefer_step(a: RouteStep, b: RouteStep) -> bool {
+    if a.estimate != b.estimate { a.estimate < b.estimate }
+    else if a.score != b.score { a.score > b.score }
+    else { a.id < b.id }
+}
+
+fn lane(v: &mut Lanes, at: i64) -> usize {
+    for k in 0..v.len() { if v[k] == at { return k } }
+    let i = v.len()
+    if at.abs() <= LIMIT { v.push(at).unwrap() }
+    i
+}
+
+fn corridors(a: i64, b: i64, blocks: &Blocks, step: i64, vertical: bool) -> Lanes {
+    var values: Lanes = [a]
+    let _ = lane(&mut values, b)
+    for box in blocks {
+        let lo = coordinate(box.lo, vertical)
+        let hi = coordinate(box.hi, vertical)
+        let _ = lane(&mut values, (if lo > 0 { (lo - 1) / step } else { lo / step - 1 }) * step)
+        let _ = lane(&mut values, (if hi < 0 { (hi + 1) / step } else { hi / step + 1 }) * step)
+    }
+    values
+}
+
+fn clear_corridor(a: Point, b: Point, blocks: &Blocks) -> bool {
+    let line: Route = [a, b]
+    for box in blocks { if touches_body(&line, box) { return false } }
+    true
+}
+
+fn lane_point(id: usize, xs: &Lanes, ys: &Lanes) -> Point {
+    nm(xs[(id / 2) % LANES], ys[id / (2 * LANES)])
+}
+
+fn escape_route(a: Point, b: Point, blocks: &Blocks, step: i64, vertical: bool) -> Route {
+    let xs = corridors(a.x, b.x, blocks, step, false)
+    let ys = corridors(a.y, b.y, blocks, step, true)
+    var cost: [i64; STATES] = [LIMIT * 64; STATES]
+    var prior: [usize; STATES] = [STATES; STATES]
+    var queue: [RouteStep; >..<] = []
+    for axis in 0..2 {
+        let id = axis as usize
+        let score: i64 = if (axis == 1) == vertical { 0 } else { 1 }
+        cost[id] = score
+        heap.push(&mut queue, RouteStep { id: id, score: score, estimate: score }, prefer_step)
+    }
+    while let Some(node) = heap.pop(&mut queue, prefer_step) {
+        let id = node.id
+        if cost[id] != node.score { continue }
+        let p = lane_point(id, &xs, &ys)
+        if same(p, b) {
+            var reverse: Route = []
+            var at = id
+            while at != STATES {
+                if reverse.push(lane_point(at, &xs, &ys)).is_none() { return [] }
+                at = prior[at]
+            }
+            var path: Route = []
+            while let Some(q) = reverse.pop() { path.push(q).unwrap() }
+            return path
+        }
+        let v = id % 2 == 1
+        let n = if v { ys.len() } else { xs.len() }
+        for k in 0..n {
+            let neighbor = if v { k * LANES + (id / 2) % LANES } else { (id / (2 * LANES)) * LANES + k }
+            let next = neighbor * 2 + if v { 0 } else { 1 }
+            let q = lane_point(next, &xs, &ys)
+            let score = cost[id] + (p.x - q.x).abs() + (p.y - q.y).abs() + step
+            if score >= cost[next] || same(p, q) || !clear_corridor(p, q, blocks) { continue }
+            cost[next] = score
+            prior[next] = id
+            let estimate = score + (q.x - b.x).abs() + (q.y - b.y).abs()
+            heap.push(&mut queue, RouteStep { id: next, score: score, estimate: estimate }, prefer_step)
+        }
+    }
+    []
+}
+
+fn route_scope(path: &Route, local: Option<&[usize]>) -> Option<&[usize]> {
+    let a = path[0]
+    let b = path[path.len() - 1]
+    for q in path {
+        if q.x < a.x.min(b.x) - 16 * GRID || q.x > a.x.max(b.x) + 16 * GRID ||
+            q.y < a.y.min(b.y) - 16 * GRID || q.y > a.y.max(b.y) + 16 * GRID { return None }
+    }
+    local
+}
