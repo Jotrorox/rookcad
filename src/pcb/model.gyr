@@ -3,21 +3,33 @@ use interchange.preview as pv
 use collections.vec
 use circuit as c
 
-// The KiCad source stays immutable. Only the displayed geometry and the
-// appended segments participate in edits. Keep the route as one undo step.
-struct Step {
-    foot: usize, before: pv.XY, after: pv.XY, first: usize, count: usize,
+// Source bytes remain immutable throughout save-copy, undo and redo.
+// Route storage follows the displayed track and appended contact prefixes.
+// Large contour snapshots are kept out of the hot move/route history.
+enum Step {
+    Move { foot: usize, before: pv.XY, after: pv.XY },
+    Route { first: usize, count: usize, holes: usize, added: usize },
+    Rules { before: pv.Rules, after: pv.Rules },
+    Outline(usize),
+    Pour(usize),
 }
+
+struct OutlineEdit { before: [pv.Line; ..128], after: [pv.Line; ..128] }
+struct PourEdit { index: usize, before: Option<pv.Zone>, after: Option<pv.Zone> }
 
 pub struct Design {
     pub map: pv.BoardMap, pub tracks: [pv.Line; >..<], pub path: [u8; ..2048],
-    pub error: [u8; ..256], pub dirty: bool,
-    source: [u8; >..<], history: [Step; >..<], segments: [pv.Line; >..<], cursor: usize, saved: usize,
+    pub error: [u8; ..256], pub dirty: bool, pub rules: pv.Rules,
+    pub zones: [pv.Zone; >..<], pub editable: bool,
+    source: [u8; >..<], history: [Step; >..<], cursor: usize, saved: usize,
+    segments: [pv.Line; >..<], vias: [pv.Contact; >..<], original_pads: usize,
+    outlines: [OutlineEdit; >..<], pours: [PourEdit; >..<],
 }
 
 pub fn design() -> Design {
     Design { map: pv.empty(), tracks: [], path: [], error: [], dirty: false,
-        source: [], history: [], segments: [], cursor: 0, saved: 0 }
+        rules: pv.default_rules(), zones: [], editable: true, original_pads: 0,
+        source: [], history: [], segments: [], vias: [], outlines: [], pours: [], cursor: 0, saved: 0 }
 }
 
 pub fn locked(d: &Design, id: usize) -> bool {
@@ -32,7 +44,14 @@ fn board_error(d: &mut Design, text: &[u8]) -> bool {
 
 pub fn load(d: &mut Design, path: &[u8]) -> bool {
     var r = ix.report()
-    if !ix.read_layout(&mut d.map, &mut d.source, path, &mut r) { return board_error(d, &r.message) }
+    if !ix.read_layout(&mut d.map, &mut d.source, path, &mut r, &mut d.rules, &mut d.zones, &mut d.editable) {
+        return board_error(d, &r.message)
+    }
+    if d.editable && d.map.edges > 0 && outline_points(&d.map).len() == 0 { d.editable = false }
+    d.original_pads = d.map.pads.len()
+    d.vias.clear()
+    d.outlines.clear()
+    d.pours.clear()
     d.tracks.clear()
     d.history.clear()
     d.segments.clear()
@@ -42,12 +61,27 @@ pub fn load(d: &mut Design, path: &[u8]) -> bool {
     d.cursor = 0
     d.saved = 0
     d.dirty = false
+    extent(d)
     true
 }
 
 pub fn save(d: &mut Design, path: &[u8]) -> bool {
     var r = ix.report()
-    if !ix.write_layout(&d.map, &d.source, &d.tracks, path, &mut r) { return board_error(d, &r.message) }
+    var outline = false
+    var zones = false
+    var rules = false
+    for i in 0..d.cursor {
+        match d.history[i] {
+            Step.Outline(_) => { outline = true }
+            Step.Pour(_) => { zones = true }
+            Step.Rules { .. } => { rules = true }
+            _ => {}
+        }
+    }
+    if !ix.write_layout(&d.map, &d.source, &d.tracks, path, &mut r, d.rules, &d.zones,
+        &d.map.pads[d.original_pads..d.map.pads.len()], outline, zones, rules) {
+        return board_error(d, &r.message)
+    }
     d.error.clear()
     d.path.clear()
     d.path.extend(path)
@@ -91,8 +125,7 @@ fn translate_foot(m: &mut pv.BoardMap, id: usize, q: pv.XY) {
 // Do not walk the rest of the board on mouse motion. Recompute the extent
 // on drop and history changes so Fit includes newly moved footprints.
 fn extent(d: &mut Design) {
-    if d.map.parts.len() == 0 { return }
-    var box = pv.box_at(d.map.parts[0].at)
+    var box = pv.Bounds { x: 1000000.0, y: 1000000.0, u: -1000000.0, v: -1000000.0 }
     for f in &d.map.parts {
         pv.include(&mut box, pv.xy(f.bounds.x, f.bounds.y), 0.0)
         pv.include(&mut box, pv.xy(f.bounds.u, f.bounds.v), 0.0)
@@ -108,6 +141,9 @@ fn extent(d: &mut Design) {
         pv.include(&mut box, line.a, 0.0)
         pv.include(&mut box, line.b, 0.0)
     }
+    for zone in &d.zones { for p in &zone.points { pv.include(&mut box, p, 0.0) } }
+    // A blank KiCad board still needs a usable view to start its outline.
+    if box.x > box.u { box = pv.Bounds { x: 80.0, y: 60.0, u: 120.0, v: 90.0 } }
     d.map.bounds = box
 }
 
@@ -118,16 +154,26 @@ pub fn preview_foot(d: &mut Design, id: usize, at: pv.XY) -> bool {
     true
 }
 
-fn push_step(d: &mut Design, step: Step) -> bool {
-    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+// Reserve all affected arrays before branching. A rejected edit must not
+// destroy the redo chain or move the clean point.
+fn branch(d: &mut Design) {
     if d.saved > d.cursor { d.saved = pv.NO }
-    vec.truncate(&mut d.history, d.cursor)
+    while d.history.len() > d.cursor {
+        match d.history.pop().unwrap() {
+            Step.Outline(_) => { let _ = d.outlines.pop() }
+            Step.Pour(_) => { let _ = d.pours.pop() }
+            _ => {}
+        }
+    }
     vec.truncate(&mut d.segments, d.tracks.len())
+    vec.truncate(&mut d.vias, d.map.pads.len() - d.original_pads)
+}
+
+fn record(d: &mut Design, step: Step) {
     d.history.push(step)
     d.cursor += 1
     d.dirty = true
     d.error.clear()
-    true
 }
 
 pub fn move_foot(d: &mut Design, id: usize, at: pv.XY) -> bool {
@@ -137,36 +183,58 @@ pub fn move_foot(d: &mut Design, id: usize, at: pv.XY) -> bool {
     let next = on_nm(at)
     if old.x == next.x && old.y == next.y { return true }
     if attached(d, id) { return board_error(d, "Footprint is connected to routed copper") }
-    if !push_step(d, Step { foot: id, before: old, after: next, first: 0, count: 0 }) { return false }
+    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+    branch(d)
+    record(d, Step.Move { foot: id, before: old, after: next })
     translate_foot(&mut d.map, id, next)
     extent(d)
     true
 }
 
+pub fn via(d: &Design, at: pv.XY, net: usize) -> pv.Contact {
+    let q = on_nm(at)
+    let w = d.rules.via_size
+    let hole = d.rules.via_drill
+    pv.Contact { foot: pv.NO, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
+        at: q, anchor: q, back: false, width: w, height: w, angle: 0.0, radius: w * 0.5,
+        drill_x: hole, drill_y: hole }
+}
+
 pub fn add_tracks(d: &mut Design, lines: &[pv.Line]) -> bool {
-    if lines.len() == 0 { return board_error(d, "Empty route") }
-    // Validate the same nanometre coordinates that KiCad will reopen.
+    add_route(d, lines, &[])
+}
+
+// A single transaction may add tracks on both layers, a standalone via,
+// or a complete route with several layer transitions.
+pub fn add_route(d: &mut Design, lines: &[pv.Line], vias: &[pv.Contact]) -> bool {
     var path: [pv.Line; >..] = []
-    if !path.try_reserve(lines.len()) { return board_error(d, "Cannot reserve track path") }
+    var holes: [pv.Contact; >..] = []
+    if !path.try_reserve(lines.len()) || !holes.try_reserve(vias.len()) { return board_error(d, "Cannot reserve route") }
     for line in lines {
         if line.net == 0 || line.net >= d.map.names.len() ||
-            (line.kind != pv.FRONT && line.kind != pv.BACK) || !(line.width >= MIN_WIDTH && line.width <= 30.0) ||
+            !(line.width >= d.rules.min_width && line.width <= 30.0) ||
             !valid_mm(line.a) || !valid_mm(line.b) { return board_error(d, "Invalid track") }
-        let a = on_nm(line.a)
-        let b = on_nm(line.b)
-        if a.x == b.x && a.y == b.y { return board_error(d, "Zero length track") }
-        path.push(pv.Line { a: a, b: b, kind: line.kind, net: line.net, width: (line.width * 1000000.0).round() / 1000000.0 })
+        path.push(pv.Line { a: on_nm(line.a), b: on_nm(line.b), kind: line.kind, net: line.net,
+            width: (line.width * 1000000.0).round() / 1000000.0 })
     }
-    let reason = track_check(d, &path)
+    for p in vias {
+        if p.foot != pv.NO || p.net == 0 || p.net >= d.map.names.len() || !valid_mm(p.at) {
+            return board_error(d, "Invalid via")
+        }
+        holes.push(via(d, p.at, p.net))
+    }
+    let reason = route_check(d, &path, &holes)
     if reason.len() != 0 { return board_error(d, reason) }
-    if !d.tracks.try_reserve(lines.len()) || !d.segments.try_reserve(lines.len()) {
-        return board_error(d, "Cannot reserve track history")
+    if !d.history.try_reserve(1) || !d.tracks.try_reserve(path.len()) || !d.segments.try_reserve(path.len()) ||
+        !d.map.pads.try_reserve(holes.len()) || !d.vias.try_reserve(holes.len()) {
+        return board_error(d, "Cannot reserve route history")
     }
-    let zero = pv.xy(0.0, 0.0)
-    let step = Step { foot: pv.NO, before: zero, after: zero, first: d.tracks.len(), count: lines.len() }
-    if !push_step(d, step) { return false }
+    branch(d)
+    record(d, Step.Route { first: d.tracks.len(), count: path.len(), holes: d.vias.len(), added: holes.len() })
     vec.append(&mut d.segments, &path)
     vec.append(&mut d.tracks, &path)
+    vec.append(&mut d.vias, &holes)
+    vec.append(&mut d.map.pads, &holes)
     extent(d)
     true
 }
@@ -178,13 +246,30 @@ pub fn can_undo(d: &Design, redo: bool) -> bool {
 pub fn undo(d: &mut Design, redo: bool) -> bool {
     if !can_undo(d, redo) { return board_error(d, if redo { "Nothing to redo" } else { "Nothing to undo" }) }
     let index = if redo { d.cursor } else { d.cursor - 1 }
-    let step = d.history[index]
-    if step.foot != pv.NO {
-        translate_foot(&mut d.map, step.foot, if redo { step.after } else { step.before })
-    } else if redo {
-        if !d.tracks.try_reserve(step.count) { return board_error(d, "Cannot restore tracks") }
-        vec.append(&mut d.tracks, &d.segments[step.first..step.first + step.count])
-    } else { vec.truncate(&mut d.tracks, step.first) }
+    match d.history[index] {
+        Step.Move { foot, before, after } => translate_foot(&mut d.map, foot, if redo { after } else { before }),
+        Step.Rules { before, after } => { d.rules = if redo { after } else { before } }
+        Step.Route { first, count, holes, added } => {
+            if redo {
+                if !d.tracks.try_reserve(count) || !d.map.pads.try_reserve(added) { return board_error(d, "Cannot restore route") }
+                vec.append(&mut d.tracks, &d.segments[first..first + count])
+                vec.append(&mut d.map.pads, &d.vias[holes..holes + added])
+            } else {
+                vec.truncate(&mut d.tracks, first)
+                vec.truncate(&mut d.map.pads, d.original_pads + holes)
+            }
+        }
+        Step.Outline(i) => {
+            let edit = d.outlines[i]
+            if !replace_outline(&mut d.map, if redo { &edit.after } else { &edit.before }) {
+                return board_error(d, "Cannot restore outline")
+            }
+        }
+        Step.Pour(i) => {
+            let edit = d.pours[i]
+            if !apply_pour(&mut d.zones, &edit, redo) { return board_error(d, "Cannot restore pour") }
+        }
+    }
     d.cursor = if redo { index + 1 } else { index }
     d.dirty = d.cursor != d.saved
     d.error.clear()

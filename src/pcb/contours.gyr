@@ -1,0 +1,161 @@
+use interchange.preview as pv
+use circuit as c
+use collections.vec
+
+// Use the coordinates that will be written to KiCad. Integer orientation
+// also distinguishes nearly parallel segments on very large boards.
+fn vertex(q: pv.XY) -> c.Point {
+    c.nm((q.x * 1000000.0).round() as i64, (q.y * 1000000.0).round() as i64)
+}
+
+fn boundary(a: c.Point, b: c.Point) -> c.Wire { c.Wire { a: a, b: b, uid: 0 } }
+
+fn meets(a: c.Wire, b: c.Wire) -> bool {
+    if a.a.x.max(a.b.x) < b.a.x.min(b.b.x) || a.a.x.min(a.b.x) > b.a.x.max(b.b.x) ||
+        a.a.y.max(a.b.y) < b.a.y.min(b.b.y) || a.a.y.min(a.b.y) > b.a.y.max(b.b.y) { return false }
+    // Include a shared endpoint, a T and collinear overlap. The actual
+    // intersection of the edges need not lie on the nanometre lattice.
+    c.side_of(a.a, a.b, b.a) * c.side_of(a.a, a.b, b.b) <= 0 &&
+        c.side_of(b.a, b.b, a.a) * c.side_of(b.a, b.b, a.b) <= 0
+}
+
+// The closing edge is implicit. Straight runs may have extra vertices,
+// but reversing along a previous edge would leave an ambiguous interior.
+pub fn polygon_check(points: &[pv.XY]) -> &[u8] {
+    let n = points.len()
+    if n < 3 { return "Choose at least three corners." }
+    if n > 128 { return "Use at most 128 corners." }
+    var corners: [c.Point; ..128] = []
+    for q in points {
+        if !valid_mm(q) { return "Corner outside board coordinate range." }
+        corners.push(vertex(q)).unwrap()
+    }
+    for i in 0..n {
+        let a = corners[i]
+        let b = corners[(i + 1) % n]
+        let next = corners[(i + 2) % n]
+        if c.same(a, b) { return "Choose distinct corners." }
+        let edge = boundary(a, b)
+        if c.on(edge, next) || c.on(boundary(b, next), a) { return "Edges cannot double back." }
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            if meets(edge, boundary(corners[j], corners[(j + 1) % n])) {
+                return "Edges cannot cross or touch."
+            }
+        }
+    }
+    ""
+}
+
+pub fn polygon_contains(points: &[pv.XY], at: pv.XY) -> bool {
+    if points.len() < 3 || !valid_mm(at) { return false }
+    let q = vertex(at)
+    var inside = false
+    var a = vertex(points[points.len() - 1])
+    for p in points {
+        let b = vertex(p)
+        if c.on(boundary(a, b), q) { return true }
+        if (a.y > q.y) != (b.y > q.y) && (c.side_of(a, b, q) > 0) == (b.y > a.y) { inside = !inside }
+        a = b
+    }
+    inside
+}
+
+fn contour_box(points: &[pv.XY]) -> pv.Bounds {
+    var box = pv.box_at(points[0])
+    for q in points { pv.include(&mut box, q, 0.0) }
+    box
+}
+
+pub fn polygons_overlap(a: &[pv.XY], b: &[pv.XY]) -> bool {
+    if a.len() < 3 || b.len() < 3 { return false }
+    // Cursor motion rechecks the draft against every other pour. Allow
+    // half a nanometre of rounding at either side of the gap.
+    if !close_boxes(contour_box(a), contour_box(b), 2.0 * TOL) { return false }
+    if polygon_contains(a, b[0]) || polygon_contains(b, a[0]) { return true }
+    var prev = vertex(a[a.len() - 1])
+    for p in a {
+        let edge = boundary(prev, vertex(p))
+        var start = vertex(b[b.len() - 1])
+        for q in b {
+            let end = vertex(q)
+            if meets(edge, boundary(start, end)) { return true }
+            start = end
+        }
+        prev = edge.b
+    }
+    false
+}
+
+pub fn zone_check(d: &Design, z: &pv.Zone, skip: usize) -> &[u8] {
+    if skip == pv.NO && d.zones.len() >= 4096 { return "The board already has 4096 copper pours." }
+    if z.layer != pv.FRONT && z.layer != pv.BACK { return "Choose an outer copper layer." }
+    if z.net == 0 || z.net >= d.map.names.len() { return "Choose a net for the copper pour." }
+    let reason = polygon_check(&z.points)
+    if reason.len() != 0 { return reason }
+    for i in 0..d.zones.len() {
+        if i == skip { continue }
+        let other = &d.zones[i]
+        if z.layer == other.layer && z.net != other.net && polygons_overlap(&z.points, &other.points) {
+            return "This pour overlaps another net on this layer."
+        }
+    }
+    ""
+}
+
+fn outline_lines(points: &[pv.XY]) -> [pv.Line; ..128] {
+    var lines: [pv.Line; ..128] = []
+    if points.len() < 3 || points.len() > 128 { return lines }
+    for i in 0..points.len() {
+        lines.push(pv.Line { a: on_nm(points[i]), b: on_nm(points[(i + 1) % points.len()]),
+            width: 0.1, kind: pv.EDGE, net: 0 }).unwrap()
+    }
+    lines
+}
+
+// KiCad may store straight segments in either direction and in arbitrary
+// order. Accept one closed, simple loop only. A second loop may be a cutout.
+pub fn outline_points(m: &pv.BoardMap) -> pv.Polygon {
+    var edges: [c.Wire; ..128] = []
+    for t in &m.lines {
+        if t.kind != pv.EDGE { continue }
+        if !valid_mm(t.a) || !valid_mm(t.b) || edges.push(boundary(vertex(t.a), vertex(t.b))).is_none() {
+            return []
+        }
+    }
+    if edges.len() < 3 { return [] }
+    var points: pv.Polygon = []
+    let first = edges[0].a
+    var at = first
+    while edges.len() != 0 {
+        points.push(pv.xy(at.x as f64 / 1000000.0, at.y as f64 / 1000000.0)).unwrap()
+        var index = edges.len()
+        for i in 0..edges.len() {
+            let t = edges[i]
+            if c.same(t.a, at) || c.same(t.b, at) {
+                at = if c.same(t.a, at) { t.b } else { t.a }
+                index = i
+                break
+            }
+        }
+        if index == edges.len() { return [] }
+        edges[index] = edges[edges.len() - 1]
+        let _ = edges.pop()
+    }
+    if !c.same(first, at) || polygon_check(&points).len() > 0 { return [] }
+    points
+}
+
+fn replace_outline(m: &mut pv.BoardMap, edges: &[pv.Line]) -> bool {
+    // The importer puts all footprint-owned lines first. A cut made by
+    // footprint artwork belongs to the package and cannot be replaced.
+    var start: usize = 0
+    for f in &m.parts { start = start.max(f.line_end) }
+    if start > m.lines.len() { return false }
+    for i in 0..start { if m.lines[i].kind == pv.EDGE { return false } }
+    if !m.lines.try_reserve(edges.len()) { return false }
+    vec.retain(&mut m.lines, fn(t: pv.Line) -> bool { t.kind != pv.EDGE })
+    vec.append(&mut m.lines, edges)
+    m.edges = edges.len()
+    true
+}

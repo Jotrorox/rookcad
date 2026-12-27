@@ -1,0 +1,128 @@
+use interchange as ix
+use interchange.preview as pv
+use os.file
+use os.temp
+use os.dir
+use str
+
+#[test]
+fn layout_features_preserve_foreign_zones_and_follow_net_format() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-layout-net-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_pcb")
+    for numbered in [true, false] {
+        let saved = exchange_file(&root, if numbered { "legacy.kicad_pcb" } else { "named.kicad_pcb" })
+        let edited = exchange_file(&root, if numbered { "v9.kicad_pcb" } else { "v10.kicad_pcb" })
+        let bare = exchange_file(&root, if numbered { "v9-removed.kicad_pcb" } else { "v10-removed.kicad_pcb" })
+        var source: [u8; >..] = []
+        exchange_pcb(&mut source, numbered)
+        file.write_all(&path, &source).unwrap()
+        var m = pv.empty()
+        var data: [u8; >..<] = []
+        var r = ix.report()
+        var rules = pv.default_rules()
+        var pours: [pv.Zone; >..<] = []
+        var editable = false
+        assert(ix.read_layout(&mut m, &mut data, &path, &mut r, &mut rules, &mut pours, &mut editable))
+        assert(m.partial && pours.len() == 0 && editable)
+        let zone = pv.Zone { net: 1, layer: pv.BACK, points: [pv.xy(4.0, 0.0), pv.xy(0.0, 4.0), pv.xy(-1.000001, 0.0)] }
+        pours.push(zone)
+        var via = m.pads[0]
+        via.foot = pv.NO
+        via.width = 0.6
+        via.height = 0.6
+        via.drill_x = 0.3
+        via.drill_y = 0.3
+        via.at = pv.xy(2.0, -4.5)
+        rules.clearance = 0.24
+        assert(ix.write_layout(&m, &data, &[], &saved, &mut r, rules, &pours, &[via], false, true, true))
+        assert(ix.read_layout(&mut m, &mut data, &saved, &mut r, &mut rules, &mut pours, &mut editable))
+        assert(pours.len() == 1 && pours[0].points[2].x == -1.000001 && pours[0].layer == pv.BACK)
+        assert(m.pads.len() == 4 && m.pads[3].foot == pv.NO && m.pads[3].drill_x == 0.3)
+        assert(m.pads[3].net == 1 && pours[0].net == 1 && rules.clearance == 0.24)
+        if numbered {
+            assert(str.contains(&data, "(zone (net 5) (net_name \"OLD\")"))
+            assert(str.contains(&data, "(layers \"F.Cu\" \"B.Cu\") (net 5)"))
+        }
+        let foreign: &[u8] = if numbered { "(zone(net 5)(net_name \"OLD\"))" } else { "(zone(net \"OLD\"))" }
+        assert(str.contains(&data, foreign) && m.partial)
+        rules.clearance = 0.32
+        assert(ix.write_layout(&m, &data, &[], &edited, &mut r, rules, &pours, &[], false, false, true))
+        assert(ix.read_layout(&mut m, &mut data, &edited, &mut r, &mut rules, &mut pours, &mut editable))
+        assert(pours.len() == 1 && rules.clearance == 0.32 && str.contains(&data, "(clearance 0.32)"))
+        assert(ix.write_layout(&m, &data, &[], &bare, &mut r, rules, &[], &[], false, true, false))
+        assert(ix.read_layout(&mut m, &mut data, &bare, &mut r, &mut rules, &mut pours, &mut editable))
+        assert(pours.len() == 0 && str.contains(&data, foreign) && m.pads.len() == 4)
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn layout_protects_locked_grouped_and_embedded_edges() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-layout-lock-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_pcb")
+    let dest = exchange_file(&root, "output.kicad_pcb")
+    var m = pv.empty()
+    var data: [u8; >..<] = []
+    var r = ix.report()
+    var rules = pv.default_rules()
+    var pours: [pv.Zone; >..<] = []
+    var editable = true
+    let bodies: [&[u8]; 4] = [
+        "(gr_rect (start 0 0) (end 3 3) (layer \"Edge.Cuts\") (locked yes))",
+        "(gr_rect (start 0 0) (end 3 3) (layer \"Edge.Cuts\") (uuid \"42\"))(group \"A\" (members \"42\"))",
+        "(gr_arc (start 0 0) (mid 1 1) (end 0 2) (layer \"Edge.Cuts\"))",
+        "(footprint \"Test\"(at 0 0)(property \"Reference\" \"U1\")(fp_rect (start 0 0) (end 3 3) (layer \"Edge.Cuts\")))",
+    ]
+    for body in bodies {
+        var src: [u8; >..] = []
+        src.extend("(kicad_pcb (version 20260206)")
+        src.extend(body)
+        src.push(41)
+        file.write_all(&path, &src).unwrap()
+        assert(ix.read_layout(&mut m, &mut data, &path, &mut r, &mut rules, &mut pours, &mut editable))
+        assert(!editable && !ix.write_layout(&m, &data, &[], &dest, &mut r, rules, &pours, &[], true, false, false))
+        assert(ix.write_layout(&m, &data, &[], &dest, &mut r, rules, &pours, &[], false, false, false))
+        assert(ix.read_layout(&mut m, &mut data, &dest, &mut r, &mut rules, &mut pours, &mut editable))
+        assert(str.eq(&src, &data))
+        file.remove(&dest).unwrap()
+    }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn layout_refilled_zone_follows_clearance_and_invalidates_only_stale_fill() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-zone-cache-", &mut root).unwrap()
+    let path = exchange_file(&root, "input.kicad_pcb")
+    let fresh = exchange_file(&root, "unchanged.kicad_pcb")
+    let changed = exchange_file(&root, "changed.kicad_pcb")
+    let removed = exchange_file(&root, "removed.kicad_pcb")
+    var src: [u8; >..] = []
+    src.extend("(kicad_pcb(version 20260206)(zone (net \"GND\") (layer \"F.Cu\") (name \"RookCAD.Pour\")")
+    src.extend("(connect_pads yes(clearance 0.25))(min_thickness 0.2)(fill yes(island_removal_mode 0))")
+    src.extend("(polygon(pts(xy 0 0)(xy 20 0)(xy 0 20)))(filled_polygon(layer \"F.Cu\")(pts(xy 1 1)(xy 8 1)(xy 1 8))))")
+    src.extend("(segment(start 0 2)(end 2 2)(layer \"B.Cu\")(width 0.2)(net \"IN\")))")
+    file.write_all(&path, &src).unwrap()
+    var m = pv.empty()
+    var data: [u8; >..<] = []
+    var r = ix.report()
+    var rules = pv.default_rules()
+    var pours: [pv.Zone; >..<] = []
+    var editable = false
+    assert(ix.read_layout(&mut m, &mut data, &path, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(!m.partial && rules.clearance == 0.25 && pours.len() == 1)
+    assert(ix.write_layout(&m, &data, &[], &fresh, &mut r, rules, &pours, &[], false, false, false))
+    assert(ix.read_layout(&mut m, &mut data, &fresh, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(str.eq(&src, &data))
+    let line = pv.Line { a: pv.xy(2.0, 2.0), b: pv.xy(3.0, 2.0), width: 0.2, net: 2, kind: pv.FRONT }
+    assert(ix.write_layout(&m, &data, &[line], &changed, &mut r, rules, &pours, &[], false, false, false))
+    assert(ix.read_layout(&mut m, &mut data, &changed, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(pours.len() == 1 && !str.contains(&data, "filled_polygon"))
+    assert(ix.write_layout(&m, &data, &[line], &removed, &mut r, rules, &[], &[], false, true, false))
+    assert(ix.read_layout(&mut m, &mut data, &removed, &mut r, &mut rules, &mut pours, &mut editable))
+    assert(pours.len() == 0 && rules.clearance == 0.25)
+    assert(m.lines.len() == 3 && m.lines[2].net == 1 && str.eq(&m.names[1], "IN"))
+    dir.remove_all(&root).unwrap()
+}

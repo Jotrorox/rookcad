@@ -1,0 +1,121 @@
+use pcb
+use interchange.preview as pv
+use interchange.preview.xy
+
+#[test]
+fn polygon_validate_closing_edge_and_nanometre_rounding() {
+    let a = xy(0.0, 0.0)
+    let b = xy(10.0, 0.0)
+    let c = xy(10.0, 5.0)
+    let d = xy(0.0, 5.0)
+    assert(pcb.polygon_check(&[a, b]).len() != 0)
+    assert(pcb.polygon_check(&[a, b, c, d, a]).len() != 0)
+    assert(pcb.polygon_check(&[a, b, xy(4.0, 0.0), c]).len() != 0)
+    assert(pcb.polygon_check(&[a, b, c, xy(5.0, 0.0), d]).len() != 0)
+    assert(pcb.polygon_check(&[a, b, c, xy(100000.0, 2.0)]).len() != 0)
+    assert(pcb.polygon_check(&[a, xy(0.0000004, 0.0), c, d]).len() != 0)
+    assert(pcb.polygon_check(&[a, xy(5.0, 0.0), b, c, d]).len() == 0)
+    // The closing edge crosses the opposite edge between integer nm.
+    assert(pcb.polygon_check(&[a, b, d, xy(10.0, 4.0)]).len() != 0)
+    let large: pv.Polygon = [xy(-40000.0, -40000.0), xy(40000.0, -40000.0), xy(40000.0, 40000.0)]
+    assert(pcb.polygon_check(&large).len() == 0)
+    assert(pcb.polygon_contains(&large, xy(39999.999999, 39999.999998)))
+    assert(!pcb.polygon_contains(&large, xy(39999.999998, 39999.999999)))
+}
+
+fn pour_box(x: f64, y: f64, u: f64, v: f64) -> pv.Polygon {
+    [xy(x, y), xy(x, v), xy(u, v), xy(u, y)]
+}
+
+#[test]
+fn pour_conflicts_respect_concavity_net_and_layer() {
+    let notch: pv.Polygon = [xy(0.0, 0.0), xy(5.0, 0.0), xy(5.0, 2.0), xy(2.0, 2.0), xy(2.0, 5.0), xy(0.0, 5.0)]
+    assert(pcb.polygon_check(&notch).len() == 0)
+    assert(pcb.polygon_contains(&notch, xy(2.0, 2.0)) && pcb.polygon_contains(&notch, xy(1.0, 2.0)))
+    assert(!pcb.polygon_contains(&notch, xy(3.0, 3.0)))
+    assert(!pcb.polygons_overlap(&notch, &pour_box(3.0, 3.0, 4.0, 4.0)))
+    assert(pcb.polygons_overlap(&notch, &pour_box(2.0, 2.0, 4.0, 4.0)))
+    assert(pcb.polygons_overlap(&notch, &pour_box(0.5, 0.5, 1.5, 1.5)))
+    assert(pcb.polygons_overlap(&notch, &pour_box(-2.0, -2.0, 6.0, 6.0)))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    d.zones.push(pv.Zone { net: 1, layer: pv.FRONT, points: notch })
+    var z = pv.Zone { net: 2, layer: pv.FRONT, points: pour_box(3.0, -1.0, 4.0, 6.0) }
+    // No corner lies in the other zone, but opposite sides intersect.
+    assert(pcb.zone_check(&d, &z, pv.NO).len() > 0)
+    assert(pcb.zone_check(&d, &z, 0).len() == 0)
+    z.net = 1
+    assert(pcb.zone_check(&d, &z, pv.NO).len() == 0)
+    z.net = 2
+    z.layer = pv.BACK
+    assert(pcb.zone_check(&d, &z, pv.NO).len() == 0)
+    z.layer = pv.INNER
+    assert(pcb.zone_check(&d, &z, pv.NO).len() > 0)
+    z.layer = pv.FRONT
+    z.net = 0
+    assert(pcb.zone_check(&d, &z, pv.NO).len() > 0)
+}
+
+#[test]
+fn outline_recovers_one_unordered_loop_without_branches() {
+    var m = pv.empty()
+    let p = pour_box(0.0, 0.0, 10.0, 10.0)
+    let order: [(usize, usize); 3] = [(0, 1), (2, 3), (0, 3)]
+    for (i, j) in order {
+        m.lines.push(conductor_line(p[i], p[j], pv.EDGE, 0))
+    }
+    m.edges = 3
+    assert(pcb.outline_points(&m).len() == 0)
+    m.lines.push(conductor_line(p[0], p[2], pv.FRONT, 1))
+    m.lines.push(conductor_line(p[2], p[1], pv.EDGE, 0))
+    m.edges = 4
+    let loop_points = pcb.outline_points(&m)
+    assert(loop_points.len() == 4 && pcb.polygon_contains(&loop_points, xy(5.0, 5.0)))
+    let cut = pour_box(4.0, 4.0, 6.0, 6.0)
+    for i in 0..4 { m.lines.push(conductor_line(cut[i], cut[(i + 1) % 4], pv.EDGE, 0)) }
+    m.edges = 8
+    assert(pcb.outline_points(&m).len() == 0)
+}
+
+#[test]
+fn outline_accepts_128_vertices_and_can_undo_to_blank() {
+    var d = pcb.design()
+    var points: [pv.XY; ..129] = []
+    for i in 0..126 { points.push(xy(i as f64, 0.0)).unwrap() }
+    points.push(xy(125.0, 60.0)).unwrap()
+    points.push(xy(0.0, 60.0)).unwrap()
+    assert(pcb.set_outline(&mut d, &points) && d.map.edges == 128)
+    assert(pcb.outline_points(&d.map).len() == 128)
+    points.push(xy(0.0, 20.0)).unwrap()
+    assert(!pcb.set_outline(&mut d, &points) && d.map.edges == 128)
+    assert(pcb.undo(&mut d, false) && d.map.lines.len() == 0 && !d.dirty)
+    assert(pcb.undo(&mut d, true) && d.map.edges == 128 && d.map.bounds.v == 60.0)
+}
+
+#[test]
+fn outline_edit_keeps_package_graphics_and_copper_across_history() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let count = d.map.lines.len()
+    let first = d.map.parts[2].line_start
+    let corner = d.map.lines[first].a
+    let copper = d.map.lines[d.map.parts[3].line_end]
+    let a = xy(98.0, 70.0)
+    let b = xy(126.0, 70.0)
+    let c = xy(126.0, 87.0)
+    let p = xy(98.0, 87.0)
+    assert(!pcb.set_outline(&mut d, &[a, c, b, p]))
+    assert(!d.dirty && d.map.edges == 4 && !pcb.can_undo(&d, false))
+    assert(pcb.set_outline(&mut d, &[a, b, c, xy(100.0, 87.0), xy(98.0, 85.0)]))
+    assert(d.dirty && d.map.edges == 5 && d.map.lines.len() == count + 1)
+    assert(pcb.outline_points(&d.map).len() == 5 && d.map.bounds.x == a.x)
+    assert(d.map.lines[d.map.parts[3].line_end].net == copper.net)
+    assert(d.map.lines[d.map.parts[3].line_end].a.x == copper.a.x)
+    assert(pcb.move_foot(&mut d, 2, xy(111.75, 75.5)))
+    assert(d.map.parts[2].line_start == first && d.map.lines[first].a.x == corner.x - 0.25)
+    assert(pcb.undo(&mut d, false) && d.map.lines[first].a.x == corner.x)
+    assert(pcb.undo(&mut d, false) && !d.dirty && d.map.lines.len() == count)
+    assert(d.map.edges == 4 && d.map.bounds.x == 100.0)
+    assert(pcb.undo(&mut d, true) && d.map.edges == 5 && d.map.bounds.x == a.x)
+    assert(pcb.undo(&mut d, true) && d.map.lines[first].a.x == corner.x - 0.25)
+}

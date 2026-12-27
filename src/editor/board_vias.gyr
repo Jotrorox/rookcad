@@ -1,0 +1,109 @@
+use pcb
+use interchange.preview as pv
+use str
+
+fn board_failure(e: &mut BoardWindow) {
+    let error = e.layout.design.error
+    board_note(e, &error)
+}
+
+fn board_default_net(b: &BoardEditor) -> usize {
+    var first: usize = 0
+    for i in 1..b.design.map.names.len() {
+        let name = &b.design.map.names[i]
+        if str.eq(name, "GND") { return i }
+        if first == 0 && name.len() > 0 { first = i }
+    }
+    first
+}
+
+fn board_cycle_net(b: &mut BoardEditor, reverse: bool) {
+    let n = b.design.map.names.len()
+    for _i in 0..n {
+        b.net = (b.net + if reverse { n - 1 } else { 1 }) % n
+        if b.net != 0 && b.design.map.names[b.net].len() != 0 { break }
+    }
+    b.message.clear()
+}
+
+// A pad or an existing via is a convenient net picker before drawing.
+fn board_pick_net(e: &mut BoardWindow) -> bool {
+    let b = &mut e.layout
+    if b.target == pv.NO || b.points.len() > 0 { return false }
+    let net = b.design.map.pads[b.target].net
+    if net == 0 { board_note(e, "This pad has no assigned net.") }
+    else {
+        b.selected = b.hover
+        b.pad = b.target
+        b.net = net
+        b.message.clear()
+    }
+    true
+}
+
+fn board_waypoint(b: &mut BoardEditor, p: &pcb.Plan) {
+    b.waypoints.push(Waypoint { first: b.path.len(), vias: b.vias.len(), layer: b.layer }).unwrap()
+    for line in &p.lines { b.path.push(line).unwrap() }
+}
+
+// A plated endpoint can terminate a track into a copper pour. Other
+// waypoints still require a destination so a partial path cannot leak.
+pub fn board_via_end(b: &BoardEditor) -> bool {
+    b.tool == BOARD_ROUTE && b.waypoints.len() > 0 &&
+        b.waypoints[b.waypoints.len() - 1].vias < b.vias.len()
+}
+
+// Retracting a via and its incoming leg also restores the previous layer.
+// The document history changes only after the final pad has been reached.
+fn board_retract(b: &mut BoardEditor) {
+    b.message.clear()
+    if b.points.len() != 0 { let _ = b.points.pop()
+        return }
+    b.tool = BOARD_ROUTE
+    if let Some(w) = b.waypoints.pop() {
+        while b.path.len() > w.first { let _ = b.path.pop() }
+        while b.vias.len() > w.vias { let _ = b.vias.pop() }
+        b.layer = w.layer
+    } else { board_stop(b) }
+}
+
+pub fn board_via_reason(e: &BoardWindow) -> &[u8] {
+    let b = &e.layout
+    if !b.routing && b.target != pv.NO { return "" }
+    if b.waypoints.len() == 16 { return "Finish this track at a pad or retract a waypoint." }
+    pcb.next_via_check(&b.design, grid_point(b, board_point(e)), b.net, &b.vias)
+}
+
+fn board_via_plan(e: &BoardWindow) -> pcb.Plan {
+    let b = &e.layout
+    let at = grid_point(b, board_point(e))
+    let prev = if b.path.len() == 0 { b.design.map.pads[b.start].at } else { b.path[b.path.len() - 1].b }
+    // A user may insert a via at an already clicked waypoint.
+    var p = if prev.x == at.x && prev.y == at.y { pcb.Plan { lines: [], reason: "" } }
+        else { pcb.leg(&b.design, prev, at, b.net, b.layer, b.width, b.flip) }
+    if p.reason.len() == 0 { p.reason = board_via_reason(e) }
+    p
+}
+
+fn board_place_via(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if !b.routing && board_pick_net(e) { return }
+    let at = grid_point(b, board_point(e))
+    let via = pcb.via(&b.design, at, b.net)
+    if b.routing {
+        let p = board_via_plan(e)
+        if p.reason.len() != 0 { board_note(e, p.reason)
+            return }
+        board_waypoint(b, &p)
+        b.vias.push(via).unwrap()
+        b.layer = if b.layer == pv.FRONT { pv.BACK } else { pv.FRONT }
+        b.tool = BOARD_ROUTE
+        b.message.clear()
+        return
+    }
+    if !pcb.add_route(&mut b.design, &[], &[via]) { board_failure(e)
+        return }
+    b.pad = b.design.map.pads.len() - 1
+    b.selected = pv.NO
+    board_refresh(e)
+}

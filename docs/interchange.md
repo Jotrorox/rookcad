@@ -141,9 +141,10 @@ A new board requires every footprint and every conflict to be resolved.
 For a `.rooksch` or `.rookpro` input, new footprints include the hidden
 library ID and MPN fields used by the matching RookCAD schematic export.
 Creating a board directly from a KiCad schematic keeps its property set.
-The KiCad 10 draft uses a two-layer, 1.6 mm board setup. You can place
-footprints and route copper in RookCAD. Define the outline and verify the
-completed layout in KiCad before manufacturing.
+The KiCad 10 draft uses a two-layer, 1.6 mm board setup. In RookCAD, use
+**O** to draw the outline, **R** to set local rules and **X** to route.
+The [layout guide](pcb.md) covers layer changes and copper pours. Refill
+zones and run the complete design checks in KiCad before manufacturing.
 
 On a new board, unlabeled connections receive KiCad-style names based on
 pin functions and pad numbers. Isolated pins get individual `unconnected-`

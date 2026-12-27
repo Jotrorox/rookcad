@@ -1,0 +1,64 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+use str
+
+#[test]
+fn board_history_restores_contours_vias_and_rules_across_save_and_branch() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let count = d.map.pads.len()
+    let net = d.map.pads[0].net
+    var rules = d.rules
+    rules.via_size = 0.8
+    rules.edge = 0.3
+    assert(pcb.set_rules(&mut d, rules))
+    let point = pv.xy(107.0, 76.0)
+    assert(pcb.add_route(&mut d, &[], &[pcb.via(&d, point, net)]))
+    assert(d.map.pads.len() == count + 1 && d.map.pads[count].width == 0.8)
+    let view = pv.fit(&d.map, pv.NO, 0.0, 0.0, 640.0, 480.0)
+    let (x, y) = pv.screen(view, point)
+    let (foot, contact) = pv.pick(&d.map, view, x, y)
+    assert(foot == pv.NO && contact == count)
+    let contour = [pv.xy(99.0, 70.0), pv.xy(125.0, 70.0), pv.xy(125.0, 87.0), pv.xy(99.0, 87.0)]
+    assert(pcb.set_outline(&mut d, &contour))
+    let z = pv.Zone { net: net, layer: pv.FRONT,
+        points: [pv.xy(101.0, 74.0), pv.xy(112.0, 74.0), pv.xy(112.0, 77.0), pv.xy(101.0, 77.0)] }
+    assert(pcb.set_zone(&mut d, pv.NO, z))
+    var second = z
+    second.layer = pv.BACK
+    assert(pcb.set_zone(&mut d, pv.NO, second))
+    assert(pcb.remove_zone(&mut d, 0) && d.zones.len() == 1 && d.zones[0].layer == pv.BACK)
+    assert(pcb.undo(&mut d, false) && d.zones.len() == 2 && d.zones[0].layer == pv.FRONT)
+    assert(pcb.undo(&mut d, true) && d.zones.len() == 1)
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-edits-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/saved.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && !d.dirty)
+    var reopened = pcb.design()
+    assert(pcb.load(&mut reopened, &path))
+    assert(reopened.rules.edge == 0.3 && reopened.rules.via_size == 0.8)
+    assert(reopened.zones.len() == 1 && reopened.zones[0].layer == pv.BACK && reopened.zones[0].net == net)
+    assert(reopened.map.pads.len() == count + 1 && reopened.map.bounds.x == 99.0)
+    for _i in 0..6 { assert(pcb.undo(&mut d, false) && d.dirty) }
+    assert(!pcb.can_undo(&d, false) && d.zones.len() == 0 && d.map.pads.len() == count)
+    assert(d.map.bounds.x == 100.0 && d.rules.via_size == 0.6)
+    assert(!pcb.set_outline(&mut d, &[contour[0], contour[1], contour[3], contour[2]]))
+    rules.via_drill = 1.0
+    assert(!pcb.set_rules(&mut d, rules))
+    assert(!pcb.add_route(&mut d, &[], &[pcb.via(&d, d.map.pads[0].at, net)]))
+    for _i in 0..6 { assert(pcb.undo(&mut d, true)) }
+    assert(!d.dirty && d.zones.len() == 1 && d.map.pads[count].width == 0.8)
+    for _i in 0..5 { assert(pcb.undo(&mut d, false)) }
+    assert(pcb.set_zone(&mut d, pv.NO, z) && !pcb.can_undo(&d, true))
+    assert(pcb.undo(&mut d, false) && d.zones.len() == 0)
+    assert(pcb.undo(&mut d, true) && d.zones[0].layer == pv.FRONT && d.dirty)
+    assert(pcb.set_outline(&mut d, &contour))
+    assert(pcb.undo(&mut d, false) && d.map.bounds.x == 100.0)
+    assert(pcb.undo(&mut d, true) && d.map.bounds.x == 99.0)
+    assert(str.eq(&d.path, &path))
+    dir.remove_all(&folder).unwrap()
+}

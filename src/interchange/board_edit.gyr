@@ -5,13 +5,16 @@ use sexpr as sx
 use str
 use collections.vec
 
-// A failed open must leave the current board and its undo history usable.
-// Parse and project into temporary storage before replacing either half.
-pub fn read_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], path: &[u8], r: &mut Report) -> bool {
+// Stage every part of the import before committing any changes. A failed
+// open must leave the current board and its undo history usable.
+pub fn read_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], path: &[u8], r: &mut Report,
+    rules: &mut pv.Rules, zones: &mut [pv.Zone; >..<], editable: &mut bool) -> bool {
     var b = board()
     if !read_board(&mut b, path, r) { return false }
     var next = pv.empty()
+    var features = empty_features()
     if !geometry_map(&mut next, &b) || next.pads.len() < b.pads.len() ||
+        !layout_features(&mut features, &b) || !zones.try_reserve(features.zones.len()) ||
         !original.try_reserve(b.src.data.len()) || !m.parts.try_reserve(next.parts.len()) ||
         !m.pads.try_reserve(next.pads.len()) || !m.lines.try_reserve(next.lines.len()) ||
         !m.names.try_reserve(next.names.len()) {
@@ -24,7 +27,11 @@ pub fn read_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], path: &[u8], 
     vec.append(&mut m.pads, &next.pads)
     m.bounds = next.bounds
     m.edges = next.edges
-    m.partial = next.partial || sx.child(&b.src.tree, sx.ROOT, "zone") != sx.NONE
+    m.partial = next.partial || features.partial
+    rules = features.rules
+    editable = features.editable
+    zones.clear()
+    vec.append(zones, &features.zones)
     original.clear()
     original.extend(&b.src.data)
     true
@@ -38,37 +45,79 @@ fn board_point(q: pv.XY) -> c.Point {
 
 fn copper_bytes(out: &mut [u8; >..], b: &Board, t: pv.Line, uid: &[u8]) -> bool {
     if t.net == 0 || t.net >= b.nets.len() || (t.kind != pv.FRONT && t.kind != pv.BACK) ||
-        !(t.width >= 0.000001 && t.width <= 30.0) || !out.try_reserve(800) { return false }
-    let a = board_point(t.a)
-    let z = board_point(t.b)
-    if !c.inside(a) || !c.inside(z) || c.same(a, z) { return false }
+        !(t.width >= 0.000001 && t.width <= 30.0) || !out.try_reserve(800) ||
+        c.same(board_point(t.a), board_point(t.b)) { return false }
     out.extend("\n\t(segment (start ")
-    mm(out, a.x)
-    out.push(32)
-    mm(out, a.y)
+    if !pcb_xy(out, t.a) { return false }
     out.extend(") (end ")
-    mm(out, z.x)
-    out.push(32)
-    mm(out, z.y)
+    if !pcb_xy(out, t.b) { return false }
     out.extend(") (width ")
     mm(out, board_nm(t.width))
     out.extend(") (layer ")
     quote(out, if t.kind == pv.FRONT { "F.Cu" } else { "B.Cu" })
-    out.extend(") (net ")
-    if b.numeric { str.push_i64(out, b.nets[t.net].id as i64) }
-    else { quote(out, net_text(b, t.net)) }
-    out.extend(if b.version >= 20240101 { ") (uuid " } else { ") (tstamp " })
-    quote(out, uid)
-    out.extend("))")
+    out.push(41)
+    pcb_net(out, b, t.net)
+    pcb_id(out, b, uid)
+    out.push(41)
     true
 }
 
-// Only replace x and y tokens, preserving the original rotation, comments,
-// locked items, fields, nested graphics and all existing copper byte for byte.
-pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: &[u8], r: &mut Report) -> bool {
+fn same_pour(a: &pv.Zone, b: &pv.Zone) -> bool {
+    if a.layer != b.layer || a.net != b.net || a.points.len() != b.points.len() { return false }
+    for i in 0..a.points.len() {
+        if !c.same(board_point(a.points[i]), board_point(b.points[i])) { return false }
+    }
+    true
+}
+
+// Patch only managed zones. KiCad's cached fill polygons describe the old
+// geometry and cannot follow a pad, track, outline or clearance edit.
+fn patch_pours(edits: &mut Patches, data: &mut [u8; >..], b: &Board, f: &LayoutFeatures, zones: &[pv.Zone],
+    rules: pv.Rules, seed: u64) -> bool {
+    let t = &b.src.tree
+    var index: usize = 0
+    for i in 0..f.nodes.len() {
+        let item = f.nodes[i]
+        if index == zones.len() || (f.nodes.len() - i > zones.len() - index && !same_pour(&f.zones[i], &zones[index])) {
+            change(edits, t, item, "")
+            continue
+        }
+        let z = &zones[index]
+        index += 1
+        if !same_pour(&f.zones[i], z) {
+            var out: [u8; >..] = []
+            let uid = item_id(t, item)
+            let fallback = handoff.object_uuid(seed, index as u64, 203)
+            if !pour_bytes(&mut out, b, z, rules.clearance, if uuid_ok(uid) { uid } else { &fallback }) { return false }
+            change(edits, t, item, &out)
+            continue
+        }
+        if board_nm(rules.clearance) != board_nm(f.rules.clearance) {
+            var value: [u8; >..] = []
+            mm(&mut value, board_nm(rules.clearance))
+            let node = sx.child(t, sx.child(t, item, "connect_pads"), "clearance")
+            change(edits, t, sx.nth(t, node, 1), &value)
+        }
+        var k = sx.child(t, item, "filled_polygon")
+        while k != sx.NONE {
+            if str.eq(sx.head(t, k), "filled_polygon") { change(edits, t, k, "") }
+            k = sx.next(t, k)
+        }
+    }
+    for i in index..zones.len() {
+        if !pour_bytes(data, b, &zones[i], rules.clearance, &handoff.object_uuid(seed, i as u64 + 1, 203)) { return false }
+    }
+    !edits.failed
+}
+
+pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: &[u8], r: &mut Report,
+    rules: pv.Rules, zones: &[pv.Zone], new_vias: &[pv.Contact], outline_changed: bool,
+    zones_changed: bool, rules_changed: bool) -> bool {
     var b = board()
+    var f = empty_features()
     if !sx.parse(&mut b.src.tree, original) || !str.eq(sx.head(&b.src.tree, sx.ROOT), "kicad_pcb") ||
-        !parse_board(&mut b, r) || b.placements.len() != m.parts.len() || b.nets.len() != m.names.len() {
+        !parse_board(&mut b, r) || b.placements.len() != m.parts.len() || b.nets.len() != m.names.len() ||
+        !layout_features(&mut f, &b) {
         return fail(r, "Cannot verify the original board", "")
     }
     var edits = patches()
@@ -90,21 +139,43 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
             change(&mut edits, t, sx.nth(t, at, 2), &data[start..data.len()])
         }
     }
-    if tracks.len() > 0 {
-        var copper: [u8; >..] = []
-        let seed = bytes(1, original)
-        for i in 0..tracks.len() {
-            if !copper_bytes(&mut copper, &b, tracks[i], &handoff.object_uuid(seed, i as u64 + 1, 200)) {
-                return fail(r, "Cannot write this copper segment", "")
-            }
+    let seed = bytes(1, original)
+    var added: [u8; >..] = []
+    let refill = edits.edits.len() != 0 || tracks.len() > 0 || new_vias.len() > 0 || zones_changed ||
+        outline_changed || board_nm(rules.clearance) != board_nm(f.rules.clearance)
+    // Keep an inferred non-default clearance when deleting the last zone
+    // from a file KiCad has resaved without the local settings property.
+    let recover = zones_changed && zones.len() == 0 && rules.clearance != pv.default_rules().clearance &&
+        property(t, sx.ROOT, RULE_PROPERTY) == sx.NONE
+    if (rules_changed || recover) && !save_rules(&mut edits, t, rules) { return fail(r, "Cannot write board rules", "") }
+    if outline_changed {
+        if !f.editable || !outline_bytes(&mut added, &b, m, seed) {
+            return fail(r, "Cannot replace this board outline", "")
         }
-        copper.push(10)
-        insert(&mut edits, t, sx.ROOT, &copper)
+        for item in &f.edges { change(&mut edits, t, item, "") }
+    }
+    if zones.len() > MAX_POURS || (refill && !patch_pours(&mut edits, &mut added, &b, &f, zones, rules, seed)) {
+        return fail(r, "Cannot write copper pours", "")
+    }
+    for i in 0..tracks.len() {
+        if !copper_bytes(&mut added, &b, tracks[i], &handoff.object_uuid(seed, i as u64 + 1, 200)) {
+            return fail(r, "Cannot write this copper segment", "")
+        }
+    }
+    for i in 0..new_vias.len() {
+        if !via_bytes(&mut added, &b, &new_vias[i], &handoff.object_uuid(seed, i as u64 + 1, 201)) {
+            return fail(r, "Cannot write this through via", "")
+        }
+    }
+    if added.len() > 0 {
+        added.push(10)
+        insert(&mut edits, t, sx.ROOT, &added)
     }
     var copy = board()
+    let offset = b.uses.len() - f.zones.len() + zones.len()
     if !patch_bytes(&mut edits, original, &mut copy.src.data) || !sx.parse(&mut copy.src.tree, &copy.src.data) ||
         !parse_board(&mut copy, r) || copy.placements.len() != m.parts.len() || copy.pads.len() != b.pads.len() ||
-        copy.uses.len() != b.uses.len() + tracks.len() {
+        copy.uses.len() != offset + tracks.len() + new_vias.len() {
         return fail(r, "Cannot verify the edited board", "")
     }
     for i in 0..m.parts.len() {
@@ -112,10 +183,13 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
             return fail(r, "Footprint position changed during export", &m.parts[i].reference)
         }
     }
-    for i in 0..tracks.len() {
-        let item = copy.uses[b.uses.len() + i]
-        if item.net != tracks[i].net || !str.eq(net_text(&copy, item.net), &m.names[item.net]) {
-            return fail(r, "Track changed net during export", "")
+    // KiCad 10 assigns net indices in encounter order. Deleting a zone can
+    // change the indices without changing any net names.
+    for i in 0..tracks.len() + new_vias.len() {
+        let item = copy.uses[offset + i]
+        let net = if i < tracks.len() { tracks[i].net } else { new_vias[i - tracks.len()].net }
+        if !str.eq(net_text(&copy, item.net), &m.names[net]) {
+            return fail(r, "Copper changed net during export", "")
         }
     }
     if !write_new(path, &copy.src.data) { return fail(r, "Choose a new writable output path", path) }

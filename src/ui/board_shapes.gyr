@@ -1,0 +1,173 @@
+use editor as ed
+use editor.{BoardWindow, BoardEditor, TOP}
+use interchange.preview as pv
+use gfx
+use fmt
+
+fn layout_net(b: &BoardEditor) -> usize {
+    let m = &b.design.map
+    if b.start < m.pads.len() { return m.pads[b.start].net }
+    if b.tool == ed.BOARD_VIA || b.tool == ed.BOARD_POUR { return b.net }
+    if b.zone < b.design.zones.len() { return b.design.zones[b.zone].net }
+    if b.tool == ed.BOARD_OUTLINE || b.vertex != pv.NO { return 0 }
+    let pad = if b.target != pv.NO { b.target } else { b.pad }
+    if pad < m.pads.len() { m.pads[pad].net } else { 0 }
+}
+
+fn layout_net_label(d: &mut Draw, b: &BoardEditor, net: usize, x: f32, y: f32, w: f32) {
+    if net != 0 && net < b.design.map.names.len() {
+        fitted_label(d, d.mono, 12.0, x, y, w, &b.design.map.names[net], MINT)
+    } else { text(d, x, y, 12.0, "No net", MUTED) }
+}
+
+// Keep clipped copper below the traces and pads. Draw the active side last
+// so switching layers reveals the clearances in overlapping pours.
+fn layout_pours(d: &mut Draw, b: &BoardEditor, net: usize, w: f32, h: f32) -> bool {
+    let v = b.view
+    if !b.drag && b.vertex == pv.NO {
+        for active in [false, true] {
+            for line in &b.checks.fill {
+                if (line.kind == b.layer) != active { continue }
+                let (x, y) = pv.screen(v, line.a)
+                let (u, t) = pv.screen(v, line.b)
+                let thick = (line.width as f32 * v.zoom).max(1.0)
+                if y.max(t) + thick < TOP || y.min(t) - thick > TOP + h || x.max(u) + thick < 0.0 || x.min(u) - thick > w { continue }
+                if gfx.quads(d.r) + 6144 >= gfx.capacity(d.r) { return false }
+                let color: u32 = if line.net == net { 0x285248 }
+                    else if line.kind == pv.FRONT { if active { 0x533826 } else { 0x392D26 } }
+                    else { if active { 0x263E58 } else { 0x26303B } }
+                ln(d, x, y, u, t, thick, color)
+            }
+        }
+    }
+    for active in [false, true] {
+        for i in 0..b.design.zones.len() {
+            let z = &b.design.zones[i]
+            if (z.layer == b.layer) != active || (b.vertex != pv.NO && b.zone == i) { continue }
+            if gfx.quads(d.r) + 6144 >= gfx.capacity(d.r) { return false }
+            let selected = i == b.zone || i == b.hover_zone
+            let ink = if selected || net == z.net { MINT } else if z.layer == pv.FRONT { 0xAF7652 } else { 0x5D8DBF }
+            polygon_stroke(d, v, &z.points, ink, true, selected)
+        }
+    }
+    true
+}
+
+fn polygon_stroke(d: &mut Draw, v: pv.Window, points: &[pv.XY], ink: u32, closed: bool, handles: bool) {
+    let n = points.len()
+    if n == 0 { return }
+    var prev = points[n - 1]
+    for i in 0..n {
+        let q = points[i]
+        if i > 0 || closed {
+            let (x, y) = pv.screen(v, prev)
+            let (u, t) = pv.screen(v, q)
+            ln(d, x, y, u, t, if handles { 2.0 } else { 1.0 }, ink)
+        }
+        prev = q
+    }
+    if handles {
+        for p in points {
+            let (x, y) = pv.screen(v, p)
+            rect(d, x - 3.5, y - 3.5, 7.0, 7.0, 1.5, ink)
+            rect(d, x - 2.0, y - 2.0, 4.0, 4.0, 0.5, CANVAS)
+        }
+    }
+}
+
+// A dashed guide distinguishes the closing side from an actual new edge.
+fn closing_guide(d: &mut Draw, x: f32, y: f32, u: f32, t: f32, ink: u32) {
+    let dx = u - x
+    let dy = t - y
+    let steps = (((dx * dx + dy * dy).sqrt() / 10.0).ceil().max(1.0).min(256.0)) as usize
+    for i in 0..steps {
+        let a = i as f32 / steps as f32
+        let b = (i as f32 + 0.5) / steps as f32
+        ln(d, x + a * dx, y + a * dy, x + b * dx, y + b * dy, 1.1, ink)
+    }
+}
+
+fn board_crosshair(d: &mut Draw, x: f32, y: f32, ink: u32) {
+    ln(d, x - 12.0, y, x + 12.0, y, 1.0, ink)
+    ln(d, x, y - 12.0, x, y + 12.0, 1.0, ink)
+    gfx.ring(d.r, x * d.scale, y * d.scale, 7.0 * d.scale, 1.6 * d.scale, gfx.rgb(ink))
+}
+
+fn layout_polygon(d: &mut Draw, e: &BoardWindow, invalid: bool) {
+    let b = &e.layout
+    let v = b.view
+    let drag = b.vertex != pv.NO
+    let placing = b.tool == ed.BOARD_POUR || b.tool == ed.BOARD_OUTLINE
+    if !placing && !drag && b.hover_vertex == pv.NO { return }
+    let ink = if invalid { RED } else if b.tool == ed.BOARD_POUR { board_ink(b.layer) } else { MINT }
+    let live = ed.board_inside(e) && !b.pan && !b.rules.active
+    let n = b.points.len()
+    if live {
+        let (x, y) = pv.screen(v, ed.board_endpoint(e))
+        if placing && n > 0 {
+            let (u, t) = pv.screen(v, b.points[n - 1])
+            ln(d, x, y, u, t, 1.8, ink)
+            if n >= 2 {
+                let (sx, sy) = pv.screen(v, b.points[0])
+                closing_guide(d, x, y, sx, sy, ink)
+                gfx.ring(d.r, sx * d.scale, sy * d.scale, 8.0 * d.scale, 1.5 * d.scale, gfx.rgb(ink))
+            }
+        }
+        if placing { board_crosshair(d, x, y, ink) }
+        else { gfx.ring(d.r, x * d.scale, y * d.scale, 8.0 * d.scale, 2.0 * d.scale, gfx.rgb(ink)) }
+    }
+    if drag || placing { polygon_stroke(d, v, &b.points, ink, drag, true) }
+}
+
+fn layout_via(d: &mut Draw, v: pv.Window, q: pv.XY, size: f64, drill: f64, ink: u32) {
+    let (x, y) = pv.screen(v, q)
+    let a = d.scale
+    let outer = (size as f32 * v.zoom * 0.5).max(3.0)
+    let inner = (drill as f32 * v.zoom * 0.5).max(1.2)
+    gfx.circle(d.r, x * a, y * a, outer * a, gfx.rgb(ink))
+    gfx.circle(d.r, x * a, y * a, inner * a, gfx.rgb(CANVAS))
+}
+
+fn layout_vias(d: &mut Draw, e: &BoardWindow, invalid: bool) {
+    let b = &e.layout
+    for p in &b.vias { layout_via(d, b.view, p.at, p.width, p.drill_x, MINT) }
+    if b.tool != ed.BOARD_VIA || b.pan || !ed.board_inside(e) || b.rules.active { return }
+    if !b.routing && b.target != pv.NO { return }
+    let q = ed.board_endpoint(e)
+    let (x, y) = pv.screen(b.view, q)
+    let rules = b.design.rules
+    let gap = ((rules.via_size * 0.5 + rules.clearance) as f32 * b.view.zoom).max(7.0)
+    let ink = if invalid { RED } else { MINT }
+    gfx.ring(d.r, x * d.scale, y * d.scale, gap * d.scale, d.scale, gfx.rgb(ink))
+    layout_via(d, b.view, q, rules.via_size, rules.via_drill, ink)
+}
+
+fn layout_via_dimensions(d: &mut Draw, x: f32, y: f32, size: f64, drill: f64) {
+    // Both values can have six fractional digits. Keep size and drill
+    // aligned even when one has trailing zeroes trimmed away.
+    text(d, x, y, 12.0, "Via", MUTED)
+    mono(d, x + 24.0, y, 11.0, &ed.board_dimension(size), FG, false)
+    text(d, x + 93.0, y, 12.0, "Drill", MUTED)
+    mono(d, x + 121.0, y, 11.0, &ed.board_dimension(drill), FG, false)
+    text(d, x + 192.0, y, 12.0, "mm", MUTED)
+}
+
+fn layout_polygon_info(d: &mut Draw, b: &BoardEditor, x: f32) {
+    let n = b.points.len()
+    let title: &[u8] = if b.vertex != pv.NO { if b.zone == pv.NO { "Move outline corner" } else { "Move pour corner" } }
+        else if b.design.map.edges == 0 { "New outline" } else { "Replace outline" }
+    text(d, x, 266.0, 14.0, title, BRIGHT)
+    if n == 0 {
+        text(d, x, 291.0, 13.0, "Pick the first corner.", FG)
+        text(d, x, 314.0, 12.0, "Click to place each corner.", MUTED)
+    } else {
+        var box = pv.box_at(b.points[0])
+        for q in &b.points { pv.include(&mut box, q, 0.0) }
+        var buf: [u8; 80] = undefined
+        let k = fmt.write(&mut buf, "{} corner{}", n, if n == 1 { "" } else { "s" }).unwrap_or(0)
+        text(d, x, 291.0, 13.0, &buf[0..k], FG)
+        let j = fmt.write(&mut buf, "{:.2} × {:.2} mm", box.u - box.x, box.v - box.y).unwrap_or(0)
+        fitted_label(d, d.mono, 12.0, x, 314.0, 216.0, &buf[0..j], MINT)
+    }
+    text(d, x, 338.0, 12.0, if b.vertex != pv.NO { "Release to place    Esc  Cancel" } else { "Enter  Finish    Backspace  Undo" }, MUTED)
+}

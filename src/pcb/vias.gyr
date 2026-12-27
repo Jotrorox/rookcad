@@ -1,0 +1,65 @@
+use interchange.preview as pv
+
+// Use the full annulus on both copper layers. The drill must not coincide
+// with an existing hole or pad, even on the selected net.
+pub fn via_check(d: &Design, at: pv.XY, net: usize) -> &[u8] {
+    next_via_check(d, at, net, &[])
+}
+
+pub fn next_via_check(d: &Design, at: pv.XY, net: usize, prior: &[pv.Contact]) -> &[u8] {
+    if net == 0 || (d.map.names.len() != 0 && net >= d.map.names.len()) { return "Choose a net for the via" }
+    if !valid_mm(at) { return "Via is outside the coordinate range" }
+    if !pv.valid_rules(d.rules) { return pv.rules_error(d.rules) }
+    let pad = via(d, at, net)
+    for p in prior {
+        let space = (p.width + pad.width) * 0.5 + d.rules.clearance - TOL
+        if separation(p.at, pad.at) < space * space { return "Too close to another via" }
+    }
+    copper_conflict(d, &pad_shape(&pad))
+}
+
+fn through_at(d: &Design, vias: &[pv.Contact], at: pv.XY, net: usize) -> bool {
+    for p in vias { if p.net == net && near(p.at, at) { return true } }
+    // A previously routed plated hole can also carry a layer change.
+    for p in &d.map.pads {
+        if p.net == net && p.drill_x > 0.0 && near(p.at, at) { return true }
+    }
+    false
+}
+
+// A layer change needs a plated connection at the common endpoint. Check
+// the whole route before appending anything, including via-to-via spacing
+// for holes which are not yet present in the board's contact list.
+pub fn route_check(d: &Design, lines: &[pv.Line], vias: &[pv.Contact]) -> &[u8] {
+    if lines.len() == 0 && vias.len() == 0 { return "Choose a destination" }
+    let net = if lines.len() > 0 { lines[0].net } else { vias[0].net }
+    for i in 0..vias.len() {
+        let p = &vias[i]
+        if p.net != net { return "Choose vias on the same net" }
+        let reason = next_via_check(d, p.at, p.net, &vias[0..i])
+        if reason.len() != 0 { return reason }
+        if lines.len() > 0 {
+            var joined = false
+            for line in lines {
+                if near(p.at, line.a) || near(p.at, line.b) { joined = true
+                    break }
+            }
+            if !joined { return "Via must be on the route" }
+        }
+    }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.net == 0 || line.net != net { return "Choose pads on the same net" }
+        if line.kind != pv.FRONT && line.kind != pv.BACK { return "Use an outer copper layer" }
+        if !(line.width >= d.rules.min_width && line.width <= 30.0) { return "Check track width against layout rules" }
+        if near(line.a, line.b) { return "Choose a different destination" }
+        if i > 0 {
+            let prev = lines[i - 1]
+            if !near(prev.b, line.a) { return "Track segments must meet" }
+            if prev.kind != line.kind && !through_at(d, vias, line.a, net) { return "Place a via to change layer" }
+        }
+        let reason = copper_conflict(d, &trace_shape(line))
+        if reason.len() != 0 { return reason }
+    }
+    ""
+}

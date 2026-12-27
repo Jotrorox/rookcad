@@ -4,7 +4,8 @@ RookCAD is a native schematic and PCB editor written in [Gyr](https://github.com
 It supports hierarchical designs, reusable sheets, electrical checks,
 symbol and footprint libraries, circuit simulation and manufacturing
 documents. Its PCB workspace opens KiCad boards for footprint placement,
-two-layer routing and local clearance checks.
+outline editing, two-layer routing with through vias, solid copper pours
+and local checks against editable design rules.
 
 ## Build and run
 
@@ -52,7 +53,9 @@ shows separate results for the active sheet and the whole circuit.
 - The [3.3 V supply](examples/supply.rooksch) is a small single sheet.
 - The [Signal link PCB](examples/layout/signal-link.kicad_pcb) has three
   connections left to route. Open it with **File → Open PCB layout…** and
-  follow the [layout exercise](docs/pcb.md).
+  follow the [layout exercise](docs/pcb.md). The [routed example](examples/layout/signal-link-routed.kicad_pcb)
+  uses a via and a copper pour. Try **B** for a via, **P** for a pour,
+  **O** for the board outline and **R** for design rules.
 - The [filter project](examples/hierarchy/blocks.rookpro) has two instances
   of one filter, different resistor values and a bus with four signals.
 - The [STM32F405 exercise](examples/controller/README.md) includes USB-C,
@@ -107,6 +110,8 @@ against KiCad's XML export, run `python3 tools/check-kicad.py examples/exchange`
 with `kicad-cli` on your path.
 Run `python3 tools/check-kicad-pcb.py --rookcad ./rookcad` with KiCad 10 and
 its footprint libraries installed to verify PCB updates after reannotation.
+Run `python3 tools/check-layout.py` to verify a layer change and copper
+pour against KiCad 10's zone refill and design checks.
 
 The GPU checks need a graphics session. See [performance tests](docs/performance.md)
 for larger sheets and timing runs. The [original specification](docs/schematic-editor.md)

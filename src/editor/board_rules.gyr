@@ -1,0 +1,232 @@
+use interchange.preview as pv
+use win
+use win.{Event, Button, Key}
+use fmt
+use pcb
+use str
+
+// Keep edits out of the design until all five values can be applied in
+// one operation. Numeric input uses the same nm precision as board files.
+pub struct BoardRules {
+    pub active: bool, pub values: [[u8; ..10]; 5],
+    pub field: usize, pub caret: usize, pub anchor: usize,
+    pub error: [u8; ..256],
+}
+
+fn board_rules() -> BoardRules {
+    BoardRules { active: false, values: [[]; 5], field: 0, caret: 0, anchor: 0, error: [] }
+}
+
+fn rules_focus(v: &mut BoardRules, field: usize) {
+    v.field = field
+    v.caret = v.values[field].len()
+    v.anchor = 0
+    v.error.clear()
+}
+
+// Show at least two decimal places without rounding finer board features.
+pub fn board_dimension(mm: f64) -> [u8; ..12] {
+    var out: [u8; ..12] = []
+    var buf: [u8; 32] = undefined
+    var n = fmt.write(&mut buf, "{:.6}", mm).unwrap_or(0)
+    if n < 8 || n > 12 { return out }
+    let min = n - 4
+    while n > min && buf[n - 1] == b'0' { n -= 1 }
+    out.extend(&buf[0..n])
+    out
+}
+
+fn rules_load(v: &mut BoardRules, r: pv.Rules) {
+    let values = [r.clearance, r.edge, r.min_width, r.via_size, r.via_drill]
+    for i in 0..values.len() {
+        v.values[i].clear()
+        v.values[i].extend(&board_dimension(values[i]))
+    }
+    rules_focus(v, 0)
+}
+
+fn board_rules_open(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    rules_load(&mut b.rules, b.design.rules)
+    b.rules.active = true
+    b.hover = pv.NO
+    b.target = pv.NO
+}
+
+pub fn rules_draft(v: &BoardRules) -> pv.Rules {
+    var mm: [f64; 5] = [0.0; 5]
+    for i in 0..mm.len() {
+        mm[i] = grid_value(&v.values[i]).unwrap_or(0) as f64 / 1000000.0
+    }
+    pv.Rules { clearance: mm[0], edge: mm[1], min_width: mm[2], via_size: mm[3], via_drill: mm[4] }
+}
+
+fn rules_apply(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    let draft = rules_draft(&b.rules)
+    let bad = pv.invalid_rule(draft)
+    if bad < 5 { rules_focus(&mut b.rules, bad)
+        return }
+    if b.rules.error.len() > 0 { return }
+    if !pcb.set_rules(&mut b.design, draft) {
+        b.rules.error.extend(&b.design.error)
+        return
+    }
+    b.rules.active = false
+    board_refresh(e)
+    board_note(e, "Design rules applied. Layout checks updated.")
+}
+
+// First five boxes are the fields, followed by Defaults, Cancel and Apply.
+// The editor and renderer share the geometry, in logical window pixels.
+pub fn rules_panel(e: &BoardWindow) -> BoardControl {
+    let w = (e.w - 24.0).min(412.0).max(306.0)
+    let h = (e.h - 20.0).min(378.0).max(320.0)
+    BoardControl { x: ((e.w - w) * 0.5).round(), y: ((e.h - h) * 0.5).round(), w: w, h: h, code: 0 }
+}
+
+pub fn rules_boxes(p: BoardControl) -> BoardControls {
+    var boxes: BoardControls = []
+    let right = p.x + p.w - 18.0
+    let row = (p.h - 168.0) / 5.0
+    for i in 0..5 {
+        let y = p.y + 65.0 + row * i as f32 + if i >= 3 { 14.0 } else { 0.0 }
+        board_box(&mut boxes, i as u8, right - 130.0, y.round(), 130.0, (row - 3.0).min(31.0))
+    }
+    let y = p.y + p.h - 45.0
+    board_box(&mut boxes, 5, p.x + 18.0, y, 84.0, 30.0)
+    board_box(&mut boxes, 6, right - 158.0, y, 74.0, 30.0)
+    board_box(&mut boxes, 7, right - 76.0, y, 76.0, 30.0)
+    boxes
+}
+
+pub fn rules_hit(e: &BoardWindow) -> usize {
+    for r in rules_boxes(rules_panel(e)) {
+        if e.mx >= r.x && e.mx < r.x + r.w && e.my >= r.y && e.my < r.y + r.h { return r.code as usize }
+    }
+    pv.NO
+}
+
+fn board_rules_cursor(e: &BoardWindow) -> win.Cursor {
+    let k = rules_hit(e)
+    if k < 5 { win.Cursor.IBeam } else if k == pv.NO { win.Cursor.Arrow } else { win.Cursor.Pointer }
+}
+
+fn rules_splice(v: &mut BoardRules, bytes: &[u8]) {
+    let old = &v.values[v.field]
+    let a = v.caret.min(v.anchor)
+    let b = v.caret.max(v.anchor)
+    v.error.clear()
+    if old.len() - (b - a) + bytes.len() > 10 {
+        v.error.extend("Enter up to 10 characters.")
+        return
+    }
+    var next: [u8; ..10] = []
+    next.extend(&old[0..a])
+    for ch in bytes {
+        if (ch < b'0' || ch > b'9') && ch != b'.' && ch != b',' && ch != b'-' {
+            v.error.extend("Enter a number in millimetres.")
+            return
+        }
+        next.push(if ch == b',' { b'.' } else { ch }).unwrap()
+    }
+    next.extend(&old[b..old.len()])
+    v.values[v.field] = next
+    v.caret = a + bytes.len()
+    v.anchor = v.caret
+}
+
+// Clipboard access belongs to the desktop input loop. The editor event
+// handler can also run headless without linking a native window backend.
+pub fn board_rules_clipboard(e: &mut BoardWindow, event: Event) -> bool {
+    if let Event.KeyDown { key, mods, repeat } = event {
+        if !(mods.cmd || mods.ctrl) || (key != Key.X && key != Key.C && key != Key.V) { return false }
+        e.layout.modifier = true
+        if repeat { return true }
+        let v = &mut e.layout.rules
+        if key == Key.V {
+            var buf: [u8; 32] = undefined
+            let len = win.clipboard_get(&mut buf)
+            if len == buf.len() { rules_splice(v, &buf) }
+            else if len > 0 { rules_splice(v, str.trim(&buf[0..len])) }
+        } else {
+            let a = v.caret.min(v.anchor)
+            let b = v.caret.max(v.anchor)
+            if b > a {
+                win.clipboard_set(&v.values[v.field][a..b])
+                if key == Key.X { rules_splice(v, "") }
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn rules_key(e: &mut BoardWindow, key: Key, mods: win.Mods) {
+    let v = &mut e.layout.rules
+    let a = v.caret.min(v.anchor)
+    let b = v.caret.max(v.anchor)
+    let n = v.values[v.field].len()
+    let cmd = mods.cmd || mods.ctrl
+    match key {
+        Key.Escape => { v.active = false
+            board_hover(e) }
+        Key.Return | Key.PadEnter => rules_apply(e),
+        Key.Up | Key.Down | Key.Tab => {
+            let prev = key == Key.Up || (key == Key.Tab && mods.shift)
+            rules_focus(v, (v.field + if prev { 4 } else { 1 }) % 5)
+        }
+        Key.A => if cmd { rules_focus(v, v.field) },
+        Key.Backspace | Key.Delete => {
+            if a == b {
+                if key == Key.Backspace && a > 0 { v.anchor -= 1 }
+                if key == Key.Delete && b < n { v.anchor += 1 }
+            }
+            rules_splice(v, "")
+        }
+        Key.Home | Key.End | Key.Left | Key.Right => {
+            v.caret = match key {
+                Key.Home => 0,
+                Key.End => n,
+                Key.Left => if cmd { 0 } else if !mods.shift && a < b { a } else { v.caret.max(1) - 1 },
+                _ => if cmd { n } else if !mods.shift && a < b { b } else { (v.caret + 1).min(n) },
+            }
+            if !mods.shift { v.anchor = v.caret }
+        }
+        _ => {}
+    }
+}
+
+fn board_rules_event(e: &mut BoardWindow, event: Event) -> bool {
+    let b = &mut e.layout
+    match event {
+        Event.Resize { .. } | Event.ScaleChanged(_) | Event.Focus(_) | Event.Close | Event.Quit => return false,
+        Event.KeyUp { mods, .. } => { b.modifier = mods.cmd || mods.ctrl }
+        Event.KeyDown { key, mods, repeat } => {
+            b.modifier = mods.cmd || mods.ctrl
+            if !repeat || key == Key.Backspace || key == Key.Delete || key == Key.Left || key == Key.Right {
+                rules_key(e, key, mods)
+            }
+        }
+        // A printable shortcut can be followed by its own text event.
+        Event.Text(data) => if !b.modifier && data.len() > 0 && data[0] >= 32 && !str.eq_ignore_case(&data, "r") {
+            rules_splice(&mut b.rules, &data)
+        },
+        Event.MouseMove { x, y } => { e.mx = x / e.scale
+            e.my = y / e.scale }
+        Event.MouseDown { button, x, y, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Left {
+                let i = rules_hit(e)
+                if i < 5 { rules_focus(&mut b.rules, i) }
+                else if i == 5 { rules_load(&mut b.rules, pv.default_rules()) }
+                else if i == 6 { b.rules.active = false
+                    board_hover(e) }
+                else if i == 7 { rules_apply(e) }
+            }
+        }
+        _ => {}
+    }
+    true
+}

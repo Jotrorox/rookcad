@@ -1,0 +1,98 @@
+// Native board editor driver for check-layout.py. KiCad can reorder parts,
+// tracks and net IDs, so identify the reopened objects by name and position.
+use pcb
+use interchange.preview as pv
+use os.env
+use str
+use fmt
+
+fn check_layout(d: &pcb.Design, open: usize) {
+    var report = pcb.analysis()
+    pcb.analyze(d, &mut report)
+    for issue in &report.issues {
+        fmt.println("Layout issue at {}, {} mm  {}", issue.at.x, issue.at.y, issue.reason)
+    }
+    assert(!report.partial && report.issues.len() == 0 && report.air.len() == open)
+    if open == 1 { assert(str.eq(&d.map.names[report.air[0].net], "B_IN")) }
+    if open == 0 { assert(report.fill.len() > 0) }
+}
+
+fn edit(d: &mut pcb.Design) {
+    check_layout(d, 3)
+    let rules = pv.Rules { clearance: 0.25, edge: 0.3, min_width: 0.15, via_size: 0.8, via_drill: 0.4 }
+    assert(pcb.set_rules(d, rules))
+    let outline = [pv.xy(100.0, 71.0), pv.xy(124.0, 71.0), pv.xy(124.0, 84.0),
+        pv.xy(122.0, 86.0), pv.xy(102.0, 86.0), pv.xy(100.0, 84.0)]
+    assert(pcb.set_outline(d, &outline))
+
+    // A_IN leaves J1 on the rear, changes layers and reaches R1's SMD pad.
+    let start = d.map.pads[0]
+    let hole = pcb.via(d, pv.xy(107.0, 76.0), start.net)
+    let route = [
+        pv.Line { a: start.at, b: hole.at, kind: pv.BACK, width: 0.3, net: start.net },
+        pv.Line { a: hole.at, b: d.map.pads[6].at, kind: pv.FRONT, width: 0.3, net: start.net },
+    ]
+    assert(pcb.add_route(d, &route, &[hole]))
+    let path = pcb.plan(d, 7, 3, pv.FRONT, 0.3, false)
+    assert(path.reason.len() == 0 && pcb.add_tracks(d, &path.lines))
+    check_layout(d, 1)
+
+    // The only path from J1.2 to R2.1 is this pour. Its boundary encloses
+    // foreign copper on both sides of the board, including the new via.
+    let zone = pv.Zone { net: d.map.pads[1].net, layer: pv.FRONT, points: [
+        pv.xy(101.5, 74.4), pv.xy(112.4, 74.4), pv.xy(112.4, 82.75), pv.xy(101.5, 82.75)] }
+    assert(pcb.set_zone(d, pv.NO, zone))
+    check_layout(d, 0)
+}
+
+fn close_to(x: f64, expected: f64) -> bool { (x - expected).abs() < 0.000001 }
+
+fn check_saved(d: &pcb.Design) {
+    assert(d.map.parts.len() == 4 && d.map.pads.len() == 11 && d.map.edges == 6 && d.editable)
+    let hole = d.map.pads[10]
+    assert(hole.foot == pv.NO && str.eq(&d.map.names[hole.net], "A_IN"))
+    assert(close_to(hole.at.x, 107.0) && close_to(hole.at.y, 76.0))
+    assert(close_to(hole.width, 0.8) && close_to(hole.drill_x, 0.4))
+    var layers: u8 = 0
+    for line in &d.map.lines {
+        if line.net == hole.net { layers |= line.kind }
+    }
+    assert(layers == (pv.FRONT | pv.BACK))
+    assert(d.zones.len() == 1 && d.zones[0].layer == pv.FRONT && d.zones[0].points.len() == 4)
+    assert(str.eq(&d.map.names[d.zones[0].net], "B_IN"))
+    assert(close_to(d.rules.clearance, 0.25))
+    check_layout(d, 0)
+}
+
+fn main() -> u8 {
+    var cmd: [u8; 32] = undefined
+    let k = env.arg(1, &mut cmd).unwrap()
+    let create = str.eq(&cmd[0..k], "edit")
+    assert(create || str.eq(&cmd[0..k], "remove"))
+    var d = pcb.design()
+    var source: [u8; 2048] = undefined
+    let n = env.arg(2, &mut source).unwrap()
+    assert(pcb.load(&mut d, &source[0..n]))
+    var output: [u8; 2048] = undefined
+    let m = env.arg(3, &mut output).unwrap()
+    let dest = &output[0..m]
+    if create {
+        edit(&mut d)
+        assert(pcb.save(&mut d, dest) && pcb.load(&mut d, dest))
+        let r = d.rules
+        assert(close_to(r.edge, 0.3) && close_to(r.min_width, 0.15))
+        assert(close_to(r.via_size, 0.8) && close_to(r.via_drill, 0.4))
+        check_saved(&d)
+        fmt.println("RookCAD saved and reopened the outline, rules, via and copper pour")
+    } else {
+        // KiCad's save rewrites the document. Remove the refilled zone and
+        // check that the cached copper disappears with its parent.
+        check_saved(&d)
+        assert(pcb.remove_zone(&mut d, 0))
+        check_layout(&d, 1)
+        assert(pcb.save(&mut d, dest) && pcb.load(&mut d, dest))
+        check_layout(&d, 1)
+        fmt.println("RookCAD reopened KiCad's refill and detected the missing B_IN connection after removal")
+    }
+    0
+}

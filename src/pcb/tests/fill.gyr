@@ -1,0 +1,130 @@
+use pcb
+use interchange.preview as pv
+
+fn pour_edge(d: &mut pcb.Design, points: pv.Polygon) {
+    for i in 0..points.len() {
+        d.map.lines.push(conductor_line(points[i], points[(i + 1) % points.len()], pv.EDGE, 0))
+        d.map.edges += 1
+    }
+}
+
+fn pour_at(r: &pcb.Analysis, net: usize, x: f64, y: f64) -> bool {
+    for t in &r.fill {
+        if t.net == net && (t.a.y - y).abs() <= t.width * 0.5 && t.a.x <= x && t.b.x >= x { return true }
+    }
+    false
+}
+
+#[test]
+fn pour_reconnects_signal_link_and_clears_the_preview_after_removal() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[0].net
+    d.zones.push(pv.Zone { net: net, layer: pv.FRONT, points: pour_box(98.0, 68.0, 128.0, 90.0) })
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 2 && r.fill.len() > 0)
+    assert(pour_at(&r, net, 105.0, 76.0))
+    assert(!pour_at(&r, net, 113.2, 76.0))
+    for t in &r.fill {
+        assert(t.a.x >= 100.29999 && t.b.x <= 123.70001 && t.a.y >= 71.29999 && t.a.y <= 85.70001)
+        assert(t.kind == pv.FRONT && t.net == net)
+    }
+    // A_IN's through-hole pad connects to the back as well. Its SMD
+    // destination is only on front, so the airwire must come back.
+    d.zones[0].layer = pv.BACK
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 3 && r.fill.len() > 0 && !r.partial)
+    assert(pour_at(&r, net, 113.2, 76.0))
+    d.zones.clear()
+    pcb.analyze(&d, &mut r)
+    assert(r.fill.len() == 0 && r.air.len() == 3)
+}
+
+#[test]
+fn pour_respects_cutouts_concave_boundaries_and_rounded_clearances() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    d.rules.clearance = 0.45
+    d.rules.edge = 0.35
+    pour_edge(&mut d, pour_box(0.0, 0.0, 16.0, 12.0))
+    pour_edge(&mut d, pour_box(7.0, 7.0, 9.0, 10.0))
+    copper_pad(&mut d, 2.0, 2.0, 1, false)
+    copper_pad(&mut d, 2.0, 10.0, 1, false)
+    copper_pad(&mut d, 5.0, 4.0, 2, false)
+    d.map.pads[2].angle = 0.7853981634
+    d.map.pads[2].width = 2.0
+    d.map.pads[2].radius = 0.15
+    d.map.pads.push(pcb.via(&d, pv.xy(10.0, 3.0), 2))
+    d.tracks.push(conductor_line(pv.xy(5.0, 4.0), pv.xy(10.0, 3.0), pv.FRONT, 2))
+    d.zones.push(pv.Zone { net: 1, layer: pv.FRONT, points: [
+        pv.xy(-1.0, -1.0), pv.xy(15.0, -1.0), pv.xy(15.0, 5.0),
+        pv.xy(11.0, 5.0), pv.xy(11.0, 13.0), pv.xy(-1.0, 13.0)] })
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 0)
+    assert(!pour_at(&r, 1, 8.0, 8.0) && !pour_at(&r, 1, 6.7, 8.0))
+    assert(!pour_at(&r, 1, 10.6, 3.0) && !pour_at(&r, 1, 7.5, 3.5))
+    assert(!pour_at(&r, 1, 12.0, 7.0) && pour_at(&r, 1, 12.0, 4.0))
+    assert(pour_at(&r, 1, 6.0, 8.0) && pour_at(&r, 1, 11.2, 3.0))
+}
+
+#[test]
+fn pour_removes_islands_and_rechecks_after_rule_changes() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    pour_edge(&mut d, pour_box(0.0, 0.0, 12.0, 10.0))
+    copper_pad(&mut d, 2.0, 2.0, 1, false)
+    d.zones.push(pv.Zone { net: 1, layer: pv.FRONT, points: pour_box(0.0, 0.0, 12.0, 10.0) })
+    d.tracks.push(conductor_line(pv.xy(6.0, 1.0), pv.xy(6.0, 9.0), pv.FRONT, 2))
+    pcb.analyze(&d, &mut r)
+    assert(pour_at(&r, 1, 9.0, 5.0) && !r.partial && r.issues.len() == 0)
+    d.rules.clearance = 0.8
+    pcb.analyze(&d, &mut r)
+    assert(pour_at(&r, 1, 2.0, 5.0) && !pour_at(&r, 1, 9.0, 5.0) && !r.partial)
+    copper_pad(&mut d, 10.0, 2.0, 1, false)
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 1 && pour_at(&r, 1, 9.0, 5.0))
+    d.tracks[0].kind = pv.BACK
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 0 && r.issues.len() == 0)
+}
+
+#[test]
+fn pour_separates_adjacent_nets_and_fails_closed_on_unsupported_geometry() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    copper_pad(&mut d, 2.0, 2.0, 1, false)
+    copper_pad(&mut d, 10.0, 2.0, 2, false)
+    d.zones.push(pv.Zone { net: 1, layer: pv.FRONT, points: pour_box(0.0, 0.0, 6.0, 10.0) })
+    d.zones.push(pv.Zone { net: 2, layer: pv.FRONT, points: pour_box(6.01, 0.0, 12.0, 10.0) })
+    pcb.analyze(&d, &mut r)
+    assert(r.fill.len() == 0 && r.partial)
+    pour_edge(&mut d, pour_box(0.0, 0.0, 12.0, 10.0))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.fill.len() > 0)
+    assert(pour_at(&r, 1, 2.0, 2.0) && pour_at(&r, 2, 10.0, 2.0))
+    d.zones[1].points = pour_box(5.0, 0.0, 12.0, 10.0)
+    pcb.analyze(&d, &mut r)
+    assert(r.partial && r.fill.len() == 0)
+    d.zones[1].layer = pv.BACK
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && pour_at(&r, 1, 2.0, 2.0) && !pour_at(&r, 2, 10.0, 2.0))
+}
+
+#[test]
+fn opposing_pours_only_connect_through_plated_copper() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    pour_edge(&mut d, [pv.xy(0.0, 0.0), pv.xy(12.0, 0.0), pv.xy(0.0, 12.0)])
+    copper_pad(&mut d, 2.0, 2.0, 1, false)
+    copper_pad(&mut d, 8.0, 2.0, 1, true)
+    for layer in [pv.FRONT, pv.BACK] {
+        d.zones.push(pv.Zone { net: 1, layer: layer, points: pour_box(-5000.0, -5000.0, 5000.0, 5000.0) })
+    }
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 1 && !r.partial && r.fill.len() > 0)
+    for t in &r.fill { assert(t.b.x + t.b.y <= 12.0 - 0.3 * 1.41421) }
+    d.map.pads.push(pcb.via(&d, pv.xy(4.0, 4.0), 1))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.air.len() == 0 && r.issues.len() == 0)
+}

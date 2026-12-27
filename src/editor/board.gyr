@@ -19,7 +19,13 @@ pub const BOARD_GRID: u8 = 11
 pub const BOARD_AIR: u8 = 12
 pub const BOARD_DRC: u8 = 13
 pub const BOARD_FRAME: u8 = 14
-pub const BOARD_ISSUE: u8 = 20
+pub const BOARD_VIA: u8 = 15
+pub const BOARD_POUR: u8 = 16
+pub const BOARD_OUTLINE: u8 = 17
+pub const BOARD_RULES: u8 = 18
+pub const BOARD_NET: u8 = 19
+pub const BOARD_REMOVE: u8 = 20
+pub const BOARD_ISSUE: u8 = 32
 pub const BOARD_ROWS: f32 = 409.0
 
 // Keep board state independent of the schematic's memory and history.
@@ -34,13 +40,18 @@ pub fn board_neutral_snap() -> Snap {
     Snap { at: c.nm(0, 0), kind: SNAP_GRID, id: c.NONE, pin: c.NONE, distance: 0.0 }
 }
 
+struct Waypoint { first: usize, vias: usize, layer: u8 }
+
 pub struct BoardEditor {
     pub active: bool, pub design: pcb.Design, pub checks: pcb.Analysis,
     pub view: pv.Window, pub selected: usize, pub pad: usize, pub hover: usize, pub target: usize,
     pub routing: bool, pub start: usize, pub layer: u8, pub width: f64, pub grid: f64,
     pub flip: bool, pub air: bool, pub issue: usize, pub first: usize,
     pub drag: bool, pub pan: bool, pub origin: pv.XY, grab: pv.XY, modifier: bool,
-    pub path: [pv.Line; ..51], waypoints: [usize; ..16], pub message: [u8; ..256],
+    pub path: [pv.Line; ..51], waypoints: [Waypoint; ..16], pub message: [u8; ..256],
+    pub tool: u8, pub vias: [pv.Contact; ..16], pub net: usize,
+    pub points: pv.Polygon, pub outline: pv.Polygon, pub zone: usize, pub vertex: usize,
+    pub hover_zone: usize, pub hover_vertex: usize, pub rules: BoardRules,
 }
 
 pub fn board_editor() -> BoardEditor {
@@ -51,6 +62,8 @@ pub fn board_editor() -> BoardEditor {
         routing: false, layer: pv.FRONT, width: 0.25, grid: 0.25, flip: false,
         air: true, issue: pv.NO, first: 0, drag: false, pan: false, modifier: false,
         origin: pv.xy(0.0, 0.0), grab: pv.xy(0.0, 0.0), path: [], waypoints: [], message: [],
+        tool: BOARD_MOVE, vias: [], net: 0, points: [], outline: [], zone: pv.NO, vertex: pv.NO,
+        hover_zone: pv.NO, hover_vertex: pv.NO, rules: board_rules(),
     }
 }
 
@@ -68,23 +81,33 @@ pub fn board_inside(e: &BoardWindow) -> bool {
 }
 
 pub struct BoardControl { pub code: u8, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
-pub type BoardControls = [BoardControl; ..40]
+pub type BoardControls = [BoardControl; ..48]
 fn board_box(b: &mut BoardControls, code: u8, x: f32, y: f32, w: f32, h: f32 = 28.0) {
     b.push(BoardControl { code: code, x: x, y: y, w: w, h: h }).unwrap()
 }
 
 pub fn board_controls(e: &BoardWindow) -> BoardControls {
     var b: BoardControls = []
-    let x: f32 = if e.w >= 660.0 { 103.0 } else { 6.0 }
-    board_box(&mut b, BOARD_MOVE, x, 8.0, 76.0)
-    board_box(&mut b, BOARD_ROUTE, x + 80.0, 8.0, 76.0)
-    if e.w > 440.0 {
-        board_box(&mut b, BOARD_UNDO, x + 173.0, 8.0, 30.0)
-        board_box(&mut b, BOARD_REDO, x + 205.0, 8.0, 30.0)
-        board_box(&mut b, BOARD_FIT, x + 237.0, 8.0, 30.0)
+    var x: f32 = if e.w >= 844.0 { 103.0 } else { 6.0 }
+    let codes = [BOARD_MOVE, BOARD_ROUTE, BOARD_VIA, BOARD_POUR, BOARD_OUTLINE, BOARD_RULES]
+    let widths: [f32; 6] = [76.0, 76.0, 60.0, 64.0, 78.0, 60.0]
+    for i in 0..codes.len() {
+        let w: f32 = if e.w < 740.0 { 32.0 } else { widths[i] }
+        board_box(&mut b, codes[i], x, 8.0, w)
+        x += w + 4.0
     }
-    board_box(&mut b, BOARD_SAVE, e.w - 164.0, 8.0, 88.0)
-    board_box(&mut b, BOARD_CLOSE, e.w - 70.0, 8.0, 60.0)
+    if e.w >= 500.0 {
+        board_box(&mut b, BOARD_UNDO, x + 8.0, 8.0, 30.0)
+        board_box(&mut b, BOARD_REDO, x + 40.0, 8.0, 30.0)
+        board_box(&mut b, BOARD_FIT, x + 72.0, 8.0, 30.0)
+    }
+    if e.w >= 400.0 {
+        board_box(&mut b, BOARD_SAVE, e.w - 164.0, 8.0, 88.0)
+        board_box(&mut b, BOARD_CLOSE, e.w - 70.0, 8.0, 60.0)
+    } else {
+        board_box(&mut b, BOARD_SAVE, e.w - 78.0, 8.0, 32.0)
+        board_box(&mut b, BOARD_CLOSE, e.w - 42.0, 8.0, 32.0)
+    }
     if e.w < 700.0 { return b }
     let left = board_width(e) + 16.0
     board_box(&mut b, BOARD_FRONT, left, 90.0, 105.0)
@@ -92,7 +115,13 @@ pub fn board_controls(e: &BoardWindow) -> BoardControls {
     board_box(&mut b, BOARD_WIDTH, left + 124.0, 130.0, 92.0)
     board_box(&mut b, BOARD_GRID, left + 124.0, 165.0, 92.0)
     board_box(&mut b, BOARD_AIR, left, 202.0, 216.0)
-    if e.layout.selected != pv.NO { board_box(&mut b, BOARD_FRAME, left + 154.0, 247.0, 62.0) }
+    let v = &e.layout
+    if v.tool == BOARD_VIA || v.tool == BOARD_POUR {
+        if !v.routing { board_box(&mut b, BOARD_NET, left, 280.0, 216.0) }
+    } else if v.vertex == pv.NO && v.tool != BOARD_OUTLINE {
+        if v.zone != pv.NO { board_box(&mut b, BOARD_REMOVE, left + 144.0, 247.0, 72.0) }
+        else if v.selected != pv.NO { board_box(&mut b, BOARD_FRAME, left + 154.0, 247.0, 62.0) }
+    }
     board_box(&mut b, BOARD_DRC, left + 154.0, 368.0, 62.0)
     let n = e.layout.checks.issues.len()
     for i in 0..board_rows(e) {
@@ -111,7 +140,10 @@ pub fn board_hit(e: &BoardWindow) -> u8 {
 }
 
 pub fn board_cursor(e: &BoardWindow) -> win.Cursor {
-    if board_hit(e) != 0 || e.layout.hover != pv.NO { win.Cursor.Pointer } else { win.Cursor.Arrow }
+    if e.layout.rules.active { return board_rules_cursor(e) }
+    let b = &e.layout
+    if board_hit(e) != 0 || b.hover != pv.NO || b.target != pv.NO || b.hover_vertex != pv.NO ||
+        b.hover_zone != pv.NO { win.Cursor.Pointer } else { win.Cursor.Arrow }
 }
 
 pub fn board_point(e: &BoardWindow) -> pv.XY {
@@ -133,19 +165,30 @@ fn board_hover(e: &mut BoardWindow) {
     let (a, b) = if board_inside(e) { pv.pick(&e.layout.design.map, e.layout.view, e.mx, e.my) } else { (pv.NO, pv.NO) }
     e.layout.hover = a
     e.layout.target = b
+    board_shape_hover(e)
 }
 
 fn board_refresh(e: &mut BoardWindow) {
     e.layout.issue = pv.NO
     e.layout.first = 0
+    let b = &mut e.layout
+    if b.pad >= b.design.map.pads.len() { b.pad = pv.NO }
+    if b.zone >= b.design.zones.len() { b.zone = pv.NO }
+    b.width = b.width.max(b.design.rules.min_width)
+    b.outline = if b.design.editable { pcb.outline_points(&b.design.map) } else { [] }
     pcb.analyze(&e.layout.design, &mut e.layout.checks)
     board_hover(e)
 }
 
 fn board_stop(b: &mut BoardEditor) {
+    if b.waypoints.len() > 0 { b.layer = b.waypoints[0].layer }
+    if b.routing { b.tool = BOARD_ROUTE }
     b.start = pv.NO
     b.path.clear()
     b.waypoints.clear()
+    b.vias.clear()
+    b.points.clear()
+    b.vertex = pv.NO
     b.pan = false
     b.message.clear()
     if b.drag {
@@ -159,6 +202,8 @@ pub fn board_interrupt(e: &mut BoardWindow) {
     e.layout.modifier = false
     e.layout.hover = pv.NO
     e.layout.target = pv.NO
+    e.layout.hover_vertex = pv.NO
+    e.layout.hover_zone = pv.NO
 }
 
 pub fn board_begin(e: &mut BoardWindow) {
@@ -170,6 +215,10 @@ pub fn board_begin(e: &mut BoardWindow) {
     b.selected = pv.NO
     b.pad = pv.NO
     b.routing = false
+    b.tool = BOARD_MOVE
+    b.rules.active = false
+    b.zone = pv.NO
+    b.net = board_default_net(b)
     b.flip = false
     b.layer = pv.FRONT
     b.modifier = false
@@ -206,18 +255,28 @@ fn focus_issue(e: &mut BoardWindow, i: usize) {
 
 fn board_action(e: &mut BoardWindow, code: u8) -> u8 {
     let b = &mut e.layout
-    if b.path.len() != 0 && (code == BOARD_SAVE || code == BOARD_CLOSE) {
-        board_note(e, "Finish the active track or press Escape to cancel it first.")
+    if code == BOARD_UNDO && (b.start != pv.NO || b.points.len() > 0) {
+        board_retract(b)
+        return 0
+    }
+    if code == BOARD_NET { board_cycle_net(b, false)
+        return 0 }
+    if code == BOARD_VIA && b.start != pv.NO {
+        b.tool = if b.tool == BOARD_VIA { BOARD_ROUTE } else { BOARD_VIA }
+        b.message.clear()
         return 0
     }
     if code == BOARD_WIDTH || code == BOARD_FRONT || code == BOARD_BACK {
-        if b.path.len() != 0 { board_note(e, "Finish this track or press Escape before changing copper settings.")
+        if b.path.len() != 0 { board_note(e, "Use B to switch layers with a via or finish this track first.")
             return 0 }
         if code == BOARD_WIDTH {
-            b.width = if b.width < 0.2 { 0.2 } else if b.width < 0.25 { 0.25 } else if b.width < 0.4 { 0.4 } else if b.width < 0.6 { 0.6 } else { 0.15 }
+            let next: f64 = if b.width < 0.2 { 0.2 } else if b.width < 0.25 { 0.25 }
+                else if b.width < 0.4 { 0.4 } else if b.width < 0.6 { 0.6 } else { 0.15 }
+            b.width = next.max(b.design.rules.min_width)
         } else {
             b.layer = if code == BOARD_FRONT { pv.FRONT } else { pv.BACK }
             if b.start != pv.NO && !pcb.can_route(&b.design.map.pads[b.start], b.layer) { board_stop(b) }
+            board_hover(e)
         }
         b.message.clear()
         return 0
@@ -231,12 +290,43 @@ fn board_action(e: &mut BoardWindow, code: u8) -> u8 {
         board_hover(e)
         return 0
     }
+    if b.points.len() > 0 || b.path.len() > 0 {
+        if code == b.tool && b.points.len() > 0 { board_finish_polygon(e) }
+        else if code == BOARD_ROUTE && b.routing { b.tool = BOARD_ROUTE }
+        else { board_note(e, "Finish this edit or press Escape to cancel it first.") }
+        return 0
+    }
     board_stop(b)
     match code {
         BOARD_SAVE | BOARD_CLOSE => return code,
-        BOARD_MOVE | BOARD_ROUTE => { b.routing = code == BOARD_ROUTE }
+        BOARD_RULES => board_rules_open(e),
+        BOARD_MOVE | BOARD_ROUTE | BOARD_OUTLINE | BOARD_POUR | BOARD_VIA => {
+            if code == BOARD_OUTLINE && !b.design.editable {
+                board_note(e, "This outline is locked or too complex to replace.")
+                return 0
+            }
+            if (code == BOARD_POUR || code == BOARD_VIA) && b.net == 0 {
+                board_note(e, "This board has no assigned net.")
+                return 0
+            }
+            b.tool = code
+            b.routing = code == BOARD_ROUTE
+            b.zone = pv.NO
+            board_hover(e)
+        }
+        BOARD_REMOVE => {
+            if b.zone != pv.NO {
+                if pcb.remove_zone(&mut b.design, b.zone) {
+                    b.zone = pv.NO
+                    board_refresh(e)
+                } else { board_failure(e) }
+            }
+        }
         BOARD_UNDO | BOARD_REDO => {
-            if pcb.undo(&mut b.design, code == BOARD_REDO) { board_refresh(e) }
+            if pcb.undo(&mut b.design, code == BOARD_REDO) {
+                b.zone = pv.NO
+                board_refresh(e)
+            }
             else { board_note(e, if code == BOARD_REDO { "Nothing to redo" } else { "Nothing to undo" }) }
         }
         BOARD_DRC => {
@@ -254,17 +344,24 @@ fn board_action(e: &mut BoardWindow, code: u8) -> u8 {
 
 pub fn board_endpoint(e: &BoardWindow) -> pv.XY {
     let b = &e.layout
+    if b.tool == BOARD_VIA { return grid_point(b, board_point(e)) }
+    if b.tool == BOARD_POUR || b.tool == BOARD_OUTLINE || b.tool == BOARD_MOVE { return board_shape_endpoint(e) }
     if b.target != pv.NO { b.design.map.pads[b.target].at } else { grid_point(b, board_point(e)) }
 }
 
 pub fn board_plan(e: &BoardWindow) -> pcb.Plan {
     let b = &e.layout
+    if b.tool == BOARD_VIA && b.start != pv.NO { return board_via_plan(e) }
     if b.path.len() == 0 {
         if b.target != pv.NO { return pcb.plan(&b.design, b.start, b.target, b.layer, b.width, b.flip) }
         return pcb.preview(&b.design, b.start, board_endpoint(e), b.layer, b.width, b.flip)
     }
     let prev = b.path[b.path.len() - 1]
-    var p = pcb.leg(&b.design, prev.b, board_endpoint(e), prev.net, b.layer, b.width, b.flip)
+    let at = board_endpoint(e)
+    if b.target == pv.NO && board_near(at, prev.b, 0.0000005) {
+        return pcb.Plan { lines: [], reason: "" }
+    }
+    var p = pcb.leg(&b.design, prev.b, at, prev.net, b.layer, b.width, b.flip)
     if b.target != pv.NO {
         let pad = &b.design.map.pads[b.target]
         if b.start == b.target || prev.net != pad.net { p.reason = "Choose another pad on this net." }
@@ -283,6 +380,7 @@ fn board_route_press(e: &mut BoardWindow) {
         b.start = b.target
         b.selected = b.hover
         b.pad = b.target
+        b.net = b.design.map.pads[b.target].net
         return
     }
     let p = board_plan(e)
@@ -292,20 +390,25 @@ fn board_route_press(e: &mut BoardWindow) {
     if b.target == pv.NO {
         if b.waypoints.len() == 16 { board_note(e, "The next click must finish the track at a pad.")
             return }
-        b.waypoints.push(b.path.len()).unwrap()
-        for line in &p.lines { b.path.push(line).unwrap() }
+        board_waypoint(b, &p)
         return
     }
     var path = b.path
     for line in &p.lines { path.push(line).unwrap() }
-    if !pcb.add_tracks(&mut b.design, &path) {
-        let error = b.design.error
-        board_note(e, &error)
+    board_finish_route(e, &path, b.target)
+}
+
+fn board_finish_route(e: &mut BoardWindow, path: &[pv.Line], pad: usize) {
+    let b = &mut e.layout
+    if !pcb.add_route(&mut b.design, path, &b.vias) {
+        board_failure(e)
         return
     }
+    // Keep the destination layer after a completed route.
+    b.waypoints.clear()
     board_stop(b)
-    b.pad = b.target
-    b.selected = b.hover
+    b.pad = pad
+    b.selected = b.design.map.pads[pad].foot
     board_refresh(e)
 }
 
@@ -314,10 +417,16 @@ fn board_press(e: &mut BoardWindow, clicks: u8) {
     let b = &mut e.layout
     b.message.clear()
     b.issue = pv.NO
+    if b.tool == BOARD_VIA { board_place_via(e)
+        return }
+    if b.tool == BOARD_OUTLINE || b.tool == BOARD_POUR { board_polygon_press(e, clicks)
+        return }
     if b.routing { board_route_press(e)
         return }
+    if board_pick_shape(e) { return }
     b.selected = b.hover
     b.pad = b.target
+    if b.pad != pv.NO && b.design.map.pads[b.pad].net != 0 { b.net = b.design.map.pads[b.pad].net }
     if b.selected == pv.NO { return }
     if clicks > 1 { board_fit(e, b.selected)
         board_hover(e)
@@ -339,6 +448,10 @@ fn board_motion(e: &mut BoardWindow, x: f32, y: f32) {
     let b = &mut e.layout
     if b.pan { b.view.left += dx
         b.view.top += dy }
+    if b.vertex != pv.NO {
+        b.points[b.vertex] = board_shape_endpoint(e)
+        return
+    }
     if !b.drag { board_hover(e)
         return }
     let q = board_point(e)
@@ -352,6 +465,8 @@ fn board_motion(e: &mut BoardWindow, x: f32, y: f32) {
 // starting coordinates before recording the move as one transaction.
 fn board_release(e: &mut BoardWindow) {
     let b = &mut e.layout
+    if b.vertex != pv.NO { board_finish_vertex(e)
+        return }
     if !b.drag { return }
     let at = b.design.map.parts[b.selected].at
     board_stop(b)
@@ -365,10 +480,15 @@ fn board_release(e: &mut BoardWindow) {
 
 fn board_cancel(e: &mut BoardWindow) {
     let b = &mut e.layout
-    if b.start == pv.NO && !b.drag {
-        if b.routing { b.routing = false }
+    if b.start != pv.NO && b.tool == BOARD_VIA { b.tool = BOARD_ROUTE
+        b.message.clear()
+        return }
+    if b.start == pv.NO && !b.drag && b.points.len() == 0 {
+        if b.tool != BOARD_MOVE { b.routing = false
+            b.tool = BOARD_MOVE }
         else { b.selected = pv.NO
             b.pad = pv.NO
+            b.zone = pv.NO
             b.issue = pv.NO }
     }
     board_stop(b)
@@ -379,16 +499,29 @@ fn board_key(e: &mut BoardWindow, key: Key, mods: win.Mods) -> u8 {
     if key == Key.Escape { board_cancel(e)
         return 0 }
     let b = &mut e.layout
-    if b.drag || b.pan { return 0 }
+    if b.drag || b.pan || b.vertex != pv.NO { return 0 }
     if key == Key.Minus || key == Key.PadMinus || key == Key.Equal || key == Key.PadPlus {
         board_zoom(e, board_width(e) * 0.5, (e.h + TOP - FOOT) * 0.5, if key == Key.Minus || key == Key.PadMinus { 0.8 } else { 1.25 })
         return 0
     }
-    if b.start != pv.NO && (key == Key.Backspace || (b.modifier && key == Key.Z && !mods.shift)) {
-        if let Some(n) = b.waypoints.pop() {
-            while b.path.len() > n { let _ = b.path.pop() }
-            b.message.clear()
-        } else { board_stop(b) }
+    if (b.start != pv.NO || b.points.len() > 0) && key == Key.Backspace {
+        board_retract(b)
+        return 0
+    }
+    if key == Key.B && !b.modifier && b.start != pv.NO && board_inside(e) {
+        if !e.blocked { board_place_via(e) }
+        return 0
+    }
+    if key == Key.Tab && !b.modifier && !b.routing && (b.tool == BOARD_VIA || b.tool == BOARD_POUR) {
+        board_cycle_net(b, mods.shift)
+        return 0
+    }
+    if (key == Key.Return || key == Key.PadEnter) && !e.blocked {
+        if b.points.len() != 0 { board_finish_polygon(e) }
+        else if board_via_end(b) {
+            let last = b.design.map.pads.len() + b.vias.len() - 1
+            board_finish_route(e, &b.path, last)
+        }
         return 0
     }
     let action: u8 = if b.modifier {
@@ -400,6 +533,8 @@ fn board_key(e: &mut BoardWindow, key: Key, mods: win.Mods) -> u8 {
         match key {
             Key.Home => BOARD_FIT, Key.F => BOARD_FRAME, Key.V => BOARD_MOVE,
             Key.X => BOARD_ROUTE, Key.G => BOARD_GRID, Key.W => BOARD_WIDTH,
+            Key.B => BOARD_VIA, Key.P => BOARD_POUR, Key.O => BOARD_OUTLINE, Key.R => BOARD_RULES,
+            Key.Delete | Key.Backspace => if b.zone != pv.NO { BOARD_REMOVE } else { 0 },
             Key.L => if b.layer == pv.FRONT { BOARD_BACK } else { BOARD_FRONT },
             Key.N => BOARD_AIR, Key.D => BOARD_DRC,
             Key.Space => { b.flip = !b.flip
@@ -413,6 +548,7 @@ fn board_key(e: &mut BoardWindow, key: Key, mods: win.Mods) -> u8 {
 }
 
 pub fn board_event(e: &mut BoardWindow, event: Event) -> u8 {
+    if e.layout.rules.active && board_rules_event(e, event) { return 0 }
     match event {
         Event.Close | Event.Quit => { board_interrupt(e)
             return BOARD_PASS }
@@ -437,7 +573,7 @@ pub fn board_event(e: &mut BoardWindow, event: Event) -> u8 {
         Event.MouseDown { button, x, y, clicks, .. } => {
             board_motion(e, x, y)
             if button == Button.Right { board_cancel(e) }
-            else if !e.layout.pan && !e.layout.drag {
+            else if !e.layout.pan && !e.layout.drag && e.layout.vertex == pv.NO {
                 if button == Button.Middle && board_inside(e) { e.layout.pan = true }
                 else if button == Button.Left {
                     let code = board_hit(e)
@@ -452,7 +588,7 @@ pub fn board_event(e: &mut BoardWindow, event: Event) -> u8 {
             if button == Button.Middle { e.layout.pan = false }
         }
         Event.Scroll { dx, dy, precise } => {
-            if e.layout.drag || e.layout.pan { return 0 }
+            if e.layout.drag || e.layout.pan || e.layout.vertex != pv.NO { return 0 }
             if board_inside(e) {
                 if precise && !e.layout.modifier {
                     e.layout.view.left += dx / e.scale

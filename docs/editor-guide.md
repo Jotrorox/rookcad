@@ -201,8 +201,8 @@ status 0. Check or export failures exit with 1. Unreadable native input exits wi
   checks the connections before accepting the move.
 - Routing, geometry normalization and the initial snapshot copy still use
   the input thread. For circuit analysis, see [simulation](simulation.md).
-  Use the [PCB editor](pcb.md) to move free footprints, route copper and
-  check local clearances. Use KiCad for the outline and full board checks.
+  Use the [PCB editor](pcb.md) to draw an outline, place footprints, route
+  copper, add vias and pour zones. Refill and run full board checks in KiCad.
 
 ## Testing large sheets
 

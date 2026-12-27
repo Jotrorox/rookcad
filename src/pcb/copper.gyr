@@ -2,8 +2,11 @@ use interchange.preview as pv
 
 pub struct Plan { pub lines: [pv.Line; ..3], pub reason: &[u8] }
 pub struct Issue { pub at: pv.XY, pub reason: &[u8], pub net: usize }
-pub struct Analysis { pub air: [pv.Line; >..<], pub issues: [Issue; >..<], pub partial: bool }
-pub fn analysis() -> Analysis { Analysis { air: [], issues: [], partial: false } }
+pub struct Analysis {
+    pub air: [pv.Line; >..<], pub issues: [Issue; >..<], pub partial: bool,
+    pub fill: [pv.Line; >..<],
+}
+pub fn analysis() -> Analysis { Analysis { air: [], issues: [], partial: false, fill: [] } }
 
 pub fn can_route(p: &pv.Contact, layer: u8) -> bool {
     (layer == pv.FRONT || layer == pv.BACK) && p.net != 0 &&
@@ -19,48 +22,49 @@ fn crosses_ray(q: pv.XY, line: pv.Line) -> bool {
 
 fn near(a: pv.XY, b: pv.XY) -> bool { separation(a, b) < TOL * TOL }
 
-fn track_conflict(path: &Shape, line: pv.Line) -> &[u8] {
-    if line.kind != pv.EDGE && (line.kind != path.layers || line.net == path.net) { return "" }
+fn track_conflict(path: &Shape, line: pv.Line, rules: &pv.Rules) -> &[u8] {
+    let edge = line.kind == pv.EDGE
+    if !edge {
+        if line.net == path.net || line.kind > pv.INNER { return "" }
+        // Inner copper can only meet a through via, never an outer trace.
+        if path.layers != 3 && path.layers != line.kind { return "" }
+    }
     let obstacle = trace_shape(line)
-    if !close_boxes(path.bounds, obstacle.bounds) || gap(path, &obstacle).size >= CLEARANCE - TOL { return "" }
-    if line.kind == pv.EDGE { "Too close to the board edge" } else { "Too close to another track" }
+    let limit = if edge { rules.edge } else { rules.clearance }
+    if !close_boxes(path.bounds, obstacle.bounds, limit) || gap(path, &obstacle).size >= limit - TOL { return "" }
+    if edge { "Too close to the board edge" } else { "Too close to another track" }
 }
 
-// Check every leg again when committing a multi-click path. Same-net
-// copper can overlap and crossings on opposite layers are insulated.
-pub fn track_check(d: &Design, lines: &[pv.Line]) -> &[u8] {
-    if lines.len() == 0 { return "Choose a destination" }
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.net == 0 || line.net != lines[0].net { return "Choose pads on the same net" }
-        if (line.kind != pv.FRONT && line.kind != pv.BACK) || line.kind != lines[0].kind {
-            return "Use one outer copper layer"
-        }
-        if !(line.width >= MIN_WIDTH && line.width <= 30.0) { return "Width must be 0.1 to 30 mm" }
-        if near(line.a, line.b) { return "Choose a different destination" }
-        if i > 0 && !near(lines[i - 1].b, line.a) { return "Track segments must meet" }
-        let path = trace_shape(line)
-        for p in &d.map.pads {
-            if p.net == line.net || (pad_layers(p) & line.kind) == 0 { continue }
-            let reach = p.width + p.height + CLEARANCE
-            if p.at.x < path.bounds.x - reach || p.at.x > path.bounds.u + reach ||
-                p.at.y < path.bounds.y - reach || p.at.y > path.bounds.v + reach { continue }
-            let pad = pad_shape(&p)
-            if gap(&path, &pad).size < CLEARANCE - TOL { return "Too close to another pad or via" }
-        }
-        var inside = false
-        for t in &d.map.lines {
-            if t.kind == pv.EDGE && crosses_ray(line.a, t) { inside = !inside }
-            let error = track_conflict(&path, t)
-            if error.len() != 0 { return error }
-        }
-        if d.map.edges >= 3 && !inside { return "Track outside board outline" }
-        for t in &d.tracks {
-            let error = track_conflict(&path, t)
-            if error.len() != 0 { return error }
-        }
+// Common obstacle check for previews and committing copper. Tracks can
+// terminate on like-net pads. A drilled via must also clear those pads.
+fn copper_conflict(d: &Design, path: &Shape) -> &[u8] {
+    let limit = d.rules.clearance
+    for p in &d.map.pads {
+        if (!path.pad && p.net == path.net) || (pad_layers(p) & path.layers) == 0 { continue }
+        let reach = p.width + p.height + limit
+        if p.at.x < path.bounds.x - reach || p.at.x > path.bounds.u + reach ||
+            p.at.y < path.bounds.y - reach || p.at.y > path.bounds.v + reach { continue }
+        let pad = pad_shape(&p)
+        if gap(path, &pad).size < limit - TOL { return "Too close to another pad or via" }
+    }
+    var inside = false
+    for t in &d.map.lines {
+        if t.kind == pv.EDGE && crosses_ray(path.vertices[0], t) { inside = !inside }
+        let error = track_conflict(path, t, &d.rules)
+        if error.len() != 0 { return error }
+    }
+    if d.map.edges >= 3 && !inside {
+        return if path.pad { "Via outside board outline" } else { "Track outside board outline" }
+    }
+    for t in &d.tracks {
+        let error = track_conflict(path, t, &d.rules)
+        if error.len() != 0 { return error }
     }
     ""
+}
+
+pub fn track_check(d: &Design, lines: &[pv.Line]) -> &[u8] {
+    route_check(d, lines, &[])
 }
 
 // Orthogonal + 45 degree legs. Try the opposite elbow if the preferred

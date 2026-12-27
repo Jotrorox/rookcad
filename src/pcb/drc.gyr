@@ -18,11 +18,13 @@ fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, reason: &[u8]) {
     r.issues.push(Issue { at: at, reason: reason, net: net })
 }
 
-fn check_pair(a: &Shape, b: &Shape, r: &mut Analysis) -> bool {
+fn check_pair(a: &Shape, b: &Shape, rules: &pv.Rules, r: &mut Analysis) -> bool {
     let edge = a.layers == pv.EDGE || b.layers == pv.EDGE
     if edge && a.layers == b.layers { return false }
     if !edge && (a.layers & b.layers) == 0 { return false }
-    if !close_boxes(a.bounds, b.bounds) { return false }
+    let same_net = a.net == b.net && a.net != 0
+    let limit = if edge { rules.edge } else if same_net { TOL } else { rules.clearance }
+    if !close_boxes(a.bounds, b.bounds, limit) { return false }
     if a.body || b.body {
         if a.body && b.body && !separated(a, b) && !separated(b, a) {
             let at = pv.xy((a.bounds.x.max(b.bounds.x) + a.bounds.u.min(b.bounds.u)) * 0.5,
@@ -32,13 +34,13 @@ fn check_pair(a: &Shape, b: &Shape, r: &mut Analysis) -> bool {
         return false
     }
     let g = gap(a, b)
-    if g.size >= CLEARANCE - TOL { return false }
+    if !same_net && g.size >= limit - TOL { return false }
     if edge {
         report_issue(r, g.at, a.net.max(b.net), "Copper too close to board edge")
         return false
     }
     let contact = g.size <= TOL
-    if a.net == b.net && a.net != 0 {
+    if same_net {
         if contact && a.pad && b.pad && a.foot != pv.NO && b.foot != pv.NO && a.foot != b.foot {
             report_issue(r, g.at, a.net, "Footprint pads overlap")
         }
@@ -47,30 +49,59 @@ fn check_pair(a: &Shape, b: &Shape, r: &mut Analysis) -> bool {
     if contact && a.net != 0 && b.net != 0 {
         report_issue(r, g.at, a.net, "Short between different nets")
     } else {
-        report_issue(r, g.at, a.net.max(b.net), "Copper clearance below 0.2 mm")
+        report_issue(r, g.at, a.net.max(b.net), "Copper clearance below minimum")
     }
     false
 }
 
-fn check_islands(shapes: &[Shape], parents: &mut [usize], r: &mut Analysis) {
+fn drill_shape(p: pv.Contact) -> Shape {
+    var hole = p
+    // A slotted pad can have its copper offset from the hole centre.
+    hole.at = p.anchor
+    hole.width = p.drill_x
+    hole.height = if p.drill_y > 0.0 { p.drill_y } else { p.drill_x }
+    hole.radius = hole.width.min(hole.height) * 0.5
+    pad_shape(&hole)
+}
+
+// A footprint can be moved onto a standalone via. Copper on the same
+// net may touch, but drilled holes cannot overlap.
+fn check_drills(p: pv.Contact, q: pv.Contact, r: &mut Analysis) {
+    if (p.foot != pv.NO && q.foot != pv.NO) || p.drill_x <= 0.0 || q.drill_x <= 0.0 { return }
+    let g = gap(&drill_shape(p), &drill_shape(q))
+    if g.size <= TOL { report_issue(r, g.at, p.net, "Overlapping drill holes") }
+}
+
+fn check_islands(shapes: &[Shape], parents: &mut [usize], d: &Design, r: &mut Analysis) {
+    let rules = &d.rules
     var order: [usize; >..] = []
     if !order.try_reserve(shapes.len()) { r.partial = true
         return }
     for i in 0..shapes.len() { order.push(i) }
-    vec.sort(&mut order, fn(i: usize, j: usize) -> bool { shapes[i].bounds.x < shapes[j].bounds.x })
-    // Sweep by left edge. Bound work for malformed boards with thousands
-    // of shapes superimposed at the origin and flag incomplete checks.
+    // Pours consist of horizontal runs. Sweep by Y when present so that
+    // even a full-board pour only compares runs in neighbouring rows.
+    let rows = r.fill.len() != 0
+    vec.sort(&mut order, fn(i: usize, j: usize) -> bool {
+        if rows { shapes[i].bounds.y < shapes[j].bounds.y } else { shapes[i].bounds.x < shapes[j].bounds.x }
+    })
+    let reach = rules.clearance.max(rules.edge)
+    // Bound work for malformed boards with thousands of shapes
+    // superimposed at the origin and flag incomplete checks.
     var budget: usize = 16000000
     for i in 0..order.len() {
         let a = order[i]
-        let right = shapes[a].bounds.u + CLEARANCE
+        let end = if rows { shapes[a].bounds.v } else { shapes[a].bounds.u }
         for j in i + 1..order.len() {
             let b = order[j]
-            if shapes[b].bounds.x > right { break }
+            let start = if rows { shapes[b].bounds.y } else { shapes[b].bounds.x }
+            if start > end + reach { break }
             if budget == 0 { r.partial = true
                 return }
             budget -= 1
-            if check_pair(&shapes[a], &shapes[b], r) {
+            if check_pair(&shapes[a], &shapes[b], rules, r) {
+                if a < d.map.pads.len() && b < d.map.pads.len() {
+                    check_drills(d.map.pads[a], d.map.pads[b], r)
+                }
                 let x = island(parents, a)
                 let y = island(parents, b)
                 parents[x] = y
@@ -154,11 +185,14 @@ pub fn analyze(d: &Design, r: &mut Analysis) {
     r.air.clear()
     r.issues.clear()
     r.partial = d.map.partial
+    fill_zones(d, r)
     var shapes: [Shape; >..] = []
     var parents: [usize; >..] = []
     var edges: [pv.Line; >..<] = []
     let n = d.map.pads.len() + d.map.lines.len() + d.tracks.len()
-    if !shapes.try_reserve(n) || !parents.try_reserve(n) || !edges.try_reserve(d.map.edges) { r.partial = true
+    let total = n + d.map.parts.len() + r.fill.len()
+    if !shapes.try_reserve(total) || !parents.try_reserve(total) || !edges.try_reserve(d.map.edges) { r.partial = true
+        r.fill.clear()
         return }
     for line in &d.map.lines { if line.kind == pv.EDGE { edges.push(line) } }
     if edges.len() < 3 { r.partial = true }
@@ -166,6 +200,9 @@ pub fn analyze(d: &Design, r: &mut Analysis) {
         r.partial = true }
     for p in &d.map.pads {
         shapes.push(pad_shape(&p))
+        if p.foot == pv.NO && !(p.drill_x > 0.0 && p.drill_x < p.width) {
+            report_issue(r, p.at, p.net, "Check via size and drill")
+        }
         check_outline(&edges, p.at, p.net, r)
     }
     for i in 0..d.map.lines.len() + d.tracks.len() {
@@ -174,13 +211,16 @@ pub fn analyze(d: &Design, r: &mut Analysis) {
         if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.EDGE { continue }
         shapes.push(trace_shape(t))
         if t.kind == pv.EDGE { continue }
-        if t.width < MIN_WIDTH - TOL { report_issue(r, t.a, t.net, "Track narrower than 0.1 mm") }
+        if t.width < d.rules.min_width - TOL { report_issue(r, t.a, t.net, "Track narrower than minimum") }
         check_outline(&edges, t.a, t.net, r)
     }
     for i in 0..d.map.parts.len() {
         if let Some(body) = package_body(&d.map, i) { shapes.push(body) }
     }
+    let first_fill = shapes.len()
+    for line in &r.fill { shapes.push(trace_shape(line)) }
     for i in 0..shapes.len() { parents.push(i) }
-    check_islands(&shapes, &mut parents, r)
+    check_islands(&shapes, &mut parents, d, r)
+    if r.fill.len() > 0 { prune_isolated(d, r, &mut parents, first_fill) }
     ratsnest(&d.map, &mut parents, r)
 }

@@ -1,0 +1,165 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+
+#[test]
+fn via_preview_clears_pads_edges_and_tracks_on_both_layers() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[0].net
+    let at = pv.xy(107.0, 76.0)
+    assert(pcb.via_check(&d, at, net).len() == 0)
+    assert(pcb.via_check(&d, at, 0).len() > 0)
+    assert(pcb.via_check(&d, at, d.map.names.len()).len() > 0)
+    assert(pcb.via_check(&d, d.map.pads[0].at, net).len() > 0)
+    assert(pcb.via_check(&d, d.map.pads[6].at, net).len() > 0)
+    assert(pcb.via_check(&d, pv.xy(116.0, 78.54), net).len() > 0)
+    assert(pcb.via_check(&d, pv.xy(116.0, 81.08), net).len() > 0)
+    assert(pcb.via_check(&d, pv.xy(98.0, 77.0), net).len() > 0)
+    // The .3 mm radius leaves exactly .2 mm clear at these two points.
+    let edge = pv.xy(100.5, 76.0)
+    let ground = pv.xy(107.0, 80.43)
+    assert(pcb.via_check(&d, edge, net).len() == 0)
+    assert(pcb.via_check(&d, ground, net).len() == 0)
+    d.rules.edge = 0.21
+    assert(pcb.via_check(&d, edge, net).len() > 0)
+    assert(pcb.via_check(&d, ground, net).len() == 0)
+    d.rules.edge = 0.2
+    d.rules.clearance = 0.21
+    assert(pcb.via_check(&d, edge, net).len() == 0)
+    assert(pcb.via_check(&d, ground, net).len() > 0)
+    d.rules.via_size = 0.8
+    d.rules.via_drill = 0.45
+    assert(pcb.via_check(&d, edge, net).len() > 0)
+    let hole = pcb.via(&d, at, net)
+    assert(hole.width == 0.8 && hole.drill_x == 0.45)
+    assert(pcb.route_check(&d, &[], &[hole]).len() == 0)
+    let close = pcb.via(&d, pv.xy(108.0, 76.0), net)
+    assert(pcb.route_check(&d, &[], &[hole, close]).len() > 0)
+    d.map.pads.push(hole)
+    assert(pcb.via_check(&d, close.at, net).len() > 0)
+    assert(!d.dirty)
+}
+
+#[test]
+fn board_rules_apply_to_validation_and_rechecking_existing_copper() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    let a = conductor_line(pv.xy(1.0, 0.0), pv.xy(1.0, 5.0), pv.FRONT, 1)
+    let b = conductor_line(pv.xy(1.75, 0.0), pv.xy(1.75, 5.0), pv.FRONT, 2)
+    d.map.lines.push(a)
+    var rules = d.rules
+    rules.clearance = 0.5
+    assert(pcb.set_rules(&mut d, rules))
+    assert(pcb.track_check(&d, &[b]).len() == 0)
+    rules.clearance = 0.51
+    assert(pcb.set_rules(&mut d, rules))
+    assert(pcb.track_check(&d, &[b]).len() > 0)
+    d.map.lines.push(b)
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 1)
+    assert(pcb.undo(&mut d, false))
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0 && d.rules.clearance == 0.5)
+    rules.clearance = 0.5
+    rules.min_width = 0.26
+    assert(pcb.set_rules(&mut d, rules))
+    assert(pcb.track_check(&d, &[b]).len() > 0)
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 2)
+    rules.min_width = 0.25
+    rules.clearance = 0.1
+    d.map.lines.push(conductor_line(pv.xy(0.0, -1.0), pv.xy(0.0, 6.0), pv.EDGE, 0))
+    rules.edge = 0.875
+    assert(pcb.set_rules(&mut d, rules))
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0 && pcb.track_check(&d, &[a]).len() == 0)
+    rules.edge = 0.876
+    assert(pcb.set_rules(&mut d, rules))
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 1 && pcb.track_check(&d, &[a]).len() > 0)
+}
+
+#[test]
+fn copper_layer_changes_need_a_real_plated_connection() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[6].net
+    let at = pv.xy(107.0, 76.0)
+    let a = conductor_line(d.map.pads[6].at, at, pv.FRONT, net)
+    let b = conductor_line(at, d.map.pads[0].at, pv.BACK, net)
+    let good = pcb.via(&d, at, net)
+    let other = pcb.via(&d, at, d.map.pads[7].net)
+    let off = pcb.via(&d, pv.xy(107.0, 75.0), net)
+    assert(pcb.track_check(&d, &[a, b]).len() > 0)
+    assert(pcb.route_check(&d, &[a, b], &[other]).len() > 0)
+    assert(pcb.route_check(&d, &[a, b], &[off]).len() > 0)
+    assert(pcb.route_check(&d, &[a], &[good]).len() == 0)
+    assert(pcb.route_check(&d, &[a, b], &[good]).len() == 0)
+    d.map.pads.push(good)
+    assert(pcb.track_check(&d, &[a, b]).len() == 0)
+    assert(pcb.route_check(&d, &[a, b], &[good]).len() > 0)
+}
+
+#[test]
+fn plated_route_undo_redo_and_reopen_preserve_layer_connectivity() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[6].net
+    let count = d.map.pads.len()
+    let at = pv.xy(107.0, 76.0)
+    let a = conductor_line(d.map.pads[6].at, at, pv.FRONT, net)
+    let b = conductor_line(at, d.map.pads[0].at, pv.BACK, net)
+    let hole = pcb.via(&d, at, net)
+    assert(!pcb.add_route(&mut d, &[a, b], &[]))
+    assert(!d.dirty && d.tracks.len() == 0 && d.map.pads.len() == count)
+    assert(pcb.add_route(&mut d, &[a, b], &[hole]))
+    pcb.analyze(&d, &mut r)
+    assert(d.dirty && d.tracks.len() == 2 && d.map.pads.len() == count + 1)
+    assert(!r.partial && r.air.len() == 2 && r.issues.len() == 0)
+    assert(pcb.undo(&mut d, false) && !d.dirty)
+    assert(d.tracks.len() == 0 && d.map.pads.len() == count)
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 3)
+    assert(pcb.undo(&mut d, true) && d.dirty)
+    assert(d.tracks.len() == 2 && d.map.pads.len() == count + 1)
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-via-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/edited.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && !d.dirty)
+    assert(pcb.undo(&mut d, false) && d.dirty && d.map.pads.len() == count)
+    assert(pcb.undo(&mut d, true) && !d.dirty)
+    assert(pcb.load(&mut d, &path))
+    assert(d.tracks.len() == 0 && d.map.pads.len() == count + 1)
+    let p = d.map.pads[count]
+    assert(p.foot == pv.NO && p.net == d.map.pads[6].net && p.at.x == at.x && p.at.y == at.y)
+    assert(p.width == hole.width && p.drill_x == hole.drill_x)
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.air.len() == 2 && r.issues.len() == 0)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn via_drills_must_clear_same_net_slots_even_with_offset_copper() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    copper_pad(&mut d, 0.0, 0.0, 1, false)
+    d.map.pads[0].at = pv.xy(0.0, -0.2)
+    d.map.pads[0].height = 2.4
+    let at = pv.xy(0.0, 0.8)
+    let hole = pcb.via(&d, at, 1)
+    d.map.pads.push(hole)
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0)
+    d.map.pads[0].drill_x = 0.5
+    d.map.pads[0].drill_y = 1.5
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 1 && r.issues[0].net == 1)
+    d.map.pads[0].drill_y = 0.5
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0)
+}

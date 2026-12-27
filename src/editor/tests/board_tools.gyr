@@ -1,0 +1,195 @@
+use editor as ed
+use interchange.preview as pv
+use win
+use win.{Event, Button, Key}
+use str
+
+fn pcb_hover(e: &mut ed.BoardWindow, at: pv.XY) {
+    let (x, y) = pv.screen(e.layout.view, at)
+    assert(ed.board_event(e, Event.MouseMove { x: x * e.scale, y: y * e.scale }) == 0)
+}
+
+fn pcb_button(e: &mut ed.BoardWindow, code: u8) {
+    for r in ed.board_controls(e) {
+        if r.code != code { continue }
+        let x = (r.x + 0.5 * r.w) * e.scale
+        let y = (r.y + 0.5 * r.h) * e.scale
+        let _ = ed.board_event(e, Event.MouseDown { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS })
+        let _ = ed.board_event(e, Event.MouseUp { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS })
+        return
+    }
+    assert(false)
+}
+
+#[test]
+fn layout_tool_ranges_and_standalone_via() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let widths: [f32; 8] = [320.0, 400.0, 500.0, 700.0, 740.0, 844.0, 900.0, 1240.0]
+    for width in widths {
+        e.w = width
+        for r in ed.board_controls(&e) {
+            assert(r.x >= 0.0 && r.x + r.w <= width)
+            e.mx = r.x + 1.0
+            e.my = r.y + r.h * 0.5
+            assert(ed.board_hit(&e) == r.code)
+        }
+    }
+    let count = e.layout.design.map.pads.len()
+    pcb_button(&mut e, ed.BOARD_VIA)
+    assert(e.layout.tool == ed.BOARD_VIA && !e.layout.routing)
+    let net = e.layout.net
+    assert(net != 0 && str.eq(&e.layout.design.map.names[net], "GND"))
+    pcb_button(&mut e, ed.BOARD_NET)
+    assert(e.layout.net != net)
+    layout_click(&mut e, pv.xy(103.0, 81.08))
+    assert(e.layout.net == net && e.layout.design.map.pads.len() == count)
+    layout_click(&mut e, pv.xy(100.25, 82.0))
+    assert(!e.layout.design.dirty && e.layout.message.len() != 0)
+    let pos = pv.xy(105.0, 83.0)
+    layout_click(&mut e, pos)
+    assert(e.layout.design.map.pads.len() == count + 1 && e.layout.pad == count)
+    let _ = layout_key(&mut e, Key.V)
+    layout_click(&mut e, pos)
+    assert(e.layout.pad == count && e.layout.selected == pv.NO && !e.layout.drag)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.map.pads.len() == count && e.layout.pad == pv.NO && !e.layout.design.dirty)
+    let _ = layout_key(&mut e, Key.Y, true)
+    assert(e.layout.design.map.pads.len() == count + 1 && e.layout.design.map.pads[count].net == net)
+    let _ = layout_key(&mut e, Key.X)
+    layout_click(&mut e, pos)
+    assert(e.layout.start == count)
+}
+
+#[test]
+fn layout_via_switches_layers_and_retracts_in_route() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let count = e.layout.design.map.pads.len()
+    let a = pv.xy(113.2, 76.0)
+    let via = pv.xy(117.0, 76.0)
+    let b = pv.xy(121.0, 76.0)
+    let _ = layout_key(&mut e, Key.X)
+    layout_click(&mut e, a)
+    let _ = layout_key(&mut e, Key.B)
+    assert(e.layout.vias.len() == 0 && e.layout.message.len() > 0)
+    pcb_hover(&mut e, via)
+    let _ = layout_key(&mut e, Key.B)
+    assert(e.layout.vias.len() == 1 && e.layout.layer == pv.BACK && e.layout.path.len() == 1)
+    assert(!e.layout.design.dirty && layout_key(&mut e, Key.S, true) == 0)
+    let _ = layout_key(&mut e, Key.Backspace)
+    assert(e.layout.vias.len() == 0 && e.layout.layer == pv.FRONT && e.layout.path.len() == 0)
+    // Inserting a via at an already placed waypoint adds no zero-length track.
+    layout_click(&mut e, via)
+    let _ = layout_key(&mut e, Key.B)
+    assert(e.layout.vias.len() == 1 && e.layout.layer == pv.BACK && e.layout.path.len() == 1)
+    let _ = layout_key(&mut e, Key.Escape)
+    assert(e.layout.vias.len() == 0 && e.layout.start == pv.NO && e.layout.layer == pv.FRONT)
+    layout_click(&mut e, a)
+    pcb_button(&mut e, ed.BOARD_VIA)
+    assert(e.layout.routing && e.layout.tool == ed.BOARD_VIA)
+    layout_click(&mut e, via)
+    assert(e.layout.tool == ed.BOARD_ROUTE && e.layout.vias.len() == 1)
+    layout_click(&mut e, b)
+    assert(e.layout.start == pv.NO && e.layout.layer == pv.BACK)
+    assert(e.layout.checks.air.len() == 2 && e.layout.checks.issues.len() == 0)
+    assert(e.layout.design.tracks.len() == 2 && e.layout.design.map.pads.len() == count + 1)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.tracks.len() == 0 && e.layout.design.map.pads.len() == count && !e.layout.design.dirty)
+    let _ = layout_key(&mut e, Key.Y, true)
+    assert(e.layout.checks.air.len() == 2 && e.layout.design.map.pads.len() == count + 1)
+}
+
+#[test]
+fn layout_finish_track_at_via_without_an_extra_pad() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let count = e.layout.design.map.pads.len()
+    let _ = layout_key(&mut e, Key.X)
+    layout_click(&mut e, pv.xy(113.2, 76.0))
+    pcb_hover(&mut e, pv.xy(117.0, 76.0))
+    let _ = layout_key(&mut e, Key.B)
+    assert(ed.board_via_end(&e.layout) && ed.board_plan(&e).reason.len() == 0)
+    layout_click(&mut e, pv.xy(118.0, 76.0))
+    let _ = layout_key(&mut e, Key.Return)
+    assert(!ed.board_via_end(&e.layout) && !e.layout.design.dirty)
+    let _ = layout_key(&mut e, Key.Backspace)
+    let _ = layout_key(&mut e, Key.Return)
+    assert(e.layout.design.tracks.len() == 1 && e.layout.design.map.pads.len() == count + 1)
+    assert(e.layout.pad == count && e.layout.start == pv.NO && e.layout.layer == pv.BACK)
+    assert(e.layout.checks.air.len() == 3)
+    // Continue from the committed via to the header on the new layer.
+    layout_click(&mut e, pv.xy(117.0, 76.0))
+    layout_click(&mut e, pv.xy(121.0, 76.0))
+    assert(e.layout.checks.air.len() == 2 && e.layout.design.tracks.len() == 2)
+    let _ = layout_key(&mut e, Key.Z, true)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(!e.layout.design.dirty && e.layout.design.map.pads.len() == count)
+}
+
+#[test]
+fn layout_create_replace_and_drag_outline() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    assert(e.layout.outline.len() == 4)
+    let a = pv.xy(101.0, 72.0)
+    let b = pv.xy(123.0, 72.0)
+    let c = pv.xy(123.0, 85.0)
+    let d = pv.xy(101.0, 85.0)
+    let _ = layout_key(&mut e, Key.O)
+    layout_click(&mut e, a)
+    layout_click(&mut e, c)
+    layout_click(&mut e, b)
+    layout_click(&mut e, d)
+    let _ = layout_key(&mut e, Key.Return)
+    assert(!e.layout.design.dirty && e.layout.message.len() != 0 && e.layout.points.len() == 4)
+    let _ = layout_key(&mut e, Key.Backspace)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.points.len() == 2 && layout_key(&mut e, Key.S, true) == 0)
+    let _ = layout_key(&mut e, Key.Escape)
+    assert(e.layout.points.len() == 0 && e.layout.tool == ed.BOARD_OUTLINE)
+    for q in [a, b, c, d, a] { layout_click(&mut e, q) }
+    assert(e.layout.outline.len() == 4 && e.layout.outline[0].x == a.x && e.layout.tool == ed.BOARD_MOVE)
+    let moved = pv.xy(101.5, 72.5)
+    layout_mouse(&mut e, a, true)
+    pcb_hover(&mut e, moved)
+    assert(e.layout.vertex != pv.NO && e.layout.points[e.layout.vertex].x == moved.x)
+    let _ = layout_key(&mut e, Key.Escape)
+    assert(e.layout.outline[0].x == a.x && e.layout.vertex == pv.NO)
+    layout_mouse(&mut e, a, true)
+    layout_mouse(&mut e, moved, false)
+    assert(e.layout.outline[0].x == moved.x)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.outline[0].x == a.x)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(!e.layout.design.dirty && e.layout.outline[0].x == 100.0)
+}
+
+#[test]
+fn layout_pour_select_by_edge_adjust_remove_and_restore() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let a = pv.xy(101.0, 74.0)
+    let b = pv.xy(111.75, 74.0)
+    let c = pv.xy(111.75, 77.0)
+    let d = pv.xy(101.0, 77.0)
+    let _ = layout_key(&mut e, Key.P)
+    layout_click(&mut e, pv.xy(103.0, 76.0))
+    assert(e.layout.net == e.layout.design.map.pads[0].net && e.layout.points.len() == 0)
+    for q in [a, b, c, d] { layout_click(&mut e, q) }
+    let _ = layout_key(&mut e, Key.Return)
+    assert(e.layout.tool == ed.BOARD_MOVE && e.layout.zone == 0 && e.layout.design.zones.len() == 1)
+    assert(e.layout.checks.fill.len() > 0 && e.layout.checks.air.len() == 2)
+    let _ = layout_key(&mut e, Key.L)
+    layout_mouse(&mut e, a, true)
+    layout_mouse(&mut e, pv.xy(101.25, 74.25), false)
+    assert(e.layout.design.zones[0].points[0].x == 101.25 && e.layout.design.zones[0].layer == pv.FRONT)
+    layout_click(&mut e, pv.xy(107.0, 75.0))
+    assert(e.layout.zone == pv.NO)
+    layout_click(&mut e, pv.xy(107.0, 77.0))
+    assert(e.layout.zone == 0)
+    pcb_button(&mut e, ed.BOARD_REMOVE)
+    assert(e.layout.design.zones.len() == 0 && e.layout.zone == pv.NO && e.layout.checks.air.len() == 3)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.zones.len() == 1 && e.layout.checks.air.len() == 2)
+}

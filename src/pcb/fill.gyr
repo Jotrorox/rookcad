@@ -1,0 +1,207 @@
+use interchange.preview as pv
+use collections.vec
+
+// The native preview is a union of overlapping, round-ended copper runs.
+// Keep the original polygon for KiCad's refill. A narrow channel missed by
+// this sampling can leave an airwire, but a run must never cross a keepout.
+const POUR_RADIUS: f64 = 0.1
+const POUR_PITCH: f64 = 0.15
+const POUR_LIMIT: usize = 32768
+const ZONE_CROSS: u8 = 1
+const BOARD_CROSS: u8 = 2
+const BLOCK_START: u8 = 3
+const BLOCK_END: u8 = 4
+
+struct Barrier {
+    points: [pv.XY; ..4], radius: f64, low: f64, high: f64, cross: u8,
+}
+
+struct Cut { x: f64, kind: u8 }
+
+fn barrier(items: &mut [Barrier; >..], area: pv.Bounds, s: Shape, space: f64, cross: u8) -> bool {
+    let extra = space + POUR_RADIUS
+    if s.bounds.y > area.v + extra || s.bounds.v < area.y - extra { return true }
+    // A board edge outside the zone can still change inside/outside parity.
+    if cross == 0 && (s.bounds.x > area.u + extra || s.bounds.u < area.x - extra) { return true }
+    if items.len() >= 65536 || !items.try_reserve(1) { return false }
+    items.push(Barrier { points: s.vertices, radius: s.radius + extra, low: s.bounds.y - extra,
+        high: s.bounds.v + extra, cross: cross })
+    true
+}
+
+fn barriers(d: &Design, z: &pv.Zone, items: &mut [Barrier; >..], area: pv.Bounds, budget: &mut usize) -> bool {
+    let count = d.map.pads.len() + d.map.lines.len() + d.tracks.len() + d.zones.len()
+    if budget < count { return false }
+    budget -= count
+    for other in &d.zones {
+        if other.layer != z.layer || other.net == z.net { continue }
+        let work = z.points.len() * other.points.len()
+        if work > budget || polygons_overlap(&z.points, &other.points) { return false }
+        budget -= work
+        if !polygon_barriers(items, area, &other.points, d.rules.clearance, 0) { return false }
+    }
+    if !polygon_barriers(items, area, &z.points, 0.0, ZONE_CROSS) { return false }
+    for p in &d.map.pads {
+        if p.net == z.net || (pad_layers(&p) & z.layer) == 0 { continue }
+        if !barrier(items, area, pad_shape(&p), d.rules.clearance, 0) { return false }
+    }
+    for i in 0..d.map.lines.len() + d.tracks.len() {
+        let line = if i < d.map.lines.len() { d.map.lines[i] } else { d.tracks[i - d.map.lines.len()] }
+        if line.kind == pv.EDGE {
+            if !barrier(items, area, trace_shape(line), d.rules.edge, BOARD_CROSS) { return false }
+        } else if line.kind == z.layer && line.net != z.net {
+            if !barrier(items, area, trace_shape(line), d.rules.clearance, 0) { return false }
+        }
+    }
+    true
+}
+
+fn polygon_barriers(items: &mut [Barrier; >..], area: pv.Bounds, pts: &[pv.XY], space: f64, cross: u8) -> bool {
+    for i in 0..pts.len() {
+        let edge = pv.Line { a: pts[i], b: pts[(i + 1) % pts.len()], width: 0.0, kind: pv.EDGE, net: 0 }
+        if !barrier(items, area, trace_shape(edge), space, cross) { return false }
+    }
+    true
+}
+
+// Slice a convex shape expanded by a disc. Its two extreme X coordinates
+// lie either on a circle around a vertex or on an offset side. This keeps
+// diagonal clearances and rotated pads accurate, including roundrects.
+fn slice_barrier(s: &Barrier, y: f64, cuts: &mut [Cut; >..<]) {
+    var left: f64 = 1000000000000.0
+    var right: f64 = -1000000000000.0
+    let r = s.radius
+    for i in 0..s.points.len() {
+        let a = s.points[i]
+        let b = s.points[(i + 1) % s.points.len()]
+        let v = y - a.y
+        if v.abs() <= r {
+            let w = (r * r - v * v).max(0.0).sqrt()
+            left = left.min(a.x - w)
+            right = right.max(a.x + w)
+        }
+        // A two-point spine has just one segment, including for parity.
+        if (s.points.len() == 2 && i == 1) || a.y == b.y { continue }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        if s.cross != 0 && (a.y > y) != (b.y > y) {
+            cuts.push(Cut { x: a.x + dx * (v / dy), kind: s.cross })
+        }
+        let offset = r / (dx * dx + dy * dy).sqrt()
+        for k in [-offset, offset] {
+            let t = (v - k * dx) / dy
+            if t < 0.0 || t > 1.0 { continue }
+            let x = a.x - k * dy + t * dx
+            left = left.min(x)
+            right = right.max(x)
+        }
+    }
+    if left <= right {
+        cuts.push(Cut { x: left, kind: BLOCK_START })
+        cuts.push(Cut { x: right, kind: BLOCK_END })
+    }
+}
+
+fn pour_row(z: &pv.Zone, y: f64, cuts: &mut [Cut], r: &mut Analysis) -> bool {
+    vec.sort(cuts, fn(a: Cut, b: Cut) -> bool { a.x < b.x || (a.x == b.x && a.kind < b.kind) })
+    var board = false
+    var zone = false
+    var blocked: usize = 0
+    var prev: f64 = 0.0
+    for cut in cuts {
+        if board && zone && blocked == 0 && cut.x - prev > TOL {
+            if r.fill.len() >= POUR_LIMIT || !r.fill.try_reserve(1) { return false }
+            r.fill.push(pv.Line { a: pv.xy(prev, y), b: pv.xy(cut.x, y),
+                width: 2.0 * POUR_RADIUS, kind: z.layer, net: z.net })
+        }
+        if cut.kind == ZONE_CROSS { zone = !zone }
+        else if cut.kind == BOARD_CROSS { board = !board }
+        else if cut.kind == BLOCK_START { blocked += 1 }
+        else { blocked -= 1 }
+        prev = cut.x
+    }
+    !board && !zone && blocked == 0
+}
+
+fn pour(d: &Design, z: &pv.Zone, board: pv.Bounds, r: &mut Analysis, budget: &mut usize) -> bool {
+    if z.net == 0 || (z.layer != pv.FRONT && z.layer != pv.BACK) || polygon_check(&z.points).len() > 0 { return false }
+    var area = pv.box_at(z.points[0])
+    for p in &z.points { pv.include(&mut area, p, 0.0) }
+    let top = area.y.max(board.y + d.rules.edge) + POUR_RADIUS + TOL
+    let bottom = area.v.min(board.v - d.rules.edge) - POUR_RADIUS - TOL
+    if bottom < top || area.x > board.u || area.u < board.x { return true }
+    var items: [Barrier; >..] = []
+    if !barriers(d, z, &mut items, area, budget) { return false }
+    // Sweep only barriers spanning this row. Crossing the board contour
+    // twice returns outside, including cutouts and concave outlines.
+    vec.sort(&mut items, fn(a: Barrier, b: Barrier) -> bool { a.low < b.low })
+    var live: [usize; >..<] = []
+    var cuts: [Cut; >..<] = []
+    if !live.try_reserve(items.len()) || !cuts.try_reserve(3 * items.len()) { return false }
+    let steps = ((bottom - top) / POUR_PITCH).ceil() as usize
+    if steps > POUR_LIMIT { return false }
+    var next: usize = 0
+    for i in 0..steps + 1 {
+        let y = top + (bottom - top) * i as f64 / steps.max(1) as f64
+        cuts.clear()
+        while next < items.len() && items[next].low <= y {
+            live.push(next)
+            next += 1
+        }
+        if live.len() > budget { return false }
+        budget -= live.len()
+        var j: usize = 0
+        while j < live.len() {
+            let s = &items[live[j]]
+            if s.high < y { let _ = vec.swap_remove(&mut live, j)
+                continue }
+            slice_barrier(s, y, &mut cuts)
+            j += 1
+        }
+        if !pour_row(z, y, &mut cuts, r) { return false }
+    }
+    true
+}
+
+fn fill_zones(d: &Design, r: &mut Analysis) {
+    r.fill.clear()
+    if d.zones.len() == 0 { return }
+    if d.map.edges < 3 { r.partial = true
+        return }
+    // Clip the scan range before allocating runs. A zone can extend well
+    // past the perimeter, especially after an outline edit.
+    var board = pv.Bounds { x: 1000000.0, y: 1000000.0, u: -1000000.0, v: -1000000.0 }
+    for line in &d.map.lines {
+        if line.kind != pv.EDGE { continue }
+        pv.include(&mut board, line.a, 0.0)
+        pv.include(&mut board, line.b, 0.0)
+    }
+    var budget: usize = 4000000
+    for z in &d.zones {
+        if !pour(d, &z, board, r, &mut budget) {
+            // A partial sweep must never make a missing connection disappear.
+            r.fill.clear()
+            r.partial = true
+            return
+        }
+    }
+}
+
+// Reuse the copper connectivity pass, including paths through other layers.
+// An isolated patch with no path to a pad or via is not part of the pour.
+fn prune_isolated(d: &Design, r: &mut Analysis, parents: &mut [usize], first_fill: usize) {
+    var rooted: [bool; >..] = []
+    if !rooted.try_reserve(parents.len()) { r.partial = true
+        r.fill.clear()
+        return }
+    for _i in 0..parents.len() { rooted.push(false) }
+    for i in 0..d.map.pads.len() { rooted[island(parents, i)] = true }
+    var kept: usize = 0
+    for i in 0..r.fill.len() {
+        if rooted[island(parents, first_fill + i)] {
+            r.fill[kept] = r.fill[i]
+            kept += 1
+        }
+    }
+    vec.truncate(&mut r.fill, kept)
+}

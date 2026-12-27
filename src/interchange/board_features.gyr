@@ -1,0 +1,270 @@
+use circuit as c
+use interchange.preview as pv
+use collections.map
+use sexpr as sx
+use str
+use handoff
+
+// KiCad net classes belong to a separate project. Keep the five local
+// settings together in a board property, in millimetres. KiCad may drop
+// unknown properties on save, so also read the actual zone clearance.
+const RULE_PROPERTY: &[u8] = "RookCAD:Rules"
+const POUR_NAME: &[u8] = "RookCAD.Pour"
+const MAX_POURS: usize = 4096
+
+fn local_rules(t: &sx.Tree, node: usize) -> Option<pv.Rules> {
+    var values = str.split(sx.arg(t, node, 2), 32)
+    var v: [f64; 5] = undefined
+    for i in 0..5 {
+        let n = match sx.millimetres(values.next().unwrap_or("")) { Some(n) => n, None => return None }
+        v[i] = n as f64 / 1000000.0
+    }
+    let rules = pv.Rules { clearance: v[0], edge: v[1], min_width: v[2], via_size: v[3], via_drill: v[4] }
+    if values.next().is_some() || !pv.valid_rules(rules) { None } else { Some(rules) }
+}
+
+fn save_rules(edits: &mut Patches, t: &sx.Tree, rules: pv.Rules) -> bool {
+    if !pv.valid_rules(rules) { return false }
+    let prop = property(t, sx.ROOT, RULE_PROPERTY)
+    var buf: [u8; >..] = []
+    for value in [rules.clearance, rules.edge, rules.min_width, rules.via_size, rules.via_drill] {
+        if buf.len() > 0 { buf.push(32) }
+        mm(&mut buf, board_nm(value))
+    }
+    if prop == sx.NONE {
+        var item: [u8; >..] = []
+        item.extend("\n\t(property ")
+        quote(&mut item, RULE_PROPERTY)
+        item.push(32)
+        quote(&mut item, &buf)
+        item.push(41)
+        insert(edits, t, sx.ROOT, &item)
+    } else {
+        if local_rules(t, prop).is_none() { return false }
+        set_string(edits, t, sx.nth(t, prop, 2), &buf)
+    }
+    !edits.failed
+}
+
+// Only edit the single-layer solid zones created here. A cutout, keepout,
+// priority, thermal or other extension must stay intact in the source.
+struct LayoutFeatures {
+    rules: pv.Rules, editable: bool, partial: bool, edges: [usize; >..],
+    zones: [pv.Zone; >..], nodes: [usize; >..],
+}
+
+fn empty_features() -> LayoutFeatures {
+    LayoutFeatures { rules: pv.default_rules(), editable: true, partial: false, edges: [], zones: [], nodes: [] }
+}
+
+fn vertex_nm(t: &sx.Tree, node: usize) -> Option<c.Point> {
+    let p = c.nm(sx.nm(t, node, 1).unwrap_or(c.LIMIT + 1), sx.nm(t, node, 2).unwrap_or(c.LIMIT + 1))
+    if c.inside(p) { Some(p) } else { None }
+}
+
+fn straight_outline(t: &sx.Tree, k: usize) -> bool {
+    let kind = sx.head(t, k)
+    if str.eq(kind, "gr_line") || str.eq(kind, "gr_rect") {
+        return vertex_nm(t, sx.child(t, k, "start")).is_some() && vertex_nm(t, sx.child(t, k, "end")).is_some()
+    }
+    if !str.eq(kind, "gr_poly") { return false }
+    // The preview ignores curved vertices. Do not silently drop them if
+    // the remaining straight segments happen to form a closed contour.
+    let pts = sx.child(t, k, "pts")
+    var i = sx.nth(t, pts, 1)
+    var count: usize = 0
+    while i != sx.NONE {
+        if !str.eq(sx.head(t, i), "xy") || vertex_nm(t, i).is_none() { return false }
+        count += 1
+        i = sx.next(t, i)
+    }
+    count >= 3 && count <= 128
+}
+
+fn pour_polygon(t: &sx.Tree, node: usize, net: usize) -> Option<pv.Zone> {
+    let layer = attribute(t, node, "layer")
+    let front = str.eq(layer, "F.Cu")
+    let connect = sx.child(t, node, "connect_pads")
+    let fill = sx.child(t, node, "fill")
+    if net == 0 || !str.eq(attribute(t, node, "name"), POUR_NAME) ||
+        (!front && !str.eq(layer, "B.Cu")) || !str.eq(sx.arg(t, connect, 1), "yes") ||
+        sx.nm(t, sx.child(t, node, "min_thickness"), 1).unwrap_or(0) != 200000 ||
+        !str.eq(sx.arg(t, fill, 1), "yes") || sx.child(t, fill, "mode") != sx.NONE ||
+        sx.child(t, fill, "smoothing") != sx.NONE ||
+        sx.number(t, sx.child(t, fill, "island_removal_mode"), 1).unwrap_or(0.0) != 0.0 { return None }
+    var polygon = sx.NONE
+    var i = sx.nth(t, node, 1)
+    while i != sx.NONE {
+        let key = sx.head(t, i)
+        if str.eq(key, "polygon") {
+            if polygon != sx.NONE { return None }
+            polygon = i
+        } else if !str.eq(key, "net") && !str.eq(key, "net_name") && !str.eq(key, "layer") &&
+            !str.eq(key, "uuid") && !str.eq(key, "tstamp") && !str.eq(key, "name") &&
+            !str.eq(key, "hatch") && !str.eq(key, "connect_pads") && !str.eq(key, "min_thickness") &&
+            !str.eq(key, "fill") && !str.eq(key, "filled_polygon") && !str.eq(key, "filled_areas_thickness") { return None }
+        i = sx.next(t, i)
+    }
+    var points: pv.Polygon = []
+    i = sx.nth(t, sx.child(t, polygon, "pts"), 1)
+    while i != sx.NONE {
+        let p = match vertex_nm(t, i) { Some(v) => v, None => return None }
+        if !str.eq(sx.head(t, i), "xy") ||
+            points.push(pv.xy(p.x as f64 / 1000000.0, p.y as f64 / 1000000.0)).is_none() { return None }
+        i = sx.next(t, i)
+    }
+    if points.len() < 3 { return None }
+    Some(pv.Zone { net: net, layer: if front { pv.FRONT } else { pv.BACK }, points: points })
+}
+
+fn layout_features(f: &mut LayoutFeatures, b: &Board) -> bool {
+    let t = &b.src.tree
+    let prop = property(t, sx.ROOT, RULE_PROPERTY)
+    if prop != sx.NONE {
+        if let Some(v) = local_rules(t, prop) { f.rules = v } else { f.partial = true }
+    }
+    // Replacing a group member would orphan a UUID in the group. Treat
+    // grouped items and footprint cutouts as read-only like locked items.
+    var members: [map.Slot<[u8; 36], bool>; >..] = []
+    var i = sx.child(t, sx.ROOT, "group")
+    while i != sx.NONE {
+        if str.eq(sx.head(t, i), "group") {
+            var id = sx.nth(t, sx.child(t, i, "members"), 1)
+            while id != sx.NONE {
+                let _ = map.insert(&mut members, uuid_key(sx.text(t, id)), true)
+                id = sx.next(t, id)
+            }
+        }
+        i = sx.next(t, i)
+    }
+    var link: usize = 0
+    i = sx.first(t, sx.ROOT)
+    while i != sx.NONE {
+        let k = i
+        i = sx.next(t, i)
+        let tag = sx.head(t, k)
+        if str.eq(tag, "footprint") {
+            var child = sx.first(t, k)
+            while child != sx.NONE {
+                if str.eq(attribute(t, child, "layer"), "Edge.Cuts") { f.editable = false }
+                child = sx.next(t, child)
+            }
+        }
+        let zone = str.eq(tag, "zone")
+        if !zone && !str.eq(attribute(t, k, "layer"), "Edge.Cuts") { continue }
+        let fixed = yes_or_token(t, k, "locked") || map.get(&members, uuid_key(item_id(t, k))).is_some()
+        if !zone {
+            if !straight_outline(t, k) {
+                f.editable = false
+                f.partial = true
+            }
+            if fixed { f.editable = false }
+            if !f.edges.try_reserve(1) { return false }
+            f.edges.push(k)
+            continue
+        }
+        while link < b.uses.len() && b.uses[link].owner < k { link += 1 }
+        let net = if link < b.uses.len() && b.uses[link].owner == k { b.uses[link].net } else { 0 }
+        if !fixed {
+            if let Some(z) = pour_polygon(t, k, net) {
+                let pads = sx.child(t, k, "connect_pads")
+                let clearance = sx.nm(t, sx.child(t, pads, "clearance"), 1).unwrap_or(0)
+                if prop == sx.NONE && f.zones.len() == 0 && clearance >= 1000 && clearance <= 30000000 {
+                    f.rules.clearance = clearance as f64 / 1000000.0
+                }
+                if clearance == board_nm(f.rules.clearance) {
+                    if f.zones.len() >= MAX_POURS || !f.zones.try_reserve(1) || !f.nodes.try_reserve(1) { return false }
+                    f.zones.push(z)
+                    f.nodes.push(k)
+                    continue
+                }
+            }
+        }
+        f.partial = true
+    }
+    true
+}
+
+fn pcb_xy(out: &mut [u8; >..], q: pv.XY) -> bool {
+    let p = board_point(q)
+    if !c.inside(p) { return false }
+    mm(out, p.x)
+    out.push(32)
+    mm(out, p.y)
+    true
+}
+
+fn pcb_id(out: &mut [u8; >..], b: &Board, uid: &[u8]) {
+    out.extend(if b.version >= 20240101 { " (uuid " } else { " (tstamp " })
+    quote(out, uid)
+    out.push(41)
+}
+
+fn pcb_net(out: &mut [u8; >..], b: &Board, net: usize) {
+    out.extend(" (net ")
+    if b.numeric { str.push_i64(out, b.nets[net].id as i64) }
+    else { quote(out, net_text(b, net)) }
+    out.push(41)
+}
+
+fn via_bytes(out: &mut [u8; >..], b: &Board, p: &pv.Contact, uid: &[u8]) -> bool {
+    if p.net == 0 || p.net >= b.nets.len() || p.foot != pv.NO || p.drill_x != p.drill_y ||
+        !(p.drill_x > 0.0 && p.width == p.height && p.width <= 30.0) ||
+        board_nm(p.drill_x) >= board_nm(p.width) || !out.try_reserve(800) { return false }
+    out.extend("\n\t(via (at ")
+    if !pcb_xy(out, p.at) { return false }
+    out.extend(") (size ")
+    mm(out, board_nm(p.width))
+    out.extend(") (drill ")
+    mm(out, board_nm(p.drill_x))
+    out.extend(") (layers \"F.Cu\" \"B.Cu\")")
+    pcb_net(out, b, p.net)
+    pcb_id(out, b, uid)
+    out.push(41)
+    true
+}
+
+fn outline_bytes(out: &mut [u8; >..], b: &Board, m: &pv.BoardMap, seed: u64) -> bool {
+    var count: usize = 0
+    for line in &m.lines {
+        if line.kind != pv.EDGE { continue }
+        count += 1
+        if !out.try_reserve(260) || c.same(board_point(line.a), board_point(line.b)) { return false }
+        out.extend("\n\t(gr_line (start ")
+        if !pcb_xy(out, line.a) { return false }
+        out.extend(") (end ")
+        if !pcb_xy(out, line.b) { return false }
+        if b.version >= 20221018 { out.extend(") (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\")") }
+        else { out.extend(") (layer \"Edge.Cuts\") (width 0.1)") }
+        pcb_id(out, b, &handoff.object_uuid(seed, count as u64, 202))
+        out.push(41)
+    }
+    count == m.edges && (count == 0 || (count >= 3 && count <= 128))
+}
+
+fn pour_bytes(out: &mut [u8; >..], b: &Board, z: &pv.Zone, clearance: f64, uid: &[u8]) -> bool {
+    if z.net == 0 || z.net >= b.nets.len() || (z.layer != pv.FRONT && z.layer != pv.BACK) ||
+        z.points.len() < 3 || !out.try_reserve(1024 + z.points.len() * 48) { return false }
+    out.extend("\n\t(zone")
+    pcb_net(out, b, z.net)
+    if b.numeric {
+        out.extend(" (net_name ")
+        quote(out, net_text(b, z.net))
+        out.push(41)
+    }
+    out.extend(if z.layer == pv.FRONT { " (layer \"F.Cu\")" } else { " (layer \"B.Cu\")" })
+    pcb_id(out, b, uid)
+    out.extend(" (name ")
+    quote(out, POUR_NAME)
+    out.extend(") (hatch edge 0.5)\n\t\t(connect_pads yes (clearance ")
+    mm(out, board_nm(clearance))
+    out.extend(")) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 0))")
+    out.extend("\n\t\t(polygon (pts")
+    for q in &z.points {
+        out.extend(" (xy ")
+        if !pcb_xy(out, q) { return false }
+        out.push(41)
+    }
+    out.extend(")))")
+    true
+}

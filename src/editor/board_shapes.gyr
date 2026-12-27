@@ -1,0 +1,171 @@
+use pcb
+use interchange.preview as pv
+
+fn board_near(a: pv.XY, b: pv.XY, reach: f64) -> bool {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    x * x + y * y <= reach * reach
+}
+
+fn board_corner(points: &[pv.XY], at: pv.XY, reach: f64) -> usize {
+    var nearest = pv.NO
+    var best = reach * reach
+    for i in 0..points.len() {
+        let x = points[i].x - at.x
+        let y = points[i].y - at.y
+        let dist = x * x + y * y
+        if dist <= best {
+            nearest = i
+            best = dist
+        }
+    }
+    nearest
+}
+
+fn board_boundary_hit(points: &[pv.XY], at: pv.XY, reach: f64) -> bool {
+    if points.len() == 0 { return false }
+    var a = points[points.len() - 1]
+    for b in points {
+        let x = b.x - a.x
+        let y = b.y - a.y
+        let dot = (at.x - a.x) * x + (at.y - a.y) * y
+        let t = (dot / (x * x + y * y).max(0.000000000001)).min(1.0).max(0.0)
+        if board_near(at, pv.xy(a.x + x * t, a.y + y * t), reach) { return true }
+        a = b
+    }
+    false
+}
+
+// Only the boundary of a pour is selectable. The interior stays transparent
+// to footprint placement. Prefer the selected layer when pours coincide.
+fn board_shape_hover(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    b.hover_zone = pv.NO
+    b.hover_vertex = pv.NO
+    if b.tool != BOARD_MOVE || b.target != pv.NO || !board_inside(e) { return }
+    let at = board_point(e)
+    let reach = 6.0 / b.view.zoom as f64
+    for active in [true, false] {
+        for i in 0..b.design.zones.len() {
+            let z = &b.design.zones[i]
+            if (z.layer == b.layer) != active { continue }
+            let v = board_corner(&z.points, at, reach)
+            if v != pv.NO || board_boundary_hit(&z.points, at, reach * 0.7) {
+                b.hover_zone = i
+                b.hover_vertex = v
+                return
+            }
+        }
+    }
+    b.hover_vertex = board_corner(&b.outline, at, reach)
+}
+
+fn board_shape_endpoint(e: &BoardWindow) -> pv.XY {
+    let b = &e.layout
+    let p = board_point(e)
+    let zoom = b.view.zoom as f64
+    if b.vertex != pv.NO {
+        if board_near(p, b.grab, 3.0 / zoom) { return b.origin }
+        return grid_point(b, p)
+    }
+    if b.hover_vertex != pv.NO {
+        if b.hover_zone != pv.NO { return b.design.zones[b.hover_zone].points[b.hover_vertex] }
+        return b.outline[b.hover_vertex]
+    }
+    if b.points.len() >= 3 && board_near(p, b.points[0], 7.0 / zoom) { return b.points[0] }
+    grid_point(b, p)
+}
+
+fn board_pick_shape(e: &mut BoardWindow) -> bool {
+    let b = &mut e.layout
+    b.zone = b.hover_zone
+    if b.zone == pv.NO && b.hover_vertex == pv.NO { return false }
+    b.selected = pv.NO
+    b.pad = pv.NO
+    if b.zone != pv.NO { b.net = b.design.zones[b.zone].net }
+    if b.hover_vertex != pv.NO {
+        b.vertex = b.hover_vertex
+        b.points = if b.zone != pv.NO { b.design.zones[b.zone].points } else { b.outline }
+        b.grab = board_point(e)
+        b.origin = b.points[b.vertex]
+    }
+    true
+}
+
+// Dragging a corner keeps the zone's original layer and net regardless
+// of the currently selected routing layer.
+fn board_zone(b: &BoardEditor, points: pv.Polygon) -> pv.Zone {
+    if b.zone != pv.NO {
+        let old = &b.design.zones[b.zone]
+        return pv.Zone { net: old.net, layer: old.layer, points: points }
+    }
+    pv.Zone { net: b.net, layer: b.layer, points: points }
+}
+
+pub fn board_shape_reason(e: &BoardWindow) -> &[u8] {
+    let b = &e.layout
+    var points = b.points
+    let n = points.len()
+    if b.vertex == pv.NO {
+        if n < 2 || (b.tool != BOARD_POUR && b.tool != BOARD_OUTLINE) { return "" }
+        let q = board_shape_endpoint(e)
+        if !board_near(q, points[0], 0.0000005) && !board_near(q, points[n - 1], 0.0000005) {
+            if points.push(q).is_none() { return "Use Enter to finish at 128 corners." }
+        }
+    }
+    if points.len() < 3 { return "" }
+    if b.tool == BOARD_POUR || b.zone != pv.NO {
+        return pcb.zone_check(&b.design, &board_zone(b, points), b.zone)
+    }
+    pcb.polygon_check(&points)
+}
+
+fn board_finish_vertex(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    let changed = !board_near(b.origin, b.points[b.vertex], 0.0000005)
+    b.vertex = pv.NO
+    if changed && !e.blocked && board_inside(e) {
+        let ok = if b.zone == pv.NO { pcb.set_outline(&mut b.design, &b.points) }
+            else {
+                let z = board_zone(b, b.points)
+                pcb.set_zone(&mut b.design, b.zone, z)
+            }
+        if ok { board_refresh(e) } else { board_failure(e) }
+    }
+    b.points.clear()
+    board_hover(e)
+}
+
+fn board_finish_polygon(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if e.blocked { return }
+    let pour = b.tool == BOARD_POUR
+    let ok = if pour {
+        let z = board_zone(b, b.points)
+        pcb.set_zone(&mut b.design, pv.NO, z)
+    } else { pcb.set_outline(&mut b.design, &b.points) }
+    if !ok { board_failure(e)
+        return }
+    board_stop(b)
+    b.tool = BOARD_MOVE
+    b.zone = if pour { b.design.zones.len() - 1 } else { pv.NO }
+    b.pad = pv.NO
+    b.selected = pv.NO
+    board_refresh(e)
+}
+
+fn board_polygon_press(e: &mut BoardWindow, clicks: u8) {
+    let b = &mut e.layout
+    if b.tool == BOARD_POUR && board_pick_net(e) { return }
+    let q = board_shape_endpoint(e)
+    let n = b.points.len()
+    if n >= 3 && board_near(q, b.points[0], 0.0000005) {
+        board_finish_polygon(e)
+        return
+    }
+    if n == 0 || !board_near(q, b.points[n - 1], 0.0000005) {
+        if b.points.push(q).is_none() { board_note(e, "Use Enter to finish at 128 corners.")
+            return }
+    }
+    if clicks > 1 { board_finish_polygon(e) }
+}
