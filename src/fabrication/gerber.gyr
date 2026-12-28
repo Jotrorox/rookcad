@@ -1,0 +1,199 @@
+use interchange.preview as pv
+use math.scalar64 as math
+use fmt
+use fmt.Writer
+use encoding.json
+use storage.documents
+
+const CU: u8 = 0
+const MASK: u8 = 1
+const PASTE: u8 = 2
+const SILK: u8 = 3
+const PROFILE: u8 = 4
+
+struct Layer {
+    kind: u8, side: u8, name: Name, role: [u8; ..48], label: [u8; ..32],
+}
+
+fn layer_info(j: &Job, i: usize) -> Layer {
+    var p = Layer { kind: CU, side: 0, name: [], role: [], label: [] }
+    if i < j.copper {
+        p.side = pv.layer_at(i as u8, j.copper as u8)
+        let side = if i == 0 { "Top" } else if i + 1 == j.copper { "Bot" } else { "Inr" }
+        let role = fmt.text(n = 48, "Copper,L{},{}", i + 1, side)
+        p.role.extend(fmt.bytes(&role))
+        p.label.extend(pv.layer_name(p.side))
+    } else {
+        let n = i - j.copper
+        let names = ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Silkscreen", "B.Silkscreen", "Edge.Cuts"]
+        let roles = ["Soldermask,Top", "Soldermask,Bot", "Paste,Top", "Paste,Bot", "Legend,Top", "Legend,Bot", "Profile,NP"]
+        p.kind = 1 + (n / 2) as u8
+        p.side = if n % 2 == 0 { pv.FRONT } else { pv.BACK }
+        p.label.extend(names[n])
+        p.role.extend(roles[n])
+    }
+    p.name.extend(j.stem)
+    p.name.extend("-")
+    for ch in &p.label { p.name.push(if ch == b'.' { b'_' } else { ch }) }
+    p.name.extend(".gbr")
+    p
+}
+
+fn job_role(p: &Layer) -> &[u8] {
+    if p.kind == PROFILE { return "Profile" }
+    if p.kind == MASK { return if p.side == pv.FRONT { "SolderMask,Top" } else { "SolderMask,Bot" } }
+    if p.kind == PASTE { return if p.side == pv.FRONT { "SolderPaste,Top" } else { "SolderPaste,Bot" } }
+    &p.role
+}
+
+fn write_job(j: &Job, stage: &[u8]) -> bool {
+    var buf: [u8; 65536] = undefined
+    var w = json.writer(&mut buf)
+    let delta = offset(j, j.copies - 1)
+    w.begin_object().key("Header").begin_object().key("GenerationSoftware").begin_object()
+    w.key("Vendor").str("RookCAD").key("Application").str("RookCAD").key("Version").str("1").end().end()
+    w.key("GeneralSpecs").begin_object().key("ProjectId").begin_object().key("Name").str(j.stem).end()
+    w.key("Size").begin_object().key("X").float(j.box.u - j.box.x + delta.x)
+    w.key("Y").float(j.box.v - j.box.y + delta.y).end().key("LayerNumber").uint(j.copper as u64)
+    w.key("BoardThickness").float(j.thickness).end().key("FilesAttributes").begin_array()
+    for i in 0..j.copper + 7 {
+        let p = layer_info(j, i)
+        w.begin_object().key("Path").str(&p.name).key("FileFunction").str(job_role(&p))
+        w.key("FilePolarity").str(if p.kind == MASK { "Negative" } else { "Positive" }).end()
+    }
+    w.end().end()
+    let n = match w.finish() { Ok(size) => size, Err(_) => return false }
+    var name: Name = []
+    name.extend(j.stem)
+    name.extend("-job.gbrjob")
+    documents.create_new(&joined(stage, &name), &buf[0..n])
+}
+
+struct Op { tool: usize, code: u8, at: pv.XY }
+struct Artwork { tools: [i64; >..], ops: [Op; >..], failed: bool }
+fn artwork() -> Artwork { Artwork { tools: [100000], ops: [], failed: false } }
+
+fn nm(v: f64) -> i64 { (v * 1000000.0).round() as i64 }
+
+fn op(a: &mut Artwork, tool: usize, code: u8, q: pv.XY) {
+    if q.x.abs() > 9999.99 || q.y.abs() > 9999.99 || a.ops.len() >= 4000000 || !a.ops.try_reserve(1) {
+        a.failed = true
+        return
+    }
+    a.ops.push(Op { tool: tool, code: code, at: q })
+}
+
+fn tool_id(a: &mut Artwork, width: f64) -> usize {
+    if !(width >= 0.000001 && width <= 500.0) { a.failed = true
+        return 0 }
+    let size = nm(width)
+    for i in 0..a.tools.len() { if a.tools[i] == size { return i } }
+    if a.tools.len() >= 990 || !a.tools.try_reserve(1) { a.failed = true
+        return 0 }
+    a.tools.push(size)
+    a.tools.len() - 1
+}
+
+fn line(a: &mut Artwork, start: pv.XY, end: pv.XY, width: f64) {
+    let n = tool_id(a, width)
+    if start.x == end.x && start.y == end.y { op(a, n, 3, start) }
+    else {
+        op(a, n, 2, start)
+        op(a, n, 1, end)
+    }
+}
+
+fn region(a: &mut Artwork, vertices: &[pv.XY]) {
+    op(a, 0, 36, vertices[0])
+    op(a, 0, 2, vertices[0])
+    for i in 1..vertices.len() { op(a, 0, 1, vertices[i]) }
+    op(a, 0, 1, vertices[0])
+    op(a, 0, 37, vertices[0])
+}
+
+fn rotate(at: pv.XY, angle: f64, x: f64, y: f64) -> pv.XY {
+    let (sn, cs) = math.sincos_f64(angle)
+    pv.xy(at.x + x * cs + y * sn, at.y + y * cs - x * sn)
+}
+
+// A rounded rectangle is the union of its core and four round-ended
+// strokes. A zero-width core reduces to a capsule or a circular flash.
+fn pad(a: &mut Artwork, p: &pv.Contact, margin: f64, ratio: f64) {
+    let width = p.width * (1.0 + 2.0 * ratio) + 2.0 * margin
+    let height = p.height * (1.0 + 2.0 * ratio) + 2.0 * margin
+    if width < 0.001 || height < 0.001 { a.failed = true
+        return }
+    let r: f64 = if p.radius <= 0.0 { 0.0 } else {
+        (p.radius * (1.0 + 2.0 * ratio) + margin).max(0.0).min(width.min(height) * 0.5)
+    }
+    let w = width * 0.5 - r
+    let h = height * 0.5 - r
+    let points = [rotate(p.at, p.angle, -w, -h), rotate(p.at, p.angle, w, -h),
+        rotate(p.at, p.angle, w, h), rotate(p.at, p.angle, -w, h)]
+    if w < 0.0000005 || h < 0.0000005 { line(a, points[0], points[2], 2.0 * r)
+        return }
+    region(a, &points)
+    if r > 0.0 {
+        for i in 0..4 { line(a, points[i], points[(i + 1) % 4], 2.0 * r) }
+    }
+}
+
+fn draw_layer(a: &mut Artwork, j: &Job, layer: &Layer) -> bool {
+    let m = &j.d.map
+    if layer.kind == PROFILE {
+        for i in 0..j.outline.len() { line(a, j.outline[i], j.outline[(i + 1) % j.outline.len()], 0.1) }
+    } else if layer.kind == SILK {
+        for item in &j.silk {
+            if item.back == (layer.side == pv.BACK) && !silk(a, j, item) { return false }
+        }
+    } else {
+        if layer.kind == CU {
+            for s in &m.lines { if s.kind == layer.side { line(a, s.a, s.b, s.width) } }
+            // Plot the same direct-connect runs used by the island solver,
+            // never a solid polygon over the computed clearances.
+            for s in &j.analysis.fill { if s.kind == layer.side { line(a, s.a, s.b, s.width) } }
+        }
+        for i in 0..m.pads.len() {
+            let p = &m.pads[i]
+            let h = j.holes[i]
+            if layer.kind == CU && h.plated && (pv.contact_mask(p) & pv.layer_mask(layer.side)) != 0 {
+                pad(a, p, 0.0, 0.0)
+            } else if layer.kind == MASK && (h.mask & layer.side) != 0 {
+                pad(a, p, h.margin, 0.0)
+            } else if layer.kind == PASTE && (h.paste & layer.side) != 0 {
+                pad(a, p, h.shrink, h.ratio)
+            }
+        }
+    }
+    if a.failed || a.ops.len() * j.copies > 4000000 { return false }
+    if j.copies > 1 {
+        let delta = offset(j, j.copies - 1)
+        for v in &a.ops {
+            if v.at.x + delta.x > 9999.99 || v.at.y + delta.y > 9999.99 { return false }
+        }
+    }
+    true
+}
+
+fn gerber(w: &mut Writer, j: &Job, p: &Layer, a: &Artwork) {
+    fmt.add_str(w, "%TF.GenerationSoftware,RookCAD,RookCAD,1*%\n%TF.SameCoordinates,Original*%\n")
+    emit(w, "%TF.FileFunction,{}*%\n%TF.FilePolarity,{}*%\n", &p.role, if p.kind == MASK { "Negative" } else { "Positive" })
+    fmt.add_str(w, "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n")
+    for i in 0..a.tools.len() { emit(w, "%ADD{}C,{:.6}*%\n", i + 10, a.tools[i] as f64 / 1000000.0) }
+    var selected = pv.NO
+    for copy in 0..j.copies {
+        let delta = offset(j, copy)
+        for v in &a.ops {
+            if v.tool != selected {
+                emit(w, "D{}*\n", 10 + v.tool)
+                selected = v.tool
+            }
+            if v.code == 36 || v.code == 37 { emit(w, "G{}*\n", v.code) }
+            else {
+                let q = shift(v.at, delta)
+                emit(w, "X{}Y{}D0{}*\n", nm(q.x), -nm(q.y), v.code)
+            }
+        }
+    }
+    fmt.add_str(w, "M02*\n")
+}

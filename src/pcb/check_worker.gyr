@@ -1,0 +1,438 @@
+use thread
+use scheduling
+use collections.vec
+use mem
+use interchange.preview as pv
+
+// Main-thread revision numbers distinguish two different documents even
+// when both have been checked exactly once. A worker reply changes just
+// the derived overlays, which have a separate GPU buffer.
+static var next_check_revision: u64 = 0
+
+fn mark_check(w: &mut CheckWorker) {
+    next_check_revision += 1
+    w.stamp = next_check_revision
+}
+
+// The desktop enables this worker after startup. Command-line validation,
+// small boards and deterministic frame captures keep synchronous checks.
+pub struct CheckWorker {
+    pub enabled: bool, pub pending: bool, pub stamp: u64, pub copper_stamp: u64,
+    sent_stamp: u64, indexed: bool, index_epoch: u64,
+    worker: Option<thread.Thread>,
+    busy: bool, sealed: bool, mirror: bool,
+    epoch: u64, revision: u64, mirrored: u64,
+    sections: [CheckSection; ..8], section: usize, pub transferred: usize,
+}
+
+pub fn check_worker() -> CheckWorker {
+    CheckWorker { enabled: false, pending: false, stamp: 0, copper_stamp: 0,
+        sent_stamp: 0, indexed: false, index_epoch: 0, worker: None, busy: false, sealed: false,
+        mirror: false, epoch: 0, revision: 0, mirrored: 0, sections: [], section: 0, transferred: 0 }
+}
+
+// A complete snapshot includes the physical inputs to analyze, without
+// editor history, source files, paths or KiCad patch metadata. The worker
+// keeps its last complete copy and can update individual ranges in place.
+struct CheckStart {
+    stack: pv.Stack, impedance: Impedance,
+    reset: bool, layers: u8, thickness: f64, bounds: pv.Bounds, edges: usize, partial: bool, rules: pv.Rules,
+    pads: usize, lines: usize, feet: usize, tracks: usize, zones: usize, nets: usize,
+    defaults: ClassValues, original: pv.Rules, incomplete: bool,
+}
+
+const CHECK_PADS: u8 = 0
+const CHECK_FEET: u8 = 1
+const CHECK_LINES: u8 = 2
+const CHECK_TRACKS: u8 = 3
+const CHECK_ZONES: u8 = 4
+const CHECK_NETS: u8 = 5
+const CHECK_PATCHES: u8 = 6
+
+struct CheckSection { kind: u8, first: usize, end: usize }
+struct CheckPatch { id: usize, line: pv.Line }
+enum CheckPage {
+    Pads { first: usize, data: [pv.Contact; ..128] },
+    Feet { first: usize, data: [pv.Foot; ..32] },
+    Lines { first: usize, data: [pv.Line; ..384], added: bool },
+    Zones { first: usize, data: [pv.Zone; ..8] },
+    Nets { first: usize, data: [NetLimits; ..128] },
+    Patches([CheckPatch; ..256]),
+    Finish, Cancel,
+}
+
+struct CheckMarker { at: pv.XY, net: usize, code: u8 }
+struct CheckDone { ready: bool, partial: bool, air: usize }
+const CANCELED_CHECK: CheckDone = CheckDone { ready: false, partial: true, air: 0 }
+
+fn add_section(w: &mut CheckWorker, kind: u8, first: usize, end: usize) {
+    if first < end { w.sections.push(CheckSection { kind: kind, first: first, end: end }).unwrap() }
+}
+
+fn check_foot(w: &mut CheckWorker, m: &pv.BoardMap, id: usize) {
+    let f = &m.parts[id]
+    add_section(w, CHECK_FEET, id, id + 1)
+    add_section(w, CHECK_PADS, f.first, f.end)
+    add_section(w, CHECK_LINES, f.line_start, f.line_end)
+}
+
+// Only a single, identified history transition can be replayed as a
+// patch. Reload, a burst of edits, an incomplete transfer, a changed
+// outline, and compound placement all force a fresh snapshot.
+fn check_delta(w: &mut CheckWorker, d: &Design) -> bool {
+    if !w.mirror || w.mirrored + 1 != d.check_epoch || d.previous_step >= d.history.len() { return false }
+    match d.history[d.previous_step] {
+        Step.Outline(_) => return false,
+        Step.Pour(_) => add_section(w, CHECK_ZONES, 0, d.zones.len()),
+        Step.Rules { .. } | Step.Stack { .. } | Step.ImpedanceChange { .. } => {}
+        Step.NetRules { .. } => add_section(w, CHECK_NETS, 0, d.project.nets.len()),
+        Step.Route { first, holes, start, end, motion, .. } => {
+            match motion {
+                Motion.Batch { .. } => return false,
+                Motion.Still => {}
+                Motion.Via { id, .. } => add_section(w, CHECK_PADS, id, id + 1),
+                Motion.Place { id, .. } => check_foot(w, &d.map, id),
+                Motion.Orient { id, .. } => check_foot(w, &d.map, id),
+            }
+            add_section(w, CHECK_PATCHES, start, end)
+            add_section(w, CHECK_TRACKS, first, d.tracks.len())
+            add_section(w, CHECK_PADS, d.original_pads + holes, d.map.pads.len())
+        }
+    }
+    true
+}
+
+fn start_check(w: &mut CheckWorker, d: &Design, r: &Analysis) {
+    w.sections.clear()
+    let reset = !check_delta(w, d)
+    if reset {
+        add_section(w, CHECK_PADS, 0, d.map.pads.len())
+        add_section(w, CHECK_FEET, 0, d.map.parts.len())
+        add_section(w, CHECK_LINES, 0, d.map.lines.len())
+        add_section(w, CHECK_TRACKS, 0, d.tracks.len())
+        add_section(w, CHECK_ZONES, 0, d.zones.len())
+        add_section(w, CHECK_NETS, 0, d.project.nets.len())
+    }
+    w.transferred = 0
+    w.section = 0
+    w.busy = true
+    w.sealed = false
+    w.sent_stamp = w.stamp
+    w.epoch = d.check_epoch
+    w.revision = r.revision
+    thread.qput(Some(CheckStart { reset: reset, stack: d.map.stack, impedance: d.impedance,
+        layers: d.map.layers, thickness: d.map.thickness, bounds: d.map.bounds, edges: d.map.edges, partial: d.map.partial,
+        rules: d.rules, pads: d.map.pads.len(), lines: d.map.lines.len(), feet: d.map.parts.len(),
+        tracks: d.tracks.len(), zones: d.zones.len(), nets: d.project.nets.len(),
+        defaults: d.project.defaults, original: d.project.original, incomplete: d.project.partial }))
+}
+
+fn offer_section(s: CheckSection, d: &Design) -> usize {
+    let first = s.first
+    match s.kind {
+        CHECK_PADS => {
+            var data: [pv.Contact; ..128] = []
+            let end = (first + 128).min(s.end)
+            for i in first..end { data.push(d.map.pads[i]).unwrap() }
+            if thread.qoffer(CheckPage.Pads { first: first, data: data }) { return end }
+        }
+        CHECK_FEET => {
+            var data: [pv.Foot; ..32] = []
+            let end = (first + 32).min(s.end)
+            for i in first..end { data.push(d.map.parts[i]).unwrap() }
+            if thread.qoffer(CheckPage.Feet { first: first, data: data }) { return end }
+        }
+        CHECK_LINES | CHECK_TRACKS => {
+            var data: [pv.Line; ..384] = []
+            let end = (first + 384).min(s.end)
+            let added = s.kind == CHECK_TRACKS
+            if added { for i in first..end { data.push(d.tracks[i]).unwrap() } } else { for i in first..end { data.push(d.map.lines[i]).unwrap() } }
+            if thread.qoffer(CheckPage.Lines { first: first, data: data, added: added }) { return end }
+        }
+        CHECK_ZONES => {
+            var data: [pv.Zone; ..8] = []
+            let end = (first + 8).min(s.end)
+            for i in first..end { data.push(d.zones[i]).unwrap() }
+            if thread.qoffer(CheckPage.Zones { first: first, data: data }) { return end }
+        }
+        CHECK_NETS => {
+            var data: [NetLimits; ..128] = []
+            let end = (first + 128).min(s.end)
+            for i in first..end { data.push(d.project.nets[i]).unwrap() }
+            if thread.qoffer(CheckPage.Nets { first: first, data: data }) { return end }
+        }
+        _ => {
+            var data: [CheckPatch; ..256] = []
+            let end = (first + 256).min(s.end)
+            for i in first..end {
+                let id = d.patches[i].id
+                data.push(CheckPatch { id: id, line: track(d, id) }).unwrap()
+            }
+            if thread.qoffer(CheckPage.Patches(data)) { return end }
+        }
+    }
+    first
+}
+
+fn feed_check(w: &mut CheckWorker, d: &Design) {
+    // At most about 512 KiB per event-loop turn, without ever waiting on a
+    // full queue. Current geometry is read only while the board is settled.
+    for _ in 0..24 {
+        if w.section == w.sections.len() {
+            w.sealed = thread.qoffer(CheckPage.Finish)
+            return
+        }
+        let s = &mut w.sections[w.section]
+        let end = offer_section(s, d)
+        if end == s.first { return }
+        w.transferred += end - s.first
+        s.first = end
+        if end == s.end { w.section += 1 }
+    }
+}
+
+fn patch_check<T>(dst: &mut [T; >..<], first: usize, data: &[T]) {
+    for i in 0..data.len() {
+        if first + i == dst.len() { dst.push(data[i]) }
+        else { dst[first + i] = data[i] }
+    }
+}
+
+fn read_check(d: &mut Design, task: CheckStart) -> bool {
+    d.map.stack = task.stack
+    d.impedance = task.impedance
+    d.map.layers = task.layers
+    d.map.thickness = task.thickness
+    d.map.bounds = task.bounds
+    d.map.edges = task.edges
+    d.map.partial = task.partial
+    d.rules = task.rules
+    d.project.partial = task.incomplete
+    d.project.defaults = task.defaults
+    d.project.original = task.original
+    if task.reset {
+        d.map.pads.clear()
+        d.map.lines.clear()
+        d.map.parts.clear()
+        d.tracks.clear()
+        d.zones.clear()
+        d.project.nets.clear()
+    }
+    vec.truncate(&mut d.map.pads, task.pads)
+    vec.truncate(&mut d.map.lines, task.lines)
+    vec.truncate(&mut d.map.parts, task.feet)
+    vec.truncate(&mut d.tracks, task.tracks)
+    vec.truncate(&mut d.zones, task.zones)
+    vec.truncate(&mut d.project.nets, task.nets)
+    if !d.map.pads.try_reserve(task.pads - d.map.pads.len()) ||
+        !d.map.lines.try_reserve(task.lines - d.map.lines.len()) ||
+        !d.map.parts.try_reserve(task.feet - d.map.parts.len()) ||
+        !d.tracks.try_reserve(task.tracks - d.tracks.len()) ||
+        !d.zones.try_reserve(task.zones - d.zones.len()) ||
+        !d.project.nets.try_reserve(task.nets - d.project.nets.len()) {
+        // Drain this transfer before requesting a synchronous fallback.
+        loop {
+            match thread.qget<CheckPage>() {
+                CheckPage.Finish | CheckPage.Cancel => return false,
+                _ => {}
+            }
+        }
+    }
+    loop {
+        match thread.qget<CheckPage>() {
+            CheckPage.Cancel => return false,
+            CheckPage.Finish => return true,
+            CheckPage.Pads { first, data } => patch_check(&mut d.map.pads, first, &data),
+            CheckPage.Feet { first, data } => patch_check(&mut d.map.parts, first, &data),
+            CheckPage.Lines { first, data, added } => {
+                if added { patch_check(&mut d.tracks, first, &data) }
+                else { patch_check(&mut d.map.lines, first, &data) }
+            }
+            CheckPage.Nets { first, data } => patch_check(&mut d.project.nets, first, &data),
+            CheckPage.Zones { first, data } => patch_check(&mut d.zones, first, &data),
+            CheckPage.Patches(rows) => { for row in &rows { set_track(d, row.id, row.line) } }
+        }
+    }
+}
+
+#[thread]
+fn check_board_worker() {
+    scheduling.worker_priority()
+    var d = design()
+    var r = analysis()
+    loop {
+        let task = match thread.qget<Option<CheckStart>>() { Some(job) => job, None => break }
+        if !read_check(&mut d, task) {
+            thread.qput(CANCELED_CHECK)
+            continue
+        }
+        analyze_geometry(&d, &mut r)
+        var lines = mem.empty<pv.Line>()
+        var issues = mem.empty<CheckMarker>()
+        if mem.try_reserve(&mut lines, r.air.len() + r.fill.len()).is_err() ||
+            mem.try_reserve(&mut issues, r.issues.len()).is_err() {
+            let _ = mem.release(lines)
+            let _ = mem.release(issues)
+            thread.qput(CANCELED_CHECK)
+            continue
+        }
+        mem.try_extend(&mut lines, &r.air).unwrap()
+        mem.try_extend(&mut lines, &r.fill).unwrap()
+        for v in &r.issues {
+            mem.try_push(&mut issues, CheckMarker { at: v.at, net: v.net, code: v.code }).unwrap()
+        }
+        // Each transfer has a dedicated typed queue. Seeing the final
+        // signal guarantees that reading both mappings cannot block.
+        thread.qput(lines)
+        thread.qput(issues)
+        thread.qput(CheckDone { ready: true, partial: r.partial, air: r.air.len() })
+    }
+}
+
+fn accept_check(w: &mut CheckWorker, r: &mut Analysis, done: CheckDone, current: bool) {
+    w.busy = false
+    w.mirror = done.ready
+    w.mirrored = w.epoch
+    if current { w.pending = false }
+    if !done.ready { return }
+    let lines = thread.qget<mem.Buffer<pv.Line>>()
+    let issues = thread.qget<mem.Buffer<CheckMarker>>()
+    if current {
+        if r.air.try_reserve(done.air) && r.fill.try_reserve(mem.len(&lines) - done.air) &&
+            r.issues.try_reserve(mem.len(&issues)) {
+            let values = mem.values(&lines)
+            for i in 0..done.air { r.air.push(values[i]) }
+            for i in done.air..values.len() { r.fill.push(values[i]) }
+            r.partial = done.partial
+            for v in mem.values(&issues) { report_issue(r, v.at, v.net, v.code) }
+        }
+    }
+    let _ = mem.release(lines)
+    let _ = mem.release(issues)
+}
+
+// Update the input thread's picking directory from its own last edit.
+// It can be several revisions ahead of the worker. A partial input
+// transfer never changes this directory or the committed model.
+fn update_pick_blocks(w: &mut CheckWorker, d: &Design, blocks: &mut pv.Blocks) {
+    var patch = check_worker()
+    patch.mirror = w.indexed
+    patch.mirrored = w.index_epoch
+    w.indexed = true
+    w.index_epoch = d.check_epoch
+    if !check_delta(&mut patch, d) {
+        pv.index_board(blocks, &d.map, &d.tracks)
+        w.copper_stamp = w.stamp
+        return
+    }
+    // Rule and pour edits leave pads, bodies and strokes untouched.
+    if let Step.Route { .. } = d.history[d.previous_step] {
+        w.copper_stamp = w.stamp
+        for s in &patch.sections {
+            match s.kind {
+                CHECK_PADS => pv.index_pads(blocks, &d.map.pads, s.first, s.end),
+                CHECK_FEET => pv.index_feet(blocks, &d.map.parts, s.first, s.end),
+                CHECK_LINES => pv.index_lines(&mut blocks.lines, &d.map.lines, s.first, s.end),
+                CHECK_TRACKS => pv.index_lines(&mut blocks.tracks, &d.tracks, s.first, s.end),
+                CHECK_PATCHES => {
+                    if s.end - s.first > 128 {
+                        pv.index_lines(&mut blocks.lines, &d.map.lines, 0, d.map.lines.len())
+                        pv.index_lines(&mut blocks.tracks, &d.tracks, 0, d.tracks.len())
+                    } else {
+                        for i in s.first..s.end {
+                            let id = d.patches[i].id
+                            if id < d.map.lines.len() { pv.index_lines(&mut blocks.lines, &d.map.lines, id, id + 1) }
+                            else {
+                                let j = id - d.map.lines.len()
+                                pv.index_lines(&mut blocks.tracks, &d.tracks, j, j + 1)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Undo can truncate either appended suffix without sending any
+        // new records. Recompute the last surviving block in both arrays.
+        let pads = d.map.pads.len()
+        let tracks = d.tracks.len()
+        pv.index_pads(blocks, &d.map.pads, pads.max(1) - 1, pads)
+        pv.index_lines(&mut blocks.tracks, &d.tracks, tracks.max(1) - 1, tracks)
+    }
+}
+
+pub fn refresh_checks(w: &mut CheckWorker, d: &Design, r: &mut Analysis) {
+    mark_check(w)
+    let size = d.map.pads.len() + d.map.lines.len() + d.tracks.len() + d.map.parts.len()
+    if !w.enabled || (size < 1024 && d.zones.len() == 0) {
+        w.pending = false
+        w.indexed = false
+        w.copper_stamp = w.stamp
+        analyze(d, r)
+        return
+    }
+    // Picking and preview validation must immediately reflect this edit.
+    // Hide the previous revision's fills, airwires and issues together.
+    r.revision += 1
+    update_pick_blocks(w, d, &mut r.blocks)
+    r.air.clear()
+    r.fill.clear()
+    r.issues.clear()
+    r.partial = true
+    w.pending = true
+}
+
+pub fn poll_checks(w: &mut CheckWorker, d: &Design, r: &mut Analysis, active: bool,
+    dragging: bool, now: u64, deadline: &mut u64) -> bool {
+    if !active { w.pending = false
+        w.indexed = false }
+    if !w.busy && !w.pending { return false }
+    if w.busy {
+        let current = w.pending && w.sent_stamp == w.stamp && w.revision == r.revision && w.epoch == d.check_epoch
+        if !w.sealed && !current { w.sealed = thread.qoffer(CheckPage.Cancel) }
+        if current && dragging { return false }
+        var done: CheckDone = undefined
+        if thread.qpoll(&mut done) {
+            accept_check(w, r, done, current)
+            if current {
+                if !done.ready { analyze(d, r) }
+                return true
+            }
+        }
+    }
+    if !w.busy && w.pending && !dragging {
+        if w.worker.is_none() {
+            if let Ok(t) = thread.spawn(check_board_worker) { w.worker = Some(t) }
+            else {
+                w.pending = false
+                analyze(d, r)
+                return true
+            }
+        }
+        start_check(w, d, r)
+    }
+    if w.busy {
+        if !w.sealed && w.pending && !dragging && w.sent_stamp == w.stamp && w.revision == r.revision && w.epoch == d.check_epoch {
+            feed_check(w, d)
+        }
+        let tick = now + if w.sealed { 8000 } else { 1000 }
+        if deadline == 0 || deadline > tick { deadline = tick }
+    }
+    false
+}
+
+pub fn stop_checks(w: &mut CheckWorker) {
+    if let Some(t) = w.worker {
+        if w.busy {
+            if !w.sealed { thread.qput(CheckPage.Cancel) }
+            var discard = analysis()
+            accept_check(w, &mut discard, thread.qget<CheckDone>(), false)
+        }
+        let stop: Option<CheckStart> = None
+        thread.qput(stop)
+        thread.join(t)
+    }
+    w.worker = None
+    w.pending = false
+    w.mirror = false
+}

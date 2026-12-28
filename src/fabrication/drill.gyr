@@ -1,0 +1,148 @@
+use fmt
+use fmt.Writer
+use interchange.preview as pv
+use collections.vec
+use pcb
+
+// Sort each layer pair by tool diameter. This keeps the writer linear in
+// the number of hits even on boards with multiple blind via processes.
+struct Hit { pair: usize, tool: i64, id: usize }
+struct DrillFile { pair: usize, first: usize, end: usize }
+const THROUGH: usize = 0
+const NONPLATED: usize = 1
+
+fn hit_order(a: Hit, b: Hit) -> bool {
+    if a.pair != b.pair { return a.pair < b.pair }
+    if a.tool != b.tool { return a.tool < b.tool }
+    a.id < b.id
+}
+
+fn prepare_drills(j: &mut Job) -> bool {
+    if !j.hits.try_reserve(j.holes.len()) { return false }
+    for i in 0..j.holes.len() {
+        let p = &j.d.map.pads[i]
+        if p.drill_x <= 0.0 { continue }
+        let size = nm(p.drill_x.min(p.drill_y))
+        if size <= 0 { return false }
+        var pair = if j.holes[i].plated { THROUGH } else { NONPLATED }
+        if p.foot == pv.NO && (p.start_layer != pv.FRONT || p.end_layer != pv.BACK) {
+            if !pcb.valid_span(j.d, p) { return false }
+            let low = pv.layer_index(p.start_layer, j.copper as u8) as usize + 1
+            let high = pv.layer_index(p.end_layer, j.copper as u8) as usize + 1
+            pair = low * 64 + high
+        }
+        j.hits.push(Hit { pair: pair, tool: size, id: i })
+    }
+    vec.sort(&mut j.hits, hit_order)
+    // Keep an explicit empty PTH or NPTH file when that process is unused.
+    var first: usize = 0
+    var pair = THROUGH
+    loop {
+        var end = first
+        var tools: usize = 0
+        while end < j.hits.len() && j.hits[end].pair == pair {
+            if end == first || j.hits[end].tool != j.hits[end-1].tool { tools += 1 }
+            end += 1
+        }
+        if tools > 99 || !j.drills.try_reserve(1) { return false }
+        j.drills.push(DrillFile { pair: pair, first: first, end: end })
+        first = end
+        if pair == THROUGH { pair = NONPLATED }
+        else if first < j.hits.len() { pair = j.hits[first].pair }
+        else { break }
+    }
+    true
+}
+
+fn process(j: &Job, pair: usize) -> &[u8] {
+    if pair == NONPLATED { return "NPTH" }
+    if pair == THROUGH { return "PTH" }
+    if pair / 64 == 1 || pair % 64 == j.copper { "Blind" } else { "Buried" }
+}
+
+fn drill_label(j: &Job, pair: usize) -> [u8; ..32] {
+    var label: [u8; ..32] = []
+    label.extend(process(j, pair))
+    if pair > NONPLATED {
+        let suffix = fmt.text(n = 20, "-L{}-L{}", pair / 64, pair % 64)
+        label.extend(fmt.bytes(&suffix))
+    }
+    label
+}
+
+fn drill_name(j: &Job, pair: usize) -> Name {
+    var name: Name = []
+    name.extend(j.stem)
+    name.push(b'-')
+    name.extend(&drill_label(j, pair))
+    name.extend(".drl")
+    name
+}
+
+// Excellon decimal millimetres. Keep the point even for integer values so
+// readers cannot accidentally apply an implied leading-zero convention.
+fn decimal(w: &mut Writer, v: f64) {
+    var buf: [u8; 32] = undefined
+    var n = fmt.write(&mut buf, "{:.6}", nm(v) as f64 / 1000000.0).unwrap()
+    while n > 2 && buf[n - 1] == b'0' && buf[n - 2] != b'.' { n -= 1 }
+    fmt.add_str(w, &buf[0..n])
+}
+
+fn drill_xy(w: &mut Writer, p: pv.XY) {
+    fmt.add_str(w, "X")
+    decimal(w, p.x)
+    fmt.add_str(w, "Y")
+    decimal(w, -p.y)
+}
+
+fn slot(p: &pv.Contact, delta: pv.XY) -> (pv.XY, pv.XY) {
+    let c = shift(p.anchor, delta)
+    let x = (p.drill_x - p.drill_y).max(0.0) * 0.5
+    let y = (p.drill_y - p.drill_x).max(0.0) * 0.5
+    (rotate(c, p.angle, -x, -y), rotate(c, p.angle, x, y))
+}
+
+fn drill_file(w: &mut Writer, j: &Job, file: DrillFile) {
+    let pair = file.pair
+    let first: usize = if pair <= NONPLATED { 1 } else { pair / 64 }
+    let last = if pair <= NONPLATED { j.copper } else { pair % 64 }
+    fmt.add_str(w, "M48\n; RookCAD metric drilling\n")
+    emit(w, "; #@! TF.FileFunction,{},{},{},{}\n", if pair == NONPLATED { "NonPlated" } else { "Plated" },
+        first, last, process(j, pair))
+    fmt.add_str(w, "FMAT,2\nMETRIC\nICI,OFF\n")
+    var tool: usize = 0
+    for n in file.first..file.end {
+        if n == file.first || j.hits[n].tool != j.hits[n-1].tool {
+            tool += 1
+            emit(w, "T{}C{:.6}\n", tool, j.hits[n].tool as f64 / 1000000.0)
+        }
+    }
+    fmt.add_str(w, "%\nG05\n")
+    tool = 0
+    for n in file.first..file.end {
+        if n == file.first || j.hits[n].tool != j.hits[n-1].tool {
+            tool += 1
+            emit(w, "T{}\n", tool)
+        }
+        let p = &j.d.map.pads[j.hits[n].id]
+        for copy in 0..j.copies {
+            let (a, b) = slot(p, offset(j, copy))
+            drill_xy(w, a)
+            if p.drill_x != p.drill_y {
+                fmt.add_str(w, "G85")
+                drill_xy(w, b)
+            }
+            fmt.add_str(w, "\n")
+        }
+    }
+    fmt.add_str(w, "M30\n")
+}
+
+fn write_drills(j: &Job, stage: &[u8]) -> bool {
+    for file in &j.drills {
+        if !save(&joined(stage, &drill_name(j, file.pair)), fn(w: &mut Writer) {
+            drill_file(w, j, file)
+        }) { return false }
+    }
+    true
+}

@@ -2,6 +2,7 @@ use circuit as c
 use str
 use sexpr as sx
 use handoff
+use footprints as fp
 use hierarchy as h
 use collections.map
 
@@ -16,7 +17,7 @@ fn placement_id(s: &c.Sheet, i: usize, k: usize) -> [u8; ..36] {
 fn insert_placement(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet, a: &Addition,
     pins: &[map.Slot<PinKey, usize>; >..]) -> bool {
     var src = document()
-    if !load_bytes(&mut src.data, &a.file) || bytes(1, &src.data) != a.digest || !sx.parse(&mut src.tree, &src.data) { return false }
+    if !fp.read_module(&mut src.data, &a.file) || bytes(1, &src.data) != a.digest || !sx.parse(&mut src.tree, &src.data) { return false }
     let t = &src.tree
     let layer = sx.child(t, sx.ROOT, "layer")
     if !str.eq(sx.head(t, sx.ROOT), "footprint") || !str.eq(sx.arg(t, layer, 1), "F.Cu") ||
@@ -26,7 +27,9 @@ fn insert_placement(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet, a: &
     set_string(&mut changes, t, sx.nth(t, sx.ROOT, 1), &v.footprint)
     var id: [u8; >..] = []
     id.extend(if p.board.version >= 20240101 { " (uuid " } else { " (tstamp " })
-    quote(&mut id, &placement_id(s, a.part, sx.ROOT))
+    let uuid = placement_id(s, a.part, sx.ROOT)
+    quote(&mut id, &uuid)
+    let owner: &[u8] = if p.board.version >= 20240101 { &uuid } else { "" }
     id.extend(") (at ")
     mm(&mut id, a.at.x)
     id.push(32)
@@ -38,25 +41,25 @@ fn insert_placement(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet, a: &
     let mask = p.packages[a.part].area
     set_flags(&mut changes, t, sx.ROOT, Some(v.dnp || (mask & c.AREA_DNP) != 0), Some(v.exclude_bom || (mask & c.AREA_BOM) != 0))
     place_component_classes(&mut changes, p, t, a.part)
-    board_field(&mut changes, t, sx.ROOT, "Reference", &ref_name(v), false)
-    board_field(&mut changes, t, sx.ROOT, "Value", &v.value, false)
+    board_field(&mut changes, t, sx.ROOT, "Reference", &ref_name(v), false, owner)
+    board_field(&mut changes, t, sx.ROOT, "Value", &v.value, false, owner)
     // A native sheet may still have the original KiCad UUID. Its exported
     // schematic always includes these fields. A board created directly from
     // a KiCad source instead follows that source's own property set.
-    if p.native_fields || v.mpn.len() > 0 { board_field(&mut changes, t, sx.ROOT, "MPN", &v.mpn, false) }
+    if p.native_fields || v.mpn.len() > 0 { board_field(&mut changes, t, sx.ROOT, "MPN", &v.mpn, false, owner) }
     if p.native_fields && v.symbol != 0 {
         let m = &c.entry(s, v).meta
-        board_field(&mut changes, t, sx.ROOT, "RookCAD_Library", &m.id, false)
+        board_field(&mut changes, t, sx.ROOT, "RookCAD_Library", &m.id, false, owner)
         if m.datasheet.len() != 0 && c.field_index(s, v, "Datasheet") == c.NONE {
-            board_field(&mut changes, t, sx.ROOT, "Datasheet", &m.datasheet, false)
+            board_field(&mut changes, t, sx.ROOT, "Datasheet", &m.datasheet, false, owner)
         }
         if m.description.len() != 0 && c.field_index(s, v, "Description") == c.NONE {
-            board_field(&mut changes, t, sx.ROOT, "Description", &m.description, false)
+            board_field(&mut changes, t, sx.ROOT, "Description", &m.description, false, owner)
         }
     }
     for k in 0..c.field_count(s, v) {
         let f = c.field_at(s, v, k)
-        board_field(&mut changes, t, sx.ROOT, f.name, f.value, false)
+        board_field(&mut changes, t, sx.ROOT, f.name, f.value, false, owner)
     }
     var n = sx.first(t, sx.ROOT)
     while n != sx.NONE {
@@ -72,6 +75,18 @@ fn insert_placement(edits: &mut Patches, p: &Plan, q: &Update, s: &c.Sheet, a: &
         let stamp = sx.child(t, k, "tstamp")
         if uuid != sx.NONE { set_string(&mut changes, t, sx.nth(t, uuid, 1), &placement_id(s, a.part, k)) }
         if stamp != sx.NONE { set_string(&mut changes, t, sx.nth(t, stamp, 1), &placement_id(s, a.part, k)) }
+        // Native and third-party libraries can omit child identifiers.
+        // Generate them once at insertion so later edits keep stable IDs.
+        if uuid == sx.NONE && stamp == sx.NONE && p.board.version >= 20240101 &&
+            (str.eq(tag, "pad") || str.eq(tag, "property") || str.eq(tag, "fp_line") ||
+            str.eq(tag, "fp_rect") || str.eq(tag, "fp_arc") || str.eq(tag, "fp_circle") ||
+            str.eq(tag, "fp_poly") || str.eq(tag, "fp_text")) {
+            var child: [u8; >..] = []
+            child.extend(" (uuid ")
+            quote(&mut child, &placement_id(s, a.part, k))
+            child.push(41)
+            insert(&mut changes, t, k, &child)
+        }
         if !str.eq(tag, "pad") { continue }
         let number = sx.arg(t, k, 1)
         if number.len() == 0 { continue }
@@ -187,9 +202,9 @@ fn complete_annotation(p: &Plan) -> bool {
     true
 }
 
-fn prospective(copy: &mut Board, p: &Plan, s: &c.Sheet, r: &mut Report) -> bool {
+fn prospective(copy: &mut Board, p: &Plan, s: &c.Sheet, r: &mut Report, choices: &[u8] = &[]) -> bool {
     reset_report(r)
-    if selected(p, false) == 0 { return fail(r, "No forward changes selected", "") }
+    if selected(p, false) == 0 && choices.len() == 0 { return fail(r, "No forward changes selected", "") }
     if p.creating && (p.conflicts > 0 || selected(p, false) != p.changes.len()) {
         return fail(r, "Choose all footprints and resolve conflicts before creating the board", "")
     }
@@ -203,10 +218,11 @@ fn prospective(copy: &mut Board, p: &Plan, s: &c.Sheet, r: &mut Report) -> bool 
     rename_all(&mut edits, p, &q)
     patch_properties(&mut edits, p, &q)
     patch_component_classes(&mut edits, p)
+    if !patch_repairs(&mut edits, p, s, choices, r) { return false }
     if !new_placements(&mut edits, p, &q, s) { return fail(r, "Library footprint changed or cannot be placed", "") }
     clear_board(copy)
     if !patch_bytes(&mut edits, &p.board.src.data, &mut copy.src.data) || !sx.parse(&mut copy.src.tree, &copy.src.data) ||
-        !parse_board(copy, r) || !verified_copy(copy, p, &q, s) {
+        !parse_board(copy, r) || !verified_copy(copy, p, &q, s) || !verify_repairs(copy, p, choices) {
         return fail(r, "Board verification failed. Check references and selected changes.", "")
     }
     true
@@ -215,7 +231,15 @@ fn prospective(copy: &mut Board, p: &Plan, s: &c.Sheet, r: &mut Report) -> bool 
 pub fn forward_report(p: &Plan, s: &c.Sheet, path: &[u8], r: &mut Report) -> bool {
     var copy = board()
     if !prospective(&mut copy, p, s, r) { return false }
-    if !write_new(path, &copy.src.data) { return fail(r, "Choose a new writable output path", path) }
+    if p.creating && native_pcb(path) {
+        if !write_pcb_document(path, &copy.src.data, &p.initial_settings, "", "") {
+            return fail(r, "Choose a new writable output path", path)
+        }
+        return true
+    }
+    var settings = pcb_settings()
+    if !stage_pcb_settings(&mut settings, path, p, r) { return false }
+    if !write_updated_pcb(path, &copy.src.data, &settings) { return fail(r, "Choose a new writable output path", path) }
     true
 }
 

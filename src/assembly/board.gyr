@@ -1,0 +1,263 @@
+use interchange.preview as pv
+use pcb
+use sexpr as sx
+use math.scalar64 as math
+use str
+use collections.vec
+
+fn flat(p: pv.XY, z: f64) -> Point { point(p.x, p.y, z) }
+
+fn substrate(s: &mut Scene, d: &pcb.Design) {
+    var outline = pcb.outline_points(&d.map)
+    if outline.len() < 3 {
+        let b = d.map.bounds
+        outline = [pv.xy(b.x - 0.5, b.y - 0.5), pv.xy(b.u + 0.5, b.y - 0.5), pv.xy(b.u + 0.5, b.v + 0.5), pv.xy(b.x - 0.5, b.v + 0.5)]
+        s.reduced = true
+    }
+    let h = d.map.thickness
+    var prev = outline[outline.len() - 1]
+    for q in &outline {
+        quad(s, BOARD, CORE, flat(prev, 0.0), flat(prev, h), flat(q, h), flat(q, 0.0))
+        prev = q
+    }
+    for back in [false, true] {
+        let z: f64 = if back { 0.0 } else { h }
+        var face: [Point; ..128] = []
+        for q in &outline { face.push(flat(q, z)).unwrap() }
+        if !polygon(s, BOARD, MASK, &face) { s.partial = true }
+    }
+    s.footprint_end = s.faces.len()
+}
+
+fn traces(s: &mut Scene, lines: &[pv.Line], stack: &[f64; 32], h: f64) {
+    for t in lines {
+        if t.kind != pv.SILK && !pv.copper(t.kind) { continue }
+        let z = if t.kind == pv.SILK { h + 0.045 } else { stack[pv.layer_index(t.kind, 32) as usize] }
+        let mat = if t.kind == pv.SILK { SILK } else { TRACE }
+        let a = flat(t.a, z)
+        let b = flat(t.b, z)
+        let v = sub(b, a)
+        let length = magnitude(v)
+        if length < 0.000001 { continue }
+        let offset = mul(point(-v.y, v.x, 0.0), t.width * 0.5 / length)
+        quad(s, BOARD, mat, add(a, offset), add(b, offset), sub(b, offset), sub(a, offset))
+    }
+}
+
+fn land(s: &mut Scene, p: &pv.Contact, back: bool, height: f64, drill: bool) {
+    let a = axes(if drill { p.anchor } else { p.at }, p.angle, back, height)
+    let w = if drill { p.drill_x } else { p.width }
+    let h = if drill { p.drill_y } else { p.height }
+    let r = if drill { w.min(h) * 0.5 } else { p.radius }
+    let z: f64 = if drill { 0.04 } else { 0.025 }
+    let mat = if drill { HOLE } else { GOLD }
+    let n: usize = if r > 0.0 { 4 } else { 1 }
+    let center_pt = local(a, 0.0, 0.0, z)
+    var prev = center_pt
+    for i in 0..4 * n + 1 {
+        let k = (i / n) % 4
+        let cx = (w * 0.5 - r) * if k == 1 || k == 2 { -1.0 } else { 1.0 }
+        let cy = (h * 0.5 - r) * if k >= 2 { -1.0 } else { 1.0 }
+        let (sn, cs) = math.sincos_f64((k as f64 + (i % n) as f64 / 3.0) * math.PI_F64 * 0.5)
+        let q = local(a, cx + r * cs, cy + r * sn, z)
+        if i > 0 { triangle(s, BOARD, mat, center_pt, prev, q) }
+        prev = q
+    }
+}
+
+fn stack_heights(m: &pv.BoardMap) -> [f64; 32] {
+    var stack: [f64; 32] = [0.0; 32]
+    var z = m.thickness - m.stack.mask * 0.5
+    for i in 0..m.layers as usize {
+        let layer = pv.layer_at(i as u8, m.layers)
+        let foil = pv.copper_thickness(m, layer)
+        stack[pv.layer_index(layer, 32) as usize] = z - foil * 0.5
+        z -= foil + pv.dielectric_thickness(m, i as u8)
+    }
+    stack[0] = m.thickness + 0.01
+    stack[31] = -0.01
+    stack
+}
+
+fn copper(s: &mut Scene, d: &pcb.Design, fill: &[pv.Line]) {
+    let m = &d.map
+    let stack = stack_heights(m)
+    traces(s, fill, &stack, m.thickness)
+    traces(s, &m.lines, &stack, m.thickness)
+    traces(s, &d.tracks, &stack, m.thickness)
+    for p in &m.pads {
+        for back in [false, true] {
+            let layer = if back { pv.BACK } else { pv.FRONT }
+            if (pv.contact_mask(&p) & pv.layer_mask(layer)) == 0 { continue }
+            land(s, &p, back, m.thickness, false)
+            if p.drill_x > 0.0 { land(s, &p, back, m.thickness, true) }
+        }
+    }
+}
+
+// The background checker publishes fills after the placement is visible.
+// Insert those faces before the enclosure so model ranges, collision results
+// and the existing imported shell remain valid without rereading any files.
+pub fn add_pours(s: &mut Scene, m: &pv.BoardMap, fill: &[pv.Line]) {
+    if fill.len() == 0 { return }
+    let start = s.faces.len()
+    traces(s, fill, &stack_heights(m), m.thickness)
+    if start == s.faces.len() { return }
+    let end = s.faces.len()
+    vec.rotate_left(&mut s.faces[s.shell..end], start - s.shell)
+    s.shell += end - start
+    s.revision += 1
+}
+
+fn properties(t: &sx.Tree, node: usize, key: &[u8]) -> &[u8] {
+    var prop = sx.first(t, node)
+    while prop != sx.NONE {
+        if (str.eq(sx.head(t, prop), "property") || str.eq(sx.head(t, prop), "fp_text")) &&
+            str.eq_ignore_case(sx.arg(t, prop, 1), key) { return sx.arg(t, prop, 2) }
+        prop = sx.next(t, prop)
+    }
+    ""
+}
+fn token(t: &sx.Tree, node: usize, key: &[u8]) -> bool {
+    var part = sx.first(t, node)
+    while part != sx.NONE {
+        if str.eq(sx.text(t, part), key) { return true }
+        part = sx.next(t, part)
+    }
+    false
+}
+
+fn chip_size(name: &[u8]) -> Point {
+    if str.contains(name, "0201") { return point(0.6, 0.3, 0.25) }
+    if str.contains(name, "0402") { return point(1.0, 0.5, 0.35) }
+    if str.contains(name, "0603") { return point(1.6, 0.8, 0.45) }
+    if str.contains(name, "0805") { return point(2.0, 1.2, 0.45) }
+    if str.contains(name, "1206") { return point(3.2, 1.6, 0.6) }
+    if str.contains(name, "1210") { return point(3.2, 2.5, 0.65) }
+    point(0.0, 0.0, 0.0)
+}
+
+fn package(s: &mut Scene, m: &pv.BoardMap, id: usize, height: f64) -> u8 {
+    let p = &m.parts[id]
+    let name = &p.footprint
+    let a = axes(p.at, p.angle * math.PI_F64 / 180.0, p.back, m.thickness)
+    var size = chip_size(name)
+    if size.x > 0.0 && p.end - p.first == 2 {
+        let cap = str.contains(name, "Capacitor") || str.contains(name, "C_") || str.starts_with(&p.reference, "C")
+        if height > 0.0 { size.z = height } else if cap { size.z = size.y * 0.85 }
+        let finish = size.x * 0.14
+        let z = 0.03 + size.z * 0.5
+        block(s, id, if cap { CERAMIC } else { BODY }, a, point(0.0, 0.0, z), point(size.x - 2.0 * finish, size.y, size.z))
+        let sides: [f64; 2] = [-1.0, 1.0]
+        for side in sides {
+            block(s, id, SILVER, a, point(side * (size.x - finish) * 0.5, 0.0, z), point(finish, size.y, size.z))
+        }
+        return GENERATED
+    }
+    if (str.contains(name, "Header") || str.contains(name, "PinSocket")) && p.first < p.end {
+        for i in p.first..p.end {
+            let pad = &m.pads[i]
+            let f = axes(pad.anchor, pad.angle, p.back, m.thickness)
+            let pitch: f64 = if str.contains(name, "1.27") { 1.27 } else if str.contains(name, "2.00") { 2.0 } else { 2.54 }
+            let w = pitch * 0.25
+            let h = if height > 0.0 { height } else { 8.54 }
+            block(s, id, RESIN, f, point(0.0, 0.0, pitch * 0.5), point(pitch - 0.025, pitch - 0.025, pitch))
+            block(s, id, GOLD, f, point(0.0, 0.0, (h - 3.0) * 0.5), point(w, w, h + 3.0))
+        }
+        return GENERATED
+    }
+    // Preserve the actual rotated fabrication outline when available.
+    var b = empty_bounds()
+    for i in p.line_start..p.line_end {
+        let l = m.lines[i]
+        if l.kind != pv.BODY { continue }
+        for v in [l.a, l.b] {
+            let q = sub(flat(v, a.base.z), a.base)
+            include(&mut b, point(dot(q, a.x), dot(q, a.y), 0.0))
+        }
+    }
+    if b.hi.x - b.lo.x < 0.01 || b.hi.y - b.lo.y < 0.01 {
+        b = empty_bounds()
+        for i in p.first..p.end {
+            let q = sub(flat(m.pads[i].at, a.base.z), a.base)
+            include(&mut b, point(dot(q, a.x), dot(q, a.y), 0.0))
+        }
+        if b.hi.x < b.lo.x { b = Bounds { lo: point(-0.5, -0.5, 0.0), hi: point(0.5, 0.5, 0.0) } }
+    }
+    let mid = center(b)
+    let ic = p.end - p.first >= 4
+    let z: f64 = if height > 0.0 { height } else if ic { 1.4 } else { 0.8 }
+    let w = (b.hi.x - b.lo.x).max(0.6)
+    let h = (b.hi.y - b.lo.y).max(0.6)
+    block(s, id, BODY, a, point(mid.x, mid.y, z * 0.5 + 0.05), point(w, h, z))
+    if ic {
+        block(s, id, MARK, a, point(mid.x - w * 0.36, mid.y - h * 0.36, z + 0.06), point(0.2, 0.2, 0.02))
+        for i in p.first..p.end {
+            let pad = &m.pads[i]
+            let f = axes(pad.at, pad.angle, p.back, m.thickness)
+            block(s, id, SILVER, f, point(0.0, 0.0, 0.11), point(pad.width * 0.76, pad.height * 0.76, 0.16))
+        }
+    }
+    APPROXIMATE
+}
+
+fn components(s: &mut Scene, d: &pcb.Design) {
+    let m = &d.map
+    var tree = sx.tree()
+    let _ = sx.parse(&mut tree, pcb.board_bytes(d))
+    var node = sx.first(&tree, sx.ROOT)
+    for id in 0..m.parts.len() {
+        while node != sx.NONE && !str.eq(sx.head(&tree, node), "footprint") { node = sx.next(&tree, node) }
+        let k = node
+        node = sx.next(&tree, node)
+        if token(&tree, sx.child(&tree, k, "attr"), "dnp") { continue }
+        let first = s.faces.len()
+        var part = Part { id: id, start: first, end: first, bounds: empty_bounds(), source: GENERATED, value: [] }
+        let value = properties(&tree, k, "Value")
+        if value.len() <= 192 { part.value.extend(value) }
+        let height = str.parse_f64(properties(&tree, k, "Height")).unwrap_or(0.0)
+        var link = sx.child(&tree, k, "model")
+        var missing = false
+        while link != sx.NONE {
+            if str.eq(sx.head(&tree, link), "model") && !token(&tree, link, "hide") &&
+                !str.eq(sx.arg(&tree, sx.child(&tree, link, "hide"), 1), "yes") {
+                if !linked_model(s, d, id, &tree, link) { missing = true }
+            }
+            link = sx.next(&tree, link)
+        }
+        if s.faces.len() == first {
+            part.source = package(s, m, id, if height > 0.0 && height < 1000.0 { height } else { 0.0 })
+        } else {
+            s.linked += 1
+            part.source = IMPORTED
+        }
+        if missing { s.missing += 1
+            part.source = MISSING }
+        if part.source == APPROXIMATE { s.estimated += 1 }
+        part.end = s.faces.len()
+        if part.end == part.start { s.partial = true
+            break }
+        part.bounds = span(&s.faces[first..part.end])
+        s.parts.push(part)
+    }
+}
+
+// Rebuild only after a design revision or a placement edit. Orbit and
+// selection reuse both this mesh and its GPU buffer.
+pub fn build(s: &mut Scene, d: &pcb.Design, fill: &[pv.Line]) {
+    s.faces.clear()
+    s.parts.clear()
+    s.hits.clear()
+    s.limited = false
+    s.partial = false
+    s.reduced = false
+    s.estimated = 0
+    s.linked = 0
+    s.missing = 0
+    s.revision += 1
+    substrate(s, d)
+    copper(s, d, fill)
+    components(s, d)
+    s.shell = s.faces.len()
+    s.bounds = span(&s.faces)
+}

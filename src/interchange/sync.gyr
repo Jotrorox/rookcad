@@ -1,0 +1,168 @@
+use circuit as c
+use hierarchy as h
+use interchange.preview as pv
+use collections.map
+use sexpr as sx
+use str
+use os.file
+
+// Link only the package selected by the normal UUID/path matcher. A
+// designator can change on either side while the layout stays put.
+pub fn placement_for(p: &Plan, part: usize) -> usize {
+    if !p.ready || part >= p.packages.len() { return pv.NO }
+    let id = p.packages[p.packages[part].lead].match_id
+    if id < p.board.placements.len() { id } else { pv.NO }
+}
+
+// An editor pick names a specific board object, including during a
+// reference swap. Do not reinterpret it as a schematic designator.
+pub fn probe_selection(p: &Plan, s: &c.Sheet, uuid: &[u8], reference: &[u8], pad: &[u8]) -> Option<Probe> {
+    if !p.ready || !c.valid(s) || signature(s) != p.signature { return None }
+    var match_id = sx.NONE
+    for i in 0..p.board.placements.len() {
+        let v = &p.board.placements[i]
+        if uuid.len() != 0 {
+            if !str.eq_ignore_case(uuid, &v.uuid) { continue }
+        } else if reference.len() == 0 || !str.eq_ignore_case(reference, &v.reference) { continue }
+        if match_id != sx.NONE { return None }
+        match_id = i
+    }
+    if pad.len() == 0 { locate(p, s, match_id) } else { probe_pad(p, s, match_id, pad) }
+}
+
+pub fn repair_choice(v: &Change) -> u8 {
+    if v.kind == WRONG_LINK { pv.RECONNECT } else if v.kind == ORPHAN { pv.BOARD_ONLY } else { pv.DEFER }
+}
+
+pub fn sync_guidance(kind: u8) -> &[u8] {
+    match kind {
+        WRONG_LINK => "Relink by reference after verifying the numbered pads. Review the new link before routing.",
+        ORPHAN => "Board only keeps the footprint and its copper, and removes its schematic link.",
+        PIN_MISMATCH => "Check the symbol pin numbers and footprint pads. Reassign the footprint before syncing.",
+        COPPER => "Changing this pad would split routed copper. Remove or reroute those traces first.",
+        MERGE => "Resolve ambiguous net labels and connections in the schematic before syncing.",
+        UNRESOLVED => "Assign a footprint with compatible pad numbers and open the review again.",
+        FOOTPRINT => "A footprint change needs matching pad geometry. Compatible assignments can return to the schematic.",
+        _ => "This direction is unavailable. Check locked components and the source fields.",
+    }
+}
+
+// Relinking is an explicit decision. Verify the complete physical pad set
+// against the package, including multi-unit symbols and stacked pads.
+// No pad, connection or footprint geometry is changed by a repair.
+fn can_reconnect(p: &Plan, s: &c.Sheet, row: &Change) -> bool {
+    if row.part >= p.packages.len() || p.packages[row.part].match_id != sx.NONE ||
+        p.packages[row.part].locked { return false }
+    let v = &p.board.placements[row.target]
+    if !str.eq_ignore_case(&ref_name(&s.parts[row.part]), &v.reference) { return false }
+    var expected: [map.Slot<PinKey, bool>; >..] = []
+    for pin in &p.pins {
+        if p.packages[pin.part].lead == row.part {
+            let _ = map.insert(&mut expected, pin_key(row.part, number_of(s, pin)), false)
+        }
+    }
+    if map.len(&expected) == 0 { return false }
+    var found: usize = 0
+    for i in v.first..v.first + v.pads {
+        let n = pad_number(&p.board, i)
+        if n.len() == 0 { continue }
+        if n.len() > 32 { return false }
+        let key = pin_key(row.part, n)
+        let seen = match map.insert(&mut expected, key, true) { Some(x) => x, None => return false }
+        if !seen { found += 1 }
+    }
+    found == map.len(&expected)
+}
+
+fn patch_repairs(edits: &mut Patches, p: &Plan, s: &c.Sheet, choices: &[u8], r: &mut Report) -> bool {
+    let t = &p.board.src.tree
+    for i in 0..choices.len() {
+        let choice = choices[i]
+        if choice != pv.RECONNECT && choice != pv.BOARD_ONLY { continue }
+        let row = &p.changes[i]
+        if choice != repair_choice(row) || row.target >= p.board.placements.len() {
+            return fail(r, "Invalid PCB repair", &row.reference)
+        }
+        let v = &p.board.placements[row.target]
+        if v.locked { return fail(r, "Unlock this footprint before changing its link", &v.reference) }
+        if choice == pv.RECONNECT {
+            if !can_reconnect(p, s, row) { return fail(r, "Cannot relink. Check locks, package identity and pad numbers.", &v.reference) }
+            link_symbol(edits, t, v.node, h.board_prefix(&p.sources, row.part), &row.schematic)
+        } else {
+            let attr = sx.child(t, v.node, "attr")
+            if attr == sx.NONE { insert(edits, t, v.node, " (attr board_only)") }
+            else { insert(edits, t, attr, " board_only") }
+            let old = sx.child(t, v.node, "path")
+            if old != sx.NONE { change(edits, t, old, "") }
+        }
+    }
+    !edits.failed
+}
+
+fn verify_repairs(copy: &Board, p: &Plan, choices: &[u8]) -> bool {
+    for i in 0..choices.len() {
+        let choice = choices[i]
+        if choice != pv.RECONNECT && choice != pv.BOARD_ONLY { continue }
+        let row = &p.changes[i]
+        let v = &copy.placements[row.target]
+        if choice == pv.RECONNECT {
+            let link = attribute(&copy.src.tree, v.node, "path")
+            if !right_path(link, h.board_prefix(&p.sources, row.part), &row.schematic) { return false }
+        } else if !v.board_only || v.symbol.len() != 0 { return false }
+    }
+    true
+}
+
+fn select_destination(p: &mut Plan, choices: &[u8], source: u8) {
+    for i in 0..choices.len() { p.changes[i].selected = choices[i] == source }
+}
+
+// Both directions are staged against the very same review. Never copy
+// tentative changes into the open sheet before the new PCB is durable.
+pub fn resolve_report(p: &mut Plan, s: &mut c.Sheet, choices: &[u8], layout: &[u8],
+        manifest: &[u8], r: &mut Report) -> bool {
+    reset_report(r)
+    if p.creating || choices.len() != p.changes.len() || !current(p, s) {
+        return fail(r, "The review is stale. Compare the saved board again.", "")
+    }
+    var forward = false
+    var back = false
+    for i in 0..choices.len() {
+        let v = &p.changes[i]
+        let choice = choices[i]
+        if choice == pv.DEFER { continue }
+        if choice == pv.USE_BOARD && v.back { back = true }
+        else if (choice == pv.USE_SHEET && v.forward) || choice == repair_choice(v) { forward = true }
+        else { return fail(r, "This conflict needs manual editing", &v.reference) }
+    }
+    if !forward && !back { return fail(r, "Choose at least one change.", "") }
+    let book = h.mapped(&p.sources)
+    if forward && (layout.len() == 0 || file.exists(layout) || file.is_link(layout)) {
+        return fail(r, "Choose a new board path", layout)
+    }
+    if book && back && forward && str.eq_ignore_case(layout, manifest) {
+        return fail(r, "Choose different destinations for the board and project", manifest)
+    }
+    var next = c.empty()
+    if back {
+        select_destination(p, choices, pv.USE_BOARD)
+        c.copy(&mut next, s)
+        if !back_report(p, &mut next, r) { return false }
+    }
+    var copy = board()
+    var settings = pcb_settings()
+    if forward {
+        select_destination(p, choices, pv.USE_SHEET)
+        if !prospective(&mut copy, p, s, r, choices) || !stage_pcb_settings(&mut settings, layout, p, r) { return false }
+    }
+    if back && book {
+        select_destination(p, choices, pv.USE_BOARD)
+        if !back_project(p, s, manifest, r) { return false }
+    }
+    if forward && (!current(p, s) || !write_updated_pcb(layout, &copy.src.data, &settings)) {
+        if back && book { return fail(r, "Project copy saved, PCB write failed. Review the new project.", manifest) }
+        return fail(r, "Board changed or destination unavailable. No sheet edits applied.", layout)
+    }
+    if back && !book { c.copy(s, &next) }
+    true
+}

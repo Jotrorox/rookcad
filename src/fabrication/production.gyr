@@ -1,16 +1,29 @@
-use encoding.json
-use kicad
-use os.clock
+use pcb
+use interchange.preview as pv
+use sexpr as sx
+use fmt
+use fmt.Writer
 use os.dir
 use os.file
 use os.path
-use os.process
 use os.temp
+use storage
 use storage.documents
 use str
 
 type Message = [u8; ..256]
 type Path = [u8; ..4096]
+
+pub const STANDARD: u8 = 0
+pub const PROTOTYPE: u8 = 1
+pub const ASSEMBLY: u8 = 2
+pub struct Options { pub preset: u8, pub cols: usize, pub rows: usize, pub gap: f64 }
+
+pub fn defaults() -> Options { Options { preset: STANDARD, cols: 1, rows: 1, gap: 2.0 } }
+pub fn valid_options(opt: Options) -> bool {
+    opt.preset <= ASSEMBLY && opt.cols >= 1 && opt.cols <= 16 && opt.rows >= 1 && opt.rows <= 16 &&
+        opt.cols * opt.rows <= 100 && opt.gap >= 1.0 && opt.gap <= 50.0
+}
 
 fn joined(folder: &[u8], name: &[u8]) -> Path {
     var p: Path = []
@@ -22,89 +35,116 @@ fn joined(folder: &[u8], name: &[u8]) -> Path {
     p
 }
 
-struct Job { tool: &[u8], board: &[u8], scratch: &[u8], deadline: u64 }
+#[format]
+fn emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
 
-fn run(j: &Job, log: &[u8], args: &[&flash [u8]], dest: &[u8]) -> bool {
-    var cmd = process.command(j.tool)
-    process.args(&mut cmd, args)
-    process.arg(&mut cmd, "-o")
-    process.arg(&mut cmd, dest)
-    process.arg(&mut cmd, j.board)
-    kicad.run(&mut cmd, &joined(j.scratch, log), dest, MAX_FILE, j.deadline)
+fn save(name: &[u8], encode: fn(&mut Writer)) -> bool {
+    var data: [u8; >..] = []
+    var n: usize = 65536
+    for _i in 0..2 {
+        if n > MAX_FILE || !storage.grow(&mut data, n) { return false }
+        var w = fmt.writer(&mut data)
+        encode(&mut w)
+        n = fmt.written(&w)
+        if n <= data.len() { return n != 0 && documents.create_new(name, &data[0..n]) }
+    }
+    false
 }
 
-// Read the full report so a successful export still includes warnings.
-fn check_drc(report: &[u8]) -> Message {
-    var doc = documents.document()
-    let root = match documents.read_json(&mut doc, report, 64 * 1024 * 1024, 2000000) {
-        Some(v) => v, None => return "KiCad did not produce a readable DRC report.",
+fn offset(j: &Job, copy: usize) -> pv.XY {
+    pv.xy((copy % j.opt.cols) as f64 * (j.box.u - j.box.x + j.opt.gap),
+        (copy / j.opt.cols) as f64 * (j.box.v - j.box.y + j.opt.gap))
+}
+
+fn shift(p: pv.XY, delta: pv.XY) -> pv.XY { pv.xy(p.x + delta.x, p.y + delta.y) }
+
+fn preflight(d: &pcb.Design, analysis: &pcb.Analysis, opt: Options) -> Message {
+    if analysis.air.len() != 0 { return "Complete the unrouted connections before fabrication." }
+    if analysis.issues.len() > 0 {
+        let issue = analysis.issues[0]
+        var msg: Message = []
+        let text = fmt.text(n = 256, "PCB check at {:.3}, {:.3} mm. {}", issue.at.x, issue.at.y, issue.reason)
+        msg.extend(fmt.bytes(&text))
+        return msg
     }
-    let issues = json.get(root, "violations")
-    let open = json.get(root, "unconnected_items")
-    var checked = false
-    var severity = json.iter(json.get(root, "included_severities"))
-    while let Some(v) = severity.next() { if json.eq(v, "error") { checked = true } }
-    if !checked || !json.is_array(issues) || !json.is_array(open) { return "Incomplete KiCad DRC report." }
-    if json.len(open) > 0 { return "KiCad found unrouted connections. Complete the board before fabrication." }
-    var rows = json.iter(issues)
-    while let Some(v) = rows.next() {
-        if !json.eq(json.get(v, "severity"), "warning") {
-            var detail: [u8; 224] = undefined
-            if let Some(text) = json.text(json.get(v, "description"), &mut detail) {
-                if text.len() > 0 && text.len() <= 224 {
-                    var message: Message = "KiCad DRC stopped export. "
-                    for ch in text { message.push(if ch < 32 || ch == 127 { b' ' } else { ch }) }
-                    return message
-                }
-            }
-            return "KiCad found design errors. Run its PCB design checks with zone refill for details."
+    if analysis.partial { return "Incomplete PCB checks. Resolve unsupported board geometry or rules before exporting." }
+    if opt.preset == PROTOTYPE {
+        if d.rules.clearance < 0.15 || d.rules.edge < 0.2 { return "Prototype requires 0.15 mm clearance and 0.20 mm edge clearance." }
+        for line in &d.map.lines {
+            if pv.copper(line.kind) && line.width < 0.15 { return "Prototype requires tracks at least 0.15 mm wide." }
+        }
+        for p in &d.map.pads {
+            if p.drill_x > 0.0 && p.drill_x.min(p.drill_y) < 0.3 { return "Prototype requires drills at least 0.30 mm wide." }
         }
     }
     []
 }
 
-fn generate(cli: &[u8], source: &[u8], dest: &[u8], scratch: &[u8]) -> Message {
-    let output = joined(scratch, "files")
-    let board = joined(scratch, path.basename(source))
-    if !kicad.snapshot(source, scratch) || dir.create(&output).is_err() {
-        return "Cannot stage the PCB and its project rules for fabrication."
-    }
-    // Only the private snapshot is rewritten. All four commands see the
-    // same project settings, board name and freshly refilled copper.
-    let job = Job { tool: cli, board: &board, scratch: scratch, deadline: clock.monotonic_us() + 120000000 }
-    let report = joined(&output, "drc.json")
-    if !run(&job, "drc.log", &["pcb", "drc", "--refill-zones", "--save-board", "--format", "json"], &report) {
-        return "KiCad could not check and refill the board. Verify the PCB and KiCad 10 installation."
-    }
-    let problem = check_drc(&report)
-    if problem.len() != 0 { return problem }
-    if !run(&job, "gerbers.log", &["pcb", "export", "gerbers", "--no-protel-ext", "--check-zones", "--layers",
-        "*.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,Edge.Cuts"], &output) {
-        return "KiCad could not export the Gerber layers."
-    }
-    if !run(&job, "drill.log", &["pcb", "export", "drill", "--format", "excellon", "--excellon-units", "mm",
-        "--excellon-separate-th"], &output) {
-        return "KiCad could not export Excellon drill files."
-    }
-    if !run(&job, "pos.log", &["pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
-        "--exclude-dnp"], &joined(&output, "placement.csv")) {
-        return "KiCad could not export component placements."
-    }
-    package(&output, dest)
+fn report(w: &mut Writer, j: &Job) {
+    let name = match j.opt.preset { PROTOTYPE => "prototype", ASSEMBLY => "assembly", _ => "standard" }
+    emit(w, "{{\"generator\":\"RookCAD\",\"preset\":\"{}\",\"layers\":{},\"boards\":{},", name, j.copper, j.copies)
+    emit(w, "\"columns\":{},\"rows\":{},\"gap_mm\":{:.6},", j.opt.cols, j.opt.rows, j.opt.gap)
+    emit(w, "\"clearance_mm\":{:.6},\"edge_mm\":{:.6},\"minimum_track_mm\":{:.6},",
+        j.d.rules.clearance, j.d.rules.edge, j.d.rules.min_width)
+    fmt.add_str(w, "\"partial\":false,\"violations\":[],\"unconnected_items\":[],\"review\":[")
+    fmt.add_str(w, "\"Review mask, paste, silk, registration, assembly orientation and fabricator tolerances.\"")
+    if j.d.zones.len() != 0 { fmt.add_str(w, ",\"Pours use the checked native copper runs.\"") }
+    if j.drills.len() > 2 { fmt.add_str(w, ",\"Confirm blind or buried via depths and lamination sequence with the fabricator.\"") }
+    if j.copies > 1 { fmt.add_str(w, ",\"Repeated profiles have no tabs, rails or scoring. Agree on tooling with the fabricator.\"") }
+    fmt.add_str(w, "]}\n")
 }
 
-pub fn export_board(source: &[u8], dest: &[u8]) -> [u8; ..256] {
-    if !str.eq_ignore_case(path.ext(source), "kicad_pcb") || !file.is_file(source) {
-        return "Choose a saved .kicad_pcb file."
+fn produce(j: &Job, stage: &[u8], dest: &[u8]) -> Message {
+    for layer in 0..j.copper + 7 {
+        let plot = layer_info(j, layer)
+        var art = artwork()
+        if !draw_layer(&mut art, j, &plot) { return "Cannot plot an unsupported shape or oversized Gerber layer." }
+        if !save(&joined(stage, &plot.name), fn(w: &mut Writer) { gerber(w, j, &plot, &art) }) {
+            return "Cannot write Gerber layer."
+        }
     }
+    if !write_job(j, stage) || !write_drills(j, stage) { return "Cannot write the Gerber job or Excellon tool files." }
+    if !save(&joined(stage, "placement.csv"), fn(w: &mut Writer) { placements(w, j) }) ||
+        !save(&joined(stage, "assembly.svg"), fn(w: &mut Writer) { assembly_drawing(w, j) }) ||
+        !save(&joined(stage, "drc.json"), fn(w: &mut Writer) { report(w, j) }) ||
+        !preview(j, stage) { return "Cannot write placement, assembly or preview documents." }
+    package(stage, dest)
+}
+
+pub fn export_options(source: &[u8], dest: &[u8], opt: Options, expected: u64 = 0) -> [u8; ..256] {
+    if !valid_options(opt) { return "Choose 1 to 16 rows and columns, up to 100 boards and 1 to 50 mm spacing." }
     if dest.len() == 0 || dest.len() > 2048 || file.exists(dest) || file.is_link(dest) {
         return "Choose a new folder for the fabrication files."
     }
-    let cli = kicad.executable()
-    if cli.len() == 0 { return "Install KiCad 10 and put kicad-cli on PATH to export fabrication files." }
+    if source.len() > 2048 || !file.is_file(source) { return "Choose a saved PCB." }
+    let stem = path.stem(source)
+    if stem.len() == 0 || stem.len() > 220 || !archive_name(stem) { return "Use a shorter, portable board filename." }
+    var d = pcb.design()
+    if !pcb.load(&mut d, source) { return d.error }
+    if expected != 0 && pcb.revision(&d) != expected { return "Board or rules changed on disk. Reopen the board before exporting." }
+    let outline = pcb.outline_points(&d.map)
+    if outline.len() < 3 { return "Fabrication requires a closed, simple board outline." }
+    var a = pcb.analysis()
+    pcb.analyze(&d, &mut a)
+    let error = preflight(&d, &a, opt)
+    if error.len() != 0 { return error }
+    var t = sx.tree()
+    if !sx.parse(&mut t, pcb.board_bytes(&d)) { return "Cannot read embedded footprint artwork." }
+    var bounds = pv.box_at(outline[0])
+    for q in &outline { pv.include(&mut bounds, q, 0.0) }
+    var j = Job { d: &d, analysis: &a, tree: &t, stem: stem, opt: opt, copies: opt.cols * opt.rows,
+        box: bounds, outline: outline, copper: 0, thickness: 1.6, parts: [], holes: [], silk: [], hits: [], drills: [],
+        mask: 0.0, paste: 0.0, ratio: 0.0 }
+    let problem = prepare(&mut j)
+    if problem.len() != 0 { return problem }
+    if !prepare_drills(&mut j) { return "Invalid drill spans or more than 99 tools in one drill file." }
     var scratch: [u8; >..] = []
     if temp.create_dir("rook-fab-", &mut scratch).is_err() { return "Cannot create a temporary fabrication folder." }
-    let problem = generate(&cli, source, dest, &scratch)
+    let result = produce(&j, &scratch, dest)
     let _ = dir.remove_all(&scratch)
-    problem
+    result
+}
+
+pub fn export_board(source: &[u8], dest: &[u8]) -> [u8; ..256] {
+    export_options(source, dest, defaults())
 }

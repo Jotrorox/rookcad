@@ -1,9 +1,10 @@
 use fmt
 use win
+use hal.host
+use os.path
 use gpu.objc
 use gpu.objc.{msg, msg1, sel, class}
 
-pub const MODIFIER: &[u8] = "⌘ "
 pub const COMMAND_KEY: &[u8] = "⌘ K"
 
 // gfx configures the sRGB swapchain for possible capture. The editor
@@ -11,6 +12,29 @@ pub const COMMAND_KEY: &[u8] = "⌘ K"
 // unless a PNG readback was explicitly requested.
 pub fn display_only(w: &win.Window) {
     let _ = msg1(win.metal_layer(w), sel("setFramebufferOnly:\0"), 1)
+}
+
+// Keep the native edited dot and the title-bar proxy icon tied to the
+// document in this particular window, even while a panel has focus.
+pub fn document_state(w: &win.Window, name: &[u8], dirty: bool) {
+    let pool = objc.pool()
+    let app = msg(class("NSApplication\0"), sel("sharedApplication\0"))
+    let windows = msg(app, sel("windows\0"))
+    for i in 0..msg(windows, sel("count\0")) {
+        let window = msg1(windows, sel("objectAtIndex:\0"), i)
+        if msg(msg(window, sel("contentView\0")), sel("layer\0")) != win.metal_layer(w) { continue }
+        var url: usize = 0
+        if path.is_abs(name) {
+            let file = objc.msg3(msg(class("NSString\0"), sel("alloc\0")), sel("initWithBytes:length:encoding:\0"),
+                host.addr(name), name.len(), 4)
+            if file != 0 { url = msg1(class("NSURL\0"), sel("fileURLWithPath:\0"), file) }
+            objc.release(file)
+        }
+        let _ = msg1(window, sel("setRepresentedURL:\0"), url)
+        let _ = msg1(window, sel("setDocumentEdited:\0"), if dirty { 1 } else { 0 })
+        break
+    }
+    objc.drain(pool)
 }
 
 // Only the optional window benchmark requests a particular display.
@@ -44,4 +68,35 @@ pub fn fastest(w: &win.Window) {
         }
     }
     objc.drain(pool)
+}
+
+// AppKit would otherwise enable every Gyr menu item because they share
+// one delegate selector. Leave the system application menu untouched.
+pub fn menu_state(enabled: &[bool]) {
+    let pool = objc.pool()
+    let app = msg(class("NSApplication\0"), sel("sharedApplication\0"))
+    let bar = msg(app, sel("mainMenu\0"))
+    for i in 1..msg(bar, sel("numberOfItems\0")) {
+        let sub = msg(msg1(bar, sel("itemAtIndex:\0"), i), sel("submenu\0"))
+        let count = msg(sub, sel("numberOfItems\0"))
+        for j in 0..count {
+            let item = msg1(sub, sel("itemAtIndex:\0"), j)
+            if msg(item, sel("action\0")) != sel("gyrMenuAction:\0") { continue }
+            let id = msg(item, sel("tag\0"))
+            if id < enabled.len() {
+                let _ = msg1(sub, sel("setAutoenablesItems:\0"), 0)
+                let _ = msg1(item, sel("setEnabled:\0"), if enabled[id] { 1 } else { 0 })
+            }
+        }
+    }
+    objc.drain(pool)
+}
+
+pub fn window_action(zoom: bool) {
+    let app = msg(class("NSApplication\0"), sel("sharedApplication\0"))
+    let w = msg(app, sel("keyWindow\0"))
+    if w != 0 {
+        if zoom { let _ = msg1(w, sel("performZoom:\0"), 0) }
+        else { let _ = msg1(w, sel("performMiniaturize:\0"), 0) }
+    }
 }

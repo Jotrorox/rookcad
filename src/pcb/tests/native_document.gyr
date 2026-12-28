@@ -1,0 +1,95 @@
+use os.dir
+use fmt
+use math.crc32
+use os.file
+use os.temp
+use str
+use pcb
+use interchange as ix
+use storage.documents
+
+fn native_path(folder: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(folder)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+#[test]
+fn self_contained_board_roundtrips_and_detects_external_changes() {
+    var dir_name: [u8; >..] = []
+    temp.create_dir("rook-native-", &mut dir_name).unwrap()
+    let path = native_path(&dir_name, "test.ROOKPCB")
+    let other = native_path(&dir_name, "other.rookpcb")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    assert(pcb.set_stack(&mut d, 4, 1.8))
+    let net = d.map.pads[0].net
+    var limits = pcb.net_rules(&d, net)
+    limits.via_size = 0.81
+    limits.clearance = 0.31
+    limits.min_width = 0.22
+    assert(pcb.set_net_rules(&mut d, net, limits))
+    let z = pcb.Impedance { single: 50.0, pair: 100.0, dielectric: 0.18, er: 4.1, copper: 0.035 }
+    assert(pcb.set_impedance(&mut d, z))
+    assert(!pcb.save_current(&mut d))
+    assert(pcb.save(&mut d, &path) && !d.dirty)
+    assert(!file.exists(&native_path(&dir_name, "test.kicad_pro")))
+    assert(!file.exists(&native_path(&dir_name, "test.kicad_dru")))
+    assert(!pcb.save(&mut d, &path))
+    assert(pcb.load(&mut d, &path) && d.map.layers == 4 && d.map.thickness == 1.8)
+    assert(ix.pcb_current(&path, pcb.board_bytes(&d)))
+    assert(pcb.custom_rules(&d, net) && pcb.net_rules(&d, net).min_width == 0.22)
+    assert(pcb.net_rules(&d, net).via_size == 0.81 && pcb.net_rules(&d, net).clearance == 0.31)
+    assert(d.impedance.pair == 100.0 && d.impedance.dielectric == 0.18 && d.impedance.er == 4.1)
+    assert(pcb.set_stack(&mut d, 6, 2.0) && pcb.save_current(&mut d) && !d.dirty)
+    assert(pcb.undo(&mut d, false) && d.dirty && d.map.layers == 4)
+    assert(pcb.save_current(&mut d) && !d.dirty)
+    assert(pcb.undo(&mut d, true) && d.dirty && d.map.layers == 6)
+    assert(pcb.save_copy(&mut d, &other) && d.dirty && str.eq(&d.path, &path))
+    file.rename(&other, &path).unwrap()
+    assert(!pcb.save_current(&mut d) && d.dirty)
+    assert(pcb.load(&mut d, &path) && d.map.layers == 6 && d.map.thickness == 2.0)
+    dir.remove_all(&dir_name).unwrap()
+}
+
+#[test]
+fn native_board_rejects_bad_lengths_truncation_and_payload_corruption() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-malformed-", &mut folder).unwrap()
+    let path = native_path(&folder, "truncated.rookpcb")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/four-layer.rookpcb"))
+    let count = d.map.parts.len()
+    assert(pcb.set_stack(&mut d, 4, 2.0) && d.dirty)
+    var bytes: [u8; >..] = []
+    assert(documents.read_bytes(&mut bytes, &d.path, 1048576))
+    for n in 0..32 {
+        file.write_all(&path, &bytes[0..n]).unwrap()
+        assert(!pcb.load(&mut d, &path) && d.map.parts.len() == count)
+    }
+    for i in 0..31 {
+        let index = i * (bytes.len() - 1) / 30
+        bytes[index] = bytes[index] ^ 1
+        file.write_all(&path, &bytes).unwrap()
+        assert(!pcb.load(&mut d, &path) && d.map.layers == 4)
+        bytes[index] = bytes[index] ^ 1
+    }
+    // A correct checksum alone cannot establish that the settings are usable.
+    let json = str.find(&bytes, b'{').unwrap()
+    let trailer = str.rfind(&bytes, 10).unwrap()
+    bytes[json] = b'!'
+    let checksum = fmt.text(n = 32, "\n{}", crc32.update(0xffffffff, &bytes[0..trailer]) ^ 0xffffffff)
+    var broken: [u8; >..] = []
+    broken.extend(&bytes[0..trailer])
+    broken.extend(fmt.bytes(&checksum))
+    file.write_all(&path, &broken).unwrap()
+    assert(!pcb.load(&mut d, &path) && d.dirty && d.map.thickness == 2.0)
+    assert(pcb.undo(&mut d, false) && !d.dirty && d.map.thickness == 1.8)
+    file.write_all(&path, "ROOKPCB 1\n4294967295 0 0 0\n0").unwrap()
+    assert(!pcb.load(&mut d, &path))
+    file.write_all(&path, "ROOKPCB 2\n0 0 0 0\n0").unwrap()
+    assert(!pcb.load(&mut d, &path))
+    dir.remove_all(&folder).unwrap()
+}

@@ -1,0 +1,122 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+
+fn edit_line(x: f64, y: f64, u: f64, v: f64, net: usize = 1) -> pv.Line {
+    pv.Line { a: pv.xy(x, y), b: pv.xy(u, v), net: net, kind: pv.FRONT, width: 0.25 }
+}
+
+fn edit_nets(d: &mut pcb.Design) {
+    d.map.names.push([])
+    d.map.names.push([65])
+    d.map.names.push([66])
+}
+
+#[test]
+fn edit_group_keeps_connected_via_and_footprint_atomic() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    var id = pv.NO
+    for i in 0..pcb.track_count(&d) {
+        let t = pcb.track(&d, i)
+        if t.kind == pv.FRONT && t.a.x == 107.0 { id = i }
+    }
+    assert(id != pv.NO)
+    let group = [pcb.Pick { kind: pcb.PICK_FOOT, id: 2 }, pcb.Pick { kind: pcb.PICK_VIA, id: 10 },
+        pcb.Pick { kind: pcb.PICK_TRACE, id: id }]
+    assert(pcb.move_selection(&mut d, &group, pv.xy(0.5, -0.5)))
+    assert(d.map.parts[2].at.x == 112.5 && d.map.pads[10].at.y == 75.5)
+    assert(pcb.track(&d, id).a.y == 75.5 && pcb.track(&d, id).b.y == 75.5)
+    var checks = pcb.analysis()
+    pcb.analyze(&d, &mut checks)
+    assert(checks.air.len() == 0 && checks.issues.len() == 0)
+    assert(pcb.undo(&mut d, false) && !d.dirty)
+    assert(!pcb.move_selection(&mut d, &group, pv.xy(0.0, -12.0)))
+    assert(d.map.parts[2].at.x == 112.0 && d.map.pads[10].at.y == 76.0 && !d.dirty)
+    assert(pcb.undo(&mut d, true) && d.map.parts[2].at.x == 112.5)
+    assert(pcb.undo(&mut d, false))
+    assert(pcb.move_selection(&mut d, &group, pv.xy(-0.25, -0.25)) && !pcb.can_undo(&d, true))
+    assert(pcb.undo(&mut d, false) && pcb.undo(&mut d, true))
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-selection-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/edited.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.map.parts[2].at.x == 111.75 && d.map.pads[10].at.y == 75.75)
+    pcb.analyze(&d, &mut checks)
+    assert(checks.air.len() == 0 && checks.issues.len() == 0)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn stretch_preview_is_private_and_corner_shares_a_single_landing() {
+    var d = pcb.design()
+    edit_nets(&mut d)
+    d.map.lines.push(edit_line(0.0, 0.0, 4.0, 0.0))
+    d.map.lines.push(edit_line(4.0, 0.0, 4.0, 4.0))
+    d.map.lines.push(edit_line(4.0, 4.0, 8.0, 4.0))
+    d.map.lines.push(edit_line(6.0, -1.0, 6.0, 2.0, 2))
+    let selected = [pcb.Pick { kind: pcb.PICK_TRACE, id: 1 }]
+    var draft = pcb.stretch()
+    assert(pcb.prepare_stretch(&d, &mut draft, &selected))
+    pcb.stretch_preview(&d, &mut draft, pv.xy(1.0, 0.0))
+    assert(draft.lines.len() == 3 && draft.reason.len() == 0)
+    assert(draft.lines[0].b.x == 5.0 && draft.lines[2].a.x == 5.0 && d.map.lines[1].a.x == 4.0)
+    pcb.stretch_preview(&d, &mut draft, pv.xy(100000.0, 0.0))
+    assert(draft.reason.len() > 0 && !pcb.move_selection(&mut d, &selected, draft.delta) && !d.dirty)
+    pcb.stretch_preview(&d, &mut draft, pv.xy(2.0, 0.0))
+    assert(draft.reason.len() > 0 && !d.dirty)
+    assert(!pcb.move_selection(&mut d, &selected, pv.xy(2.0, 0.0)))
+    assert(pcb.move_selection(&mut d, &selected, pv.xy(1.0, 0.0)))
+    assert(d.map.lines[0].b.x == 5.0 && d.map.lines[2].a.x == 5.0)
+    assert(pcb.undo(&mut d, false) && !d.dirty)
+    assert(pcb.move_selection(&mut d, &selected, pv.xy(0.5, 0.75), Some(pv.xy(4.0, 0.0))))
+    assert(d.map.lines[0].b.x == 4.5 && d.map.lines[1].a.y == 0.75)
+    assert(d.map.lines[1].b.x == 4.0 && d.map.lines[2].a.x == 4.0)
+    assert(!pcb.can_undo(&d, true))
+}
+
+#[test]
+fn fillet_is_tangent_and_rejects_branches_and_insufficient_room() {
+    var d = pcb.design()
+    edit_nets(&mut d)
+    d.map.lines.push(edit_line(0.0, 0.0, 4.0, 0.0))
+    d.map.lines.push(edit_line(4.0, 0.0, 4.0, 4.0))
+    let corner = pv.xy(4.0, 0.0)
+    assert(!pcb.fillet(&mut d, 0, corner, 5.0) && !d.dirty)
+    assert(pcb.fillet(&mut d, 0, corner, 1.0))
+    assert(d.map.lines[0].b.x == 3.0 && d.map.lines[1].a.y == 1.0 && d.tracks.len() >= 12)
+    var prev = d.map.lines[0].b
+    for t in &d.tracks {
+        assert(t.a.x == prev.x && t.a.y == prev.y)
+        let x = t.b.x - 3.0
+        let y = t.b.y - 1.0
+        assert((x * x + y * y - 1.0).abs() < 0.000002)
+        prev = t.b
+    }
+    assert(prev.x == 4.0 && prev.y == 1.0)
+    assert(pcb.undo(&mut d, false) && d.tracks.len() == 0 && !d.dirty)
+    d.map.lines.push(edit_line(4.0, 0.0, 7.0, 0.0))
+    assert(!pcb.fillet(&mut d, 0, corner, 1.0) && !d.dirty)
+}
+
+#[test]
+fn cleanup_preserves_branch_net_and_history() {
+    var d = pcb.design()
+    edit_nets(&mut d)
+    d.map.lines.push(edit_line(0.0, 0.0, 3.0, 0.0))
+    d.map.lines.push(edit_line(3.0, 0.0, 0.0, 0.0))
+    d.map.lines.push(edit_line(6.0, 0.0, 3.0, 0.0))
+    d.map.lines.push(edit_line(6.0, 0.0, 8.0, 0.0))
+    d.map.lines.push(edit_line(6.0, 0.0, 6.0, 4.0))
+    d.map.lines.push(edit_line(8.0, 0.0, 10.0, 0.0, 2))
+    assert(pcb.cleanup_tracks(&mut d, 1))
+    assert(d.map.lines[0].a.x == 0.0 && d.map.lines[0].b.x == 6.0)
+    assert(d.map.lines[1].kind == pv.DELETED && d.map.lines[2].kind == pv.DELETED)
+    assert(d.map.lines[3].kind == pv.FRONT && d.map.lines[4].b.y == 4.0 && d.map.lines[5].net == 2)
+    assert(!pcb.cleanup_tracks(&mut d, 1))
+    assert(pcb.undo(&mut d, false) && !d.dirty && d.map.lines[0].b.x == 3.0)
+    assert(pcb.undo(&mut d, true) && d.map.lines[2].kind == pv.DELETED)
+}

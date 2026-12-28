@@ -1,4 +1,4 @@
-# STM32F405 schematic exercise
+# STM32F405 schematic and four-layer PCB
 
 Open [f405.rookpro](f405.rookpro) to inspect net classes, the Flash bus
 alias and the USB differential pair. [f405.rooksch](f405.rooksch) opens
@@ -7,11 +7,22 @@ on its own with embedded symbols and annotations. The example uses a
 a crystal, reset and boot networks, serial flash, an indicator and two
 headers. J2 exposes SWD and J3 exposes UART and I²C.
 
-This is a software test design. It has no hardware validation, board
-outline, placement or routing. The class widths, clearances and pair
-settings are example data for exercising project metadata. Check the
-circuit, component selections and stackup independently before using
-any part of it in hardware.
+Open [f405.rookpcb](f405.rookpcb) to inspect the routed 35-part board.
+Press **3** to view the assembly and **Escape** to return to the layout.
+Select a part and press **F** to frame it. To cross-probe, open the project
+first, then use **File → Open PCB Layout…** and **PCB → Show Selection in
+Schematic**.
+
+The 52 × 44 mm board is 1.6 mm thick. Ground occupies the first inner
+layer and +3V3 occupies the second. Inspect the paired USB traces between
+the controller and its series resistors. Power uses 0.50 mm tracks with
+0.20 mm escapes at the fine-pitch controller pins. Six component bodies
+in the assembly view use estimated dimensions.
+
+This is a software test design without hardware validation. The class
+widths, clearances and pair settings exercise project metadata. Check the
+circuit, component selections, mechanical fit, signal integrity and
+stackup independently before using any part of it in hardware.
 
 ## Try it
 
@@ -22,25 +33,33 @@ Choose unused output names when repeating the commands.
 ./rookcad examples/controller/f405.rookpro
 ./rookcad --project-check examples/controller/f405.rookpro
 ./rookcad --project-probe examples/controller/f405.rookpro USB_D+
-./rookcad --project-bundle examples/controller/f405.rookpro f405-kicad
+./rookcad --board-check examples/controller/f405.rookpcb
+./rookcad --eco examples/controller/f405.rookpro examples/controller/f405.rookpcb
+./rookcad --fabricate examples/controller/f405.rookpcb f405-fab --preset assembly
 ./rookcad --release examples/controller/f405.rooksch f405-full examples/controller/assembly.json
 ./rookcad --release examples/controller/f405.rooksch f405-lite examples/controller/assembly.json "No external flash"
 ```
 
-Open `f405-kicad/RookCAD.kicad_pro` in KiCad. The other folders contain a
+The review should match 35 placements with no changes or conflicts.
+Open `f405-fab/preview.html` to inspect the plots and drills, or use
+**Manufacture → Export Assembly…** on macOS to open the review window.
+
+The release folders contain a
 PDF, an SVG, a parts list, a pin list, a JSON netlist and a release manifest.
 [Assembly settings](assembly.json) provide a 35-part base design, a 33-part
 **No indicator** variant and a 30-part **No external flash** variant.
 Unpopulated parts remain on the schematic and are omitted from these BOMs.
 
-With [KiCad 10 footprint libraries](../../docs/footprints.md) installed,
-create an unrouted placement draft and compare it to the exported project.
+## Start a new layout
+
+Use the [built-in footprints](../../docs/libraries.md) to make a separate
+four-layer draft, check it against the schematic and locate a USB terminal.
 
 ```sh
-./rookcad --create-pcb examples/controller/f405.rookpro f405-kicad/RookCAD.kicad_pcb
-./rookcad --eco examples/controller/f405.rookpro f405-kicad/RookCAD.kicad_pcb
-./rookcad --cross-probe examples/controller/f405.rookpro f405-kicad/RookCAD.kicad_pcb U1.44
-kicad-cli pcb drc --schematic-parity -o f405-parity.rpt f405-kicad/RookCAD.kicad_pcb
+./rookcad --create-pcb examples/controller/f405.rookpro draft.rookpcb
+./rookcad --save-board draft.rookpcb controller.rookpcb 4 1.6
+./rookcad --eco examples/controller/f405.rookpro controller.rookpcb
+./rookcad --cross-probe examples/controller/f405.rookpro controller.rookpcb U1.44
 ```
 
 The initial comparison should match 35 footprints with no changes or

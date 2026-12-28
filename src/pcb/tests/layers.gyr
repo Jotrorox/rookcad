@@ -1,0 +1,246 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+use os.file
+use str
+
+fn stack_path(folder: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var p: [u8; ..2048] = []
+    p.extend(folder)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+fn layer_wire(a: pv.XY, b: pv.XY, layer: u8, net: usize) -> pv.Line {
+    pv.Line { a: a, b: b, kind: layer, width: 0.25, net: net }
+}
+
+#[test]
+fn stack_layer_ids_cover_all_32_copper_layers_without_aliasing() {
+    var bits: u32 = 0
+    var layer = pv.FRONT
+    for i in 0..32 {
+        assert(pv.layer_at(i as u8, 32) == layer && pv.layer_index(layer, 32) == i as u8)
+        assert(pv.layer_id(pv.layer_name(layer)) == layer)
+        let bit = pv.layer_mask(layer)
+        assert(bit != 0 && (bits & bit) == 0)
+        bits |= bit
+        layer = pv.next_layer(layer, 32)
+    }
+    assert(layer == pv.FRONT && bits == 0xFFFFFFFF)
+    assert(pv.next_layer(pv.FRONT, 4, true) == pv.BACK)
+    assert(!pv.copper(pv.INNER) && !pv.enabled(pv.inner(3), 4))
+    assert(!pv.copper(pv.layer_id("In31.Cu")) && !pv.copper(pv.layer_id("In0.Cu")))
+}
+
+#[test]
+fn stack_span_connectivity_and_clearance_respect_only_common_layers() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.set_stack(&mut d, 4, 1.6))
+    let i = pv.inner(1)
+    let j = pv.inner(2)
+    let a = pcb.span_via(&d, pv.xy(0.0, 3.0), 1, i, pv.FRONT)
+    let b = pcb.span_via(&d, pv.xy(3.0, 0.0), 1, pv.BACK, j)
+    let c = pcb.span_via(&d, pv.xy(0.0, 0.0), 1, j, i)
+    assert(pcb.can_route(&a, pv.FRONT) && pcb.can_route(&a, i) && !pcb.can_route(&a, j))
+    assert(pcb.can_route(&b, pv.BACK) && pcb.can_route(&b, j) && !pcb.can_route(&b, i))
+    assert(pcb.can_route(&c, i) && pcb.can_route(&c, j) && !pcb.can_route(&c, pv.FRONT))
+    assert(!pcb.valid_span(&d, &pcb.span_via(&d, c.at, 1, i, i)))
+    assert(!pcb.valid_span(&d, &pcb.span_via(&d, c.at, 1, j, pv.inner(3))))
+    let left = layer_wire(a.at, c.at, i, 1)
+    let right = layer_wire(c.at, b.at, j, 1)
+    let short = pcb.span_via(&d, c.at, 1, pv.FRONT, i)
+    assert(pcb.route_check(&d, &[left, right], &[short]).len() != 0)
+    assert(pcb.route_check(&d, &[left, right], &[c]).len() == 0)
+    d.map.pads.push(a)
+    d.map.pads.push(b)
+    // Ratsnest endpoints are component pins. The two plated barrels
+    // terminate separate islands until the buried via connects them.
+    d.map.pads[0].foot = 0
+    d.map.pads[1].foot = 1
+    d.map.lines.push(left)
+    d.map.lines.push(right)
+    let outline = [pv.xy(-5.0, -5.0), pv.xy(5.0, -5.0), pv.xy(5.0, 5.0), pv.xy(-5.0, 5.0)]
+    for k in 0..4 { d.map.lines.push(layer_wire(outline[k], outline[(k + 1) % 4], pv.EDGE, 0)) }
+    d.map.edges = 4
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.air.len() == 1 && r.issues.len() == 0)
+    d.map.pads.push(c)
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.air.len() == 0 && r.issues.len() == 0)
+    let _ = d.map.pads.pop()
+    d.map.lines[1].net = 2
+    d.map.pads[1].net = 2
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0)
+    assert(pcb.span_check(&d, &short, &[]).len() == 0)
+    assert(pcb.span_check(&d, &c, &[]).len() != 0)
+    d.map.lines[1].kind = i
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 1)
+}
+
+fn four_layer_route(d: &mut pcb.Design) {
+    let n = d.map.pads[0].net
+    let i = pv.inner(1)
+    let j = pv.inner(2)
+    let a = pcb.span_via(d, pv.xy(105.0, 76.0), n, pv.FRONT, i)
+    let b = pcb.span_via(d, pv.xy(107.0, 76.0), n, i, j)
+    let c = pcb.via(d, pv.xy(109.0, 76.0), n)
+    let legs = [layer_wire(d.map.pads[0].at, a.at, pv.FRONT, n),
+        layer_wire(a.at, b.at, i, n), layer_wire(b.at, c.at, j, n),
+        layer_wire(c.at, d.map.pads[6].at, pv.FRONT, n)]
+    assert(pcb.add_route(d, &legs, &[a, b, c]))
+}
+
+fn four_layer_check(d: &pcb.Design) {
+    var r = pcb.analysis()
+    pcb.analyze(d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 2)
+    assert(d.map.layers == 4 && (d.map.thickness - 1.8).abs() < 0.000001 && d.map.stack.explicit)
+    var conductors: usize = 0
+    for i in 0..d.map.lines.len() {
+        let l = d.map.lines[i].kind
+        if l == pv.inner(1) || l == pv.inner(2) {
+            assert(pv.editable_line(&d.map, i))
+            conductors += 1
+        }
+    }
+    assert(conductors == 2)
+    var holes: usize = 0
+    for i in 0..d.map.pads.len() {
+        let p = &d.map.pads[i]
+        if p.foot != pv.NO { continue }
+        assert(pv.editable_via(&d.map, i))
+        if p.at.x == 105.0 { assert(p.start_layer == pv.FRONT && p.end_layer == pv.inner(1)) }
+        else if p.at.x == 107.0 { assert(p.start_layer == pv.inner(1) && p.end_layer == pv.inner(2)) }
+        else { assert(p.start_layer == pv.FRONT && p.end_layer == pv.BACK) }
+        holes += 1
+    }
+    assert(holes == 3)
+}
+
+#[test]
+fn stack_via_route_undo_native_and_kicad_round_trip() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-stack-", &mut folder).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let disabled = pcb.span_via(&d, pv.xy(107.0, 76.0), d.map.pads[0].net, pv.FRONT, pv.inner(1))
+    assert(pcb.replacement_check(&d, &[], &[], &[disabled]).len() != 0)
+    assert(!pcb.set_stack(&mut d, 3, 1.6) && !pcb.set_stack(&mut d, 32, 0.7))
+    assert(pcb.set_stack(&mut d, 4, 1.8))
+    assert(pcb.undo(&mut d, false) && d.map.layers == 2 && !d.dirty)
+    assert(pcb.undo(&mut d, true) && d.map.layers == 4)
+    let pads = d.map.pads.len()
+    four_layer_route(&mut d)
+    assert(!pcb.set_stack(&mut d, 2, 1.8))
+    assert(pcb.undo(&mut d, false) && d.map.pads.len() == pads && d.tracks.len() == 0)
+    assert(pcb.undo(&mut d, true) && d.map.pads.len() == pads + 3 && d.tracks.len() == 4)
+    let native = stack_path(&folder, "signal.rookpcb")
+    assert(pcb.save(&mut d, &native) && pcb.load(&mut d, &native))
+    four_layer_check(&d)
+    let output = stack_path(&folder, "four.kicad_pcb")
+    assert(pcb.save(&mut d, &output) && pcb.load(&mut d, &output))
+    four_layer_check(&d)
+    assert(!pcb.set_stack(&mut d, 2, 1.8))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn stack_changes_rescale_dielectrics_and_block_occupied_zone_removal() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-foil-", &mut folder).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let targets: [u8; 5] = [4, 6, 6, 4, 2]
+    let mm: [f64; 5] = [1.6, 1.6, 1.9, 1.9, 1.9]
+    for i in 0..targets.len() {
+        assert(pcb.set_stack(&mut d, targets[i], mm[i]))
+        var name: [u8; >..] = []
+        str.push_i64(&mut name, i as i64)
+        name.extend(".kicad_pcb")
+        let path = stack_path(&folder, &name)
+        assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+        assert(d.map.layers == targets[i] && (d.map.thickness - mm[i]).abs() < 0.000001)
+        assert(d.map.stack.explicit && !d.map.stack.fixed)
+        let foils = targets[i] as f64 * 0.035
+        assert((pv.dielectric_thickness(&d.map, 0) - (mm[i] - foils - 0.02) / (targets[i] - 1) as f64).abs() < 0.000002)
+    }
+    assert(pcb.set_stack(&mut d, 4, 1.9))
+    let zone = pv.Zone { net: d.map.pads[2].net, layer: pv.inner(1), points: [
+        pv.xy(101.5, 80.0), pv.xy(122.5, 80.0), pv.xy(122.5, 83.0), pv.xy(101.5, 83.0)] }
+    assert(pcb.set_zone(&mut d, pv.NO, zone))
+    assert(!pcb.set_stack(&mut d, 2, 1.9))
+    var r = pcb.analysis()
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.fill.len() != 0)
+    for line in &r.fill { assert(line.kind == pv.inner(1)) }
+    let path = stack_path(&folder, "zone.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.zones.len() == 1 && d.zones[0].layer == pv.inner(1))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn stack_sample_drag_buried_via_keeps_both_inner_tracks_connected() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/four-layer.rookpcb"))
+    assert(d.map.layers == 4 && d.zones.len() == 1 && d.zones[0].layer == pv.inner(2))
+    var id = pv.NO
+    for i in 0..d.map.pads.len() {
+        let p = d.map.pads[i]
+        if p.foot == pv.NO && p.start_layer == pv.inner(1) && p.end_layer == pv.inner(2) { id = i }
+    }
+    assert(id != pv.NO)
+    assert(pcb.move_via(&mut d, id, pv.xy(107.0, 76.5)))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.fill.len() != 0 && r.air.len() == 0 && r.issues.len() == 0)
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-buried-", &mut folder).unwrap()
+    let path = stack_path(&folder, "moved.kicad_pcb")
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.map.pads[id].at.y == 76.5 && d.map.pads[id].start_layer == pv.inner(1) &&
+        d.map.pads[id].end_layer == pv.inner(2))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.fill.len() != 0 && r.air.len() == 0 && r.issues.len() == 0)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn stack_legacy_table_preserves_foil_alias_and_locked_construction() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-legacy-stack-", &mut folder).unwrap()
+    var d = pcb.design()
+    for locked in [false, true] {
+        let path = stack_path(&folder, if locked { "fixed.kicad_pcb" } else { "custom.kicad_pcb" })
+        var src: [u8; >..] = []
+        src.extend("(kicad_pcb (version 20240108) (general (thickness 1.6))")
+        src.extend("(layers (0 \"F.Cu\" signal \"Top trace\") (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))")
+        src.extend("(setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.07))")
+        src.extend("(layer \"dielectric 1\" (type \"core\") (thickness 1.495")
+        if locked { src.extend(" locked") }
+        src.extend(") (material \"Custom FR4\") (epsilon_r 4.1))")
+        src.extend("(layer \"B.Cu\" (type \"copper\") (thickness 0.035))))")
+        src.extend("(gr_rect (start 0 0) (end 30 20) (layer \"Edge.Cuts\")))")
+        file.write_all(&path, &src).unwrap()
+        assert(pcb.load(&mut d, &path) && d.map.stack.fixed == locked)
+        if locked {
+            assert(!pcb.set_stack(&mut d, 4, 1.8) && !d.dirty)
+            continue
+        }
+        assert(pcb.set_stack(&mut d, 4, 1.8))
+        let output = stack_path(&folder, "expanded.kicad_pcb")
+        assert(pcb.save(&mut d, &output) && pcb.load(&mut d, &output))
+        assert(pv.copper_thickness(&d.map, pv.FRONT) == 0.07 && d.map.layers == 4)
+        assert(str.contains(pcb.board_bytes(&d), "(1 \"In1.Cu\" signal)"))
+        assert(str.contains(pcb.board_bytes(&d), "(2 \"In2.Cu\" signal)"))
+        assert(str.contains(pcb.board_bytes(&d), "(material \"Custom FR4\") (epsilon_r 4.1)"))
+        assert(str.contains(pcb.board_bytes(&d), "(0 \"F.Cu\" signal \"Top trace\")"))
+    }
+    dir.remove_all(&folder).unwrap()
+}

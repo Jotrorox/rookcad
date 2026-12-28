@@ -2,12 +2,11 @@ use thread
 use scheduling
 use assembly
 use fabrication
-use kicad
 
 // A job refers only to the saved copy selected at launch. No preview,
 // later edit or newly opened board is accessible to this thread.
 type Path = [u8; ..2048]
-struct ExportBoard { source: Path, target: Path, view: bool, environment: kicad.Environment }
+struct ExportBoard { source: Path, target: Path, view: bool, options: fabrication.Options, expected: u64 }
 pub struct ResultMessage { pub problem: [u8; ..256] }
 pub struct Job { handle: Option<thread.Thread>, pub source: Path, pub target: Path, pub view: bool }
 
@@ -19,17 +18,19 @@ fn run_export() {
     scheduling.worker_priority()
     let req = thread.qget<ExportBoard>()
     var msg = ResultMessage { problem: [] }
-    if !kicad.restore(&req.environment) {
-        msg.problem.extend("Cannot load KiCad paths in the export worker. Check the length of PATH and KiCad environment variables.")
-    } else if req.view {
-        msg.problem.extend(assembly.write_view(&req.source, &req.target))
+    if req.view {
+        msg.problem.extend(assembly.write_view(&req.source, &req.target, req.expected))
     } else {
-        msg.problem = fabrication.export_board(&req.source, &req.target)
+        msg.problem = fabrication.export_options(&req.source, &req.target, req.options, req.expected)
     }
     thread.qput(msg)
 }
 
 pub fn start(j: &mut Job, source: &[u8], target: &[u8], view: bool) -> bool {
+    start_options(j, source, target, view, fabrication.defaults())
+}
+
+pub fn start_options(j: &mut Job, source: &[u8], target: &[u8], view: bool, options: fabrication.Options, expected: u64 = 0) -> bool {
     if busy(j) || source.len() > 2048 || target.len() > 2048 { return false }
     let handle = match thread.spawn(run_export) { Ok(t) => t, Err(_) => return false }
     j.handle = Some(handle)
@@ -38,7 +39,7 @@ pub fn start(j: &mut Job, source: &[u8], target: &[u8], view: bool) -> bool {
     j.target.clear()
     j.target.extend(target)
     j.view = view
-    thread.qput(ExportBoard { source: j.source, target: j.target, view: view, environment: kicad.environment() })
+    thread.qput(ExportBoard { source: j.source, target: j.target, view: view, options: options, expected: expected })
     true
 }
 
@@ -64,8 +65,12 @@ fn wait_for_export(j: &mut Job) -> ResultMessage {
 // The ZIP writer has static compression state. Keep it confined to
 // run_export, including when a command-line caller waits synchronously.
 pub fn fabricate(source: &[u8], target: &[u8]) -> [u8; ..256] {
+    fabricate_options(source, target, fabrication.defaults())
+}
+
+pub fn fabricate_options(source: &[u8], target: &[u8], options: fabrication.Options) -> [u8; ..256] {
     var j = job()
-    if !start(&mut j, source, target, false) { return "Cannot start the fabrication worker." }
+    if !start_options(&mut j, source, target, false, options) { return "Cannot start the fabrication worker." }
     wait_for_export(&mut j).problem
 }
 

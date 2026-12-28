@@ -11,7 +11,7 @@ use collections.vec
 // can be registered before installation directories.
 pub fn add_library(c: &mut Catalog, location: &[u8], alias: &[u8]) -> bool {
     if alias.len() == 0 || alias.len() > 192 || location.len() == 0 || location.len() > 4096 ||
-        !utf8.valid(alias) || !str.ends_with(location, ".kicad_sym") || str.find(location, 0).is_some() { return false }
+        !utf8.valid(alias) || !library_path(location) || str.find(location, 0).is_some() { return false }
     for ch in alias {
         if ch < 32 || ch == b':' || ch == 47 || ch == 92 { return false }
     }
@@ -40,10 +40,22 @@ fn folder(c: &mut Catalog, location: &[u8]) -> bool {
         }
         if item.kind == dir.Kind.Dir || item.len == 0 || buf[0] == 46 { continue }
         let name = &buf[0..item.len]
-        if !str.ends_with(name, ".kicad_sym") { continue }
+        if !library_path(name) { continue }
         var joined: [u8; >..] = []
         fs_path.join(&mut joined, location, name)
-        if !add_library(c, &joined, fs_path.stem(name)) { ok = false }
+        let alias = fs_path.stem(name)
+        // Prefer the editable native library over a same-folder export.
+        // Entries registered by an earlier search path retain precedence.
+        if native_library(name) && joined.len() <= 4096 {
+            for i in n..c.libraries.len() {
+                if str.eq(&c.libraries[i].name, alias) && exchange_library(&c.libraries[i].path) {
+                    c.libraries[i].path.clear()
+                    c.libraries[i].path.extend(&joined)
+                    break
+                }
+            }
+        }
+        if !add_library(c, &joined, alias) { ok = false }
     }
     let closed = dir.close(d).is_ok()
     let end = c.libraries.len()
@@ -83,7 +95,7 @@ fn table(c: &mut Catalog, location: &[u8]) -> bool {
     var k = sx.child(&t, sx.ROOT, "lib")
     while k != sx.NONE {
         let kind = sx.arg(&t, sx.child(&t, k, "type"), 1)
-        if str.eq(sx.head(&t, k), "lib") && str.eq_ignore_case(kind, "KiCad") && sx.child(&t, k, "disabled") == sx.NONE {
+        if str.eq(sx.head(&t, k), "lib") && (str.eq_ignore_case(kind, "KiCad") || str.eq_ignore_case(kind, "RookCAD")) && sx.child(&t, k, "disabled") == sx.NONE {
             let alias = sx.arg(&t, sx.child(&t, k, "name"), 1)
             let uri = sx.arg(&t, sx.child(&t, k, "uri"), 1)
             var file_name: [u8; >..] = []
@@ -109,10 +121,14 @@ fn environment(c: &mut Catalog, key: &[u8], suffix: &[u8]) {
     let _ = register(c, &buf[0..n + suffix.len()])
 }
 
-// An explicit location is a .kicad_sym file, a sym-lib-table or a folder.
+// An explicit location is a symbol library, a sym-lib-table or a folder.
 // With no location, use configured paths before the stock installations.
 pub fn discover(c: &mut Catalog, location: &[u8]) -> bool {
     if location.len() > 0 { return register(c, location) && c.libraries.len() > 0 }
+    var isolated: [u8; 2] = undefined
+    if env.get("ROOKCAD_BUILTINS_ONLY", &mut isolated).unwrap_or(0) == 1 && isolated[0] == b'1' {
+        return add_library(c, NATIVE_SYMBOL_PATH, "RookCAD")
+    }
     var buf: [u8; 8193] = undefined
     let n = env.get("ROOKCAD_SYMBOL_PATH", &mut buf).unwrap_or(0)
     if n > 0 && n < buf.len() {
@@ -123,6 +139,7 @@ pub fn discover(c: &mut Catalog, location: &[u8]) -> bool {
         while let Some(item) = it.next() { let _ = register(c, item) }
     }
     environment(c, "ROOKCAD_SYMBOL_DIR", "")
+    if !add_library(c, NATIVE_SYMBOL_PATH, "RookCAD") { return false }
     environment(c, "KICAD10_SYMBOL_DIR", "")
     environment(c, "KICAD9_SYMBOL_DIR", "")
     environment(c, "KICAD8_SYMBOL_DIR", "")

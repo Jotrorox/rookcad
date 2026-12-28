@@ -1,0 +1,250 @@
+use archive
+use collections.map
+use pcb
+use interchange.preview as pv
+use sexpr as sx
+use str
+use storage
+
+// The board map supplies exactly the copper and holes that passed DRC.
+// Read pad masks, paste, silk and population from the same immutable bytes.
+struct Part { value: [u8; ..192], placed: bool, dnp: bool }
+struct Land { plated: bool, mask: u8, paste: u8, margin: f64, shrink: f64, ratio: f64 }
+struct Graphic { node: usize, foot: usize, back: bool }
+struct Job {
+    d: &pcb.Design, analysis: &pcb.Analysis, tree: &sx.Tree, stem: &[u8],
+    opt: Options, copies: usize, box: pv.Bounds, outline: pv.Polygon,
+    copper: usize, thickness: f64, parts: [Part; >..], holes: [Land; >..], silk: [Graphic; >..],
+    hits: [Hit; >..], drills: [DrillFile; >..],
+    mask: f64, paste: f64, ratio: f64,
+}
+
+fn archive_name(name: &[u8]) -> bool {
+    if !archive.safe_path(name) { return false }
+    for c in name { if c < 32 || c == 127 { return false } }
+    true
+}
+
+fn has(t: &sx.Tree, node: usize, name: &[u8]) -> bool {
+    var k = sx.nth(t, node, 1)
+    while k != sx.NONE {
+        if str.eq(sx.text(t, k), name) { return true }
+        k = sx.next(t, k)
+    }
+    false
+}
+
+fn field(t: &sx.Tree, node: usize, key: &[u8]) -> &[u8] { sx.arg(t, sx.child(t, node, key), 1) }
+
+fn dimension(t: &sx.Tree, node: usize, key: &[u8], fallback: f64) -> f64 {
+    let v = sx.child(t, node, key)
+    if v == sx.NONE { fallback } else { sx.number(t, v, 1).unwrap_or(100000.0) }
+}
+
+fn flags(t: &sx.Tree, node: usize, both: &[u8], front: &[u8], back: &[u8]) -> u8 {
+    if has(t, node, both) { return 3 }
+    var mask: u8 = 0
+    if has(t, node, front) { mask = 1 }
+    if has(t, node, back) { mask += 2 }
+    mask
+}
+
+fn valid_drill(t: &sx.Tree, id: usize, p: &pv.Contact, smd: bool) -> bool {
+    let drill = sx.child(t, id, "drill")
+    if smd { return drill == sx.NONE && p.drill_x == 0.0 }
+    let oval = str.eq(sx.arg(t, drill, 1), "oval")
+    if (oval && p.foot == pv.NO) || p.drill_x <= 0.0 || p.drill_y <= 0.0 ||
+        p.drill_x > p.width || p.drill_y > p.height || sx.child(t, drill, "offset") != sx.NONE ||
+        sx.number(t, drill, if oval { 2 } else { 1 }).unwrap_or(0.0) != p.drill_x { return false }
+    if oval { return sx.number(t, drill, 3).unwrap_or(0.0) == p.drill_y }
+    p.drill_y == p.drill_x && sx.nth(t, drill, 2) == sx.NONE
+}
+
+fn valid_angle(t: &sx.Tree, at: usize) -> bool {
+    sx.nth(t, at, 3) == sx.NONE || sx.number(t, at, 3).unwrap_or(100000.0).abs() <= 36000.0
+}
+
+fn land(j: &mut Job, owner: usize, id: usize) -> bool {
+    let t = j.tree
+    let index = j.holes.len()
+    if index >= j.d.map.pads.len() || !j.holes.try_reserve(1) { return false }
+    let p = &j.d.map.pads[index]
+    let kind = sx.arg(t, id, 2)
+    let shape = sx.arg(t, id, 3)
+    let npth = str.eq(kind, "np_thru_hole")
+    let smd = str.eq(kind, "smd")
+    if !npth && !smd && !str.eq(kind, "thru_hole") { return false }
+    if !str.eq(shape, "circle") && !str.eq(shape, "roundrect") && !str.eq(shape, "rect") &&
+        !str.eq(shape, "oval") { return false }
+    let size = sx.child(t, id, "size")
+    let at = sx.child(t, id, "at")
+    if p.foot != j.parts.len() || sx.nm(t, at, 1).is_none() || sx.nm(t, at, 2).is_none() ||
+        sx.number(t, size, 1).unwrap_or(0.0) != p.width || sx.number(t, size, 2).unwrap_or(0.0) != p.height ||
+        !valid_angle(t, at) ||
+        (str.eq(shape, "circle") && p.width != p.height) || (npth && p.net != 0) { return false }
+    if !valid_drill(t, id, p, smd) || sx.child(t, id, "padstack") != sx.NONE ||
+        sx.child(t, id, "chamfer") != sx.NONE || str.eq(field(t, id, "remove_unused_layers"), "yes") ||
+        dimension(t, id, "clearance", 0.0) != 0.0 || sx.child(t, id, "zone_connect") != sx.NONE ||
+        sx.child(t, id, "primitives") != sx.NONE { return false }
+    if str.eq(shape, "roundrect") {
+        let r = dimension(t, id, "roundrect_rratio", 0.25)
+        if r < 0.0 || r > 0.5 { return false }
+    }
+    if !smd && !npth && (p.drill_x >= p.width || p.drill_y >= p.height) { return false }
+    let layers = sx.child(t, id, "layers")
+    let copper = flags(t, layers, "*.Cu", "F.Cu", "B.Cu")
+    if (smd && copper != 1 && copper != 2) || (!smd && !npth && !has(t, layers, "*.Cu")) { return false }
+    var layer = sx.nth(t, layers, 1)
+    while layer != sx.NONE {
+        let name = sx.text(t, layer)
+        if str.ends_with(name, ".Cu") && !str.eq(name, "*.Cu") && !str.eq(name, "F.Cu") &&
+            !str.eq(name, "B.Cu") { return false }
+        if str.ends_with(name, ".SilkS") { return false }
+        layer = sx.next(t, layer)
+    }
+    let mask = flags(t, layers, "*.Mask", "F.Mask", "B.Mask")
+    let paste = flags(t, layers, "*.Paste", "F.Paste", "B.Paste")
+    if (smd && ((mask | paste) & copper) != (mask | paste)) || (npth && paste != 0) { return false }
+    let margin = dimension(t, id, "solder_mask_margin", dimension(t, owner, "solder_mask_margin", j.mask))
+    let shrink = dimension(t, id, "solder_paste_margin", dimension(t, owner, "solder_paste_margin", j.paste))
+    let ratio = dimension(t, id, "solder_paste_margin_ratio", dimension(t, owner, "solder_paste_ratio", j.ratio))
+    if margin.abs() > 2.0 || shrink.abs() > 2.0 || ratio.abs() > 0.5 { return false }
+    j.holes.push(Land { plated: !npth, mask: mask, paste: paste, margin: margin, shrink: shrink, ratio: ratio })
+    true
+}
+
+fn graphic(j: &mut Job, id: usize, foot: usize) -> bool {
+    let t = j.tree
+    let key = sx.head(t, id)
+    let layer = field(t, id, "layer")
+    if str.eq(layer, "Edge.Cuts") {
+        return foot == pv.NO && (str.eq(key, "gr_rect") || str.eq(key, "gr_line") || str.eq(key, "gr_poly"))
+    }
+    if str.ends_with(layer, ".Cu") || str.ends_with(layer, ".Mask") || str.ends_with(layer, ".Paste") { return false }
+    if !str.ends_with(layer, ".SilkS") && !str.ends_with(layer, ".Silkscreen") { return true }
+    if str.eq(field(t, id, "hide"), "yes") || has(t, id, "hide") { return true }
+    if !j.silk.try_reserve(1) { return false }
+    j.silk.push(Graphic { node: id, foot: foot, back: str.starts_with(layer, "B.") })
+    true
+}
+
+fn component(j: &mut Job, node: usize) -> bool {
+    let t = j.tree
+    let id = j.parts.len()
+    if id >= j.d.map.parts.len() || !j.parts.try_reserve(1) { return false }
+    let f = &j.d.map.parts[id]
+    let attr = sx.child(t, node, "attr")
+    let dnp = has(t, attr, "dnp")
+    var part = Part { value: [], placed: !dnp && !has(t, attr, "exclude_from_pos_files"), dnp: dnp }
+    let layer = field(t, node, "layer")
+    if j.holes.len() != f.first || !valid_angle(t, sx.child(t, node, "at")) ||
+        (!str.eq(layer, "F.Cu") && !str.eq(layer, "B.Cu")) || dimension(t, node, "clearance", 0.0) != 0.0 ||
+        sx.child(t, node, "zone_connect") != sx.NONE || sx.child(t, node, "net_tie_pad_groups") != sx.NONE { return false }
+    var item = sx.first(t, node)
+    while item != sx.NONE {
+        let k = item
+        item = sx.next(t, item)
+        let tag = sx.head(t, k)
+        if str.eq(tag, "pad") {
+            if !land(j, node, k) { return false }
+        } else if str.eq(tag, "zone") { return false }
+        else if str.starts_with(tag, "fp_") || str.eq(tag, "property") {
+            if str.eq_ignore_case(sx.arg(t, k, 1), "Value") {
+                let v = sx.arg(t, k, 2)
+                if v.len() > 192 { return false }
+                part.value.clear()
+                part.value.extend(v)
+            }
+            if !graphic(j, k, id) { return false }
+        }
+    }
+    if j.holes.len() != f.end || storage.formula(&f.reference) || storage.formula(&part.value) ||
+        storage.formula(package_id(&f.footprint)) { return false }
+    if j.opt.preset == ASSEMBLY && part.placed && (str.find(&f.reference, b'?').is_some() ||
+        str.trim(&part.value).len() == 0 || package_id(&f.footprint).len() == 0 || f.first == f.end) { return false }
+    j.parts.push(part)
+    true
+}
+
+fn unique_refs(j: &Job) -> bool {
+    var seen: [map.Slot<[u8; 32], bool>; >..] = []
+    for i in 0..j.parts.len() {
+        if !j.parts[i].placed { continue }
+        let ref = &j.d.map.parts[i].reference
+        var key: [u8; 32] = [0; 32]
+        for k in 0..ref.len() { key[k] = str.upper(ref[k]) }
+        if map.insert(&mut seen, key, true).is_some() { return false }
+    }
+    true
+}
+
+fn covered_vias(t: &sx.Tree, node: usize) -> bool {
+    let tent = sx.child(t, node, "tenting")
+    if tent == sx.NONE { return true }
+    let front = field(t, tent, "front")
+    let back = field(t, tent, "back")
+    if front.len() == 0 && back.len() == 0 { return has(t, tent, "front") && has(t, tent, "back") }
+    (str.eq(front, "yes") || str.eq(front, "none")) && (str.eq(back, "yes") || str.eq(back, "none"))
+}
+
+fn prepare(j: &mut Job) -> Message {
+    let t = j.tree
+    let m = &j.d.map
+    let setup = sx.child(t, sx.ROOT, "setup")
+    if !covered_vias(t, setup) || dimension(t, setup, "solder_mask_min_width", 0.0) != 0.0 {
+        return "Only tented vias and independent mask openings are supported."
+    }
+    j.mask = dimension(t, setup, "pad_to_mask_clearance", 0.0)
+    j.paste = dimension(t, setup, "pad_to_paste_clearance", 0.0)
+    j.ratio = dimension(t, setup, "pad_to_paste_clearance_ratio", 0.0)
+    j.copper = m.layers as usize
+    j.thickness = m.thickness
+    let end = offset(j, j.copies - 1)
+    if m.stack.fixed || !pv.stack_fits(m, m.layers, m.thickness) ||
+        dimension(t, sx.child(t, sx.ROOT, "general"), "thickness", j.thickness) != j.thickness ||
+        j.copper < 2 || j.copper > 32 || j.thickness <= 0.0 ||
+        j.box.x < -9900.0 || j.box.y < -9900.0 || j.box.u + end.x > 9900.0 || j.box.v + end.y > 9900.0 {
+        return "Invalid stackup or panel exceeds the Gerber 4.6 coordinate range."
+    }
+    if (m.lines.len() + m.pads.len() + j.analysis.fill.len()) * j.copies > 2000000 {
+        return "Panel is too large. Reduce the number of copies."
+    }
+    for line in &m.lines {
+        if pv.copper(line.kind) && line.net == 0 { return "Assign a net to every track before exporting." }
+    }
+    var k = sx.first(t, sx.ROOT)
+    while k != sx.NONE {
+        let node = k
+        k = sx.next(t, k)
+        let key = sx.head(t, node)
+        if str.eq(key, "footprint") || str.eq(key, "module") {
+            if !component(j, node) { return "Check footprint fields, pads, masks, slots and layer assignments before export." }
+        } else if str.eq(key, "arc") || str.eq(key, "rule_area") || str.eq(key, "teardrop") {
+            return "Unsupported copper geometry or rule area. Use checked straight tracks."
+        } else if str.starts_with(key, "gr_") || str.eq(key, "dimension") || str.eq(key, "image") ||
+            str.eq(key, "target") || str.eq(key, "table") {
+            if !graphic(j, node, pv.NO) { return "Unsupported board artwork on a production layer." }
+        } else if str.eq(key, "segment") {
+            let width = dimension(t, node, "width", 0.0)
+            if width < 0.005 || width > 30.0 || str.eq(field(t, node, "solder_mask"), "yes") {
+                return "Unsupported track width or exposed copper."
+            }
+        }
+    }
+    if j.parts.len() != m.parts.len() { return "Footprint data and board geometry disagree." }
+    if !unique_refs(j) { return "Assign a unique reference to every placed component." }
+    for index in j.holes.len()..m.pads.len() {
+        let p = &m.pads[index]
+        if index >= m.vias.len() { return "Missing via source geometry." }
+        let via = m.vias[index].node
+        if p.foot != pv.NO || p.net == 0 || !valid_drill(t, via, p, false) || p.drill_x >= p.width ||
+            dimension(t, via, "size", 0.0) != p.width || p.height != p.width || !j.holes.try_reserve(1) ||
+            !pcb.valid_span(j.d, p) { return "Invalid via net, dimensions or layer pair." }
+        if !covered_vias(t, via) || str.eq(field(t, via, "remove_unused_layers"), "yes") ||
+            sx.child(t, via, "padstack") != sx.NONE || sx.child(t, via, "backdrill") != sx.NONE {
+            return "Unsupported via tenting, backdrilling or pad stack."
+        }
+        j.holes.push(Land { plated: true, mask: 0, paste: 0, margin: 0.0, shrink: 0.0, ratio: 0.0 })
+    }
+    []
+}

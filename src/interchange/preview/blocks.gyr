@@ -11,38 +11,68 @@ pub fn blocks() -> Blocks { Blocks { pads: [], feet: [], lines: [], tracks: [] }
 
 fn block_count(n: usize) -> usize { (n + BLOCK - 1) / BLOCK }
 
-fn line_boxes(boxes: &mut [Bounds; >..<], lines: &[Line]) {
-    boxes.clear()
-    if !boxes.try_reserve(block_count(lines.len())) { return }
-    for i in 0..lines.len() {
-        let t = &lines[i]
-        if i % BLOCK == 0 { boxes.push(box_at(t.a)) }
-        // Cover the full width used by the renderer's conservative clip.
-        include(&mut boxes[i / BLOCK], t.a, t.width)
-        include(&mut boxes[i / BLOCK], t.b, t.width)
+// A block covers a stable slice of the source array. Recompute just
+// the touched blocks for a single edit. The last block can grow or
+// shrink when routing and undoing without shifting the preceding runs.
+fn changed(boxes: &mut [Bounds; >..<], n: usize, first: usize, end: usize) -> (usize, usize) {
+    let count = block_count(n)
+    while boxes.len() > count { let _ = boxes.pop() }
+    if boxes.len() < count && !boxes.try_reserve(count - boxes.len()) {
+        boxes.clear()
+        return (0, 0)
+    }
+    ((first / BLOCK).min(boxes.len()), block_count(end).min(count))
+}
+
+fn put_box(boxes: &mut [Bounds; >..<], i: usize, area: Bounds) {
+    if i == boxes.len() { boxes.push(area) } else { boxes[i] = area }
+}
+
+pub fn index_lines(boxes: &mut [Bounds; >..<], lines: &[Line], first: usize, end: usize) {
+    let (a, b) = changed(boxes, lines.len(), first, end)
+    for k in a..b {
+        var area = box_at(lines[k * BLOCK].a)
+        for i in k * BLOCK..((k + 1) * BLOCK).min(lines.len()) {
+            let t = &lines[i]
+            // Cover the full width used by the renderer's conservative clip.
+            include(&mut area, t.a, t.width)
+            include(&mut area, t.b, t.width)
+        }
+        put_box(boxes, k, area)
+    }
+}
+
+pub fn index_pads(b: &mut Blocks, pads: &[Contact], first: usize, end: usize) {
+    let (lo, hi) = changed(&mut b.pads, pads.len(), first, end)
+    for k in lo..hi {
+        var area = box_at(pads[k * BLOCK].at)
+        for i in k * BLOCK..((k + 1) * BLOCK).min(pads.len()) {
+            let p = &pads[i]
+            include(&mut area, p.at, p.width.max(p.height))
+            if p.drill_x > 0.0 { include(&mut area, p.anchor, p.drill_x.max(p.drill_y)) }
+        }
+        put_box(&mut b.pads, k, area)
+    }
+}
+
+pub fn index_feet(b: &mut Blocks, feet: &[Foot], first: usize, end: usize) {
+    let (lo, hi) = changed(&mut b.feet, feet.len(), first, end)
+    for k in lo..hi {
+        var area = feet[k * BLOCK].bounds
+        for i in k * BLOCK..((k + 1) * BLOCK).min(feet.len()) {
+            let f = &feet[i]
+            include(&mut area, xy(f.bounds.x, f.bounds.y), 0.0)
+            include(&mut area, xy(f.bounds.u, f.bounds.v), 0.0)
+        }
+        put_box(&mut b.feet, k, area)
     }
 }
 
 pub fn index_board(b: &mut Blocks, m: &BoardMap, tracks: &[Line]) {
-    line_boxes(&mut b.lines, &m.lines)
-    line_boxes(&mut b.tracks, tracks)
-    b.pads.clear()
-    b.feet.clear()
-    if b.pads.try_reserve(block_count(m.pads.len())) {
-        for i in 0..m.pads.len() {
-            let p = &m.pads[i]
-            if i % BLOCK == 0 { b.pads.push(box_at(p.at)) }
-            include(&mut b.pads[i / BLOCK], p.at, p.width.max(p.height))
-        }
-    }
-    if b.feet.try_reserve(block_count(m.parts.len())) {
-        for i in 0..m.parts.len() {
-            let f = &m.parts[i]
-            if i % BLOCK == 0 { b.feet.push(f.bounds) }
-            include(&mut b.feet[i / BLOCK], xy(f.bounds.x, f.bounds.y), 0.0)
-            include(&mut b.feet[i / BLOCK], xy(f.bounds.u, f.bounds.v), 0.0)
-        }
-    }
+    index_lines(&mut b.lines, &m.lines, 0, m.lines.len())
+    index_lines(&mut b.tracks, tracks, 0, tracks.len())
+    index_pads(b, &m.pads, 0, m.pads.len())
+    index_feet(b, &m.parts, 0, m.parts.len())
 }
 
 // Bypass the cached box for records in a live placement preview. The

@@ -1,0 +1,51 @@
+use pcb
+use interchange.preview as pv
+use os.path
+use os.dir
+use os.file
+use win
+
+pub fn board_recovery_claim(e: &mut BoardWindow) -> Option<file.File> {
+    var home: [u8; >..] = []
+    if path.home_dir(&mut home).is_none() || home.len() == 0 { return None }
+    home.extend("/.rookcad")
+    if file.is_link(&home) || dir.create_all(&home).is_err() { return None }
+    for pass in 0..2 {
+        let existing = pass == 0
+        if existing && e.layout.active { continue }
+        for i in 0..16 {
+            if let Some(f) = pcb.recovery_slot(&mut e.layout.recovery, &home, i, existing) {
+                if !existing { return Some(f) }
+                if win.confirm("Recover an interrupted PCB layout?",
+                    "Open this snapshot as an unsaved board? The original layout stays unchanged.", "Recover", "Keep for later") {
+                    if pcb.restore_recovery(&mut e.layout.recovery, &mut e.layout.design) {
+                        board_begin(e)
+                        board_note(e, "Recovered PCB. Save a copy to keep it.")
+                        return Some(f)
+                    }
+                    let _ = win.confirm("Could not recover PCB layout",
+                        "The unreadable snapshot is still in ~/.rookcad. You can try opening it manually.",
+                        "OK", "Close")
+                }
+                pcb.release_recovery(&mut e.layout.recovery, Some(f))
+            }
+        }
+    }
+    None
+}
+
+pub fn board_recovery_tick(e: &mut BoardWindow, now: u64, deadline: &mut u64) -> bool {
+    let b = &mut e.layout
+    if !b.active { return false }
+    let idle = !b.drag && !b.pan && b.vertex == pv.NO && b.edit.active == 0 && !board_route_active(b)
+    if !pcb.recovery_tick(&mut b.recovery, &mut b.design, idle, now, deadline) { return false }
+    board_note(e, "PCB recovery unavailable. Save a copy manually.")
+    true
+}
+
+pub fn board_recovery_clean(e: &mut BoardWindow) { pcb.clean_recovery(&mut e.layout.recovery) }
+
+pub fn board_recovery_release(e: &mut BoardWindow, lock: Option<file.File>) {
+    if !e.layout.design.dirty { board_recovery_clean(e) }
+    pcb.release_recovery(&mut e.layout.recovery, lock)
+}

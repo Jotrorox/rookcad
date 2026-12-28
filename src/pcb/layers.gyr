@@ -1,0 +1,51 @@
+use interchange.preview as pv
+
+// Use a single undo step for the board thickness and the ordered layer
+// table. Never remove an inner conductor, a via endpoint or a zone by
+// changing stack size, including edits that have not yet been saved.
+pub fn set_stack(d: &mut Design, count: u8, thickness: f64) -> bool {
+    if count < 2 || count > 32 || count % 2 != 0 {
+        return board_error(d, "Choose an even copper layer count from 2 to 32.")
+    }
+    let next = rule_mm(thickness)
+    if !(next >= 0.1 && next <= 20.0) { return board_error(d, "Thickness must be 0.1 to 20 mm.") }
+    if d.map.layers == count && next == d.map.thickness { return true }
+    if d.map.stack.fixed { return board_error(d, "This custom stack has locked or unsupported construction.") }
+    if !pv.stack_fits(&d.map, count, next) { return board_error(d, "Increase thickness to fit all copper and dielectric layers.") }
+    if count < d.map.layers {
+        if d.map.partial { return board_error(d, "Cannot remove layers with unsupported board geometry.") }
+        for i in 0..track_count(d) {
+            let layer = track(d, i).kind
+            if pv.copper(layer) && !pv.enabled(layer, count) {
+                return board_error(d, "Move or remove all tracks on the layers being removed.")
+            }
+        }
+        for p in &d.map.pads {
+            if p.foot == pv.NO && (!pv.enabled(p.start_layer, count) || !pv.enabled(p.end_layer, count)) {
+                return board_error(d, "A via ends on a layer being removed.")
+            }
+        }
+        for z in &d.zones {
+            if !pv.enabled(z.layer, count) { return board_error(d, "A pour uses a layer being removed.") }
+        }
+    }
+    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+    branch(d)
+    record(d, Step.Stack { before: d.map.layers, after: count, old_mm: d.map.thickness, new_mm: next })
+    d.map.layers = count
+    d.map.thickness = next
+    true
+}
+
+pub fn span_via(d: &Design, at: pv.XY, net: usize, first: u8, last: u8) -> pv.Contact {
+    var p = via(d, at, net)
+    let reverse = pv.layer_index(first, 32) > pv.layer_index(last, 32)
+    p.start_layer = if reverse { last } else { first }
+    p.end_layer = if reverse { first } else { last }
+    p
+}
+
+pub fn valid_span(d: &Design, p: &pv.Contact) -> bool {
+    pv.enabled(p.start_layer, d.map.layers) && pv.enabled(p.end_layer, d.map.layers) &&
+        pv.layer_index(p.start_layer, 32) < pv.layer_index(p.end_layer, 32)
+}

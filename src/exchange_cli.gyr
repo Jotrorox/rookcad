@@ -3,22 +3,25 @@ use os.file
 use circuit as c
 use project
 use interchange as ix
+use interchange.preview as pv
 use interchange.projects as kp
 use hierarchy as h
 use fmt
 use str
 
 fn exchange_help() {
+    fmt.println("rookcad --eco INPUT BOARD.rookpcb")
+    fmt.println("rookcad --create-pcb INPUT NEW.rookpcb")
+    fmt.println("rookcad --apply-eco INPUT BOARD.rookpcb NEW.rookpcb [--only ROWS]")
+    fmt.println("rookcad --resolve-pcb INPUT BOARD.rookpcb NEW.rookpcb --only ROWS")
+    fmt.println("rookcad --back-annotate INPUT BOARD.rookpcb NEW.rooksch|NEW.rookpro [--only ROWS]")
+    fmt.println("rookcad --cross-probe INPUT BOARD.rookpcb REF[.PAD] | UUID")
+    fmt.println("PCB commands accept .rooksch and .rookpro. For interchange use .kicad_sch and .kicad_pcb.")
+    fmt.println("ROWS are distinct, comma-separated review numbers. --resolve-pcb accepts Relink and Board only rows.")
     fmt.println("rookcad --import-kicad INPUT.kicad_sch NEW.rooksch [NEW_REPORT.json]")
     fmt.println("rookcad --import-kicad-project ROOT.kicad_sch|PROJECT.kicad_pro NEW_DIRECTORY")
     fmt.println("rookcad --update-kicad EDITED.rooksch ORIGINAL.kicad_sch NEW.kicad_sch")
     fmt.println("rookcad --update-kicad-project EDITED.rookpro ORIGINAL.kicad_pro|ROOT.kicad_sch NEW_DIRECTORY")
-    fmt.println("rookcad --eco INPUT BOARD.kicad_pcb")
-    fmt.println("rookcad --create-pcb INPUT NEW.kicad_pcb")
-    fmt.println("rookcad --apply-eco INPUT BOARD.kicad_pcb NEW.kicad_pcb [--only ROWS]")
-    fmt.println("rookcad --back-annotate INPUT BOARD.kicad_pcb NEW.rooksch|NEW.rookpro [--only ROWS]")
-    fmt.println("rookcad --cross-probe INPUT BOARD.kicad_pcb REF[.PAD] | UUID")
-    fmt.println("PCB commands accept .rooksch, .rookpro or single .kicad_sch inputs. ROWS are comma-separated review numbers.")
 }
 
 fn exchange_arg(i: usize) -> [u8; ..2048] {
@@ -27,6 +30,13 @@ fn exchange_arg(i: usize) -> [u8; ..2048] {
     var path: [u8; ..2048] = []
     path.extend(&b[0..n])
     path
+}
+
+fn pcb_destination(path: &mut [u8; ..2048]) -> bool {
+    if ix.native_pcb(path) || str.ends_with(path, ".kicad_pcb") { return true }
+    if path.len() > 2040 { return false }
+    path.extend(".rookpcb")
+    true
 }
 
 fn exchange_suffix(n: usize) -> &[u8] { if n == 1 { "" } else { "s" } }
@@ -59,7 +69,8 @@ fn exchange_input(s: &mut c.Sheet, path: &[u8]) -> bool {
 }
 
 fn describe_change(v: &ix.Change) -> &[u8] {
-    if v.back && v.forward { "Both" } else if v.forward { "To PCB" } else if v.back { "To sheet" } else { "Review" }
+    if ix.repair_choice(v) != pv.DEFER { pv.decision_label(ix.repair_choice(v)) }
+    else if v.back && v.forward { "Both" } else if v.forward { "To PCB" } else if v.back { "To sheet" } else { "Review" }
 }
 
 fn print_eco(p: &ix.Plan) {
@@ -70,6 +81,7 @@ fn print_eco(p: &ix.Plan) {
         let label: &[u8] = if v.kind == ix.PROPERTY { &v.field } else { ix.title(v.kind) }
         let sep: &[u8] = if v.pad.len() > 0 { "." } else { "" }
         fmt.println("{}  [{}]  {}{}{}  {}  Sheet [{}]  PCB [{}]", i + 1, describe_change(v), &v.reference, sep, &v.pad, label, &v.schematic, &v.board)
+        if !v.back && !v.forward { fmt.println("    {}", ix.sync_guidance(v.kind)) }
     }
 }
 
@@ -99,12 +111,37 @@ fn prepare_exchange(p: &mut ix.Plan, s: &mut c.Sheet, path: &[u8], pcb: &[u8]) -
     if pcb.len() == 0 { ix.create_plan(p, s, path) } else { ix.compare_document(p, s, pcb, path) }
 }
 
+fn repair_links(p: &mut ix.Plan, s: &mut c.Sheet, dest: &[u8], list: &[u8]) -> u8 {
+    var decisions: [u8; >..] = []
+    for _i in 0..p.changes.len() { decisions.push(pv.DEFER) }
+    var rows = str.split(list, b',')
+    var n: usize = 0
+    while let Some(text) = rows.next() {
+        let id = str.parse_u32(str.trim(text)).unwrap_or(0) as usize
+        if id == 0 || id > decisions.len() || decisions[id - 1] != pv.DEFER ||
+            ix.repair_choice(&p.changes[id - 1]) == pv.DEFER {
+            fmt.println("Choose distinct Relink or Board only rows from --eco, for example --only 1,4")
+            return 2
+        }
+        decisions[id - 1] = ix.repair_choice(&p.changes[id - 1])
+        n += 1
+    }
+    var report = ix.report()
+    if !ix.resolve_report(p, s, &decisions, dest, "", &mut report) {
+        fmt.println("Cannot apply repairs. {}", &report.message)
+        return 1
+    }
+    fmt.println("Repaired {} link{} in {}. Run --eco again to review pad connections and fields.", n, exchange_suffix(n), dest)
+    0
+}
+
 fn exchange_board(op: &[u8]) -> u8 {
     let preview = str.eq(op, "--eco")
     let probe = str.eq(op, "--cross-probe")
     let reverse = str.eq(op, "--back-annotate")
+    let repair = str.eq(op, "--resolve-pcb")
     let subset = env.count() == 7 && str.eq(&exchange_arg(5), "--only")
-    if (preview && env.count() != 4) || (probe && env.count() != 5) ||
+    if (repair && !subset) || (preview && env.count() != 4) || (probe && env.count() != 5) ||
         (!preview && !probe && env.count() != 5 && !subset) {
         exchange_help()
         return 2
@@ -119,7 +156,12 @@ fn exchange_board(op: &[u8]) -> u8 {
         print_eco(&p)
         return 0
     }
-    let dest = exchange_arg(4)
+    var dest = exchange_arg(4)
+    if !reverse && !probe && !pcb_destination(&mut dest) {
+        fmt.println("Choose a shorter PCB file name.")
+        return 2
+    }
+    if repair { return repair_links(&mut p, &mut s, &dest, &exchange_arg(6)) }
     if probe {
         if let Some(q) = ix.probe(&p, &s, &dest) {
             if let Some(src) = h.board_origin(&p.sources, q.part) {
@@ -174,7 +216,7 @@ fn exchange_board(op: &[u8]) -> u8 {
 }
 
 fn exchange_command(op: &[u8]) -> Option<u8> {
-    let board = str.eq(op, "--eco") || str.eq(op, "--apply-eco") || str.eq(op, "--back-annotate") || str.eq(op, "--cross-probe")
+    let board = str.eq(op, "--eco") || str.eq(op, "--resolve-pcb") || str.eq(op, "--apply-eco") || str.eq(op, "--back-annotate") || str.eq(op, "--cross-probe")
     let book = str.eq(op, "--import-kicad-project")
     let project_update = str.eq(op, "--update-kicad-project")
     let update = project_update || str.eq(op, "--update-kicad")
@@ -228,8 +270,12 @@ fn exchange_command(op: &[u8]) -> Option<u8> {
         return Some(2)
     }
     let input = exchange_arg(2)
-    let output = exchange_arg(3)
+    var output = exchange_arg(3)
     if create {
+        if !pcb_destination(&mut output) {
+            fmt.println("Choose a shorter PCB file name.")
+            return Some(2)
+        }
         var native = c.empty()
         var p = ix.plan()
         if !prepare_exchange(&mut p, &mut native, &input, "") {
@@ -246,7 +292,7 @@ fn exchange_command(op: &[u8]) -> Option<u8> {
             fmt.println("Cannot create board. {}", &result.message)
             return Some(1)
         }
-        fmt.println("Created {} with staged footprints and pad nets. Add board edges, placement and routing in KiCad.", &output)
+        fmt.println("Created {} with staged footprints and pad nets. Open it in RookCAD to arrange footprints, draw edges and route.", &output)
         return Some(0)
     }
     if book {

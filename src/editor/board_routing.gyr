@@ -16,11 +16,14 @@ pub const ROUTE_TUNE: u8 = 3
 pub struct BoardRouting {
     pub mode: u8, pub track: usize, pub gap: f64, pub length: f64,
     pub mate_net: usize, mate_length: f64,
+    pub editing: bool, pub field: u8, pub draft: pcb.Impedance,
+    pub coupled: bool, pub avoid: bool, pub place_via: bool,
     prior_width: f64, anchor: pv.XY, fixed: bool, goal: f64,
 }
 
 fn board_routing() -> BoardRouting {
     BoardRouting { mode: ROUTE_SINGLE, track: pv.NO, gap: 0.2, length: 0.0, mate_net: pv.NO, mate_length: 0.0,
+        editing: false, field: 0, draft: pcb.default_impedance(), coupled: false, avoid: false, place_via: false,
         prior_width: 0.0, anchor: pv.xy(0.0, 0.0), fixed: false, goal: 0.0 }
 }
 
@@ -33,12 +36,12 @@ fn board_route_stop(b: &mut BoardEditor) {
 }
 
 pub fn board_route_active(b: &BoardEditor) -> bool {
-    b.start != pv.NO || b.route.track != pv.NO
+    b.start != pv.NO || b.route.track != pv.NO || b.route.editing
 }
 
 fn board_route_boxes(controls: &mut BoardControls, b: &BoardEditor, left: f32) {
     board_box(controls, BOARD_ROUTE_MODE, left, 247.0, 216.0)
-    if board_route_active(b) && (b.route.mode == ROUTE_PAIR || b.route.mode == ROUTE_TUNE) {
+    if b.route.editing || (board_route_active(b) && (b.route.mode == ROUTE_PAIR || b.route.mode == ROUTE_TUNE)) {
         board_box(controls, BOARD_ROUTE_LESS, left + 152.0, 322.0, 30.0)
         board_box(controls, BOARD_ROUTE_MORE, left + 186.0, 322.0, 30.0)
     }
@@ -53,6 +56,7 @@ fn board_route_minimum(b: &BoardEditor) -> f64 {
 
 fn board_route_start(e: &mut BoardWindow) {
     let b = &mut e.layout
+    if b.route.editing { return }
     if b.target == pv.NO || !pcb.can_route(&b.design.map.pads[b.target], b.layer) {
         board_note(e, "Start on a connected pad on the active copper layer.")
         return
@@ -78,6 +82,7 @@ fn board_route_start(e: &mut BoardWindow) {
         b.width = pcb.pair_width(&b.design, net, width).max(board_route_minimum(b))
         b.route.gap = pcb.pair_gap(&b.design, net, gap).max(pcb.pair_clearance(&b.design, net, mate))
     }
+    board_impedance_refresh(e)
 }
 
 fn board_cycle_mode(e: &mut BoardWindow, reverse: bool) {
@@ -117,21 +122,48 @@ fn board_route_adjust(e: &mut BoardWindow, increase: bool, coarse: bool) {
         b.route.fixed = true
     }
     b.message.clear()
+    board_impedance_refresh(e)
 }
 
 fn board_route_action(e: &mut BoardWindow, code: u8) -> bool {
     let b = &mut e.layout
+    if b.route.editing {
+        if code == BOARD_ROUTE_MODE { b.route.field = (b.route.field + 1) % 5 }
+        else if code == BOARD_ROUTE_LESS || code == BOARD_ROUTE_MORE {
+            board_impedance_change(b, code == BOARD_ROUTE_MORE, false, false)
+        }
+        return true
+    }
     if code == BOARD_ROUTE_MODE { board_cycle_mode(e, false)
         return true }
     if code == BOARD_ROUTE_LESS || code == BOARD_ROUTE_MORE {
         board_route_adjust(e, code == BOARD_ROUTE_MORE, false)
         return true
     }
-    if b.route.mode == ROUTE_SINGLE || !board_route_active(b) { return false }
+    if !board_route_active(b) { return false }
+    if code == BOARD_WIDTH && b.start != pv.NO && board_ohms(b) > 0.0 {
+        board_note(e, "Width follows the impedance target. Use I before starting a route.")
+        return true
+    }
+    if code == BOARD_UNDO && (b.route.mode == ROUTE_SHOVE || b.route.mode == ROUTE_SINGLE) {
+        board_retract(b)
+        board_impedance_refresh(e)
+        return true
+    }
+    if b.route.mode == ROUTE_SINGLE { return false }
     if code == BOARD_UNDO { board_stop(b)
         return true }
-    if code == BOARD_VIA { board_note(e, "Switch to Single track to add vias.")
+    if code == BOARD_VIA && b.route.mode == ROUTE_SHOVE {
+        b.route.place_via = !b.route.place_via
+        b.message.clear()
+        return true
+    }
+    if code == BOARD_VIA { board_note(e, "Use Single track or Push and shove to add vias.")
         return true }
+    if code == BOARD_TARGET && b.route.mode == ROUTE_SHOVE { return false }
+    if (code == BOARD_LAYER || code == BOARD_FRONT || code == BOARD_BACK) && b.route.mode != ROUTE_TUNE {
+        return false
+    }
     if code == BOARD_AIR || code == BOARD_GRID || code == BOARD_FIT ||
         (code == BOARD_WIDTH && b.route.mode != ROUTE_TUNE) { return false }
     board_note(e, "Finish this route or press Escape to cancel it first.")
@@ -140,18 +172,45 @@ fn board_route_action(e: &mut BoardWindow, code: u8) -> bool {
 
 fn board_route_key(e: &mut BoardWindow, key: Key, shift: bool) -> bool {
     let b = &mut e.layout
+    if board_impedance_key(e, key, shift) { return true }
     if key == Key.Tab { board_cycle_mode(e, shift)
         return true }
-    if b.route.mode == ROUTE_SINGLE || !board_route_active(b) { return false }
+    if b.route.mode == ROUTE_SHOVE && key == Key.A {
+        b.route.avoid = !b.route.avoid
+        b.message.clear()
+        return true
+    }
+    if b.route.mode == ROUTE_TUNE && key == Key.U {
+        b.route.coupled = !b.route.coupled
+        b.message.clear()
+        return true
+    }
+    if !board_route_active(b) { return false }
+    if key == Key.Backspace && (b.route.mode == ROUTE_SHOVE || b.route.mode == ROUTE_SINGLE) {
+        return board_route_action(e, BOARD_UNDO)
+    }
+    if b.route.mode == ROUTE_SINGLE { return false }
+    if b.route.mode == ROUTE_SHOVE {
+        if key == Key.B {
+            if !e.blocked && board_inside(e) { board_shove_press(e, true, false) }
+            return true
+        }
+        if key == Key.Return || key == Key.PadEnter {
+            if !e.blocked && board_via_end(b) { board_shove_press(e, false, true) }
+            return true
+        }
+        return false
+    }
     if key == Key.B { return board_route_action(e, BOARD_VIA) }
-    if b.route.mode == ROUTE_SHOVE { return false }
     if key == Key.LeftBracket || key == Key.RightBracket {
         board_route_adjust(e, key == Key.RightBracket, shift)
         return true
     }
     if b.route.track == pv.NO { return false }
     if key == Key.M {
-        if b.route.mate_length <= b.route.length {
+        if b.route.coupled {
+            board_note(e, "Use U to leave pair tuning before matching skew.")
+        } else if b.route.mate_length <= b.route.length {
             board_note(e, "Choose the shorter side of a differential pair to match its mate.")
         } else {
             b.route.goal = b.route.mate_length
@@ -195,17 +254,23 @@ fn board_tune_start(e: &mut BoardWindow) {
 pub fn board_route_preview(e: &BoardWindow) -> pcb.Routing {
     let b = &e.layout
     if b.route.mode == ROUTE_TUNE {
-        return pcb.tune_plan(&b.design, b.route.track, board_route_goal(e), b.flip)
+        if b.route.coupled { return pcb.pair_tune_plan(&b.design, b.route.track, board_route_goal(e), b.flip, Some(&b.checks)) }
+        return pcb.tune_plan(&b.design, b.route.track, board_route_goal(e), b.flip, Some(&b.checks))
     }
     let end = board_endpoint(e)
     if b.route.mode == ROUTE_PAIR {
-        return pcb.pair_plan(&b.design, b.start, b.target, end, b.layer, b.width, b.route.gap, b.flip)
+        return pcb.pair_plan(&b.design, b.start, b.target, end, b.layer, b.width, b.route.gap, b.flip, Some(&b.checks))
     }
-    pcb.shove_plan(&b.design, b.start, b.target, end, b.layer, b.width, b.flip)
+    board_shove_preview(e, b.route.place_via, false)
 }
 
 fn board_advanced_press(e: &mut BoardWindow) {
     let b = &mut e.layout
+    if b.route.editing { return }
+    if b.route.mode == ROUTE_SHOVE {
+        board_shove_press(e, b.route.place_via, false)
+        return
+    }
     if b.route.mode == ROUTE_TUNE && b.route.track == pv.NO { board_tune_start(e)
         return }
     if b.route.mode != ROUTE_TUNE && b.target == pv.NO {

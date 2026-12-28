@@ -1,0 +1,162 @@
+use editor as ed
+use editor.{Editor, BoardWindow}
+use project
+use board_output as jobs
+use fabrication
+use win
+use presentation
+use os.sys
+use os.path
+use str
+use fmt
+use win.{Event, Key}
+use interchange.preview as pv
+
+fn board_menu(e: &mut Editor, r: &mut project.Recovery, b: &mut BoardWindow, output: &mut jobs.Job, id: u32) {
+    let v = &mut b.layout
+    if v.space.active {
+        if id == ed.MENU_BOARD + ed.BOARD_3D as u32 || id == ed.MENU_CLOSE {
+            let _ = ed.board_event(b, Event.KeyDown { key: Key.Escape, mods: win.NO_MODS, repeat: false })
+        }
+        return
+    }
+    if v.rules.active || v.drag || v.pan || v.edit.active != 0 || v.vertex != pv.NO { return }
+    if id == ed.FIT as u32 || id == ed.FRAME as u32 {
+        let _ = ed.board_action(b, if id == ed.FIT as u32 { ed.BOARD_FIT } else { ed.BOARD_FRAME })
+        return
+    }
+    if id > ed.MENU_BOARD && id <= ed.MENU_BOARD + ed.BOARD_STACK as u32 {
+        let code = ed.board_action(b, (id - ed.MENU_BOARD) as u8)
+        if code == ed.BOARD_FABRICATE { layout_output(b, code, output) }
+        return
+    }
+    if id == ed.MENU_VIA_SPAN || id == ed.MENU_ROUND || id == ed.MENU_CLEAN {
+        var mods = win.NO_MODS
+        mods.shift = id == ed.MENU_VIA_SPAN
+        let key = if mods.shift { Key.B } else if id == ed.MENU_ROUND { Key.C } else { Key.K }
+        let _ = ed.board_event(b, Event.KeyDown { key: key, mods: mods, repeat: false })
+        return
+    }
+    if ed.board_route_active(v) || v.points.len() > 0 {
+        ed.board_note(b, "Finish the current edit or press Escape first.")
+        return
+    }
+    if id == ed.REVIEW_PCB as u32 || id == ed.MENU_FOCUS {
+        if v.design.dirty { save_layout(b) }
+        if v.design.dirty { return }
+        if sync_focus_schematic(e, r, b, id == ed.REVIEW_PCB as u32) { v.active = false }
+        else { ed.board_note(b, &e.note) }
+    } else if id == ed.MENU_EXPORT_BOARD { save_layout(b, true) }
+    else if id >= ed.MENU_LAYERS + 2 && id <= ed.MENU_LAYERS + 32 {
+        ed.board_stack(b, (id - ed.MENU_LAYERS) as u8, v.design.map.thickness)
+    } else if id > ed.MENU_THICKNESS && id <= ed.MENU_THICKNESS + 20 {
+        ed.board_stack(b, v.design.map.layers, (id - ed.MENU_THICKNESS) as f64 / 10.0)
+    } else if id == ed.MENU_WEB_VIEW { layout_output(b, ed.BOARD_3D, output) }
+    else if id == ed.MENU_ASSEMBLY || id == ed.MENU_PROTOTYPE || id == ed.MENU_PANEL {
+        let preset = if id == ed.MENU_ASSEMBLY { fabrication.ASSEMBLY } else if id == ed.MENU_PROTOTYPE { fabrication.PROTOTYPE } else { fabrication.STANDARD }
+        layout_output(b, ed.BOARD_FABRICATE, output, preset, id == ed.MENU_PANEL)
+    } else { ed.board_note(b, "Close the PCB layout to work on the schematic.") }
+}
+
+fn desktop_event(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, ev: Event,
+    b: &mut BoardWindow, output: &mut jobs.Job) -> Option<Event> {
+    let id = match ev {
+        Event.Menu(id) => id,
+        Event.KeyDown { key, mods, repeat } => {
+            if b.layout.active && (mods.ctrl || mods.cmd) && mods.shift && (key == Key.F || key == Key.R) && !repeat {
+                if key == Key.F { ed.MENU_FOCUS } else { ed.REVIEW_PCB as u32 }
+            } else { return Some(ev) }
+        }
+        _ => return Some(ev),
+    }
+    if presentation.review_command(w, id == ed.MENU_CLOSE) { return None }
+    if id == ed.MENU_FULLSCREEN { win.set_fullscreen(w, !win.is_fullscreen(w))
+        return None }
+    if id == ed.MENU_MINIMIZE || id == ed.MENU_ZOOM { presentation.window_action(id == ed.MENU_ZOOM)
+        return None }
+    if id == ed.MENU_GUIDE {
+        let _ = win.confirm("PCB Editing Shortcuts", "Shift-click or drag to select several items. Option-drag a track to stretch it.\n\nX starts routing. L changes layer. Shift-L cycles via destinations. Shift-B toggles blind and buried vias. B places a via.\n\n3 shows the assembly. Escape returns to the layout.", "OK", "Close")
+        return None
+    }
+    if id == ed.MENU_CLOSE && b.layout.active && b.layout.rules.active {
+        return Some(Event.KeyDown { key: Key.Escape, mods: win.NO_MODS, repeat: false })
+    }
+    if id == ed.MENU_CLOSE && !b.layout.active && !ed.component_active(e) && !e.designer.active {
+        if e.menu != 0 || e.edit { return Some(Event.KeyDown { key: Key.Escape, mods: win.NO_MODS, repeat: false }) }
+        return Some(Event.Close)
+    }
+    if b.layout.active && b.layout.space.active {
+        if id == ed.MENU_ENCLOSURE || id == ed.FIT as u32 || id == ed.PLUS as u32 || id == ed.MINUS as u32 {
+            let key = if id == ed.MENU_ENCLOSURE { Key.E } else if id == ed.FIT as u32 { Key.Home }
+                else if id == ed.PLUS as u32 { Key.Equal } else { Key.Minus }
+            return Some(Event.KeyDown { key: key, mods: win.NO_MODS, repeat: false })
+        }
+    }
+    if !b.layout.active && !e.edit && !e.designer.active && !ed.component_active(e) &&
+        (e.menu == ed.FILE_MENU || (e.menu == ed.PROJECT && e.hierarchy.form == 0)) { e.menu = 0 }
+    if let Some(key) = ed.menu_shortcut(id) { return Some(key) }
+    if b.layout.active { board_menu(e, r, b, output, id)
+        return None }
+    if id == ed.MENU_EXPORT_LIBRARY && e.designer.active { symbol_export_kicad(e)
+        return None }
+    if e.verifying || e.dragging || e.designer.active || ed.component_active(e) { return None }
+    if id == ed.MENU_IMPORT_LIBRARY { symbol_design_command(e, ed.SYMBOL_OPEN, true)
+        return None }
+    if id == ed.MENU_IMPORT_BOARD || id == ed.OPEN_BOARD as u32 {
+        if e.menu == 0 || e.menu == ed.REVIEW_PCB || e.menu == ed.FILE_MENU { choose_layout(e, r) }
+        return None
+    }
+    if id > 255 {
+        ed.note(e, "Open a PCB layout first.")
+        return None
+    }
+    if e.menu == ed.PROJECT && e.hierarchy.form != 0 { return None }
+    if e.menu != 0 && e.menu != ed.FILE_MENU && e.menu != ed.PROJECT && e.menu != ed.COMMANDS { return None }
+    if e.edit { ed.finish_field(e)
+        if e.edit { return None } }
+    if e.menu != ed.PROJECT { e.menu = 0 }
+    var code = id as u8
+    if e.hierarchy.manifest.len() > 0 {
+        if code == ed.CREATE_PCB { code = ed.PROJECT_PCB }
+        if code == ed.REVIEW_PCB { code = ed.PROJECT_ECO }
+    }
+    run_command(e, r, code)
+    None
+}
+
+// Avoid allocating NSStrings and walking the menu on every pointer event.
+struct DesktopChrome { context: u8, name: [u8; ..4096], dirty: bool, model: bool }
+fn desktop_chrome() -> DesktopChrome { DesktopChrome { context: 255, name: [], dirty: false, model: false } }
+
+fn update_chrome(c: &mut DesktopChrome, w: &win.Window, e: &Editor, b: &BoardWindow) {
+    let active = b.layout.active
+    let model = active && b.layout.space.active
+    let context = if model { ed.MENU_MODEL }
+        else if active { if b.layout.rules.active { ed.MENU_DIALOG } else { ed.MENU_LAYOUT } }
+        else if e.designer.active { ed.MENU_DESIGNER }
+        else if ed.component_active(e) || e.edit { ed.MENU_FIELDS }
+        else if e.menu == ed.REVIEW_PCB { ed.MENU_REVIEW }
+        else if e.menu != 0 && e.menu != ed.FILE_MENU && (e.menu != ed.PROJECT || e.hierarchy.form != 0) { ed.MENU_DIALOG }
+        else { ed.MENU_SHEET }
+    let dirty = if active { b.layout.design.dirty } else if e.designer.active { ed.design_dirty(&e.designer) } else { ed.dirty(e) }
+    let name: &[u8] = if active { &b.layout.design.path } else if e.designer.active { &e.designer.path } else { &e.path }
+    if c.context != context && sys.DARWIN_SA {
+        var enabled: [bool; 640] = [false; 640]
+        for i in 0..640 { enabled[i] = ed.menu_available(i as u32, context) }
+        presentation.menu_state(&enabled)
+    }
+    if c.context != context || c.model != model || c.dirty != dirty || !str.eq(&c.name, name) {
+        c.context = context
+        c.model = model
+        c.dirty = dirty
+        c.name.clear()
+        c.name.extend(name)
+        let view: &[u8] = if model { " · 3D" } else { "" }
+        let state: &[u8] = if dirty && !sys.DARWIN_SA { " — Edited" } else { "" }
+        let title = fmt.text(n = 4224, "{}{}{} — RookCAD", path.basename(name), view, state)
+        if name.len() > 0 { win.set_title(w, fmt.bytes(&title)) }
+        else if e.designer.active { win.set_title(w, "Untitled Symbol — RookCAD") }
+        else { win.set_title(w, if active { "Recovered PCB — RookCAD" } else if dirty { "Untitled — Edited — RookCAD" } else { "RookCAD" }) }
+        presentation.document_state(w, name, dirty)
+    }
+}

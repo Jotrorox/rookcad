@@ -4,6 +4,10 @@ use editor.{Editor, BoardWindow}
 use pcb
 use board_output as jobs
 use project
+use fabrication
+use presentation
+use os.path as paths
+use interchange as ix
 use win
 use str
 use fmt
@@ -31,38 +35,43 @@ fn open_layout(b: &mut BoardWindow, e: &mut Editor, path: &[u8]) -> bool {
     b.mx = e.mx
     b.my = e.my
     ed.board_begin(b)
+    sync_select_layout(e, b)
     true
 }
 
 fn choose_layout(e: &mut Editor, r: &mut project.Recovery) {
     project.flush(r, e)
     if e.menu == ed.REVIEW_PCB && !e.exchange.creating && e.exchange.path.len() > 0 {
+        ed.remember_board_selection(e)
         e.board_path = e.exchange.path
         e.menu = 0
         return
     }
     var buf: [u8; 2048] = undefined
-    let n = win.open_file_dialog("Open KiCad PCB layout", &mut buf)
+    let n = win.open_file_dialog("Open PCB Layout", &mut buf)
     if n > 0 {
         e.board_path.clear()
         e.board_path.extend(&buf[0..n])
     }
 }
 
-fn save_layout(e: &mut BoardWindow) {
+fn save_layout(e: &mut BoardWindow, legacy: bool = false) {
     var buf: [u8; 2048] = undefined
-    let n = win.save_file_dialog("Save PCB layout to a new file", "Layout.kicad_pcb", &mut buf)
+    let n = if legacy { win.save_file_dialog("Export KiCad Board", "Layout.kicad_pcb", &mut buf) }
+        else { win.save_file_dialog("Save PCB Copy", "Layout.rookpcb", &mut buf) }
     if n == 0 { return }
     var path: [u8; ..2048] = []
     path.extend(&buf[0..n])
-    let suffix = ".kicad_pcb"
-    if !str.ends_with(&path, suffix) {
+    let suffix: &[u8] = if legacy { ".kicad_pcb" } else { ".rookpcb" }
+    if path.len() < suffix.len() || !str.eq_ignore_case(&path[path.len() - suffix.len()..path.len()], suffix) {
         if path.len() + suffix.len() > 2048 { ed.board_note(e, "Choose a shorter file name.")
             return }
         path.extend(suffix)
     }
-    if pcb.save(&mut e.layout.design, &path) {
-        ed.board_note(e, "Saved PCB copy. Run the full design checks in KiCad.")
+    let saved = if legacy { pcb.save_copy(&mut e.layout.design, &path) } else { pcb.save(&mut e.layout.design, &path) }
+    if saved {
+        if !legacy { ed.board_recovery_clean(e) }
+        ed.board_note(e, if legacy { "Exported KiCad board. Routing preferences stay in your RookCAD document." } else { "Saved PCB and design rules." })
     } else {
         let why = e.layout.design.error
         ed.board_note(e, &why)
@@ -74,9 +83,8 @@ fn discard_layout(e: &BoardWindow) -> bool {
         "Use Save copy to keep your placement and routing changes.", "Discard PCB edits", "Keep editing")
 }
 
-// Both exporters read a saved KiCad project. Never silently send an older
-// revision to the fabrication tools or a viewer after an edit or undo.
-fn layout_output(e: &mut BoardWindow, code: u8, job: &mut jobs.Job) {
+// Exporters use an explicit saved revision. The embedded viewer uses the live layout.
+fn layout_output(e: &mut BoardWindow, code: u8, job: &mut jobs.Job, preset: u8 = 0, panel: bool = false) {
     if jobs.busy(job) {
         ed.board_note(e, "A PCB export is already running.")
         return
@@ -97,7 +105,14 @@ fn layout_output(e: &mut BoardWindow, code: u8, job: &mut jobs.Job) {
             return }
         path.extend(".html")
     }
-    if jobs.start(job, &e.layout.design.path, &path, view) {
+    var options = fabrication.defaults()
+    options.preset = preset
+    if panel { options.cols = 2
+        options.rows = 2 }
+    let revision = pcb.revision(&e.layout.design)
+    if revision == 0 { ed.board_note(e, "Save the layout before exporting.")
+        return }
+    if jobs.start_options(job, &e.layout.design.path, &path, view, options, revision) {
         e.layout.exporting = code
         ed.board_note(e, if view { "Building the 3D view…" } else { "Checking the board and exporting fabrication files…" })
     } else { ed.board_note(e, "Cannot start the PCB export worker.") }
@@ -109,7 +124,12 @@ fn layout_output_tick(job: &mut jobs.Job, board: &mut BoardWindow, e: &mut Edito
         board.layout.exporting = 0
         var message = result.problem
         if message.len() == 0 {
-            if !job.view { message.extend("Wrote fabrication.zip and placement files. Review drc.json before ordering.") }
+            if !job.view {
+                var preview: [u8; >..] = []
+                paths.join(&mut preview, &job.target, "preview.html")
+                if presentation.review_plots(&preview) { message.extend("Export complete. Review the plots, drills and placements before ordering.") }
+                else { message.extend("Export complete. Open preview.html in the fabrication folder to review the plots.") }
+            }
             else if launch_3d_view(&job.target) { message.extend("Opened the 3D assembly in your browser.") }
             else { message.extend("3D view saved. Open the HTML file in a WebGL 2 browser.") }
         }
@@ -129,9 +149,21 @@ fn layout_input(e: &mut BoardWindow, event: win.Event, job: &mut jobs.Job) -> bo
             _ => return false,
         }
     }
-    if code == ed.BOARD_SAVE { save_layout(e) }
-    if code == ed.BOARD_FABRICATE || code == ed.BOARD_3D { layout_output(e, code, job) }
+    if code == ed.BOARD_SAVE {
+        var current = false
+        if let win.Event.KeyDown { mods, .. } = event { current = !mods.shift && ix.native_pcb(&e.layout.design.path) }
+        if !current { save_layout(e) }
+        else if pcb.save_current(&mut e.layout.design) {
+            ed.board_recovery_clean(e)
+            ed.board_note(e, "Saved PCB and design rules.")
+        } else {
+            let why = e.layout.design.error
+            ed.board_note(e, &why)
+        }
+    }
+    if code == ed.BOARD_FABRICATE { layout_output(e, code, job) }
     if code == ed.BOARD_CLOSE && discard_layout(e) {
+        ed.board_recovery_clean(e)
         e.layout.active = false
     }
     true
@@ -141,7 +173,7 @@ fn layout_input(e: &mut BoardWindow, event: win.Event, job: &mut jobs.Job) -> bo
 // geometry must not be reported as a clean check.
 fn check_layout() -> u8 {
     if env.count() != 3 || env.arg_len(2).unwrap_or(0) > 2048 {
-        fmt.println("Expected --board-check BOARD.kicad_pcb")
+        fmt.println("Expected --board-check BOARD")
         return 2
     }
     var d = pcb.design()
@@ -155,6 +187,34 @@ fn check_layout() -> u8 {
     for item in &report.issues {
         fmt.println("  {:.3}, {:.3} mm    {}", item.at.x, item.at.y, item.reason)
     }
-    if report.partial { fmt.println("Partial layout check. Run KiCad DRC for complete verification.") }
+    if report.partial { fmt.println("Partial layout check. Some geometry or rules could not be verified.") }
     if report.issues.len() > 0 || report.air.len() > 0 || report.partial { 1 } else { 0 }
+}
+
+fn save_board_cli() -> u8 {
+    if env.count() < 4 || env.count() > 6 || env.arg_len(2).unwrap_or(0) > 2048 || env.arg_len(3).unwrap_or(0) > 2048 {
+        fmt.println("Expected --save-board BOARD NEW.rookpcb [LAYERS [THICKNESS_MM]]")
+        return 2
+    }
+    let path = exchange_arg(3)
+    let n = path.len()
+    if !ix.native_pcb(&path) && (n <= 10 || !str.eq_ignore_case(&path[n - 10..n], ".kicad_pcb")) {
+        fmt.println("Choose a new .rookpcb or .kicad_pcb file.")
+        return 2
+    }
+    var d = pcb.design()
+    if !pcb.load(&mut d, &exchange_arg(2)) { fmt.println("{}", &d.error)
+        return 2 }
+    if env.count() >= 5 {
+        let count = str.parse_u32(&exchange_arg(4)).unwrap_or(0)
+        let mm = if env.count() == 6 { str.parse_f64(&exchange_arg(5)).unwrap_or(0.0) } else { d.map.thickness }
+        if count > 32 || !pcb.set_stack(&mut d, count as u8, mm) {
+            fmt.println("Cannot apply layer stack. {}", &d.error)
+            return 2
+        }
+    }
+    if !pcb.save(&mut d, &path) { fmt.println("{}", &d.error)
+        return 2 }
+    fmt.println("Saved {} with {} copper layers, {:.3} mm thickness.", &path, d.map.layers, d.map.thickness)
+    0
 }

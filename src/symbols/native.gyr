@@ -1,0 +1,177 @@
+use sexpr as sx
+use str
+use fmt
+
+// The native library uses the ordinary index, search, preview and
+// placement path. A synthetic source distinguishes it from user files.
+// Regenerate only the selected definition when the browser requests it.
+pub const NATIVE_SYMBOL_PATH = "rookcad://symbols/RookCAD.rooksym"
+const NATIVE_COUNT: usize = 14
+
+fn starter(s: &mut Symbol, name: &[u8], prefix: &[u8], value: &[u8], description: &[u8], package: &[u8]) {
+    s.name.extend(name)
+    s.prefix.extend(prefix)
+    s.value.extend(if value.len() > 0 { value } else { name })
+    s.description.extend(description)
+    s.footprint.extend(package)
+}
+
+fn native_info(s: &mut Symbol, i: usize) {
+    match i {
+        0 => starter(s, "R", "R", "10k", "Resistor, 0603", "Resistor_SMD:R_0603_1608Metric"),
+        1 => starter(s, "C", "C", "100n", "Ceramic capacitor, 0603", "Capacitor_SMD:C_0603_1608Metric"),
+        2 => starter(s, "LED", "D", "", "Light emitting diode, cathode on pin 1", "LED_SMD:LED_0603_1608Metric"),
+        3 => starter(s, "Crystal", "Y", "8MHz", "Quartz crystal, HC49-U", "Crystal:Crystal_HC49-U_Vertical"),
+        4 => starter(s, "SW_Push", "SW", "", "Normally open push button", "Button_Switch_SMD:SW_SPST_B3U-1000P"),
+        5 => starter(s, "AMS1117-3.3", "U", "", "Fixed 3.3 V regulator", "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
+        6 => starter(s, "W25Q32JVSS", "U", "", "32 Mbit SPI flash memory", "Package_SO:SOIC-8_5.3x5.3mm_P1.27mm"),
+        7 => starter(s, "STM32F405RGTx", "U", "", "STM32F4 microcontroller, 64 pins", "Package_QFP:LQFP-64_10x10mm_P0.5mm"),
+        8 => starter(s, "USB_C_Receptacle_USB2.0_16P", "J", "", "USB-C 16-pin receptacle, HRO TYPE-C-31-M-12",
+            "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"),
+        _ => {
+            let count = i - 7
+            var name: [u8; 32] = undefined
+            var id: [u8; 96] = undefined
+            let n = fmt.write(&mut name, "Conn_01x0{}_Pin", count).unwrap()
+            let k = fmt.write(&mut id, "Connector_PinHeader_2.54mm:PinHeader_1x0{}_P2.54mm_Vertical", count).unwrap()
+            starter(s, &name[0..n], "J", "", "Single-row vertical header, 2.54 mm pitch", &id[0..k])
+        }
+    }
+}
+
+fn index_native(c: &mut Catalog, library: usize) -> bool {
+    for i in 0..NATIVE_COUNT {
+        var s = empty()
+        native_info(&mut s, i)
+        if !push_entry(c, Entry { library: library, name: s.name, value: s.value,
+            description: s.description, keywords: [], footprint: s.footprint, units: 1, styles: 1,
+            power: false, start: 0, end: 0, parent: sx.NONE }) { return false }
+    }
+    true
+}
+
+fn native_pin(s: &mut Symbol, number: &[u8], name: &[u8], role: u8, at: Point, length: i64, angle: u16) -> bool {
+    var p = Pin { at: at, number: [], name: [], length: length, angle: angle, role: role, shape: LINE, hidden: false }
+    p.name.extend(name)
+    numbered_pin(s, &p, number)
+}
+
+// Leads terminate on a 1.27 mm grid. All dimensions below are nanometres.
+fn two_terminal(s: &mut Symbol, i: usize) -> bool {
+    s.show_names = false
+    s.show_numbers = false
+    let gap: i64 = if i == 1 { 400000 } else if i == 0 { 2 * GRID } else { GRID }
+    if !native_pin(s, "1", if i == 2 { "K" } else { "" }, PASSIVE, point(-4 * GRID, 0), 4 * GRID - gap, 0) ||
+        !native_pin(s, "2", if i == 2 { "A" } else { "" }, PASSIVE, point(4 * GRID, 0), 4 * GRID - gap, 180) { return false }
+    if i == 0 { return rectangle(s, point(-gap, -900000), point(gap, 900000), 200000) }
+    if i == 4 {
+        return circle(s, point(-gap, 0), 240000, NORMAL) && circle(s, point(gap, 0), 240000, NORMAL) &&
+            line(s, point(-gap, -500000), point(gap, -500000), 200000) &&
+            line(s, point(0, -500000), point(0, -1550000), 200000)
+    }
+    if !line(s, point(-gap, -GRID), point(-gap, GRID), 240000) ||
+        !line(s, point(gap, -GRID), point(gap, GRID), 240000) { return false }
+    if i == 1 { return true }
+    if i == 3 { return rectangle(s, point(-750000, -1800000), point(750000, 1800000), NORMAL) }
+    if !line(s, point(-gap, 0), point(gap, GRID), NORMAL) ||
+        !line(s, point(-gap, 0), point(gap, -GRID), NORMAL) { return false }
+    for j in 0..2 {
+        let x = 500000 + j as i64 * 950000
+        let peak = point(x, -2900000)
+        if !line(s, point(x - 1000000, -1700000), peak, NORMAL) ||
+            !line(s, peak, point(x - 520000, -2750000), NORMAL) ||
+            !line(s, peak, point(x - 50000, -2350000), NORMAL) { return false }
+    }
+    true
+}
+
+fn side_contact(s: &mut Symbol, number: &[u8], name: &[u8], role: u8, x: i64, y: i64) -> bool {
+    let edge = if x < 0 { x - 2 } else { x + 2 }
+    native_pin(s, number, name, role, point(edge * GRID, y * GRID), 2 * GRID, if x < 0 { 0 } else { 180 })
+}
+
+fn numbered_contact(s: &mut Symbol, n: usize, name: &[u8], role: u8, x: i64, y: i64) -> bool {
+    var number: [u8; 8] = undefined
+    let k = fmt.write(&mut number, "{}", n).unwrap()
+    side_contact(s, &number[0..k], name, role, x, y)
+}
+
+fn controller(s: &mut Symbol) -> bool {
+    // Pin identities follow the project's 64-pin controller fixture. Keep
+    // both supply returns explicit so a new schematic can wire them freely.
+    let names: [&[u8]; 64] = [
+        "VBAT", "PC13", "PC14", "PC15", "PH0", "PH1", "NRST", "PC0",
+        "PC1", "PC2", "PC3", "VSSA", "VDDA", "PA0", "PA1", "PA2",
+        "PA3", "VSS", "VDD", "PA4", "PA5", "PA6", "PA7", "PC4",
+        "PC5", "PB0", "PB1", "PB2", "PB10", "PB11", "VCAP_1", "VDD",
+        "PB12", "PB13", "PB14", "PB15", "PC6", "PC7", "PC8", "PC9",
+        "PA8", "PA9", "PA10", "PA11", "PA12", "PA13", "VCAP_2", "VDD",
+        "PA14", "PA15", "PC10", "PC11", "PC12", "PD2", "PB3", "PB4",
+        "PB5", "PB6", "PB7", "BOOT0", "PB8", "PB9", "VSS", "VDD",
+    ]
+    if !rectangle(s, point(-9 * GRID, -33 * GRID), point(9 * GRID, 33 * GRID), 200000) { return false }
+    for i in 0..names.len() {
+        let role = match i + 1 {
+            1 | 12 | 13 | 18 | 19 | 32 | 48 | 63 | 64 => SUPPLY,
+            7 | 60 => INPUT,
+            31 | 47 => SOURCE,
+            _ => BIDIR,
+        }
+        let y = if i < 32 { i as i64 * 2 - 31 } else { 95 - i as i64 * 2 }
+        if !numbered_contact(s, i + 1, names[i], role, if i < 32 { -9 } else { 9 }, y) { return false }
+    }
+    true
+}
+
+fn connector_usb(s: &mut Symbol) -> bool {
+    let numbers: [&[u8]; 8] = ["A5", "B5", "A6", "B6", "A7", "B7", "A8", "B8"]
+    let names: [&[u8]; 8] = ["CC1", "CC2", "D+", "D+", "D-", "D-", "SBU1", "SBU2"]
+    if !rectangle(s, point(-7 * GRID, -9 * GRID), point(7 * GRID, 9 * GRID), 200000) ||
+        !side_contact(s, "[A4,A9,B4,B9]", "VBUS", PASSIVE, -7, -7) ||
+        !side_contact(s, "[A1,A12,B1,B12]", "GND", PASSIVE, -7, 5) ||
+        !side_contact(s, "SH", "SHIELD", PASSIVE, -7, 7) { return false }
+    for i in 0..numbers.len() {
+        if !side_contact(s, numbers[i], names[i], BIDIR, 7, i as i64 * 2 - 7) { return false }
+    }
+    true
+}
+
+fn native_geometry(s: &mut Symbol, i: usize) -> bool {
+    if i < 5 { return two_terminal(s, i) }
+    if i == 5 {
+        return rectangle(s, point(-4 * GRID, -2 * GRID), point(4 * GRID, 2 * GRID), 200000) &&
+            native_pin(s, "1", "GND", SUPPLY, point(0, 4 * GRID), 2 * GRID, 90) &&
+            side_contact(s, "2", "VO", SOURCE, 4, -1) && side_contact(s, "3", "VI", SUPPLY, -4, -1)
+    }
+    if i == 6 {
+        let names: [&[u8]; 8] = ["CS#", "DO/IO1", "WP#/IO2", "GND", "DI/IO0", "CLK", "HOLD#/IO3", "VCC"]
+        let roles: [u8; 8] = [INPUT, BIDIR, BIDIR, SUPPLY, BIDIR, INPUT, BIDIR, SUPPLY]
+        if !rectangle(s, point(-8 * GRID, -5 * GRID), point(8 * GRID, 5 * GRID), 200000) { return false }
+        for j in 0..names.len() {
+            let y = if j < 4 { j as i64 * 2 - 3 } else { 11 - j as i64 * 2 }
+            if !numbered_contact(s, j + 1, names[j], roles[j], if j < 4 { -8 } else { 8 }, y) { return false }
+        }
+        return true
+    }
+    if i == 7 { return controller(s) }
+    if i == 8 { return connector_usb(s) }
+    let count = i - 7
+    let h = count as i64 * GRID
+    s.show_names = false
+    if !rectangle(s, point(-GRID, -h), point(GRID, h), NORMAL) { return false }
+    for j in 0..count {
+        let y = 2 * j as i64 + 1 - count as i64
+        if !numbered_contact(s, j + 1, "", PASSIVE, -1, y) || !circle(s, point(0, y * GRID), 400000, NORMAL) { return false }
+    }
+    true
+}
+
+fn load_native(dst: &mut Symbol, name: &[u8], unit: u16, style: u16) -> bool {
+    if unit != 1 || style != 1 { return false }
+    for i in 0..NATIVE_COUNT {
+        var s = empty()
+        native_info(&mut s, i)
+        if str.eq(name, &s.name) { return native_geometry(&mut s, i) && finish(&mut s) && copy(dst, &s) }
+    }
+    false
+}

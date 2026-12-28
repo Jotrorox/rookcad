@@ -1,0 +1,110 @@
+use interchange.preview as pv
+use sexpr as sx
+use math.scalar64 as math
+use str
+
+// A small, single-stroke alphabet keeps reference printing independent of
+// the desktop's fonts. Digits index a 3 by 3 grid, spaces lift the pen.
+fn lettering(ch: u8) -> &[u8] {
+    match str.upper(ch) {
+        b'0' => "02860", b'1' => "317 68", b'2' => "025368", b'3' => "0286 35",
+        b'4' => "035 28", b'5' => "203586", b'6' => "206853", b'7' => "026",
+        b'8' => "02860 35", b'9' => "682035", b'A' => "6028 35", b'B' => "6024386",
+        b'C' => "2068", b'D' => "601576", b'E' => "2068 35", b'F' => "602 35",
+        b'G' => "206854", b'H' => "06 28 35", b'I' => "02 17 68", b'J' => "02863",
+        b'K' => "06 238", b'L' => "068", b'M' => "60428", b'N' => "6082",
+        b'O' => "02860", b'P' => "60253", b'Q' => "02860 48", b'R' => "60253 48",
+        b'S' => "203586", b'T' => "02 17", b'U' => "0682", b'V' => "072",
+        b'W' => "06482", b'X' => "08 26", b'Y' => "042 47", b'Z' => "0268",
+        b'-' => "35", b'_' => "68", b'+' => "35 17", b'/' => "62", b'.' => "77",
+        b' ' => " ", b'=' => "35 68", b'(' => "137", b')' => "157", b':' => "11 77",
+        _ => "",
+    }
+}
+
+fn silk_point(j: &Job, item: Graphic, point: usize) -> Option<pv.XY> {
+    let x = sx.number(j.tree, point, 1).unwrap_or(100000.0)
+    let y = sx.number(j.tree, point, 2).unwrap_or(100000.0)
+    if x.abs() > 9900.0 || y.abs() > 9900.0 { return None }
+    if item.foot == pv.NO { return Some(pv.xy(x, y)) }
+    let f = &j.d.map.parts[item.foot]
+    Some(rotate(f.at, f.angle * math.PI_F64 / 180.0, x, y))
+}
+
+fn silk_text(a: &mut Artwork, j: &Job, g: Graphic) -> bool {
+    let t = j.tree
+    let at = sx.child(t, g.node, "at")
+    let origin = match silk_point(j, g, at) { Some(p) => p, None => return false }
+    let angle = sx.number(t, at, 3).unwrap_or(0.0) * math.PI_F64 / 180.0
+    let effects = sx.child(t, g.node, "effects")
+    let font = sx.child(t, effects, "font")
+    let size = sx.child(t, font, "size")
+    let height = sx.number(t, size, 1).unwrap_or(1.0)
+    let width = sx.number(t, size, 2).unwrap_or(height)
+    let stroke = dimension(t, font, "thickness", height / 7.0)
+    let align = sx.child(t, effects, "justify")
+    let sign: f64 = if has(t, align, "mirror") { -1.0 } else { 1.0 }
+    let text = sx.arg(t, g.node, if g.foot == pv.NO { 1 } else { 2 })
+    if text.len() > 256 || !(height > 0.0 && height < 100.0 && width > 0.0 && width < 100.0) ||
+        stroke <= 0.0 || stroke > width.min(height) * 0.45 || angle.abs() > 1000.0 { return false }
+    let first: f64 = if has(t, align, "left") { 0.0 } else if has(t, align, "right") { text.len() as f64 }
+        else { text.len() as f64 * 0.5 }
+    let top: f64 = if has(t, align, "top") { 0.0 } else if has(t, align, "bottom") { -height } else { -height * 0.5 }
+    for i in 0..text.len() {
+        let path = lettering(text[i])
+        if path.len() == 0 { return false }
+        var previous: Option<pv.XY> = None
+        for code in path {
+            if code == b' ' { previous = None
+                continue }
+            let n = code - b'0'
+            let x = sign * width * (i as f64 - first + 0.16 + (n % 3) as f64 * 0.34)
+            let y = top + height * (n / 3) as f64 * 0.5
+            let p = rotate(origin, angle, x, y)
+            if let Some(q) = previous { line(a, q, p, stroke) }
+            previous = Some(p)
+        }
+    }
+    true
+}
+
+fn silk(a: &mut Artwork, j: &Job, item: Graphic) -> bool {
+    let t = j.tree
+    let k = item.node
+    let key = sx.head(t, k)
+    if str.eq(key, "property") || str.eq(key, "gr_text") || str.eq(key, "fp_text") { return silk_text(a, j, item) }
+    let stroke = sx.child(t, k, "stroke")
+    let style = field(t, stroke, "type")
+    if style.len() > 0 && !str.eq(style, "solid") && !str.eq(style, "default") { return false }
+    let width = dimension(t, stroke, "width", dimension(t, k, "width", 0.0))
+    let start = sx.child(t, k, "start")
+    let end = sx.child(t, k, "end")
+    let fill = str.eq(field(t, k, "fill"), "solid") || str.eq(field(t, k, "fill"), "yes")
+    if str.ends_with(key, "_circle") {
+        let c = match silk_point(j, item, sx.child(t, k, "center")) { Some(v) => v, None => return false }
+        let b = match silk_point(j, item, end) { Some(v) => v, None => return false }
+        let x = b.x - c.x
+        let y = b.y - c.y
+        let r = (x * x + y * y).sqrt()
+        if fill { line(a, c, c, 2.0 * r + width)
+            return true }
+        var prev = pv.xy(c.x + r, c.y)
+        for i in 1..129 {
+            let next = rotate(c, i as f64 * math.PI_F64 / 64.0, r, 0.0)
+            line(a, prev, next, width)
+            prev = next
+        }
+        return true
+    }
+    let p = match silk_point(j, item, start) { Some(v) => v, None => return false }
+    let q = match silk_point(j, item, end) { Some(v) => v, None => return false }
+    if str.ends_with(key, "_line") { line(a, p, q, width)
+        return true }
+    if !str.ends_with(key, "_rect") { return false }
+    let angle: f64 = if item.foot == pv.NO { 0.0 } else { j.d.map.parts[item.foot].angle * math.PI_F64 / 180.0 }
+    let dx = sx.number(t, end, 1).unwrap() - sx.number(t, start, 1).unwrap()
+    let corners = [p, rotate(p, angle, dx, 0.0), q, rotate(q, angle, -dx, 0.0)]
+    if fill { region(a, &corners) }
+    if width > 0.0 || !fill { for i in 0..4 { line(a, corners[i], corners[(i+1)%4], width) } }
+    true
+}

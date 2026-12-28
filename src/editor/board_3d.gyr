@@ -1,0 +1,292 @@
+use assembly as a
+use interchange.preview as pv
+use pcb
+use win
+use win.{Button, Event, Key}
+use math.scalar64 as math
+
+pub struct Board3D {
+    pub active: bool, pub model: a.Scene, pub angle: f64, pub elevation: f64, pub zoom: f64,
+    pub pan_x: f64, pub pan_y: f64, pub gap: f64, pub issue: usize, pub first: usize,
+    pub shell: [u8; ..2048], pub show_case: bool, pub show_parts: bool, pub show_board: bool,
+    drag: u8, distance: f32, awaiting_fill: bool,
+}
+fn board_3d() -> Board3D {
+    Board3D { active: false, model: a.scene(), angle: -0.5, elevation: 0.96, zoom: 1.0,
+        pan_x: 0.0, pan_y: 0.0, gap: 0.5, issue: pv.NO, first: 0,
+        shell: [], show_case: true, show_parts: true, show_board: true, drag: 0, distance: 0.0, awaiting_fill: false }
+}
+fn board_3d_reset(b: &mut BoardEditor) {
+    b.space.shell.clear()
+    b.space.active = false
+    b.space.gap = 0.5
+    b.space.model.faces.clear()
+    b.space.model.parts.clear()
+    b.space.model.hits.clear()
+}
+fn fit_model(v: &mut Board3D) {
+    v.pan_x = 0.0
+    v.pan_y = 0.0
+    v.zoom = 1.0
+}
+fn check_model(v: &mut Board3D) {
+    a.check(&mut v.model, v.gap)
+    v.issue = pv.NO
+    v.first = 0
+}
+fn regenerate(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    let v = &mut b.space
+    a.build(&mut v.model, &b.design, &b.checks.fill)
+    v.awaiting_fill = b.checker.pending
+    if v.shell.len() > 0 && !a.enclosure(&mut v.model, &v.shell) {
+        v.shell.clear()
+        board_note(e, "Cannot reload the enclosure. Reopen its source file.")
+    }
+    check_model(v)
+}
+pub fn refresh_assembly(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if !b.space.active || !b.space.awaiting_fill || b.checker.pending { return }
+    b.space.awaiting_fill = false
+    a.add_pours(&mut b.space.model, &b.design.map, &b.checks.fill)
+}
+fn board_3d_open(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    b.space.active = true
+    b.space.drag = 0
+    b.space.angle = -0.5
+    b.space.elevation = 0.96
+    b.space.show_case = true
+    b.space.show_parts = true
+    b.space.show_board = true
+    b.tool = BOARD_MOVE
+    b.track = pv.NO
+    b.zone = pv.NO
+    b.pad = pv.NO
+    b.routing = false
+    fit_model(&mut b.space)
+    regenerate(e)
+}
+pub struct Camera {
+    pub x: a.Point, pub y: a.Point, pub towards: a.Point, pub center: a.Point,
+    pub left: f64, pub top: f64, pub scale: f64, pub depth: f64,
+}
+pub fn assembly_camera(e: &BoardWindow) -> Camera {
+    let v = &e.layout.space
+    let (sn, cs) = math.sincos_f64(v.angle)
+    let (se, ce) = math.sincos_f64(v.elevation)
+    var bounds = v.model.bounds
+    if v.show_case && v.shell.len() > 0 { a.join(&mut bounds, v.model.wall) }
+    let extent = a.sub(bounds.hi, bounds.lo)
+    let span = a.magnitude(extent).max(0.1)
+    let width = board_width(e) as f64
+    let height = (e.h - TOP - FOOT).max(10.0) as f64
+    Camera { x: a.point(cs, -sn, 0.0), y: a.point(sn * se, cs * se, -ce), towards: a.point(sn * ce, cs * ce, se),
+        center: a.center(bounds), left: width * 0.5 + v.pan_x, top: TOP as f64 + height * 0.5 + v.pan_y,
+        scale: v.zoom * 0.88 * width.min(height) / span, depth: span }
+}
+pub fn model_rows(e: &BoardWindow) -> usize { ((e.h - FOOT - 390.0).max(0.0) / 32.0).min(28.0) as usize }
+pub fn model_controls(e: &BoardWindow) -> BoardControls {
+    var boxes: BoardControls = []
+    board_box(&mut boxes, 1, 10.0, 8.0, 80.0)
+    if e.w >= 380.0 {
+        board_box(&mut boxes, 2, 100.0, 8.0, 60.0)
+        board_box(&mut boxes, 3, 164.0, 8.0, 52.0)
+        board_box(&mut boxes, 4, 220.0, 8.0, 72.0)
+        board_box(&mut boxes, 5, 296.0, 8.0, 54.0)
+    }
+    if e.w >= 450.0 { board_box(&mut boxes, 6, 354.0, 8.0, 58.0) }
+    if e.w >= 610.0 { board_box(&mut boxes, 7, e.w - 166.0, 8.0, 154.0) }
+    let left = board_width(e) + 16.0
+    if e.w < 700.0 { return boxes }
+    board_box(&mut boxes, 8, left, 127.0, 104.0)
+    board_box(&mut boxes, 9, left + 112.0, 127.0, 104.0)
+    board_box(&mut boxes, 10, left, 168.0, 104.0)
+    board_box(&mut boxes, 11, left + 112.0, 168.0, 104.0)
+    if e.layout.space.shell.len() > 0 {
+        board_box(&mut boxes, 12, left, 213.0, 134.0)
+        board_box(&mut boxes, 13, left + 142.0, 213.0, 74.0)
+    }
+    board_box(&mut boxes, 14, left + 144.0, 282.0, 32.0)
+    board_box(&mut boxes, 15, left + 184.0, 282.0, 32.0)
+    for i in 0..model_rows(e) {
+        if i + e.layout.space.first >= e.layout.space.model.hits.len() { break }
+        board_box(&mut boxes, 32 + i as u8, left, 386.0 + 32.0 * i as f32, 216.0)
+    }
+    boxes
+}
+pub fn model_hit(e: &BoardWindow) -> u8 {
+    for r in model_controls(e) {
+        if e.mx >= r.x && e.mx < r.x + r.w && e.my >= r.y && e.my < r.y + r.h { return r.code }
+    }
+    0
+}
+fn board_3d_cursor(e: &BoardWindow) -> win.Cursor {
+    if model_hit(e) != 0 { win.Cursor.Pointer } else { win.Cursor.Arrow }
+}
+
+pub fn board_enclosure(e: &mut BoardWindow, path: &[u8]) -> bool {
+    let v = &mut e.layout.space
+    if path.len() > 2048 || !a.enclosure(&mut v.model, path) {
+        board_note(e, "Cannot load the enclosure. Choose a millimetre STL or a faceted STEP file up to 32 MiB.")
+        return false
+    }
+    v.shell.clear()
+    v.shell.extend(path)
+    v.show_case = true
+    check_model(v)
+    fit_model(v)
+    true
+}
+fn model_edit(e: &mut BoardWindow, key: Key, mods: win.Mods) {
+    let b = &mut e.layout
+    let id = b.selected
+    let history = mods.cmd || mods.ctrl
+    if !history && id >= b.design.map.parts.len() { return }
+    let ok = if history { pcb.undo(&mut b.design, key == Key.Y || mods.shift) } else if key == Key.T { pcb.rotate_foot(&mut b.design, id, !mods.shift) } else if key == Key.M { pcb.flip_foot(&mut b.design, id) } else {
+        var next = b.design.map.parts[id].at
+        let amount = b.grid * if mods.shift { 10.0 } else { 1.0 }
+        if key == Key.Left { next.x -= amount }
+        if key == Key.Right { next.x += amount }
+        if key == Key.Up { next.y -= amount }
+        if key == Key.Down { next.y += amount }
+        pcb.move_foot(&mut b.design, id, next)
+    }
+    if !ok { let err = b.design.error
+        board_note(e, &err)
+        return }
+    board_refresh(e)
+    regenerate(e)
+}
+fn model_action(e: &mut BoardWindow, code: u8) {
+    let v = &mut e.layout.space
+    e.layout.message.clear()
+    match code {
+        1 => { v.active = false
+            v.drag = 0
+            board_hover(e) }
+        2 => { v.angle = -0.5
+            v.elevation = 0.96 }
+        3 | 4 | 5 => { v.angle = 0.0
+            v.elevation = if code == 3 { math.PI_F64 * 0.5 } else if code == 4 { -math.PI_F64 * 0.5 } else { 0.0 } }
+        6 => fit_model(v),
+        7 => {
+            var buf: [u8; 2048] = undefined
+            let n = win.open_file_dialog("Import enclosure (STEP or STL, mm)", &mut buf)
+            if n > 0 { let _ = board_enclosure(e, &buf[0..n]) }
+        }
+        8 => { v.show_board = !v.show_board }
+        9 => { v.show_parts = !v.show_parts }
+        10 | 11 => model_edit(e, if code == 10 { Key.T } else { Key.M }, win.NO_MODS),
+        12 => { v.show_case = !v.show_case }
+        13 => { let _ = board_enclosure(e, "") }
+        14 | 15 => {
+            v.gap = ((v.gap * 10.0).round() + if code == 14 { -1.0 } else { 1.0 }).max(0.0).min(1000.0) / 10.0
+            check_model(v)
+        }
+        _ => if code >= 32 {
+            let at = v.first + (code - 32) as usize
+            if at < v.model.hits.len() {
+                let hit = v.model.hits[at]
+                v.issue = at
+                v.show_case = true
+                v.show_parts = true
+                if hit.first < e.layout.design.map.parts.len() { e.layout.selected = hit.first }
+            }
+        },
+    }
+}
+fn model_pick(e: &mut BoardWindow) {
+    let v = &e.layout.space
+    let cam = assembly_camera(e)
+    let q = a.add(cam.center, a.add(a.mul(cam.x, (e.mx as f64 - cam.left) / cam.scale), a.mul(cam.y, (e.my as f64 - cam.top) / cam.scale)))
+    let eye = a.add(q, a.mul(cam.towards, cam.depth))
+    e.layout.selected = a.pick(&v.model, eye, a.mul(cam.towards, -1.0), v.show_board, v.show_parts)
+    e.layout.space.issue = pv.NO
+}
+fn model_key(e: &mut BoardWindow, key: Key, mods: win.Mods) -> u8 {
+    let b = &mut e.layout
+    b.message.clear()
+    if mods.cmd || mods.ctrl {
+        if key == Key.S { return BOARD_SAVE }
+        if key == Key.W { model_action(e, 1) }
+        if key == Key.Z || key == Key.Y { model_edit(e, key, mods) }
+        return 0
+    }
+    match key {
+        Key.Escape | Key.Num3 => model_action(e, 1),
+        Key.Home => model_action(e, 6),
+        Key.E => model_action(e, 7),
+        Key.C => model_action(e, 12),
+        Key.LeftBracket => model_action(e, 14),
+        Key.RightBracket => model_action(e, 15),
+        Key.Equal | Key.PadPlus => { b.space.zoom = (b.space.zoom * 1.25).min(100.0) }
+        Key.Minus | Key.PadMinus => { b.space.zoom = (b.space.zoom * 0.8).max(0.05) }
+        Key.Left | Key.Right | Key.Up | Key.Down | Key.T | Key.M => model_edit(e, key, mods),
+        Key.Tab => {
+            let parts = &b.space.model.parts
+            if parts.len() > 0 {
+                var next: usize = 0
+                for i in 0..parts.len() {
+                    if parts[i].id == b.selected { next = (i + if mods.shift { parts.len() - 1 } else { 1 }) % parts.len() }
+                }
+                b.selected = parts[next].id
+                b.space.issue = pv.NO
+                b.space.show_parts = true
+            }
+        }
+        _ => {}
+    }
+    0
+}
+fn board_3d_event(e: &mut BoardWindow, event: Event) -> u8 {
+    let v = &mut e.layout.space
+    match event {
+        Event.Close | Event.Quit | Event.Resize { .. } | Event.ScaleChanged(_) => return BOARD_PASS,
+        Event.Focus(false) => { v.drag = 0 }
+        Event.KeyDown { key, mods, repeat } => {
+            if !repeat || key == Key.Up || key == Key.Down || key == Key.Left || key == Key.Right {
+                return model_key(e, key, mods)
+            }
+        }
+        Event.MouseDown { button, x, y, mods, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if board_inside(e) {
+                v.distance = 0.0
+                v.drag = if button == Button.Left && !mods.shift { 1 } else { 2 }
+                e.layout.message.clear()
+            } else if button == Button.Left { model_action(e, model_hit(e)) }
+        }
+        Event.MouseMove { x, y } => {
+            let dx = x / e.scale - e.mx
+            let dy = y / e.scale - e.my
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if v.drag != 0 { v.distance += dx.abs() + dy.abs() }
+            if v.drag == 1 {
+                v.angle -= dx as f64 * 0.009
+                v.elevation = (v.elevation + dy as f64 * 0.009).max(-math.PI_F64 * 0.5).min(math.PI_F64 * 0.5)
+            } else if v.drag == 2 { v.pan_x += dx as f64
+                v.pan_y += dy as f64 }
+        }
+        Event.MouseUp { button, x, y, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Left && v.drag == 1 && v.distance < 4.0 && board_inside(e) { model_pick(e) }
+            v.drag = 0
+        }
+        Event.Scroll { dy, precise, .. } => {
+            if board_inside(e) {
+                let k = dy as f64 * if precise { 0.008 / e.scale as f64 } else { 0.16 }
+                v.zoom = (v.zoom * if k > 0.0 { 1.0 + k } else { 1.0 / (1.0 - k) }).max(0.05).min(100.0)
+            } else {
+                if dy < 0.0 && v.first + model_rows(e) < v.model.hits.len() { v.first += 1 }
+                if dy > 0.0 && v.first > 0 { v.first -= 1 }
+            }
+        }
+        _ => {}
+    }
+    0
+}

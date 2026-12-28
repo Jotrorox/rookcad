@@ -1,0 +1,100 @@
+use editor as ed
+use interchange.preview as pv
+use pcb
+use win.Key
+
+#[test]
+fn layout_shove_replans_across_waypoints_and_undo_restores_the_original() {
+    var e = ed.board_window()
+    load_pair_layout(&mut e)
+    let d = &mut e.layout.design
+    let aux = d.map.names.len()
+    var name: pv.NetName = []
+    name.extend("AUX")
+    assert(d.map.names.try_reserve(1))
+    d.map.names.push(name)
+    let crossing = pv.Line { a: pv.xy(112.0, 70.8), b: pv.xy(112.0, 77.3), net: aux, kind: pv.FRONT, width: 0.25 }
+    assert(pcb.add_tracks(d, &[crossing]))
+    ed.board_begin(&mut e)
+    let _ = layout_key(&mut e, Key.X)
+    let _ = layout_key(&mut e, Key.Tab)
+    layout_click(&mut e, pv.xy(103.0, 76.0))
+    let bend = pv.xy(115.0, 76.0)
+    pcb_hover(&mut e, bend)
+    let _ = layout_key(&mut e, Key.A)
+    let around = ed.board_route_preview(&e)
+    assert(around.reason.len() == 0 && around.removed.len() == 0 && around.routed > 1)
+    let _ = layout_key(&mut e, Key.A)
+    layout_click(&mut e, bend)
+    assert(e.layout.path.len() == 1 && d.tracks.len() == 1)
+    let end = pv.xy(121.0, 76.0)
+    pcb_hover(&mut e, end)
+    let r = ed.board_route_preview(&e)
+    assert(r.reason.len() == 0 && r.removed.len() == 1 && r.routed == 2 && d.tracks.len() == 1)
+    let _ = layout_key(&mut e, Key.Backspace)
+    assert(e.layout.path.len() == 0 && e.layout.start == 0)
+    layout_click(&mut e, bend)
+    layout_click(&mut e, end)
+    assert(!ed.board_route_active(&e.layout) && d.tracks[0].kind == pv.DELETED && e.layout.checks.issues.len() == 0)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(d.tracks.len() == 1 && d.tracks[0].kind == pv.FRONT)
+}
+
+#[test]
+fn layout_shove_places_vias_and_retracts_the_layer_change() {
+    var e = ed.board_window()
+    load_pair_layout(&mut e)
+    let _ = layout_key(&mut e, Key.X)
+    let _ = layout_key(&mut e, Key.Tab)
+    layout_click(&mut e, pv.xy(103.0, 76.0))
+    pcb_hover(&mut e, pv.xy(109.0, 76.0))
+    let _ = layout_key(&mut e, Key.B)
+    assert(e.layout.layer == pv.BACK && e.layout.vias.len() == 1 && e.layout.design.map.pads.len() == 4)
+    let _ = layout_key(&mut e, Key.Backspace)
+    assert(e.layout.layer == pv.FRONT && e.layout.path.len() == 0 && e.layout.vias.len() == 0)
+    let _ = layout_key(&mut e, Key.B)
+    layout_click(&mut e, pv.xy(121.0, 76.0))
+    let d = &mut e.layout.design
+    assert(d.tracks.len() == 2 && d.map.pads.len() == 5 && d.tracks[0].kind == pv.FRONT && d.tracks[1].kind == pv.BACK)
+    assert(e.layout.checks.issues.len() == 0 && e.layout.checks.air.len() == 1)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(d.tracks.len() == 0 && d.map.pads.len() == 4 && !d.dirty)
+}
+
+#[test]
+fn layout_impedance_editor_and_coupled_tune_update_both_lanes() {
+    var e = ed.board_window()
+    load_pair_layout(&mut e)
+    let _ = layout_key(&mut e, Key.X)
+    let _ = layout_key(&mut e, Key.Tab)
+    let _ = layout_key(&mut e, Key.Tab)
+    let d = &mut e.layout.design
+    let _ = layout_key(&mut e, Key.I)
+    let _ = layout_key(&mut e, Key.RightBracket)
+    assert(e.layout.route.editing && e.layout.route.draft.pair == 100.0 && !d.dirty)
+    let _ = layout_key(&mut e, Key.Escape)
+    assert(!e.layout.route.editing && !d.dirty)
+    let _ = layout_key(&mut e, Key.I)
+    let _ = layout_key(&mut e, Key.RightBracket)
+    let _ = layout_key(&mut e, Key.Return)
+    assert(d.impedance.pair == 100.0 && d.dirty)
+    layout_click(&mut e, pv.xy(103.0, 76.0))
+    let w = e.layout.width
+    let _ = layout_key(&mut e, Key.RightBracket)
+    assert(w > 0.0 && e.layout.width > w)
+    let _ = layout_key(&mut e, Key.Escape)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(!d.dirty && d.impedance.pair == 0.0)
+    layout_click(&mut e, pv.xy(103.0, 76.0))
+    layout_click(&mut e, pv.xy(121.0, 76.0))
+    let _ = layout_key(&mut e, Key.Tab)
+    let _ = layout_key(&mut e, Key.U)
+    let line = d.tracks[2]
+    layout_click(&mut e, pv.xy(112.0, line.a.y))
+    route_shift(&mut e, Key.RightBracket)
+    let r = ed.board_route_preview(&e)
+    assert(r.reason.len() == 0 && r.removed.len() == 2 && r.other > e.layout.route.length)
+    let _ = layout_key(&mut e, Key.Return)
+    assert(!ed.board_route_active(&e.layout) && e.layout.checks.issues.len() == 0 && e.layout.checks.air.len() == 0)
+    for i in 0..2 { assert((pcb.net_length(d, d.map.pads[i].net) - r.length).abs() < 0.0001) }
+}

@@ -1,0 +1,119 @@
+use circuit as c
+use footprints as fp
+use interchange as ix
+use interchange.preview as pv
+use os.dir
+use os.env
+use os.file
+use os.temp
+use project
+use str
+use symbols as sy
+
+#[test]
+fn native_modules_cover_common_packages_without_a_library_directory() {
+    let roots = fp.native_roots()
+    var cat = fp.catalog()
+    assert(fp.ready(&roots) && fp.root_count(&roots) == 0)
+    assert(fp.scan(&mut cat, &roots) && fp.count(&cat) == 18)
+    var m = fp.model()
+    var path: fp.Path = []
+    var data: [u8; >..<] = []
+    for i in 0..fp.count(&cat) {
+        let id = fp.choice(&cat, i)
+        assert(fp.locate(&mut path, &roots, id) == fp.OK && !fp.project_local(&roots, id))
+        assert(fp.read_module(&mut data, &path) && fp.parse(&mut m, &data))
+        assert(fp.contacts(&m) >= 2 && m.lines.len() >= 8 && m.right > m.left && m.bottom > m.top)
+    }
+    assert(fp.search(&mut cat, "0805") == 3)
+    assert(fp.search(&mut cat, "USB") == 1 && fp.load(&mut m, &roots, fp.choice(&cat, 0)) == fp.OK)
+    assert(m.pads.len() == 22 && fp.contacts(&m) == 17 && fp.find(&m, "B12").is_some())
+    assert(m.pads[0].kind == fp.NPTH && m.pads[0].drill_x == 0.65)
+    assert(m.pads[18].shape == fp.OVAL && m.pads[18].drill_x == 0.6 && m.pads[18].drill_y == 1.7)
+    assert(fp.search(&mut cat, "LQFP") == 1 && fp.load(&mut m, &roots, fp.choice(&cat, 0)) == fp.OK)
+    assert(fp.contacts(&m) == 64 && m.pads[0].x == -5.675 && m.pads[0].y == -3.75)
+    assert(m.pads[16].x == -3.75 && m.pads[16].y == 5.675 && m.pads[16].height == 1.55)
+    assert(fp.load(&mut m, &roots, "Package_TO_SOT_SMD:SOT-223-3_TabPin2") == fp.OK)
+    assert(fp.contacts(&m) == 3 && m.pads.len() == 4 && str.eq(&m.pads[2].number, "2"))
+    assert(fp.load(&mut m, &roots, "Custom:Missing") == fp.NOT_FOUND && !m.loaded)
+    var s = c.empty()
+    var report = fp.report()
+    c.demo(&mut s)
+    assert(fp.check(&mut report, &s, &roots))
+    assert(project.load(&mut s, "examples/supply.rooksch") && fp.check(&mut report, &s, &roots))
+}
+
+#[test]
+fn native_symbols_have_usable_drawings_and_matching_contacts() {
+    env.set("ROOKCAD_BUILTINS_ONLY", "1").unwrap()
+    let roots = fp.discover()
+    var catalog = sy.catalog()
+    assert(sy.discover(&mut catalog, "") && catalog.libraries.len() == 1)
+    var worker = sy.indexer()
+    assert(sy.start_index(&mut worker, &catalog))
+    while sy.poll_index(&mut worker, &mut catalog) {}
+    assert(catalog.failures == 0 && sy.search(&mut catalog, "") == 14)
+    var symbol = sy.empty()
+    var m = fp.model()
+    var sheet = c.empty()
+    for i in 0..catalog.entries.len() {
+        assert(sy.load_entry(&mut symbol, &catalog, i, 1, 1))
+        assert(sy.validate(&symbol).len() == 0 && symbol.pins.len() > 0 && symbol.body_strokes > 0)
+        assert(fp.load(&mut m, &roots, &symbol.footprint) == fp.OK)
+        assert(symbol.pins.len() == fp.contacts(&m))
+        for pin in &symbol.pins { assert(fp.find(&m, &pin.number).is_some()) }
+        var id: [u8; ..256] = []
+        id.extend("RookCAD:")
+        id.extend(&symbol.name)
+        let part = c.new_instance(&mut sheet, &symbol, &id, c.fresh(), c.nm(i as i64 * 50800000, 0)).unwrap()
+        assert(c.place(&mut sheet, part))
+    }
+    var report = fp.report()
+    assert(sheet.parts.len() == catalog.entries.len() && fp.check(&mut report, &sheet, &roots))
+    assert(sy.search(&mut catalog, "stm405") == 1 && sy.load_entry(&mut symbol, &catalog, catalog.results[0], 1, 1))
+    assert(symbol.pins.len() == 64 && str.eq(&symbol.pins[43].name, "PA11"))
+    assert(sy.load(&mut symbol, "", "RookCAD:USB_C_Receptacle_USB2.0_16P", 1, 1))
+    assert(symbol.pins.len() == 17 && symbol.pins[1].hidden && symbol.pins[0].at.x == symbol.pins[1].at.x)
+    env.unset("ROOKCAD_BUILTINS_ONLY").unwrap()
+}
+
+#[test]
+fn native_board_drafts_reopen_without_external_libraries() {
+    env.set("ROOKCAD_BUILTINS_ONLY", "1").unwrap()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-native-parts-", &mut root).unwrap()
+    let output = fp_child(&root, "placement.rookpcb")
+    let sources: [&[u8]; 2] = ["examples/controller/f405.rookpro", "examples/hierarchy/blocks.rookpro"]
+    for path in sources {
+        var p = ix.plan()
+        var s = c.empty()
+        var view = pv.empty()
+        assert(ix.project_plan(&mut p, &mut s, path, "") && p.conflicts == 0 && ix.preview(&mut view, &p, &s))
+        if str.contains(path, "controller") { assert(view.parts.len() == 35 && view.pads.len() == 168) }
+        else { assert(view.parts.len() == 8 && view.pads.len() == 16) }
+        assert(ix.forward(&p, &s, &output) && ix.pcb_stamp(&output) != 0)
+        assert(ix.project_plan(&mut p, &mut s, path, &output))
+        assert(p.changes.len() == 0 && p.conflicts == 0)
+        file.remove(&output).unwrap()
+    }
+    dir.remove_all(&root).unwrap()
+    env.unset("ROOKCAD_BUILTINS_ONLY").unwrap()
+}
+
+#[test]
+fn explicit_project_modules_override_the_native_catalog() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-private-parts-", &mut root).unwrap()
+    let folder = fp_child(&root, "Resistor_SMD.pretty")
+    dir.create(&folder).unwrap()
+    let file_name = fp_child(&folder, "R_0603_1608Metric.kicad_mod")
+    let id = "Resistor_SMD:R_0603_1608Metric"
+    file.write_all(&file_name, "(footprint \"R_0603_1608Metric\"(descr \"Private\"))").unwrap()
+    let roots = fp.libraries(&fp_child(&root, "project.rookpro"), "")
+    var m = fp.model()
+    assert(fp.project_local(&roots, id) && fp.load(&mut m, &roots, id) == fp.OK)
+    assert(str.eq(&m.description, "Private"))
+    file.write_all(&file_name, "broken").unwrap()
+    assert(fp.load(&mut m, &roots, id) == fp.INVALID_FILE && !m.loaded)
+    dir.remove_all(&root).unwrap()
+}

@@ -1,0 +1,158 @@
+use interchange.preview as pv
+
+// Search only after the preferred route fails. The graph uses corners
+// of clearance-expanded obstacles and exact, octilinear two-span edges.
+// The final route always goes through full board validation again.
+struct Wall { shape: Shape, space: f64 }
+struct Stop {
+    at: pv.XY, parent: usize, distance: f64, remaining: f64, closed: bool, flip: bool,
+}
+type Stops = [Stop; ..98]
+type Walls = [Wall; >..]
+
+fn walk_stop(points: &mut Stops, at: pv.XY, end: pv.XY) {
+    if points.len() >= 98 || !valid_mm(at) { return }
+    for p in points { if near(p.at, at) { return } }
+    points.push(Stop { at: at, parent: pv.NO, distance: 1000000000.0, remaining: separation(at, end).sqrt(),
+        closed: false, flip: false }).unwrap()
+}
+
+fn walk_wall(items: &mut Walls, area: pv.Bounds, s: Shape, space: f64) -> bool {
+    if !close_boxes(area, s.bounds, space) { return true }
+    if items.len() >= 1024 || !items.try_reserve(1) { return false }
+    items.push(Wall { shape: s, space: space })
+    true
+}
+
+fn nearby_walls(d: &Design, items: &mut Walls, area: pv.Bounds, t: pv.Line, checks: Option<&Analysis>) -> bool {
+    let max_gap = largest_clearance(d)
+    let reach = pv.Bounds { x: area.x - max_gap, y: area.y - max_gap, u: area.u + max_gap, v: area.v + max_gap }
+    var cursor: usize = 0
+    while cursor < d.map.pads.len() {
+        let (first, last) = if let Some(r) = checks { pv.next_block(&r.blocks.pads, d.map.pads.len(), cursor, reach) }
+            else { (cursor, d.map.pads.len()) }
+        cursor = last
+        for i in first..last {
+            let p = &d.map.pads[i]
+            if p.net == t.net || (pv.contact_mask(p) & pv.layer_mask(t.kind)) == 0 { continue }
+            if !close_boxes(pv.box_at(p.at), reach, p.width.max(p.height)) { continue }
+            if !walk_wall(items, area, pad_shape(p), pair_clearance(d, t.net, p.net)) { return false }
+        }
+    }
+    cursor = 0
+    while cursor < track_count(d) {
+        let (first, last) = if let Some(r) = checks { track_range(d, r, cursor, reach, false) }
+            else { (cursor, track_count(d)) }
+        cursor = last
+        for i in first..last {
+            let q = track(d, i)
+            if q.kind == pv.EDGE {
+                if !walk_wall(items, area, trace_shape(q), net_rules(d, t.net).edge) { return false }
+            } else if q.kind == t.kind && q.net != t.net {
+                if !walk_wall(items, area, trace_shape(q), pair_clearance(d, t.net, q.net)) { return false }
+            }
+        }
+    }
+    true
+}
+
+// Discover vertices only when a planned edge actually hits an obstacle.
+// Rectangular corners are candidate bends. Actual trace, pad and outline
+// clearance use the same oriented shapes as ordinary routing.
+fn walk_blocked(items: &[Wall], path: &Plan, points: &mut Stops, area: pv.Bounds, end: pv.XY, budget: &mut usize) -> bool {
+    for line in &path.lines {
+        let trace = trace_shape(line)
+        for wall in items {
+            if budget == 0 { return true }
+            budget -= 1
+            let s = &wall.shape
+            if !close_boxes(trace.bounds, s.bounds, wall.space) || gap(&trace, s).size >= wall.space - TOL { continue }
+            let pad = line.width * 0.5 + wall.space + 0.000003
+            for x in [s.bounds.x - pad, s.bounds.u + pad] {
+                for y in [s.bounds.y - pad, s.bounds.v + pad] {
+                    if x >= area.x && x <= area.u && y >= area.y && y <= area.v {
+                        walk_stop(points, on_nm(pv.xy(x, y)), end)
+                    }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn closest_stop(points: &[Stop]) -> usize {
+    var best: f64 = 1000000000.0
+    var next = pv.NO
+    for i in 0..points.len() {
+        let p = points[i]
+        if !p.closed && p.distance + p.remaining < best {
+            next = i
+            best = p.distance + p.remaining
+        }
+    }
+    next
+}
+
+fn walk_path(points: &[Stop], t: pv.Line, r: &mut Routing) -> bool {
+    var links: [usize; ..24] = []
+    var i: usize = 1
+    while i != 0 {
+        if i >= points.len() || links.push(i).is_none() { return false }
+        i = points[i].parent
+    }
+    while let Some(k) = links.pop() {
+        let p = points[k]
+        let path = elbow(points[p.parent].at, p.at, t.net, t.kind, t.width, p.flip)
+        for line in &path.lines {
+            var next = line
+            next.a = on_nm(line.a)
+            next.b = on_nm(line.b)
+            if !near(next.a, next.b) && r.lines.push(next).is_none() { return false }
+        }
+    }
+    true
+}
+
+fn walk_around(d: &Design, r: &mut Routing, t: pv.Line, flip: bool, checks: Option<&Analysis>) -> bool {
+    if near(t.a, t.b) || !valid_mm(t.a) || !valid_mm(t.b) { return false }
+    let margin = (separation(t.a, t.b).sqrt() * 0.6).max(5.0).max(t.width * 3.0)
+    var area = pv.box_at(t.a)
+    pv.include(&mut area, t.a, margin)
+    pv.include(&mut area, t.b, margin)
+    var items: Walls = []
+    if !nearby_walls(d, &mut items, area, t, checks) { return false }
+    var points: Stops = []
+    walk_stop(&mut points, t.a, t.b)
+    walk_stop(&mut points, t.b, t.b)
+    points[0].distance = 0.0
+    var budget: usize = 250000
+    while budget > 0 {
+        let k = closest_stop(&points)
+        if k == pv.NO { return false }
+        if k == 1 { return walk_path(&points, t, r) }
+        let p = points[k]
+        points[k].closed = true
+        var i: usize = 1
+        while i < points.len() && budget > 0 {
+            let j = i
+            i += 1
+            if points[j].closed { continue }
+            let q = points[j].at
+            for turn in [flip, !flip] {
+                let path = elbow(p.at, q, t.net, t.kind, t.width, turn)
+                // Penalise extra bends and prefer the user's elbow order.
+                let distance = p.distance + trace_length(&path.lines) + 0.02 * path.lines.len() as f64
+                if distance >= points[j].distance { break }
+                if !walk_blocked(&items, &path, &mut points, area, t.b, &mut budget) {
+                    points[j].parent = k
+                    points[j].distance = distance
+                    points[j].flip = turn
+                    break
+                }
+                if path.lines.len() == 1 { break }
+            }
+        }
+    }
+    false
+}

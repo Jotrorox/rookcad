@@ -327,12 +327,45 @@ fn retained_board_strokes() {
     var layer: Option<ui.BoardLayer> = None
     var reference: [u8; 256 * 256 * 4] = undefined
     var pixels: [u8; 256 * 256 * 4] = undefined
-    for phase in 0..4 {
+    for phase in 0..8 {
         if phase == 1 { e.layout.pad = 0 }
         if phase == 2 { e.layout.air = false }
         if phase == 3 {
             d.tracks[0].kind = pv.DELETED
             pcb.analyze(d, &mut e.layout.checks)
+        }
+        if phase == 4 {
+            e.layout.pad = pv.NO
+            e.layout.air = true
+            e.layout.checker.enabled = true
+            d.tracks[0].kind = pv.FRONT
+            // Two isolated pad centres should pick up exactly one airwire
+            // after the worker finishes, without touching the base layer.
+            for i in 1..3 {
+                var p = pcb.via(d, pv.xy(i as f64 * 9.0, 9.0), 2)
+                p.foot = 0
+                p.drill_x = 0.0
+                p.drill_y = 0.0
+                d.map.pads.push(p)
+            }
+            pcb.refresh_checks(&mut e.layout.checker, d, &mut e.layout.checks)
+        }
+        if phase == 6 {
+            var rules = d.rules
+            rules.clearance += 0.01
+            assert(pcb.set_rules(d, rules))
+            let stamp = e.layout.checker.copper_stamp
+            pcb.refresh_checks(&mut e.layout.checker, d, &mut e.layout.checks)
+            assert(stamp == e.layout.checker.copper_stamp)
+        }
+        if phase == 5 || phase == 7 {
+            var deadline: u64 = 0
+            while e.layout.checker.pending {
+                let _ = pcb.poll_checks(&mut e.layout.checker, d, &mut e.layout.checks,
+                    true, false, clock.monotonic_us(), &mut deadline)
+                if e.layout.checker.pending { clock.sleep(1.ms()) }
+            }
+            assert(e.layout.checks.air.len() == 1)
         }
         gfx.begin(&mut r)
         gfx.target_size(&mut r, e.w, e.h)
@@ -356,14 +389,18 @@ fn retained_board_strokes() {
             }
         }
         let center = (256 * 128 + 128) * 4
-        if phase == 0 {
+        if phase == 0 || phase >= 4 {
             assert(pixels[center] > 200)
             // The six-pixel-wide trace ends at x=200, inside its cap.
             assert(pixels[(256 * 128 + 201) * 4] > 200)
         }
         else if phase == 3 { assert(pixels[center + 1] < 60) }
         else { assert(pixels[center + 1] > 140) }
+        let air = (256 * 158 + 150) * 4
+        if phase == 4 || phase == 6 { assert(pixels[air + 1] < 40) }
+        if phase == 5 || phase == 7 { assert(pixels[air + 1] > 65) }
     }
+    pcb.stop_checks(&mut e.layout.checker)
     ui.close_board_layer(&mut dev, layer)
     gfx.close(r)
     gpu.target_window(&mut dev)

@@ -1,0 +1,150 @@
+use os.dir
+use os.file
+use os.temp
+use circuit as c
+use interchange as ix
+use interchange.preview as pv
+use pcb
+use str
+
+fn eco_rule_path(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var path: [u8; ..2048] = []
+    path.extend(root)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+fn verify_renamed_limits(path: &[u8]) {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, path))
+    let net = d.map.pads[0].net
+    assert(net != 0 && str.contains(&d.map.names[net], "R33"))
+    assert(pcb.custom_rules(&d, net))
+    let limits = pcb.net_rules(&d, net)
+    assert(limits.clearance == 0.41 && limits.min_width == 0.26 && limits.edge == 0.33)
+    assert(!pcb.custom_rules(&d, d.map.pads[1].net))
+}
+
+#[test]
+fn reviewed_board_requires_fresh_comparison_after_settings_only_edit() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-settings-", &mut root).unwrap()
+    let path = eco_rule_path(&root, "divider.rookpcb")
+    let out = eco_rule_path(&root, "reviewed.rookpcb")
+    var s = c.empty()
+    var p = ix.plan()
+    var r = ix.report()
+    var d = pcb.design()
+    assert(ix.read(&mut s, "examples/exchange/divider.kicad_sch", &mut r))
+    assert(pcb.load(&mut d, "examples/exchange/divider.kicad_pcb"))
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(ix.compare(&mut p, &s, &path) && p.changes.len() == 4)
+    var z = d.impedance
+    z.single = 53.0
+    assert(pcb.set_impedance(&mut d, z) && pcb.save_current(&mut d))
+    assert(ix.pcb_current(&path, pcb.board_bytes(&d)))
+    assert(!ix.forward(&p, &s, &out) && !file.exists(&out))
+    assert(ix.compare(&mut p, &s, &path) && ix.forward(&p, &s, &out))
+    assert(pcb.load(&mut d, &out) && d.impedance.single == 53.0)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn annotation_preserves_per_net_limits_through_forward_and_mixed_review() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-rules-", &mut root).unwrap()
+    let source = eco_rule_path(&root, "sheet.rooksch")
+    let draft = eco_rule_path(&root, "draft.rookpcb")
+    let original = eco_rule_path(&root, "layout.rookpcb")
+    let direct = eco_rule_path(&root, "direct.rookpcb")
+    let mixed = eco_rule_path(&root, "mixed.rookpcb")
+    let saved = eco_rule_path(&root, "saved.rookpcb")
+    var s = c.empty()
+    var part = c.make_part(23, c.RES, 1, c.pt(0, 0))
+    part.footprint.clear()
+    part.footprint.extend("Resistor_SMD:R_0603_1608Metric")
+    s.parts.push(part)
+    var p = ix.plan()
+    assert(ix.create_plan(&mut p, &s, &source) && ix.forward(&p, &s, &draft))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &draft))
+    let net = d.map.pads[0].net
+    assert(net != 0)
+    var limits = pcb.net_rules(&d, net)
+    limits.clearance = 0.41
+    limits.min_width = 0.26
+    limits.edge = 0.33
+    assert(pcb.set_net_rules(&mut d, net, limits) && pcb.save(&mut d, &original))
+    s.parts[0].number = 33
+    s.parts[0].value.clear()
+    s.parts[0].value.extend("77k")
+    assert(ix.compare_document(&mut p, &s, &original, &source))
+    let geometry = eco_rule_path(&root, "only-geometry.kicad_pcb")
+    assert(!ix.forward(&p, &s, &geometry) && !file.exists(&geometry))
+    assert(ix.forward(&p, &s, &direct))
+    verify_renamed_limits(&direct)
+    var choices: [u8; >..] = []
+    for row in &p.changes {
+        choices.push(if row.kind == ix.VALUE && row.back { pv.USE_BOARD } else { pv.USE_SHEET })
+    }
+    var r = ix.report()
+    assert(ix.resolve_report(&mut p, &mut s, &choices, &mixed, "", &mut r))
+    assert(!str.eq(&s.parts[0].value, "77k"))
+    verify_renamed_limits(&mixed)
+    assert(pcb.load(&mut d, &mixed) && pcb.save(&mut d, &saved))
+    verify_renamed_limits(&saved)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn imported_assignments_follow_renames_and_ambiguous_rules_prevent_publication() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-import-", &mut root).unwrap()
+    let source = eco_rule_path(&root, "sheet.rooksch")
+    let board = eco_rule_path(&root, "input.kicad_pcb")
+    let project = eco_rule_path(&root, "input.kicad_pro")
+    let custom = eco_rule_path(&root, "input.kicad_dru")
+    let out = eco_rule_path(&root, "output.rookpcb")
+    var s = c.empty()
+    var part = c.make_part(23, c.RES, 1, c.pt(0, 0))
+    part.footprint.clear()
+    part.footprint.extend("Resistor_SMD:R_0603_1608Metric")
+    s.parts.push(part)
+    var label = c.make_part(24, c.GLOBAL_LABEL, 1, c.pin(&part, 0))
+    label.value.clear()
+    label.value.extend("OLD")
+    s.parts.push(label)
+    var p = ix.plan()
+    assert(ix.create_plan(&mut p, &s, &source) && ix.forward(&p, &s, &board))
+    s.parts[1].value.clear()
+    s.parts[1].value.extend("NEW")
+    assert(ix.compare_document(&mut p, &s, &board, &source))
+    assert(p.changes.len() == 1 && p.changes[0].kind == ix.RENAME_NET)
+    assert(ix.forward(&p, &s, &eco_rule_path(&root, "plain.kicad_pcb")))
+    var r = ix.report()
+    file.write_all(&project, "{\"net_settings\":{\"netclass_assignments\":{\"OLD\":\"Default\",\"NEW\":\"Default\"}}}").unwrap()
+    assert(!ix.forward_report(&p, &s, &out, &mut r) && !file.exists(&out))
+    var pro: [u8; >..] = []
+    pro.extend("{\"extension\": [1, 2.00, \"OLD\"],\"net_settings\":{\"classes\":[")
+    pro.extend("{\"name\":\"Fast\",\"track_width\":0.44},{\"name\":\"Legacy\",\"nets\":[\"OLD\"],\"clearance\":0.37},")
+    pro.extend("{\"name\":\"Supply\",\"via_diameter\":0.81}],\"netclass_assignments\":{\"OLD\":[\"Fast\"]},")
+    pro.extend("\"netclass_patterns\":[{\"netclass\":\"Supply\",\"pattern\":\"OLD\"},{\"netclass\":\"Default\",\"pattern\":\"OUT_*\"}]}}")
+    file.write_all(&project, &pro).unwrap()
+    file.write_all(&custom, "(version 1)\n(rule \"special\" (condition \"A.NetName == 'OLD'\") (constraint clearance (min 1mm)))\n").unwrap()
+    assert(!ix.forward_report(&p, &s, &out, &mut r) && !file.exists(&out))
+    file.write_all(&custom, "(version 1)\n# OLD is a comment\n").unwrap()
+    assert(ix.forward_report(&p, &s, &out, &mut r))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &out))
+    let net = d.map.pads[0].net
+    assert(str.eq(&d.map.names[net], "NEW") && pcb.track_width(&d, net, 0.2) == 0.44)
+    assert(pcb.net_rules(&d, net).clearance == 0.37 && pcb.net_rules(&d, net).via_size == 0.81)
+    var checked: [u8; >..<] = []
+    var rules: [u8; >..<] = []
+    var prefs: [u8; ..256] = []
+    assert(ix.read_pcb_settings(&out, pcb.board_bytes(&d), &mut checked, &mut rules, &mut prefs) != 0)
+    assert(str.contains(&checked, "[1, 2.00, \"OLD\"]") && str.contains(&checked, "\"pattern\":\"OUT_*\""))
+    assert(str.eq(&rules, "(version 1)\n# OLD is a comment\n"))
+    dir.remove_all(&root).unwrap()
+}

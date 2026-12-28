@@ -1,0 +1,208 @@
+use pcb
+use interchange.preview as pv
+use collections.vec
+use win
+use win.Key
+use fmt
+
+pub const EDIT_BOX: u8 = 1
+pub const EDIT_GROUP: u8 = 2
+pub const EDIT_STRETCH: u8 = 3
+pub const EDIT_CORNER: u8 = 4
+
+pub struct BoardEdit {
+    pub items: [pcb.Pick; >..<], pub active: u8, pub draft: pcb.Stretch,
+    pub start: pv.XY, pub end: pv.XY, pub radius: f64, corner: Option<pv.XY>,
+}
+
+fn board_edit() -> BoardEdit {
+    BoardEdit { items: [], active: 0, draft: pcb.stretch(), start: pv.xy(0.0, 0.0),
+        end: pv.xy(0.0, 0.0), radius: 0.5, corner: None }
+}
+
+fn board_clear_edit(b: &mut BoardEditor) {
+    b.edit.active = 0
+    b.edit.items.clear()
+    b.edit.corner = None
+    b.edit.draft.lines.clear()
+}
+
+fn board_single_pick(foot: usize, pad: usize, track: usize) -> pcb.Pick {
+    if foot != pv.NO { pcb.Pick { kind: pcb.PICK_FOOT, id: foot } }
+    else if pad != pv.NO { pcb.Pick { kind: pcb.PICK_VIA, id: pad } }
+    else { pcb.Pick { kind: pcb.PICK_TRACE, id: track } }
+}
+
+fn board_unpick(b: &mut BoardEditor) {
+    b.zone = pv.NO
+    b.selected = pv.NO
+    b.pad = pv.NO
+    b.track = pv.NO
+    b.issue = pv.NO
+}
+
+fn board_add_pick(e: &mut BoardWindow, item: pcb.Pick, toggle: bool, previous: usize = pv.NO) {
+    let list = &mut e.layout.edit.items
+    let i = pcb.pick_index(&list[0..previous.min(list.len())], item)
+    if i != pv.NO {
+        if toggle { let _ = vec.remove(list, i) }
+    } else if !vec.try_push(list, item) { board_note(e, "Cannot reserve selection") }
+}
+
+fn boxed(a: pv.XY, b: pv.XY, q: pv.XY) -> bool {
+    q.x >= a.x.min(b.x) && q.x <= a.x.max(b.x) && q.y >= a.y.min(b.y) && q.y <= a.y.max(b.y)
+}
+
+fn board_box_select(e: &mut BoardWindow) {
+    let b = &e.layout
+    let a = b.edit.start
+    let end = b.edit.end
+    if board_near(a, end, 3.0 / b.view.zoom as f64) { return }
+    // Each object is visited just once. Avoid rescanning the growing
+    // marquee for duplicates when selecting a large region.
+    let previous = b.edit.items.len()
+    let m = &b.design.map
+    for i in 0..m.parts.len() {
+        if boxed(a, end, m.parts[i].at) { board_add_pick(e, pcb.Pick { kind: pcb.PICK_FOOT, id: i }, false, previous) }
+    }
+    for i in 0..m.pads.len() {
+        let p = &m.pads[i]
+        if p.foot == pv.NO && boxed(a, end, p.at) { board_add_pick(e, pcb.Pick { kind: pcb.PICK_VIA, id: i }, false, previous) }
+    }
+    for i in 0..pcb.track_count(&b.design) {
+        let t = pcb.track(&b.design, i)
+        if pv.copper(t.kind) && boxed(a, end, t.a) && boxed(a, end, t.b) {
+            board_add_pick(e, pcb.Pick { kind: pcb.PICK_TRACE, id: i }, false, previous)
+        }
+    }
+}
+
+fn board_edit_press(e: &mut BoardWindow, mods: win.Mods) -> bool {
+    let b = &mut e.layout
+    if b.tool != BOARD_MOVE || e.blocked { return false }
+    let at = board_point(e)
+    let item = board_single_pick(b.hover, b.target, b.hover_track)
+    b.message.clear()
+    if mods.shift {
+        let previous = board_single_pick(b.selected, b.pad, b.track)
+        if previous.id != pv.NO { board_add_pick(e, previous, false) }
+        board_unpick(b)
+        if item.id != pv.NO { board_add_pick(e, item, true) }
+        else {
+            b.edit.active = EDIT_BOX
+            b.edit.start = at
+            b.edit.end = at
+            b.drag = true
+        }
+        return true
+    }
+    var mode = EDIT_GROUP
+    b.edit.corner = None
+    if pcb.pick_index(&b.edit.items, item) == pv.NO {
+        board_clear_edit(b)
+        if item.kind != pcb.PICK_TRACE || !pcb.track_editable(&b.design, item.id) { return false }
+        let t = pcb.track(&b.design, item.id)
+        let reach = 6.0 / b.view.zoom as f64
+        if mods.alt { mode = EDIT_STRETCH }
+        else if board_near(at, t.a, reach) || board_near(at, t.b, reach) {
+            let ax = at.x - t.a.x
+            let ay = at.y - t.a.y
+            let bx = at.x - t.b.x
+            let by = at.y - t.b.y
+            b.edit.corner = Some(if ax * ax + ay * ay < bx * bx + by * by { t.a } else { t.b })
+            mode = EDIT_CORNER
+        } else { return false }
+        board_add_pick(e, item, false)
+    }
+    board_unpick(b)
+    if !pcb.prepare_stretch(&b.design, &mut b.edit.draft, &b.edit.items, b.edit.corner) {
+        let reason = b.edit.draft.reason
+        if mode != EDIT_GROUP {
+            board_clear_edit(b)
+            b.track = item.id
+        }
+        board_note(e, reason)
+        return true
+    }
+    b.edit.active = mode
+    b.edit.start = at
+    b.edit.end = at
+    b.drag = true
+    pcb.stretch_preview(&b.design, &mut b.edit.draft, pv.xy(0.0, 0.0), Some(&b.checks))
+    true
+}
+
+fn board_edit_motion(e: &mut BoardWindow) -> bool {
+    let b = &mut e.layout
+    if b.edit.active == 0 { return false }
+    let q = board_point(e)
+    b.edit.end = q
+    if b.edit.active == EDIT_BOX { return true }
+    let a = b.edit.start
+    let delta = if board_near(a, q, 3.0 / b.view.zoom as f64) { pv.xy(0.0, 0.0) }
+        else { grid_point(b, pv.xy(q.x - a.x, q.y - a.y)) }
+    if !board_near(delta, b.edit.draft.delta, 0.0000005) {
+        pcb.stretch_preview(&b.design, &mut b.edit.draft, delta, Some(&b.checks))
+    }
+    true
+}
+
+fn board_edit_release(e: &mut BoardWindow) -> bool {
+    let b = &mut e.layout
+    let mode = b.edit.active
+    if mode == 0 { return false }
+    b.edit.active = 0
+    b.drag = false
+    var changed = false
+    if !e.blocked && board_inside(e) {
+        if mode == EDIT_BOX { board_box_select(e) }
+        else if !board_near(b.edit.draft.delta, pv.xy(0.0, 0.0), 0.0000005) {
+            if pcb.move_selection(&mut b.design, &b.edit.items, b.edit.draft.delta, b.edit.corner) {
+                changed = true
+            } else { board_failure(e) }
+        }
+    }
+    if mode == EDIT_CORNER || mode == EDIT_STRETCH {
+        b.track = b.edit.items[0].id
+        board_clear_edit(b)
+    }
+    if changed { board_refresh(e) } else { board_hover(e) }
+    true
+}
+
+fn board_edit_key(e: &mut BoardWindow, key: Key) -> bool {
+    let b = &mut e.layout
+    if e.blocked { return false }
+    if key == Key.LeftBracket || key == Key.RightBracket {
+        let step: f64 = if key == Key.LeftBracket { -0.1 } else { 0.1 }
+        b.edit.radius = ((b.edit.radius + step) * 10.0).round().max(1.0).min(1000.0) / 10.0
+        let msg = fmt.text(n = 96, "Fillet radius {:.1} mm    C  Round corner", b.edit.radius)
+        board_note(e, fmt.bytes(&msg))
+        return true
+    }
+    if (key == Key.Delete || key == Key.Backspace) && b.edit.items.len() > 0 {
+        var ids: [usize; >..] = []
+        for pick in &b.edit.items {
+            if pick.kind != pcb.PICK_TRACE { board_note(e, "Only a selection of tracks can be deleted together.")
+                return true }
+            ids.push(pick.id)
+        }
+        if pcb.replace_route(&mut b.design, &ids, &[], &[]) {
+            board_clear_edit(b)
+            board_refresh(e)
+        } else { board_failure(e) }
+        return true
+    }
+    if key != Key.C && key != Key.K { return false }
+    let id = if b.track != pv.NO { b.track } else { b.hover_track }
+    if id == pv.NO || b.edit.items.len() > 0 { board_note(e, "Choose a single track first.")
+        return true }
+    let ok = if key == Key.C { pcb.fillet(&mut b.design, id, board_point(e), b.edit.radius) }
+        else { pcb.cleanup_tracks(&mut b.design, pcb.track(&b.design, id).net) }
+    if ok {
+        board_unpick(b)
+        board_refresh(e)
+        board_note(e, if key == Key.C { "Rounded the selected corner." } else { "Simplified tracks on this net." })
+    } else { board_failure(e) }
+    true
+}

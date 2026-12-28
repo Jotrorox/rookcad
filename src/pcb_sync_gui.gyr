@@ -1,0 +1,165 @@
+use circuit as c
+use editor as ed
+use editor.Editor
+use project
+use pcb
+use hierarchy as h
+use str
+use interchange as ix
+use interchange.preview as pv
+use fmt
+use win
+use win.Key
+
+// Direct opens use the same path/UUID matching as the review. An explicit
+// pad picked in the preview takes precedence over the schematic selection.
+fn sync_select_layout(e: &mut Editor, b: &mut ed.BoardWindow) {
+    let pending = e.exchange.pending
+    e.exchange.pending = ed.board_selection()
+    if str.eq(&e.exchange.path, &b.layout.design.path) && (pending.uuid.len() != 0 || pending.reference.len() != 0) {
+        let _ = ed.select_layout(b, &pending)
+        return
+    }
+    if e.selected >= e.sheet.parts.len() { return }
+    let book = e.hierarchy.manifest.len() != 0
+    if book && !project.saved_source(e) { return }
+    var p = ix.plan()
+    var flat = c.empty()
+    let source = if e.exchange.source.len() > 0 { e.exchange.source } else { e.path }
+    if !review_input(&mut p, &e.sheet, &e.hierarchy.manifest, &mut flat, &b.layout.design.path, false, book, &source) { return }
+    let part = if book { ix.project_selection(&p, &e.hierarchy.active, e.sheet.parts[e.selected].uid) } else { e.selected }
+    let id = ix.placement_for(&p, part)
+    if id == pv.NO { return }
+    let v = &p.board.placements[id]
+    let key = ed.BoardSelection { uuid: v.uuid, reference: v.reference, pad: [] }
+    let _ = ed.select_layout(b, &key)
+}
+
+// A direct cross-probe needs only the matching plan. Avoid constructing a
+// second geometry map and a review row for every footprint on the board.
+fn sync_jump(e: &mut Editor, recovery: &mut project.Recovery, path: &[u8], book: bool, key: &ed.BoardSelection) -> bool {
+    var p = ix.plan()
+    var flat = c.empty()
+    let source = if e.exchange.source.len() > 0 { e.exchange.source } else { e.path }
+    if !review_input(&mut p, &e.sheet, &e.hierarchy.manifest, &mut flat, path, false, book, &source) {
+        ed.note(e, &p.report.message)
+        return false
+    }
+    let hit = if book { ix.probe_selection(&p, &flat, &key.uuid, &key.reference, &key.pad) }
+        else { ix.probe_selection(&p, &e.sheet, &key.uuid, &key.reference, &key.pad) }
+    let q = match hit { Some(v) => v, None => {
+        ed.note(e, "No schematic connection for this footprint or pad. Review the PCB links.")
+        return false
+    } }
+    let name = fmt.text(n = 352, "{}{}{}    {}", &q.reference, if q.pad.len() > 0 { "." } else { "" }, &q.pad, &q.net)
+    if book {
+        if h.board_jump(e, recovery, &p.sources, q.part, q.schematic, fmt.bytes(&name)) { return true }
+        ed.note(e, "Project changed. Review the PCB links again.")
+        return false
+    }
+    if !ed.select_terminal(e, q.part, q.schematic, q.pad.len() > 0) { return false }
+    ed.note(e, fmt.bytes(&name))
+    true
+}
+
+fn sync_focus_schematic(e: &mut Editor, recovery: &mut project.Recovery, b: &ed.BoardWindow, review: bool) -> bool {
+    if b.layout.design.dirty {
+        ed.note(e, "Save the PCB before synchronizing.")
+        return false
+    }
+    if !pcb.current_revision(&b.layout.design) {
+        ed.note(e, "The board changed on disk. Reopen it before synchronizing.")
+        return false
+    }
+    project.flush(recovery, e)
+    let book = e.hierarchy.manifest.len() > 0
+    if book && !project_review_ready(e) { return false }
+    if !book && e.sheet.parts.len() == 0 {
+        ed.note(e, "Open the corresponding schematic or project first.")
+        return false
+    }
+    let key = ed.board_identity(&b.layout.design.map, b.layout.selected, b.layout.pad)
+    if !review && key.uuid.len() == 0 && key.reference.len() == 0 {
+        ed.note(e, "Select a footprint or pad to locate on the schematic.")
+        return false
+    }
+    if !review && b.layout.pad != pv.NO && key.pad.len() == 0 {
+        ed.note(e, "This unnumbered pad has no matching schematic terminal.")
+        return false
+    }
+    ed.cancel(e)
+    if !review { return sync_jump(e, recovery, &b.layout.design.path, book, &key) }
+    review_gui(e, &b.layout.design.path, false, book)
+    if e.menu != ed.REVIEW_PCB { return false }
+    let (foot, pad) = ed.board_match(&e.exchange.board, &key)
+    if foot != pv.NO {
+        ed.exchange_pick(e, foot, pad)
+        if e.exchange.changes > 0 { let _ = ed.exchange_key(e, Key.Tab) }
+    }
+    true
+}
+
+fn sync_error(e: &mut Editor, message: &[u8]) {
+    if !win.confirm("Could not apply changes", message, "Review", "Close") {
+        e.menu = 0
+        ed.note(e, message)
+    }
+}
+
+fn sync_output(e: &mut Editor, creating: bool) -> [u8; ..2048] {
+    var buf: [u8; 2048] = undefined
+    let n = win.save_file_dialog("Save PCB to a new file", if creating { "Layout.rookpcb" } else { "Updated.rookpcb" }, &mut buf)
+    var path: [u8; ..2048] = []
+    if n == 0 { return path }
+    path.extend(&buf[0..n])
+    if !pcb_destination(&mut path) {
+        sync_error(e, "Choose a shorter file name.")
+        return []
+    }
+    path
+}
+
+fn apply_resolutions(e: &mut Editor, p: &mut ix.Plan, flat: &mut c.Sheet) {
+    var choices: [u8; >..] = []
+    var to_board: usize = 0
+    var to_sheet: usize = 0
+    for i in 0..p.changes.len() {
+        let v = e.exchange.rows[i].decision
+        choices.push(v)
+        if v == pv.USE_BOARD { to_sheet += 1 }
+        else if v != pv.DEFER { to_board += 1 }
+    }
+    if to_board + to_sheet == 0 { return }
+    let book = e.exchange.project
+    let detail = fmt.text(n = 320, "PCB changes {}    Schematic changes {}    Skipped {}\n\nAll rows, including filtered rows, are counted. {}",
+        to_board, to_sheet, choices.len() - to_board - to_sheet,
+        if book { "Changes are saved in new files." } else { "Sheet edits are one undo step. PCB edits go to a new file." })
+    if !win.confirm("Apply reviewed choices?", fmt.bytes(&detail), "Apply", "Cancel") { return }
+    var board: [u8; ..2048] = []
+    if to_board > 0 {
+        board = sync_output(e, false)
+        if board.len() == 0 { return }
+    }
+    var manifest: [u8; 2048] = undefined
+    var n: usize = 0
+    if book && to_sheet > 0 {
+        n = win.save_file_dialog("Save instance changes in a new project", "Updated.rookpro", &mut manifest)
+        if n == 0 { return }
+    }
+    var r = ix.report()
+    let ok = if book { ix.resolve_report(p, flat, &choices, &board, &manifest[0..n], &mut r) }
+        else { ix.resolve_report(p, &mut e.sheet, &choices, &board, "", &mut r) }
+    if !ok {
+        sync_error(e, &r.message)
+        return
+    }
+    e.menu = 0
+    if to_sheet == 0 { e.board_path = board }
+    else if book {
+        ed.note(e, if to_board > 0 { "Saved a new project and PCB. Open the project copy to see instance overrides." }
+            else { "Saved a new project with instance overrides. Source sheets are unchanged." })
+    } else {
+        ed.review_applied(e)
+        if to_board > 0 { ed.note(e, "Saved the PCB copy and updated this sheet. Undo reverts the sheet changes.") }
+    }
+}

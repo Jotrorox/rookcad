@@ -1,5 +1,6 @@
 use editor as ed
 use editor.Editor
+use interchange.preview as pv
 use str.utf8
 use fmt
 use win.Key
@@ -23,8 +24,17 @@ fn exchange_click(e: &mut Editor) -> u8 {
         if x >= 18.0 && x < 164.0 { ed.exchange_direction(e, false) }
         else if x >= 164.0 && x < 310.0 { ed.exchange_direction(e, true) }
         else if x >= 310.0 && x < 456.0 && !e.exchange.placements { return ed.exchange_key(e, Key.Tab) }
+        else if x >= 456.0 && x < 562.0 { ed.exchange_resolve(e) }
     } else if e.exchange.placements { return board_click(e, x, y)
     } else if e.exchange.detail && e.row < ed.exchange_rows(e) {
+        if e.exchange.resolving && y >= 148.0 && y <= 428.0 {
+            let v = ed.exchange_row(e, e.row)
+            if x >= 18.0 && x < 402.0 && v.forward {
+                ed.resolve_row(e, if v.decision == pv.USE_SHEET { pv.DEFER } else { pv.USE_SHEET })
+            } else if x >= 412.0 && x < 798.0 && v.back {
+                ed.resolve_row(e, if v.decision == pv.USE_BOARD { pv.DEFER } else { pv.USE_BOARD })
+            }
+        }
         if y >= REVIEW_FOOT + 32.0 && y <= REVIEW_FOOT + 66.0 {
             if x >= 18.0 && x < 166.0 { e.exchange.detail = false }
             if x >= 282.0 && x < 387.0 { ed.scroll_menu(e, false) }
@@ -36,7 +46,9 @@ fn exchange_click(e: &mut Editor) -> u8 {
         let i = review_first(e) + ((y - REVIEW_TOP) / REVIEW_STEP) as usize
         if i < ed.exchange_rows(e) { ed.exchange_toggle(e, i) }
     } else if y >= REVIEW_FOOT + 32.0 && y <= REVIEW_FOOT + 66.0 {
-        if x >= 644.0 && x < 798.0 && e.exchange.selected > 0 {
+        if x >= 644.0 && x < 798.0 && e.exchange.resolving {
+            if e.exchange.decisions > 0 { return ed.TO_PCB }
+        } else if x >= 644.0 && x < 798.0 && e.exchange.selected > 0 {
             return if e.exchange.reverse { ed.FROM_PCB } else { ed.TO_PCB }
         }
         if x >= 505.0 && x < 634.0 { return ed.FOCUS_PCB }
@@ -84,25 +96,36 @@ fn exchange_value(d: &mut Draw, x: f32, y: f32, value: &[u8]) {
 fn exchange_detail(d: &mut Draw, e: &Editor, x: f32, y: f32) {
     let v = ed.exchange_row(e, e.row)
     let reverse = e.exchange.reverse
-    let enabled = if reverse { v.back } else { v.forward }
+    let resolving = e.exchange.resolving
+    let enabled = if resolving { v.forward || v.back || v.repair != pv.DEFER } else if reverse { v.back } else { v.forward }
     var buf: [u8; 160] = undefined
     let n = fmt.write(&mut buf, "{}{}{}    {}", &v.key, if v.pad.len() > 0 { "." } else { "" }, &v.pad, &v.field).unwrap()
     exchange_value(d, x + 20.0, y + 108.0, &buf[0..n])
     let y0 = y + REVIEW_FOOT
-    text(d, x + 22.0, y + 169.0, 13.0, "Schematic", if reverse { MINT } else { BLUE })
-    text(d, x + 416.0, y + 169.0, 13.0, "Board", if reverse { BLUE } else { MINT })
-    rect(d, x + 18.0, y + 180.0, 384.0, 248.0, 6.0, PANEL)
-    rect(d, x + 412.0, y + 180.0, 386.0, 248.0, 6.0, PANEL)
+    let sheet = resolving && v.decision == pv.USE_SHEET
+    let board = resolving && v.decision == pv.USE_BOARD
+    text(d, x + 22.0, y + 169.0, 13.0, if resolving && v.forward { "Use sheet" } else { "Schematic" },
+        if resolving && !v.forward { MUTED } else if sheet || (!resolving && reverse) { MINT } else { BLUE })
+    text(d, x + 416.0, y + 169.0, 13.0, if resolving && v.back { "Use PCB" } else { "Board" },
+        if resolving && !v.back { MUTED } else if board || (!resolving && !reverse) { MINT } else { BLUE })
+    rect(d, x + 18.0, y + 180.0, 384.0, 248.0, 6.0, if sheet { ACTIVE } else { PANEL })
+    rect(d, x + 412.0, y + 180.0, 386.0, 248.0, 6.0, if board { ACTIVE } else { PANEL })
     exchange_value(d, x + 29.0, y + 202.0, &v.schematic)
     exchange_value(d, x + 423.0, y + 202.0, &v.board)
     rect(d, x + 18.0, y0, 780.0, 1.0, 0.0, EDGE)
-    text(d, x + 20.0, y0 + 20.0, 12.0, if enabled { "Up / Down   Inspect another change      Enter   Toggle selection      Esc   Return to list" }
-        else { "Unavailable in this direction. Check the original files before continuing." }, if enabled { MUTED } else { WARM })
+    let guided = !enabled || v.repair != pv.DEFER
+    text(d, x + 20.0, y0 + 20.0, 12.0, if guided { v.guidance }
+        else if resolving { "Click a value to use it, or click it again to skip.       Enter   Cycle choices       Esc   Return to list" }
+        else { "Up / Down   Inspect another change      Enter   Toggle selection      Esc   Return to list" },
+        if guided { WARM } else { MUTED })
     review_button(d, x + 18.0, y0 + 32.0, 148.0, "Back to list", false)
     review_button(d, x + 282.0, y0 + 32.0, 105.0, "Previous", false)
     review_button(d, x + 395.0, y0 + 32.0, 105.0, "Next", false)
     review_button(d, x + 508.0, y0 + 32.0, 128.0, "Cross-probe", false)
-    review_button(d, x + 644.0, y0 + 32.0, 154.0, if !enabled { "Unavailable" } else if v.selected { "Deselect row" } else { "Select row" }, enabled && v.selected)
+    let chosen = if resolving { v.decision != pv.DEFER } else { v.selected }
+    review_button(d, x + 644.0, y0 + 32.0, 154.0, if !enabled { "Unavailable" }
+        else if resolving && v.repair != pv.DEFER { if chosen { "Clear choice" } else { pv.decision_label(v.repair) } }
+        else if resolving { pv.decision_label(v.decision) } else if v.selected { "Deselect row" } else { "Select row" }, enabled && chosen)
 }
 
 fn exchange_palette(d: &mut Draw, e: &Editor) {
@@ -110,26 +133,33 @@ fn exchange_palette(d: &mut Draw, e: &Editor) {
     let y = review_top(e)
     let n = ed.exchange_rows(e)
     let placements = e.exchange.placements
+    let resolving = e.exchange.resolving
     let reverse = e.exchange.reverse
     rect(d, x - 1.0, y - 1.0, REVIEW_W + 2.0, REVIEW_H + 2.0, 12.0, FRAME)
     rect(d, x, y, REVIEW_W, REVIEW_H, 11.0, BAR)
     text(d, x + 20.0, y + 28.0, 16.0, if e.exchange.project { "Project and PCB" } else { "Schematic and PCB" }, FG)
     var buf: [u8; 144] = undefined
-    let count = fmt.write(&mut buf, "Changes {}    Review {}    {} / {}", e.exchange.changes, e.exchange.conflicts, (e.row + 1).min(n), n).unwrap()
+    let count = fmt.write(&mut buf, "Changes {}    Conflicts {}    {} / {}", e.exchange.changes, e.exchange.conflicts, (e.row + 1).min(n), n).unwrap()
     mono(d, x + 351.0, y + 27.0, 12.0, &buf[0..count], if e.exchange.conflicts > 0 { WARM } else { MUTED }, false)
-    review_button(d, x + 18.0, y + 46.0, 140.0, "Update PCB", !placements && !reverse)
-    review_button(d, x + 164.0, y + 46.0, 140.0, if e.exchange.project { "Update project" } else { "Update schematic" }, !placements && reverse)
+    review_button(d, x + 18.0, y + 46.0, 140.0, "Update PCB", !placements && !resolving && !reverse)
+    review_button(d, x + 164.0, y + 46.0, 140.0, if e.exchange.project { "Update project" } else { "Update schematic" }, !placements && !resolving && reverse)
     review_button(d, x + 310.0, y + 46.0, 140.0, "Cross-probe", placements)
-    rect(d, x + 468.0, y + 46.0, 330.0, 33.0, 6.0, PANEL)
-    if e.query.len() == 0 { text(d, x + 480.0, y + 67.0, 13.0, if placements { "Filter by ref, footprint or PCB net…" } else { "Type to filter by reference or value…" }, MUTED) }
-    else { review_text(d, x + 480.0, y + 67.0, &e.query, 39, FG) }
+    if !e.exchange.creating { review_button(d, x + 456.0, y + 46.0, 100.0, "Resolve", !placements && resolving) }
+    let search: f32 = if e.exchange.creating { 456.0 } else { 562.0 }
+    rect(d, x + search, y + 46.0, 798.0 - search, 33.0, 6.0, PANEL)
+    if e.query.len() == 0 { text(d, x + search + 12.0, y + 67.0, 13.0, if placements { "Filter by ref, footprint or net…" } else { "Filter by reference or value…" }, MUTED) }
+    else { review_text(d, x + search + 12.0, y + 67.0, &e.query, 28, FG) }
     if placements { board_panel(d, e, x, y)
         return }
     if e.exchange.detail && e.row < n { exchange_detail(d, e, x, y)
         return }
-    text(d, x + 51.0, y + 105.0, 12.0, "Ref / pad", MUTED)
-    text(d, x + 163.0, y + 105.0, 12.0, "Change", MUTED)
-    text(d, x + 321.0, y + 105.0, 12.0, "Schematic", if reverse { MINT } else { BLUE })
+    if resolving { text(d, x + 20.0, y + 105.0, 12.0, "Choice", MUTED) }
+    let ref_x = x + if resolving { 110.0 } else { 51.0 }
+    let field_x = x + if resolving { 205.0 } else { 163.0 }
+    let sheet_x = x + if resolving { 345.0 } else { 321.0 }
+    text(d, ref_x, y + 105.0, 12.0, "Ref / pad", MUTED)
+    text(d, field_x, y + 105.0, 12.0, "Change", MUTED)
+    text(d, sheet_x, y + 105.0, 12.0, "Schematic", if reverse { MINT } else { BLUE })
     text(d, x + 563.0, y + 105.0, 12.0, "Board", if reverse { BLUE } else { MINT })
     rect(d, x + 18.0, y + 114.0, 780.0, 1.0, 0.0, EDGE)
     if n == 0 {
@@ -141,22 +171,32 @@ fn exchange_palette(d: &mut Draw, e: &Editor) {
         let at = y + REVIEW_TOP + (i - start) as f32 * REVIEW_STEP
         let hot = e.mx >= x && e.mx < x + REVIEW_W && e.my >= at && e.my < at + REVIEW_STEP
         if hot || i == e.row { rect(d, x + 12.0, at, REVIEW_W - 24.0, 31.0, 5.0, if i == e.row { ACTIVE } else { HOVER }) }
-        let can_apply = if reverse { v.back } else { v.forward }
-        mono(d, x + 31.0, at + 20.0, 13.0, if !can_apply { "–" } else if v.selected { "[x]" } else { "[ ]" }, if v.selected { MINT } else { MUTED }, true)
+        let can_apply = if resolving { v.forward || v.back || v.repair != pv.DEFER } else if reverse { v.back } else { v.forward }
+        if resolving {
+            let repair = v.repair != pv.DEFER && v.decision == pv.DEFER
+            review_text(d, x + 20.0, at + 20.0, if !can_apply { "Manual" } else if repair { "Repair?" }
+                else { pv.decision_label(v.decision) },
+                11, if !can_apply || repair { WARM } else if v.decision != pv.DEFER { MINT } else { MUTED })
+        } else {
+            mono(d, x + 31.0, at + 20.0, 13.0, if !can_apply { "–" } else if v.selected { "[x]" } else { "[ ]" }, if v.selected { MINT } else { MUTED }, true)
+        }
         let m = if v.pad.len() == 0 { fmt.write(&mut buf, "{}", &v.key).unwrap() } else { fmt.write(&mut buf, "{}.{}", &v.key, &v.pad).unwrap() }
-        review_text(d, x + 51.0, at + 20.0, &buf[0..m], 14, BLUE)
-        review_text(d, x + 163.0, at + 20.0, &v.field, 20, if can_apply { FG } else { WARM })
-        review_text(d, x + 321.0, at + 20.0, &v.schematic, 31, FG)
+        review_text(d, ref_x, at + 20.0, &buf[0..m], if resolving { 12 } else { 14 }, BLUE)
+        review_text(d, field_x, at + 20.0, &v.field, if resolving { 18 } else { 20 }, if can_apply { FG } else { WARM })
+        review_text(d, sheet_x, at + 20.0, &v.schematic, if resolving { 28 } else { 31 }, FG)
         review_text(d, x + 563.0, at + 20.0, &v.board, 31, FG)
     }
     let y0 = y + REVIEW_FOOT
     rect(d, x + 18.0, y0, 780.0, 1.0, 0.0, EDGE)
-    text(d, x + 20.0, y0 + 20.0, 12.0, "Click or Enter   Toggle row       F1   Details       Tab   Cross-probe       Gray dash   Unavailable in this direction", MUTED)
+    text(d, x + 20.0, y0 + 20.0, 12.0,
+        if resolving { "Click or Enter   Cycle choices       Left   Use sheet       Right   Use PCB       F1   Details       Tab   Cross-probe" }
+        else { "Click or Enter   Toggle row       F1   Details       Tab   Cross-probe       Gray dash   Unavailable in this direction" }, MUTED)
     review_button(d, x + 18.0, y0 + 32.0, 82.0, "Close", false)
-    let rows = fmt.write(&mut buf, "{} selected in total", e.exchange.selected).unwrap()
-    review_button(d, x + 108.0, y0 + 32.0, 104.0, if e.exchange.selected == 0 { "Select all" } else { "Clear all" }, false)
+    let selected = if resolving { e.exchange.decisions } else { e.exchange.selected }
+    let rows = fmt.write(&mut buf, "{} selected in total", selected).unwrap()
+    review_button(d, x + 108.0, y0 + 32.0, 104.0, if !resolving && selected == 0 { "Select all" } else { "Clear all" }, false)
     text(d, x + 224.0, y0 + 53.0, 13.0, &buf[0..rows], MUTED)
-    review_button(d, x + 644.0, y0 + 32.0, 154.0, if !reverse { "Save PCB copy" } else if e.exchange.project { "Save project copy" } else { "Apply to sheet" }, e.exchange.selected > 0)
+    review_button(d, x + 644.0, y0 + 32.0, 154.0, if resolving { "Apply choices" } else if !reverse { "Save PCB copy" } else if e.exchange.project { "Save project copy" } else { "Apply to sheet" }, selected > 0)
     if e.row < n {
         review_button(d, x + 397.0, y0 + 32.0, 100.0, "Details", false)
         review_button(d, x + 505.0, y0 + 32.0, 129.0, "Locate", false)

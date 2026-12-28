@@ -64,7 +64,8 @@ fn preview_shape(m: &mut pv.BoardMap, t: &sx.Tree, k: usize, f: Frame, net: usiz
     let layer = attribute(t, k, "layer")
     var kind = pv.BODY
     if copper {
-        kind = if str.eq(layer, "F.Cu") { pv.FRONT } else if str.eq(layer, "B.Cu") { pv.BACK } else { pv.INNER }
+        kind = pv.layer_id(layer)
+        if !pv.enabled(kind, m.layers) { m.partial = true }
     } else if str.ends_with(layer, ".Cu") { m.partial = true
         return }
     else if str.eq(layer, "Edge.Cuts") { kind = pv.EDGE }
@@ -132,7 +133,18 @@ fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Conta
     }
     let layers = sx.child(t, k, "layers")
     let back = flag_node(t, layers, "B.Cu") != sx.NONE && flag_node(t, layers, "F.Cu") == sx.NONE
-    pv.Contact { foot: foot, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
+    var a = pv.FRONT
+    var b = pv.BACK
+    if foot == pv.NO && layers != sx.NONE {
+        a = pv.layer_id(sx.arg(t, layers, 1))
+        b = pv.layer_id(sx.arg(t, layers, 2))
+        if pv.layer_index(a, 32) > pv.layer_index(b, 32) {
+            let swap = a
+            a = b
+            b = swap
+        }
+    }
+    pv.Contact { start_layer: a, end_layer: b, foot: foot, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
         at: centre, anchor: anchor, back: back, width: width, height: height, angle: angle,
         radius: radius * width.min(height), drill_x: hole,
         drill_y: if oval { sx.number(t, drill, 3).unwrap_or(hole).max(0.0).min(200.0) } else { hole } }
@@ -177,10 +189,11 @@ fn map_art(m: &mut pv.BoardMap, b: &Board, members: &GroupMembers) -> bool {
                 continue }
             let via = contact(t, k, ident, net, pv.NO)
             pv.include(&mut m.bounds, via.at, via.width * 0.5)
-            let layers = sx.child(t, k, "layers")
-            let special = flag_node(t, k, "blind") != sx.NONE || flag_node(t, k, "micro") != sx.NONE ||
-                flag_node(t, k, "buried") != sx.NONE || board_position(t, k).is_none() ||
-                (layers != sx.NONE && (flag_node(t, layers, "F.Cu") == sx.NONE || flag_node(t, layers, "B.Cu") == sx.NONE))
+            let narrow = flag_node(t, k, "blind") != sx.NONE || flag_node(t, k, "buried") != sx.NONE
+            let special = flag_node(t, k, "micro") != sx.NONE || board_position(t, k).is_none() ||
+                (narrow && via.start_layer == pv.FRONT && via.end_layer == pv.BACK) ||
+                !pv.enabled(via.start_layer, m.layers) || !pv.enabled(via.end_layer, m.layers) ||
+                via.start_layer == via.end_layer
             if special { m.partial = true }
             if !copper_source(&mut m.vias, m.pads.len(), if special { pv.NO } else { k }, fixed || special) { return false }
             m.pads.push(via)
@@ -192,7 +205,7 @@ fn map_art(m: &mut pv.BoardMap, b: &Board, members: &GroupMembers) -> bool {
                 let invalid = vertex_nm(t, sx.child(t, k, "start")).is_none() || vertex_nm(t, sx.child(t, k, "end")).is_none()
                 if invalid { m.partial = true }
                 if !copper_source(&mut m.segments, count, if invalid { pv.NO } else { k },
-                    fixed || invalid || m.lines[count].kind == pv.INNER) { return false }
+                    fixed || invalid || !pv.enabled(m.lines[count].kind, m.layers)) { return false }
             } else if !copper_source(&mut m.segments, m.lines.len() - 1, pv.NO, true) { return false }
         }
     }
@@ -209,11 +222,13 @@ fn geometry_map(m: &mut pv.BoardMap, b: &Board) -> bool {
         name.extend(text)
         m.names.push(name)
     }
+    read_stack(m, &b.src.tree)
     let members = group_members(&b.src.tree)
     for i in 0..b.placements.len() {
         let v = &b.placements[i]
         let f = frame(v)
         var foot = pv.Foot { at: f.at, bounds: pv.box_at(f.at), part: c.NONE, schematic: c.nm(0, 0), caption: None,
+            courtyard: placement_courtyard(&b.src.tree, v, f),
             reference: v.reference, source: v.reference, footprint: v.footprint, uuid: v.uuid, back: v.back,
             angle: v.angle, can_flip: can_flip_foot(&b.src.tree, v.node),
             first: m.pads.len(), end: m.pads.len(),

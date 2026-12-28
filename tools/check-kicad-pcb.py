@@ -116,6 +116,28 @@ def check_example(root, rookcad, kicad, controller):
           "zero parity issues before and after, original board restored exactly", flush=True)
 
 
+def check_routed(root, rookcad, kicad):
+    """Refill a separate export so the native reference board stays untouched."""
+    project = EXAMPLES / "controller/f405.rookpro"
+    board = root / "routed.kicad_pcb"
+    report = root / "routed.json"
+    run(rookcad, "--save-board", project.with_suffix(".rookpcb"), board)
+    run(kicad, "pcb", "drc", "--refill-zones", "--save-board", "--format", "json", "-o", report, board)
+    result = json.loads(report.read_text(encoding="utf-8"))
+    if not {"warning", "error"}.issubset(result["included_severities"]):
+        raise ValueError("The controller report omitted warnings or errors")
+    if result["unconnected_items"]:
+        raise ValueError("The routed controller has open connections after refill")
+    # RookCAD's built-in footprints deliberately differ from installed libraries.
+    for issue in result["violations"]:
+        if issue["severity"] != "warning" or issue["type"] not in {"lib_footprint_mismatch", "lib_footprint_issues"}:
+            raise ValueError(f"Unexpected routed controller issue: {issue['description']}")
+    run(rookcad, "--board-check", board)
+    if run(rookcad, "--eco", project, board) != "35 matched footprints, 0 changes, 0 conflicts":
+        raise ValueError("The refilled controller no longer matches the original project")
+    print(f"Routed controller passed both checkers after refill, {len(result['violations'])} library warnings")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rookcad", type=Path, default=Path("./rookcad"))
@@ -136,6 +158,7 @@ def main():
             print("KiCad", run(kicad, "version"), flush=True)
             for controller in (False, True):
                 check_example(root, rookcad, kicad, controller)
+            check_routed(root, rookcad, kicad)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         print(f"FAIL  {error}", file=sys.stderr)
         return 1

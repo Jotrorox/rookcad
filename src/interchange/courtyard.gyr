@@ -1,0 +1,61 @@
+use interchange.preview as pv
+use sexpr as sx
+use str
+
+// A courtyard is a placement boundary, never copper or visible artwork.
+// Read only the footprint's mounted face. A second outline or unsupported
+// primitive disqualifies the whole contour rather than leaving a false box.
+fn placement_courtyard(t: &sx.Tree, v: &Placement, f: Frame) -> [pv.XY; ..4] {
+    var points: [pv.XY; ..4] = []
+    var ends: [pv.XY; ..4] = []
+    let layer: &[u8] = if v.back { "B.CrtYd" } else { "F.CrtYd" }
+    var n = sx.first(t, v.node)
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        let tag = sx.head(t, k)
+        if !str.starts_with(tag, "fp_") || !str.eq(attribute(t, k, "layer"), layer) { continue }
+        if points.len() == 4 { return [] }
+        if str.eq(tag, "fp_poly") {
+            if points.len() != 0 { return [] }
+            let list = sx.child(t, k, "pts")
+            var i = sx.nth(t, list, 1)
+            while i != sx.NONE {
+                if !str.eq(sx.head(t, i), "xy") { return [] }
+                let q = match preview_xy(t, i, f) { Some(p) => p, None => return [] }
+                i = sx.next(t, i)
+                if points.len() == 4 {
+                    if i != sx.NONE || !same_corner(points[0], q) { return [] }
+                } else { points.push(q).unwrap() }
+            }
+            if points.len() != 4 { return [] }
+            continue
+        }
+        let a = match preview_xy(t, sx.child(t, k, "start"), f) { Some(q) => q, None => return [] }
+        let b = match preview_xy(t, sx.child(t, k, "end"), f) { Some(q) => q, None => return [] }
+        if str.eq(tag, "fp_rect") && points.len() == 0 {
+            let dx = (b.x - a.x) * f.cs - (b.y - a.y) * f.sn
+            points = [a, pv.xy(a.x + dx * f.cs, a.y - dx * f.sn), b, pv.xy(b.x - dx * f.cs, b.y + dx * f.sn)]
+        } else if str.eq(tag, "fp_line") {
+            points.push(a).unwrap()
+            ends.push(b).unwrap()
+        } else { return [] }
+    }
+    if ends.len() == 0 { return points }
+    if ends.len() != 4 { return [] }
+    // Line order and direction are arbitrary. Join exact endpoints only.
+    for i in 1..4 {
+        var j: usize = i
+        while j < 4 && !same_corner(ends[i - 1], points[j]) && !same_corner(ends[i - 1], ends[j]) { j += 1 }
+        if j == 4 { return [] }
+        let next = if same_corner(ends[i - 1], points[j]) { ends[j] } else { points[j] }
+        points[j] = points[i]
+        ends[j] = ends[i]
+        points[i] = ends[i - 1]
+        ends[i] = next
+    }
+    if !same_corner(ends[3], points[0]) { return [] }
+    points
+}
+
+fn same_corner(a: pv.XY, b: pv.XY) -> bool { a.x == b.x && a.y == b.y }

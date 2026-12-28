@@ -1,0 +1,133 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+
+#[test]
+fn walk_around_finds_clear_octilinear_paths_past_fixed_vias() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/differential.kicad_pcb"))
+    let other = d.map.pads[1].net
+    let a = pcb.via(&d, pv.xy(109.0, 76.0), other)
+    let b = pcb.via(&d, pv.xy(114.0, 76.0), other)
+    assert(pcb.add_route(&mut d, &[], &[a, b]))
+    let end = d.map.pads[2].at
+    assert(pcb.shove_plan(&d, 0, 2, end, pv.FRONT, 0.25, false).reason.len() > 0)
+    var checks = pcb.analysis()
+    for avoid in [false, true] {
+        pcb.analyze(&d, &mut checks)
+        let r = pcb.route_chain(&d, 0, 2, end, pv.FRONT, 0.25, false, &[], &[], avoid, true, Some(&checks))
+        assert(r.reason.len() == 0 && r.routed >= 3 && r.removed.len() == 0 && d.tracks.len() == 0)
+        var at = d.map.pads[0].at
+        for line in &r.lines {
+            assert(at.x == line.a.x && at.y == line.a.y)
+            let x = (line.b.x - at.x).abs()
+            let y = (line.b.y - at.y).abs()
+            assert(x < 0.000001 || y < 0.000001 || (x - y).abs() < 0.000001)
+            at = line.b
+        }
+        assert(at.x == end.x && at.y == end.y && pcb.apply_routing(&mut d, &r))
+        pcb.analyze(&d, &mut checks)
+        assert(checks.issues.len() == 0 && pcb.undo(&mut d, false))
+    }
+    let blocked = pcb.route_chain(&d, 0, pv.NO, a.at, pv.FRONT, 0.25, false, &[], &[], true)
+    assert(blocked.reason.len() != 0 && !pcb.apply_routing(&mut d, &blocked) && d.tracks.len() == 0)
+}
+
+#[test]
+fn coupled_tuning_preserves_pitch_and_adds_equal_length_on_inner_copper() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/differential.kicad_pcb"))
+    assert(pcb.set_stack(&mut d, 4, 1.6))
+    let start = pcb.track_count(&d)
+    let pair = pcb.pair_plan(&d, 0, 2, d.map.pads[2].at, pv.inner(1), 0.25, 0.2, false)
+    assert(pair.reason.len() == 0 && pcb.apply_routing(&mut d, &pair))
+    let a = d.map.pads[0].net
+    let b = d.map.pads[1].net
+    let adjustments: [f64; 4] = [0.05, 1.5, 2.5, 5.0]
+    for extra in adjustments {
+        let r = pcb.pair_tune_plan(&d, start + 2, pair.length + extra, extra > 2.0)
+        assert(r.reason.len() == 0 && r.removed.len() == 2 && r.lines.len() >= 10)
+        let half = r.lines.len() / 2
+        for i in 0..half {
+            let p = r.lines[i]
+            let q = r.lines[i + half]
+            assert(p.net == a && q.net == b && p.kind == pv.inner(1) && q.kind == p.kind)
+            let dx = p.b.x - p.a.x
+            let dy = p.b.y - p.a.y
+            let pitch = ((q.a.y - p.a.y) * dx - (q.a.x - p.a.x) * dy).abs() / (dx * dx + dy * dy).sqrt()
+            assert((pitch - 0.45).abs() < 0.00001)
+        }
+        assert(pcb.apply_routing(&mut d, &r))
+        assert((pcb.net_length(&d, a) - pair.length - extra).abs() < 0.0001)
+        assert((pcb.net_length(&d, b) - pair.other - extra).abs() < 0.0001)
+        var checks = pcb.analysis()
+        pcb.analyze(&d, &mut checks)
+        assert(checks.issues.len() == 0 && checks.air.len() == 0)
+        assert(pcb.undo(&mut d, false) && pcb.track_editable(&d, start + 2) && pcb.track_editable(&d, start + 7))
+    }
+}
+
+#[test]
+fn impedance_targets_derive_legal_widths_and_undo_cleanly() {
+    var d = pcb.design()
+    assert(pcb.set_stack(&mut d, 4, 1.6))
+    var z = pcb.default_impedance()
+    z.single = 50.0
+    z.pair = 100.0
+    assert(pcb.set_impedance(&mut d, z) && d.impedance.single == 50.0)
+    for layer in [pv.FRONT, pv.inner(1), pv.BACK] {
+        let spec = pcb.layer_impedance(&d.map, d.impedance, layer)
+        let h = spec.dielectric
+        assert(h > 0.0 && spec.copper > 0.0)
+        for pair in [false, true] {
+            let width = pcb.impedance_width(spec, h, layer, pair, 0.2, 0.01).unwrap()
+            let target = if pair { z.pair } else { z.single }
+            assert((pcb.estimated_ohms(spec, h, layer, pair, 0.2, width) - target).abs() < 0.001)
+            assert(pcb.impedance_width(spec, h, layer, pair, 0.2, 5.0).is_none())
+        }
+    }
+    z.er = -1.0
+    assert(!pcb.set_impedance(&mut d, z) && d.impedance.er == 4.2)
+    assert(pcb.undo(&mut d, false) && d.impedance.single == 0.0 && d.impedance.pair == 0.0)
+    assert(pcb.undo(&mut d, true) && d.impedance.single == 50.0 && d.impedance.pair == 100.0)
+}
+
+#[test]
+fn native_board_round_trips_routing_targets_and_material_overrides() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/differential.kicad_pcb"))
+    let z = pcb.Impedance { single: 55.0, pair: 90.0, er: 3.75, dielectric: 0.21, copper: 0.018 }
+    assert(pcb.set_impedance(&mut d, z))
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-impedance-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/targets.rookpcb")
+    assert(pcb.save(&mut d, &path))
+    assert(pcb.load(&mut d, "examples/layout/differential.kicad_pcb") && d.impedance.single == 0.0)
+    assert(pcb.load(&mut d, &path))
+    let copy = d.impedance
+    assert(copy.single == z.single && copy.pair == z.pair && copy.er == z.er)
+    assert((copy.dielectric - z.dielectric).abs() < 0.000001 && (copy.copper - z.copper).abs() < 0.000001)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn multi_leg_shove_rejects_a_via_that_does_not_span_the_transition() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/differential.kicad_pcb") && pcb.set_stack(&mut d, 4, 1.6))
+    let a = d.map.pads[0]
+    let end = d.map.pads[2].at
+    let at = pv.xy(111.0, 76.0)
+    let via = pcb.span_via(&d, at, a.net, pv.FRONT, pv.inner(1))
+    let first = pv.Line { a: a.at, b: at, width: 0.25, kind: pv.FRONT, net: a.net }
+    let bad = pcb.route_chain(&d, 0, 2, end, pv.BACK, 0.25, false, &[first], &[via], false)
+    assert(bad.reason.len() > 0 && !pcb.apply_routing(&mut d, &bad, &[via]) && d.tracks.len() == 0)
+    let good = pcb.route_chain(&d, 0, 2, end, pv.inner(1), 0.25, false, &[first], &[via], false)
+    assert(good.reason.len() == 0 && good.routed == 2 && pcb.apply_routing(&mut d, &good, &[via]))
+    var checks = pcb.analysis()
+    pcb.analyze(&d, &mut checks)
+    assert(checks.issues.len() == 0 && checks.air.len() == 1)
+    assert(pcb.undo(&mut d, false) && d.tracks.len() == 0 && d.map.pads.len() == 4)
+}

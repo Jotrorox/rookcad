@@ -139,7 +139,7 @@ Built-in footprint assignments are editable starting points.
 
 ## Checks and KiCad handoff
 
-Choose **File → Export KiCad project and BOM** and give the new
+Choose **KiCad → Export Sheet as Project and BOM…** on macOS or **Export KiCad project and BOM** in the command palette elsewhere and give the new
 directory a name.
 Open `RookCAD.kicad_pro` in KiCad 10. Keep the schematic, project library,
 `sym-lib-table` and CSV together. Existing destinations are refused.
@@ -202,7 +202,7 @@ status 0. Check or export failures exit with 1. Unreadable native input exits wi
 - Routing, geometry normalization and the initial snapshot copy still use
   the input thread. For circuit analysis, see [simulation](simulation.md).
   Use the [PCB editor](pcb.md) to draw an outline, place footprints, route
-  copper, add vias and pour zones. Refill and run full board checks in KiCad.
+  copper, add vias and pour zones. Run **PCB → Check Layout** and review the fabrication plots.
 
 ## Testing large sheets
 

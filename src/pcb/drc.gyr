@@ -12,14 +12,43 @@ fn island(parent: &mut [usize], id: usize) -> usize {
     i
 }
 
-fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, reason: &[u8]) {
+// Queue only the diagnostic code. Every thread resolves the label locally.
+const DRC_OVERLAP_BODY: u8 = 1
+const DRC_EDGE_GAP: u8 = 2
+const DRC_OVERLAP_PAD: u8 = 3
+const DRC_SHORTED: u8 = 4
+const DRC_COPPER_GAP: u8 = 5
+const DRC_OVERLAP_HOLE: u8 = 6
+const DRC_OUTSIDE: u8 = 7
+const DRC_VIA_SIZE: u8 = 8
+const DRC_WIDTH: u8 = 9
+const DRC_COURTYARD: u8 = 10
+
+fn issue_text(code: u8) -> &[u8] {
+    match code {
+        DRC_COURTYARD => "Footprint courtyards overlap",
+        DRC_OVERLAP_BODY => "Footprint bodies overlap",
+        DRC_EDGE_GAP => "Copper too close to board edge",
+        DRC_OVERLAP_PAD => "Footprint pads overlap",
+        DRC_SHORTED => "Short between different nets",
+        DRC_COPPER_GAP => "Copper clearance below minimum",
+        DRC_OVERLAP_HOLE => "Overlapping drill holes",
+        DRC_OUTSIDE => "Copper outside board outline",
+        DRC_VIA_SIZE => "Check via size and drill",
+        DRC_WIDTH => "Track narrower than minimum",
+        _ => "Layout issue",
+    }
+}
+
+fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, code: u8) {
     if r.issues.len() >= 4096 || !r.issues.try_reserve(1) { r.partial = true
         return }
-    r.issues.push(Issue { at: at, reason: reason, net: net })
+    r.issues.push(Issue { at: at, reason: issue_text(code), net: net, code: code })
 }
 
 fn check_pair(a: &Shape, b: &Shape, d: &Design, r: &mut Analysis) -> bool {
-    let edge = a.layers == pv.EDGE || b.layers == pv.EDGE
+    if a.courtyard != b.courtyard { return false }
+    let edge = a.layers == 0 || b.layers == 0
     if edge && a.layers == b.layers { return false }
     if !edge && (a.layers & b.layers) == 0 { return false }
     let same_net = a.net == b.net && a.net != 0
@@ -30,27 +59,27 @@ fn check_pair(a: &Shape, b: &Shape, d: &Design, r: &mut Analysis) -> bool {
         if a.body && b.body && !separated(a, b) && !separated(b, a) {
             let at = pv.xy((a.bounds.x.max(b.bounds.x) + a.bounds.u.min(b.bounds.u)) * 0.5,
                 (a.bounds.y.max(b.bounds.y) + a.bounds.v.min(b.bounds.v)) * 0.5)
-            report_issue(r, at, 0, "Footprint bodies overlap")
+            report_issue(r, at, 0, if a.courtyard { DRC_COURTYARD } else { DRC_OVERLAP_BODY })
         }
         return false
     }
     let g = gap(a, b)
     if !same_net && g.size >= limit - TOL { return false }
     if edge {
-        report_issue(r, g.at, a.net.max(b.net), "Copper too close to board edge")
+        report_issue(r, g.at, a.net.max(b.net), DRC_EDGE_GAP)
         return false
     }
     let contact = g.size <= TOL
     if same_net {
         if contact && a.pad && b.pad && a.foot != pv.NO && b.foot != pv.NO && a.foot != b.foot {
-            report_issue(r, g.at, a.net, "Footprint pads overlap")
+            report_issue(r, g.at, a.net, DRC_OVERLAP_PAD)
         }
         return contact
     }
     if contact && a.net != 0 && b.net != 0 {
-        report_issue(r, g.at, a.net, "Short between different nets")
+        report_issue(r, g.at, a.net, DRC_SHORTED)
     } else {
-        report_issue(r, g.at, a.net.max(b.net), "Copper clearance below minimum")
+        report_issue(r, g.at, a.net.max(b.net), DRC_COPPER_GAP)
     }
     false
 }
@@ -70,7 +99,7 @@ fn drill_shape(p: pv.Contact) -> Shape {
 fn check_drills(p: pv.Contact, q: pv.Contact, r: &mut Analysis) {
     if (p.foot != pv.NO && q.foot != pv.NO) || p.drill_x <= 0.0 || q.drill_x <= 0.0 { return }
     let g = gap(&drill_shape(p), &drill_shape(q))
-    if g.size <= TOL { report_issue(r, g.at, p.net, "Overlapping drill holes") }
+    if g.size <= TOL { report_issue(r, g.at, p.net, DRC_OVERLAP_HOLE) }
 }
 
 // A one-axis sweep visits every pad in a column even when most are
@@ -226,12 +255,16 @@ fn check_outline(edges: &[pv.Line], at: pv.XY, net: usize, r: &mut Analysis) {
     if edges.len() < 3 { return }
     var inside = false
     for edge in edges { if crosses_ray(at, edge) { inside = !inside } }
-    if !inside { report_issue(r, at, net, "Copper outside board outline") }
+    if !inside { report_issue(r, at, net, DRC_OUTSIDE) }
 }
 
 pub fn analyze(d: &Design, r: &mut Analysis) {
     r.revision += 1
     pv.index_board(&mut r.blocks, &d.map, &d.tracks)
+    analyze_geometry(d, r)
+}
+
+fn analyze_geometry(d: &Design, r: &mut Analysis) {
     r.air.clear()
     r.issues.clear()
     r.partial = d.map.partial || d.project.partial
@@ -240,7 +273,7 @@ pub fn analyze(d: &Design, r: &mut Analysis) {
     var parents: [usize; >..] = []
     var edges: [pv.Line; >..<] = []
     let n = d.map.pads.len() + d.map.lines.len() + d.tracks.len()
-    let total = n + d.map.parts.len() + r.fill.len()
+    let total = n + 2 * d.map.parts.len() + r.fill.len()
     if !shapes.try_reserve(total) || !parents.try_reserve(total) || !edges.try_reserve(d.map.edges) { r.partial = true
         r.fill.clear()
         return }
@@ -249,23 +282,28 @@ pub fn analyze(d: &Design, r: &mut Analysis) {
     if edges.len() * n > 16000000 { edges.clear()
         r.partial = true }
     for p in &d.map.pads {
+        if p.foot == pv.NO && !valid_span(d, &p) { r.partial = true }
         shapes.push(pad_shape(&p))
         if p.foot == pv.NO && !(p.drill_x > 0.0 && p.drill_x < p.width) {
-            report_issue(r, p.at, p.net, "Check via size and drill")
+            report_issue(r, p.at, p.net, DRC_VIA_SIZE)
         }
         check_outline(&edges, p.at, p.net, r)
     }
     for i in 0..d.map.lines.len() + d.tracks.len() {
         let t = if i < d.map.lines.len() { d.map.lines[i] } else { d.tracks[i - d.map.lines.len()] }
-        if t.kind == pv.INNER { r.partial = true }
-        if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.EDGE { continue }
+        if t.kind == pv.INNER || (pv.copper(t.kind) && !pv.enabled(t.kind, d.map.layers)) { r.partial = true }
+        if t.kind != pv.EDGE && !pv.enabled(t.kind, d.map.layers) { continue }
         shapes.push(trace_shape(t))
         if t.kind == pv.EDGE { continue }
-        if t.width < net_rules(d, t.net).min_width - TOL { report_issue(r, t.a, t.net, "Track narrower than minimum") }
+        if t.width < net_rules(d, t.net).min_width - TOL { report_issue(r, t.a, t.net, DRC_WIDTH) }
         check_outline(&edges, t.a, t.net, r)
     }
     for i in 0..d.map.parts.len() {
         if let Some(body) = package_body(&d.map, i) { shapes.push(body) }
+        let foot = &d.map.parts[i]
+        if foot.courtyard.len() == 4 {
+            if let Some(outer) = placement_shape(&d.map, i, foot.courtyard, true) { shapes.push(outer) }
+        }
     }
     let first_fill = shapes.len()
     for line in &r.fill { shapes.push(trace_shape(line)) }

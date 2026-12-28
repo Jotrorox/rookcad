@@ -6,6 +6,7 @@ use os.sys
 use os.temp
 use str
 use storage
+use storage.documents
 use sexpr as sx
 
 // Keep the observed destination while a symbol is being edited. Never
@@ -33,12 +34,13 @@ pub fn current(location: &[u8], expected: Destination) -> bool {
 }
 
 fn install(location: &[u8], bytes: &[u8], expected: Destination) -> bool {
+    if !expected.exists { return documents.create_new(location, bytes) }
     var tmp: [u8; >..] = []
     let dir = fs_path.dirname(location)
     var f = match temp.create_file_in(if dir.len() == 0 { "." } else { dir }, ".rookcad-symbol-", &mut tmp) {
         Ok(f) => f, Err(_) => return false,
     }
-    let written = file.write(&mut f, bytes).is_ok() && (!expected.exists || file.chmod(&tmp, expected.mode & 0x1FF).is_ok()) &&
+    let written = file.write(&mut f, bytes).is_ok() && file.chmod(&tmp, expected.mode & 0x1FF).is_ok() &&
         file.sync(&f).is_ok()
     let closed = file.close(f).is_ok()
     if written && closed && current(location, expected) && file.rename(&tmp, location).is_ok() { return true }
@@ -46,11 +48,12 @@ fn install(location: &[u8], bytes: &[u8], expected: Destination) -> bool {
     false
 }
 
-fn generate(buf: &mut [u8], b: &Book, src: &Origin) -> usize {
+fn generate(buf: &mut [u8], b: &Book, src: &Origin, native: bool) -> usize {
     var w = fmt.writer(buf)
     var tail: usize = 0
     if src.bytes.len() == 0 {
-        add_str(&mut w, "(kicad_symbol_lib (version 20251024) (generator \"rookcad\")\n  ")
+        if native { add_str(&mut w, "(rookcad_symbol_lib (version 1) (generator \"rookcad\")\n  ") }
+        else { add_str(&mut w, "(kicad_symbol_lib (version 20251024) (generator \"rookcad\")\n  ") }
     } else if src.root == sx.NONE {
         let (_, end) = sx.span(src.tree, sx.ROOT)
         add_str(&mut w, &src.bytes[0..end - 1])
@@ -68,8 +71,8 @@ fn generate(buf: &mut [u8], b: &Book, src: &Origin) -> usize {
 
 // Re-read the exact bytes that will be installed. In particular this
 // prevents a missed shared body from silently duplicating or losing pins.
-fn verify(t: &mut sx.Tree, bytes: &[u8], b: &Book) -> bool {
-    if !sx.parse(t, bytes) { return false }
+fn verify(t: &mut sx.Tree, bytes: &[u8], b: &Book, native: bool) -> bool {
+    if !sx.parse(t, bytes) || !library_root(t, native) { return false }
     let id = find(t, sx.ROOT, &b.data.name)
     if id == sx.NONE { return false }
     var expected = empty()
@@ -92,12 +95,12 @@ fn verify(t: &mut sx.Tree, bytes: &[u8], b: &Book) -> bool {
     true
 }
 
-fn encoded(data: &mut [u8; >..], b: &Book, old: &[u8], replace: bool) -> bool {
+fn encoded(data: &mut [u8; >..], b: &Book, old: &[u8], replace: bool, native: bool) -> bool {
     if b.bodies.len() == 0 || data.len() != 0 { return false }
     var t = sx.tree()
     var symbol = sx.NONE
     if old.len() != 0 {
-        if !sx.parse(&mut t, old) || !str.eq(sx.head(&t, sx.ROOT), "kicad_symbol_lib") { return false }
+        if !sx.parse(&mut t, old) || !library_root(&t, native) { return false }
         var k = sx.child(&t, sx.ROOT, "symbol")
         while k != sx.NONE {
             if str.eq(sx.head(&t, k), "symbol") && str.eq(sx.arg(&t, k, 1), &b.data.name) {
@@ -109,17 +112,17 @@ fn encoded(data: &mut [u8; >..], b: &Book, old: &[u8], replace: bool) -> bool {
     }
     let src = Origin { tree: &t, bytes: old, root: symbol }
     var dry: [u8; 1] = undefined
-    let size = generate(&mut dry, b, &src)
-    if size == 0 || size > MAX_LIBRARY || !storage.grow(data, size) || generate(data, b, &src) != size { return false }
-    verify(&mut t, data, b)
+    let size = generate(&mut dry, b, &src, native)
+    if size == 0 || size > MAX_LIBRARY || !storage.grow(data, size) || generate(data, b, &src, native) != size { return false }
+    verify(&mut t, data, b, native)
 }
 
 pub fn write_checked(location: &[u8], b: &Book, replace: bool, expected: Destination) -> bool {
-    if !str.ends_with(location, ".kicad_sym") || !current(location, expected) { return false }
+    if !library_path(location) || !current(location, expected) { return false }
     var old: [u8; >..] = []
     var data: [u8; >..] = []
     if expected.exists && !read_file(&mut old, location, expected.stamp) { return false }
-    encoded(&mut data, b, &old, replace) && install(location, &data, expected)
+    encoded(&mut data, b, &old, replace, native_library(location)) && install(location, &data, expected)
 }
 
 pub fn write_book(location: &[u8], b: &Book, replace: bool) -> bool {

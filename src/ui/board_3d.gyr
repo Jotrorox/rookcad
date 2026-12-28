@@ -1,0 +1,210 @@
+use assembly as a
+use editor as ed
+use interchange.preview as pv
+use gfx
+use gfx.font.Font
+use gpu
+use fmt
+use os.path
+
+// One immutable record per triangle. Panning, orbiting, picking and
+// visibility changes update only push constants, preserving the depth pass.
+struct ModelTriangle gpu {
+    ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32,
+    nx: f32, ny: f32, nz: f32, red: f32, green: f32, blue: f32,
+    metal: f32, part: u32, kind: u32,
+}
+struct ModelProjection gpu {
+    x: f32, y: f32, z: f32,
+    xx: f32, xy: f32, xz: f32, yx: f32, yy: f32, yz: f32, zx: f32, zy: f32, zz: f32,
+    left: f32, top: f32, sx: f32, sy: f32, depth: f32,
+    selected: u32, first: u32, second: u32, board: u32, parts: u32, shell: u32,
+}
+shader assembly_view {
+    push camera: ModelProjection
+    storage triangles: &[ModelTriangle]
+
+    vertex place(id: u32, v: u32) -> Position {
+        let t=triangles[id]
+        var p=simd(t.ax,t.ay,t.az)
+        if v==1 { p=simd(t.bx,t.by,t.bz) }
+        if v==2 { p=simd(t.cx,t.cy,t.cz) }
+        p-=simd(camera.x,camera.y,camera.z)
+        let right=simd(camera.xx,camera.xy,camera.xz)
+        let down=simd(camera.yx,camera.yy,camera.yz)
+        let front=simd(camera.zx,camera.zy,camera.zz)
+        var x=camera.left+dot(p,right)*camera.sx
+        let y=camera.top-dot(p,down)*camera.sy
+        let z=0.5-dot(p,front)*camera.depth
+        if (t.kind==0 && camera.board==0) || (t.kind==1 && camera.parts==0) ||
+            (t.kind==2 && camera.shell==0) { x=-3.0 }
+        let n=simd(t.nx,t.ny,t.nz)
+        var normal=simd(dot(n,right),-dot(n,down),dot(n,front))
+        if normal.z<0.0 { normal=-normal }
+        var rgb=simd(t.red,t.green,t.blue)
+        if t.part==camera.selected { rgb=mix(rgb,simd(0.06,0.87,0.59),0.55) }
+        if t.part==camera.first || t.part==camera.second { rgb=mix(rgb,simd(0.99,0.17,0.04),0.63) }
+        var alpha=1.0
+        if t.kind==2 { alpha=0.29 }
+        Position { clip: simd(x,y,z,1.0), @paint: simd(rgb.x,rgb.y,rgb.z,alpha),
+            @face: simd(normal.x,normal.y,normal.z,t.metal) }
+    }
+    fragment light(paint: simd<f32,4>, face: simd<f32,4>) -> simd<f32,4> {
+        let n=simd(face.x,face.y,face.z)
+        let metal=face.w
+        let diffuse=0.39+0.79*max(0.0,dot(n,simd(-0.49,0.61,0.62)))+0.22*max(0.0,n.x)
+        let primary=max(0.0,dot(n,simd(-0.23,0.36,0.904)))
+        let side=max(0.0,dot(n,simd(0.58,-0.26,0.771)))
+        let a=primary*primary*primary*primary
+        let b=side*side*side*side
+        let gloss=a*a*a*a*(0.065+0.66*metal)+b*b*b*(0.026+0.38*metal)
+        let edge=1.0-n.z
+        let rim=edge*edge*edge*(0.035+0.12*metal)
+        let base=simd(paint.x,paint.y,paint.z)
+        let color=base*diffuse+mix(simd(1.0,1.0,1.0),base,metal*0.52)*gloss+simd(0.73,0.88,1.0)*rim
+        simd(color.x,color.y,color.z,paint.w)
+    }
+}
+
+pub affine struct ModelLayer {
+    shader3: Shader<assembly_view, Loaded>, data: gpu.Buffer<ModelTriangle>, view: ModelProjection, revision: u64,
+}
+pub fn close_model_layer(dev: &mut gpu.Gpu, old: Option<ModelLayer>) {
+    if let Some(item) = old { let ModelLayer { data, .. } = item
+        gpu.retire(dev, data) }
+}
+fn stage_model(dev: &mut gpu.Gpu, old: Option<ModelLayer>, model: &a.Scene) -> Option<ModelLayer> {
+    let sh = match old {
+        Some(layer) => {
+            if layer.revision == model.revision { return Some(layer) }
+            let ModelLayer { shader3, data, .. } = layer
+            gpu.retire(dev, data)
+            shader3
+        }
+        None => assembly_view.load(dev),
+    }
+    if model.faces.len() == 0 { return None }
+    var buf = match gpu.buffer<ModelTriangle>(dev, model.faces.len(), gpu.Usage.Storage) {
+        Ok(v) => v, Err(_) => return None,
+    }
+    let out = gpu.values_mut(&mut buf)
+    for i in 0..model.faces.len() {
+        let t = model.faces[i]
+        let normal = a.normal(t)
+        let ink = tint(a.color(t.material))
+        out[i] = ModelTriangle { ax: t.a.x as f32, ay: t.a.y as f32, az: t.a.z as f32,
+            bx: t.b.x as f32, by: t.b.y as f32, bz: t.b.z as f32,
+            cx: t.c.x as f32, cy: t.c.y as f32, cz: t.c.z as f32,
+            nx: normal.x as f32, ny: normal.y as f32, nz: normal.z as f32,
+            red: ink.r, green: ink.g, blue: ink.b, part: t.owner as u32,
+            metal: if t.material == a.GOLD || t.material == a.SILVER { 1.0 } else if t.material == a.MASK { 0.26 } else { 0.0 },
+            kind: if t.owner == a.BOARD { 0 } else if t.owner == a.CASE { 2 } else { 1 } }
+    }
+    Some(ModelLayer { shader3: sh, data: buf, view: undefined, revision: model.revision })
+}
+fn render_model(d: &mut Draw, e: &ed.BoardWindow, layer: &mut ModelLayer) {
+    gfx.end(d.r)
+    let v = &e.layout.space
+    let cam = ed.assembly_camera(e)
+    let selected = v.issue < v.model.hits.len()
+    layer.view = ModelProjection {
+        x: cam.center.x as f32, y: cam.center.y as f32, z: cam.center.z as f32,
+        xx: cam.x.x as f32, xy: cam.x.y as f32, xz: cam.x.z as f32,
+        yx: cam.y.x as f32, yy: cam.y.y as f32, yz: cam.y.z as f32,
+        zx: cam.towards.x as f32, zy: cam.towards.y as f32, zz: cam.towards.z as f32,
+        left: 2.0 * cam.left as f32 / e.w - 1.0, top: 1.0 - 2.0 * cam.top as f32 / e.h,
+        sx: 2.0 * cam.scale as f32 / e.w, sy: 2.0 * cam.scale as f32 / e.h, depth: 0.45 / cam.depth as f32,
+        selected: e.layout.selected as u32,
+        first: if selected { v.model.hits[v.issue].first as u32 } else { pv.NO as u32 },
+        second: if selected { v.model.hits[v.issue].second as u32 } else { pv.NO as u32 },
+        board: if v.show_board { 1 } else { 0 }, parts: if v.show_parts { 1 } else { 0 },
+        shell: if v.show_case { 1 } else { 0 },
+    }
+    layer.shader3.bind(camera = &layer.view, triangles = &layer.data)
+    layer.shader3.draw(place, light, instances = v.model.faces.len() as u32, vertices = 3, topology = TriangleList, depth = true, blend = gpu.Blend.Alpha)
+}
+
+fn model_name(e: &ed.BoardWindow, owner: usize) -> [u8; ..32] {
+    if owner < e.layout.design.map.parts.len() { return e.layout.design.map.parts[owner].reference }
+    var name: [u8; ..32] = []
+    name.extend(if owner == a.BOARD { "PCB" } else if owner == a.CASE { "Case" } else { "Select a component" })
+    name
+}
+
+fn assembly_controls(d: &mut Draw, e: &ed.BoardWindow, ok: bool) {
+    let b = &e.layout
+    let v = &b.space
+    let m = &v.model
+    let w = ed.board_width(e)
+    let left = w + 16.0
+    var buf: [u8; 128] = undefined
+    rect(d, 0.0, 0.0, e.w, ed.TOP, 0.0, BAR)
+    if e.w >= 890.0 { fitted_label(d, d.face, 13.0, 432.0, 26.0, e.w - 622.0, path.basename(&b.design.path), FG) }
+    if w < e.w {
+        rect(d, w, ed.TOP, e.w - w, e.h - ed.TOP, 0.0, PANEL)
+        text(d, left, 73.0, 15.0, "Assembly", BRIGHT)
+        let n = fmt.write(&mut buf, "{} parts   {} layers   {:.2} mm", m.parts.len(), b.design.map.layers, b.design.map.thickness).unwrap_or(0)
+        text(d, left, 95.0, 12.0, &buf[0..n], FG)
+        let n2 = fmt.write(&mut buf, "{} linked   {} estimated   {} missing", m.linked, m.estimated, m.missing).unwrap_or(0)
+        text(d, left, 113.0, 11.0, &buf[0..n2], if m.missing > 0 || m.reduced { WARM } else { MUTED })
+        if v.shell.len() == 0 { text(d, left, 231.0, 12.0, "E   Import an STL or STEP case", MUTED) }
+        rect(d, left, 252.0, 216.0, 1.0, 0.0, EDGE)
+        text(d, left, 274.0, 14.0, "Component clearance", BRIGHT)
+        let n3 = fmt.write(&mut buf, "Gap   {:.1} mm", v.gap).unwrap_or(0)
+        text(d, left, 301.0, 13.0, &buf[0..n3], FG)
+        let n4 = fmt.write(&mut buf, "{} nearby or touching pairs", m.hits.len()).unwrap_or(0)
+        text(d, left, 334.0, 12.0, &buf[0..n4], if m.hits.len() > 0 { WARM } else { FG })
+        let status: &[u8] = if m.partial || m.limited { "Partial check · geometry limit" } else if m.reduced { "Approximate shape or outline" } else if m.missing > 0 { "Model unavailable · using proxies" } else { "Surface check · nominal sizes" }
+        text(d, left, 354.0, 12.0, status, if m.partial || m.limited || m.reduced || m.missing > 0 { WARM } else { MUTED })
+        if m.hits.len() == 0 {
+            text(d, left, 408.0, 13.0, "Placement", BRIGHT)
+            fitted_label(d, d.face, 13.0, left, 435.0, 216.0, &model_name(e, b.selected), MINT)
+            text(d, left, 459.0, 12.0, "Tab   Select next part", FG)
+            text(d, left, 479.0, 12.0, "Arrows   Nudge by one grid step", FG)
+        }
+    }
+    let hot = ed.model_hit(e)
+    for r in ed.model_controls(e) {
+        let code = r.code
+        let active = if code == 8 { v.show_board } else if code == 9 { v.show_parts } else if code == 12 { v.show_case } else if code >= 32 { v.first + (code - 32) as usize == v.issue } else { false }
+        let disabled = (code == 10 || code == 11) && b.selected == pv.NO
+        let ink = if disabled { DISABLED } else if active { MINT } else if code >= 32 { WARM } else { FG }
+        rect(d, r.x, r.y, r.w, r.h, 5.0, if hot == code { ACTIVE } else if active { TOOL_BG } else { FIELD })
+        if code >= 32 {
+            let item = m.hits[v.first + (code - 32) as usize]
+            let n = fmt.write(&mut buf, "{} / {}   {:.3} mm", &model_name(e, item.first), &model_name(e, item.second), item.gap).unwrap_or(0)
+            fitted_label(d, d.face, 12.0, r.x + 8.0, r.y + 18.0, r.w - 16.0, &buf[0..n], ink)
+        } else {
+            let labels = ["", "PCB  2D", "3D", "Top", "Bottom", "Edge", "Fit", "Import enclosure…", "Board", "Parts", "Rotate", "Flip", "Enclosure", "Clear", "−", "+"]
+            draw_run(d.r, d.face, 13.0 * d.scale, (r.x + r.w * 0.5) * d.scale, (r.y + 18.0) * d.scale, labels[code as usize], ink, true)
+        }
+    }
+    if b.selected < b.design.map.parts.len() {
+        let p = &b.design.map.parts[b.selected]
+        let n = fmt.write(&mut buf, "{}   X {:.2}   Y {:.2} mm", &p.reference, p.at.x, p.at.y).unwrap_or(0)
+        rect(d, 12.0, ed.TOP + 12.0, 212.0, 26.0, 5.0, PANEL)
+        fitted_label(d, d.face, 12.0, 22.0, ed.TOP + 29.0, 192.0, &buf[0..n], MINT)
+    }
+    rect(d, 0.0, e.h - ed.FOOT, e.w, ed.FOOT, 0.0, BAR)
+    if ok && b.message.len() > 0 {
+        fitted_label(d, d.face, 12.0, 12.0, e.h - ed.FOOT + 17.0, e.w - 24.0, &b.message, WARM)
+        return
+    }
+    let status: &[u8] = if !ok { "Cannot allocate 3D geometry. Press Escape to return to the board." } else if b.selected != pv.NO { "Arrows  Move    T  Rotate    M  Flip    Tab  Next component    Esc  Return to PCB" } else { "Drag  Orbit    Shift-drag  Pan    Scroll  Zoom    Click  Select    E  Enclosure    Esc  Return to PCB" }
+    fitted_label(d, d.face, 12.0, 12.0, e.h - ed.FOOT + 17.0, e.w - 24.0, status, if ok { FG } else { WARM })
+}
+pub fn model_frame(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &ed.BoardWindow,
+    previous: Option<ModelLayer>) -> (Option<ModelLayer>, bool) {
+    var d = Draw { r: r, face: face, mono: fixed, images: None, scale: e.scale, entry: None, target: ed.board_neutral_snap() }
+    rect(&mut d, 0.0, 0.0, e.w, e.h, 0.0, 0x293746)
+    match stage_model(gfx.device(d.r), previous, &e.layout.space.model) {
+        Some(value) => {
+            var layer = value
+            render_model(&mut d, e, &mut layer)
+            assembly_controls(&mut d, e, true)
+            (Some(layer), true)
+        }
+        None => { assembly_controls(&mut d, e, false)
+            (None, false) }
+    }
+}

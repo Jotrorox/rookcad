@@ -1,0 +1,58 @@
+use interchange as ix
+use os.file
+use os.path
+use os.temp
+use os.dir
+use math.crc32
+
+// Command-S can replace only the exact native revision that was opened
+// or explicitly saved. Save As and all interchange exports stay exclusive.
+pub fn save_current(d: &mut Design) -> bool {
+    let name = d.path
+    if !ix.native_pcb(&name) || d.file_stamp == 0 || file.is_link(&name) {
+        return board_error(d, "Choose Save As to create a new RookCAD board.")
+    }
+    if !d.dirty { return true }
+    let base = path.dirname(&name)
+    var scratch: [u8; >..] = []
+    if temp.create_dir_in(if base.len() == 0 { "." } else { base }, ".rookcad-", &mut scratch).is_err() {
+        return board_error(d, "Cannot stage a save in this folder. Choose Save As.")
+    }
+    var tmp: [u8; >..] = []
+    path.join(&mut tmp, &scratch, path.basename(&name))
+    let staged = save_copy(d, &tmp)
+    var stamp: u64 = 0
+    if staged {
+        stamp = ix.pcb_stamp(&tmp)
+        let mode = match file.lstat(&name) { Ok(m) => m.mode, Err(_) => 0 }
+        if stamp == 0 || mode == 0 || file.chmod(&tmp, mode & 0x1ff).is_err() ||
+            ix.pcb_stamp(&name) != d.file_stamp || file.rename(&tmp, &name).is_err() {
+            let _ = file.remove(&tmp)
+            stamp = 0
+        }
+    }
+    let _ = dir.remove(&scratch)
+    if !staged { return false }
+    if stamp == 0 { return board_error(d, "File changed on disk or is unavailable. Use Save As to keep your edits.") }
+    d.file_stamp = stamp
+    d.saved = d.cursor
+    d.error.clear()
+    d.dirty = false
+    true
+}
+
+
+// Native stamps cover every section and its length. For an imported board
+// include the loaded sidecars so a rule change also invalidates a queued job.
+pub fn revision(d: &Design) -> u64 {
+    if ix.native_pcb(&d.path) { return d.file_stamp }
+    let board = crc32.update(0xffffffff, &d.source)
+    let project = crc32.update(board, &d.project.source)
+    let custom = crc32.update(project, &d.project.dru)
+    ((d.source.len() as u64) << 32) | custom as u64
+}
+
+pub fn current_revision(d: &Design) -> bool {
+    if ix.native_pcb(&d.path) { return d.file_stamp != 0 && ix.pcb_stamp(&d.path) == d.file_stamp }
+    ix.pcb_current(&d.path, &d.source)
+}

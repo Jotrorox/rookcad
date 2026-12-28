@@ -1,0 +1,52 @@
+use pcb
+use interchange.preview as pv
+
+fn board_shove_preview(e: &BoardWindow, via: bool, finish: bool) -> pcb.Routing {
+    let b = &e.layout
+    if finish && !board_via_end(b) { return pcb.routing("Finish at a pad or via.") }
+    let at = if finish { b.vias[b.vias.len() - 1].at }
+        else if via { grid_point(b, board_point(e)) } else { board_endpoint(e) }
+    let target = if via || finish { pv.NO } else { b.target }
+    var holes = b.vias
+    if via && holes.push(board_via_contact(b, at)).is_none() {
+        return pcb.routing("Finish at a pad or retract a waypoint.")
+    }
+    pcb.route_chain(&b.design, b.start, target, at, b.layer, b.width, b.flip, &b.path, &holes,
+        b.route.avoid, true, Some(&b.checks))
+}
+
+fn board_shove_press(e: &mut BoardWindow, via: bool, finish: bool) {
+    let b = &mut e.layout
+    let r = board_shove_preview(e, via, finish)
+    if r.reason.len() != 0 { board_note(e, r.reason)
+        return }
+    if !finish && (via || b.target == pv.NO) {
+        if b.waypoints.len() == 16 || r.routed > 51 {
+            board_note(e, "Finish at a pad or retract a waypoint.")
+            return
+        }
+        if !via && r.routed == b.path.len() { return }
+        b.waypoints.push(Waypoint { first: b.path.len(), vias: b.vias.len(), layer: b.layer }).unwrap()
+        // The prefix contains only the routed net. The next pointer
+        // sample recomputes all displaced traces from the committed board.
+        for i in b.path.len()..r.routed { b.path.push(r.lines[i]).unwrap() }
+        if via {
+            let at = grid_point(b, board_point(e))
+            b.vias.push(board_via_contact(b, at)).unwrap()
+            let to = board_via_target(b)
+            b.via_to = b.layer
+            b.layer = to
+            b.route.place_via = false
+            board_impedance_refresh(e)
+        }
+        return
+    }
+    let dest = if finish { b.design.map.pads.len() + b.vias.len() - 1 } else { b.target }
+    if !pcb.apply_routing(&mut b.design, &r, &b.vias) { board_failure(e)
+        return }
+    b.waypoints.clear()
+    board_stop(b)
+    b.pad = dest
+    b.selected = b.design.map.pads[dest].foot
+    board_refresh(e)
+}

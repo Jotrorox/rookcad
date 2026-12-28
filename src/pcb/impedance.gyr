@@ -1,0 +1,75 @@
+use interchange.preview as pv
+use math.scalar64 as math
+
+// Ohms and millimetres. Zero disables a target or selects a dielectric
+// height or foil thickness taken from the board stack.
+pub struct Impedance {
+    pub single: f64, pub pair: f64, pub dielectric: f64, pub er: f64, pub copper: f64,
+}
+
+pub fn default_impedance() -> Impedance {
+    Impedance { single: 0.0, pair: 0.0, dielectric: 0.0, er: 4.2, copper: 0.0 }
+}
+
+pub fn valid_impedance(z: Impedance) -> bool {
+    (z.single == 0.0 || (z.single >= 1.0 && z.single <= 300.0)) &&
+        (z.pair == 0.0 || (z.pair >= 1.0 && z.pair <= 300.0)) &&
+        z.er >= 1.0 && z.er <= 30.0 && (z.copper == 0.0 || (z.copper >= 0.001 && z.copper <= 1.0)) &&
+        (z.dielectric == 0.0 || (z.dielectric >= 0.001 && z.dielectric <= 30.0))
+}
+
+pub fn set_impedance(d: &mut Design, z: Impedance) -> bool {
+    if !valid_impedance(z) { return board_error(d, "Check impedance targets and dielectric properties.") }
+    let old = d.impedance
+    if old.single == z.single && old.pair == z.pair && old.dielectric == z.dielectric &&
+        old.copper == z.copper && old.er == z.er { return true }
+    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+    branch(d)
+    record(d, Step.ImpedanceChange { before: old, after: z })
+    d.impedance = z
+    true
+}
+
+// On an inner layer the symmetric model uses the mean height of its
+// two adjacent dielectrics. A supplied height or foil overrides the stack.
+pub fn layer_impedance(m: &pv.BoardMap, z: Impedance, layer: u8) -> Impedance {
+    var spec = z
+    if !pv.enabled(layer, m.layers) { return spec }
+    if z.copper == 0.0 { spec.copper = pv.copper_thickness(m, layer) }
+    if z.dielectric == 0.0 {
+        let i = pv.layer_index(layer, m.layers)
+        if i == 0 { spec.dielectric = pv.dielectric_thickness(m, 0) }
+        else if i + 1 == m.layers { spec.dielectric = pv.dielectric_thickness(m, i - 1) }
+        else { spec.dielectric = 0.5 * (pv.dielectric_thickness(m, i - 1) + pv.dielectric_thickness(m, i)) }
+    }
+    spec
+}
+
+// TI LVDS Owner's Manual, figure 5-1. Outer microstrip and symmetric
+// inner stripline models, including edge coupling for a differential
+// pair. Return the constants in Z = scale * ln(span / (0.8W + T)).
+fn impedance_model(z: Impedance, h: f64, layer: u8, pair: bool, spacing: f64) -> (f64, f64) {
+    if layer == pv.FRONT || layer == pv.BACK {
+        let scale = 87.0 / (z.er + 1.41).sqrt()
+        let factor: f64 = if pair { 2.0 * (1.0 - 0.48 * math.exp_f64(-0.96 * spacing / h)) } else { 1.0 }
+        return (scale * factor, 5.98 * h)
+    }
+    let factor: f64 = if pair { 2.0 * (1.0 - 0.347 * math.exp_f64(-2.9 * spacing / h)) } else { 1.0 }
+    (60.0 * factor / z.er.sqrt(), 1.9 * (2.0 * h + z.copper))
+}
+
+pub fn estimated_ohms(z: Impedance, h: f64, layer: u8, pair: bool, spacing: f64, width: f64) -> f64 {
+    if !valid_impedance(z) || h <= 0.0 || width <= 0.0 || spacing < 0.0 { return 0.0 }
+    let (scale, span) = impedance_model(z, h, layer, pair, spacing)
+    (scale * math.log_f64(span / (0.8 * width + z.copper))).max(0.0)
+}
+
+// Never silently clamp a width to a rule minimum and claim the target
+// was met. An infeasible target blocks routing until it is changed.
+pub fn impedance_width(z: Impedance, h: f64, layer: u8, pair: bool, spacing: f64, minimum: f64) -> Option<f64> {
+    let target = if pair { z.pair } else { z.single }
+    if !valid_impedance(z) || h <= 0.0 || target == 0.0 || spacing < 0.0 { return None }
+    let (scale, span) = impedance_model(z, h, layer, pair, spacing)
+    let w = rule_mm((span * math.exp_f64(-target / scale) - z.copper) / 0.8)
+    if w >= minimum.max(0.001) && w <= 30.0 { Some(w) } else { None }
+}

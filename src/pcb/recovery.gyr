@@ -1,0 +1,164 @@
+use interchange.preview as pv
+use os.path
+use os.dir
+use os.file
+use os.temp
+use os.sys
+use fmt
+use str
+
+// A slot's lock survives replacement of its snapshot. A candidate is
+// unowned until recovery is explicitly accepted and the native CRC validates.
+struct RecoveryStamp {
+    size: u64, mtime: u64, mode: u32, tail: [u8; 16],
+}
+pub struct Recovery {
+    pub name: [u8; ..2048], stamp: Option<RecoveryStamp>, owned: bool,
+    epoch: u64, due: u64, warned: bool,
+}
+
+pub fn recovery() -> Recovery {
+    Recovery { name: [], stamp: None, owned: false, epoch: 0, due: 0, warned: false }
+}
+
+fn recovery_stamp(name: &[u8]) -> Option<RecoveryStamp> {
+    let m = match file.lstat(name) { Ok(m) => m, Err(_) => return None }
+    if m.kind != file.Kind.File || m.size < 16 || m.size > 134217728 { return None }
+    let f = match file.open(name) { Ok(f) => f, Err(_) => return None }
+    // Include the native document checksum in addition to the file stamp.
+    var tail: [u8; 16] = undefined
+    let read = file.read_exact_at(&f, &mut tail, m.size - 16).is_ok()
+    let _ = file.close(f)
+    if !read { return None }
+    Some(RecoveryStamp { size: m.size, mtime: m.mtime, mode: m.mode, tail: tail })
+}
+
+fn recovery_missing(name: &[u8]) -> bool {
+    match file.lstat(name) { Err(e) => e.code == sys.ENOENT, Ok(_) => false }
+}
+
+fn recovery_unchanged(r: &Recovery) -> bool {
+    if r.name.len() == 0 || file.is_link(path.dirname(&r.name)) { return false }
+    if let Some(old) = r.stamp {
+        let cur = match recovery_stamp(&r.name) { Some(s) => s, None => return false }
+        return cur.size == old.size && cur.mtime == old.mtime && cur.mode == old.mode && str.eq(&cur.tail, &old.tail)
+    }
+    recovery_missing(&r.name)
+}
+
+// Call once per slot, trying interrupted sessions before unused slots.
+// Check the actual slot again after locking, including dangling links.
+pub fn recovery_slot(r: &mut Recovery, folder: &[u8], slot: usize, existing: bool) -> Option<file.File> {
+    if r.name.len() != 0 || folder.len() == 0 || folder.len() > 2000 || file.is_link(folder) { return None }
+    var buf: [u8; 2048] = undefined
+    let n = fmt.write(&mut buf, "{}/recovery-pcb-{}.rookpcb.lock", folder, slot).unwrap_or(0)
+    if n < 6 { return None }
+    let name = &buf[0..n - 5]
+    let lock = &buf[0..n]
+    if recovery_missing(name) == existing || (!recovery_missing(lock) && (file.is_link(lock) || !file.is_file(lock))) {
+        return None
+    }
+    let f = match file.open_with(lock, sys.O_RDWR | sys.O_CREAT, temp.FILE_MODE) {
+        Ok(f) => f, Err(_) => return None,
+    }
+    if file.try_lock(&f).unwrap_or(false) {
+        let stamp = if existing { recovery_stamp(name) } else { None }
+        if (existing && stamp.is_some()) || (!existing && recovery_missing(name)) {
+            r.name.extend(name)
+            r.stamp = stamp
+            r.owned = !existing
+            return Some(f)
+        }
+    }
+    let _ = file.close(f)
+    None
+}
+
+pub fn restore_recovery(r: &mut Recovery, d: &mut Design) -> bool {
+    // Only the unopened editor is eligible for a launch-time restore.
+    if d.dirty || d.path.len() != 0 || r.owned || r.stamp.is_none() || !recovery_unchanged(r) { return false }
+    let ok = load(d, &r.name)
+    d.path.clear()
+    if !ok || d.project.invalid || !recovery_unchanged(r) { return false }
+    d.saved = pv.NO
+    d.dirty = true
+    r.epoch = d.check_epoch
+    r.owned = true
+    true
+}
+
+// Save via the ordinary no-clobber native writer inside a private sibling
+// directory. Its synced file becomes visible only after a complete save.
+fn publish_recovery(r: &mut Recovery, d: &mut Design) -> bool {
+    if !r.owned || !recovery_unchanged(r) { return false }
+    var folder: [u8; >..] = []
+    if temp.create_dir_in(path.dirname(&r.name), ".pcb-", &mut folder).is_err() { return false }
+    var tmp: [u8; >..] = []
+    path.join(&mut tmp, &folder, "Layout.rookpcb")
+    let previous = d.error
+    let saved = save_copy(d, &tmp)
+    d.error = previous
+    var ok = false
+    if saved {
+        if file.chmod(&tmp, temp.FILE_MODE).is_ok() {
+            if let Some(stamp) = recovery_stamp(&tmp) {
+                if recovery_unchanged(r) && file.rename(&tmp, &r.name).is_ok() {
+                    r.stamp = Some(stamp)
+                    ok = true
+                }
+            }
+        }
+        if !ok { let _ = file.remove(&tmp) }
+    }
+    let _ = dir.remove(&folder)
+    ok
+}
+
+// Call only after a successful explicit save, undo to clean or confirmed
+// discard. A changed or replaced file is left for its owner.
+pub fn clean_recovery(r: &mut Recovery) {
+    r.due = 0
+    r.epoch = 0
+    if !r.owned || r.stamp.is_none() { return }
+    if recovery_unchanged(r) && file.remove(&r.name).is_ok() { r.stamp = None }
+    else { r.owned = false }
+}
+
+// Return true once per failure so the window can show a warning. A drag
+// may mutate pad positions temporarily without advancing check_epoch.
+pub fn recovery_tick(r: &mut Recovery, d: &mut Design, idle: bool, now: u64, deadline: &mut u64) -> bool {
+    if !d.dirty {
+        clean_recovery(r)
+        return false
+    }
+    if !r.owned {
+        let notify = !r.warned
+        r.warned = true
+        return notify
+    }
+    if d.check_epoch != r.epoch {
+        r.epoch = d.check_epoch
+        r.due = now + 2000000
+    }
+    if r.due == 0 || !idle { return false }
+    if now >= r.due {
+        if publish_recovery(r, d) {
+            r.due = 0
+            r.warned = false
+            return false
+        }
+        r.due = now + 30000000
+        if !r.warned {
+            r.warned = true
+            if deadline == 0 || deadline > r.due { deadline = r.due }
+            return true
+        }
+    }
+    if deadline == 0 || deadline > r.due { deadline = r.due }
+    false
+}
+
+pub fn release_recovery(r: &mut Recovery, lock: Option<file.File>) {
+    r = recovery()
+    if let Some(f) = lock { let _ = file.close(f) }
+}

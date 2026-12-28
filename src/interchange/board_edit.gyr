@@ -9,34 +9,61 @@ use collections.vec
 // open must leave the current board and its undo history usable.
 pub fn read_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], path: &[u8], r: &mut Report,
     rules: &mut pv.Rules, zones: &mut [pv.Zone; >..<], editable: &mut bool) -> bool {
-    var b = board()
-    if !read_board(&mut b, path, r) { return false }
     var next = pv.empty()
-    var features = empty_features()
-    if !geometry_map(&mut next, &b) || next.pads.len() < b.pads.len() ||
-        !layout_features(&mut features, &b) || !zones.try_reserve(features.zones.len()) ||
-        !original.try_reserve(b.src.data.len()) || !m.parts.try_reserve(next.parts.len()) ||
-        !m.pads.try_reserve(next.pads.len()) || !m.lines.try_reserve(next.lines.len()) ||
-        !m.segments.try_reserve(next.segments.len()) || !m.vias.try_reserve(next.vias.len()) ||
-        !m.names.try_reserve(next.names.len()) {
+    var bytes: [u8; >..<] = []
+    var list: [pv.Zone; >..<] = []
+    var limits = pv.default_rules()
+    var unlocked = false
+    if !stage_layout(&mut next, &mut bytes, path, r, &mut limits, &mut list, &mut unlocked) { return false }
+    if !publish_layout(m, original, zones, &next, &bytes, &list) {
         return fail(r, "Board exceeds the layout editor limits", "")
     }
-    pv.reset(m)
-    vec.append(&mut m.parts, &next.parts)
-    vec.append(&mut m.lines, &next.lines)
-    vec.append(&mut m.segments, &next.segments)
-    vec.append(&mut m.vias, &next.vias)
-    vec.append(&mut m.names, &next.names)
-    vec.append(&mut m.pads, &next.pads)
-    m.bounds = next.bounds
-    m.edges = next.edges
-    m.partial = next.partial || features.partial
+    rules = limits
+    editable = unlocked
+    true
+}
+
+// Only fill fresh buffers here. The PCB editor stages project settings and
+// routing preferences against these exact nets before replacing a live board.
+pub fn stage_layout(next: &mut pv.BoardMap, bytes: &mut [u8; >..<], path: &[u8], r: &mut Report,
+    rules: &mut pv.Rules, zones: &mut [pv.Zone; >..<], editable: &mut bool) -> bool {
+    var b = board()
+    if !read_board(&mut b, path, r) { return false }
+    var features = empty_features()
+    if !geometry_map(next, &b) || next.pads.len() < b.pads.len() ||
+        !layout_features(&mut features, &b) || !vec.try_append(zones, &features.zones) ||
+        !vec.try_append(bytes, &b.src.data) {
+        return fail(r, "Board exceeds the layout editor limits", "")
+    }
+    next.partial = next.partial || features.partial
     rules = features.rules
     editable = features.editable
+    true
+}
+
+pub fn publish_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], zones: &mut [pv.Zone; >..<],
+    next: &pv.BoardMap, bytes: &[u8], list: &[pv.Zone]) -> bool {
+    if !zones.try_reserve(list.len()) || !original.try_reserve(bytes.len()) ||
+        !m.parts.try_reserve(next.parts.len()) || !m.pads.try_reserve(next.pads.len()) ||
+        !m.lines.try_reserve(next.lines.len()) || !m.segments.try_reserve(next.segments.len()) ||
+        !m.vias.try_reserve(next.vias.len()) || !m.names.try_reserve(next.names.len()) { return false }
+    pv.reset(m)
+    for value in &next.parts { m.parts.push(value) }
+    for value in &next.lines { m.lines.push(value) }
+    for value in &next.segments { m.segments.push(value) }
+    for value in &next.vias { m.vias.push(value) }
+    for value in &next.names { m.names.push(value) }
+    for value in &next.pads { m.pads.push(value) }
+    m.stack = next.stack
+    m.layers = next.layers
+    m.thickness = next.thickness
+    m.bounds = next.bounds
+    m.edges = next.edges
+    m.partial = next.partial
     zones.clear()
-    vec.append(zones, &features.zones)
+    for z in list { zones.push(z) }
     original.clear()
-    original.extend(&b.src.data)
+    original.extend(bytes)
     true
 }
 
@@ -47,7 +74,7 @@ fn board_point(q: pv.XY) -> c.Point {
 }
 
 fn copper_bytes(out: &mut [u8; >..], b: &Board, t: pv.Line, uid: &[u8]) -> bool {
-    if t.net == 0 || t.net >= b.nets.len() || (t.kind != pv.FRONT && t.kind != pv.BACK) ||
+    if t.net == 0 || t.net >= b.nets.len() || !pv.copper(t.kind) ||
         !(t.width >= 0.000001 && t.width <= 30.0) || !out.try_reserve(800) ||
         c.same(board_point(t.a), board_point(t.b)) { return false }
     out.extend("\n\t(segment (start ")
@@ -57,7 +84,7 @@ fn copper_bytes(out: &mut [u8; >..], b: &Board, t: pv.Line, uid: &[u8]) -> bool 
     out.extend(") (width ")
     mm(out, board_nm(t.width))
     out.extend(") (layer ")
-    quote(out, if t.kind == pv.FRONT { "F.Cu" } else { "B.Cu" })
+    quote(out, pv.layer_name(t.kind))
     out.push(41)
     pcb_net(out, b, t.net)
     pcb_id(out, b, uid)
@@ -115,7 +142,7 @@ fn patch_pours(edits: &mut Patches, data: &mut [u8; >..], b: &Board, f: &LayoutF
 
 pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: &[u8], r: &mut Report,
     rules: pv.Rules, zones: &[pv.Zone], new_vias: &[pv.Contact], outline_changed: bool,
-    zones_changed: bool, rules_changed: bool) -> bool {
+    zones_changed: bool, rules_changed: bool, project: &[u8] = "", custom: &[u8] = "", prefs: &[u8] = "") -> bool {
     var b = board()
     var f = empty_features()
     if !sx.parse(&mut b.src.tree, original) || !str.eq(sx.head(&b.src.tree, sx.ROOT), "kicad_pcb") ||
@@ -125,6 +152,7 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
     }
     var edits = patches()
     let t = &b.src.tree
+    if !patch_stack(&mut edits, &b, m) { return fail(r, "Cannot change this layer stack", "") }
     for i in 0..m.parts.len() {
         if !patch_foot(&mut edits, t, &b.placements[i], &m.parts[i]) {
             return fail(r, "Cannot transform this footprint", &m.parts[i].reference)
@@ -156,13 +184,15 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
     }
     for i in 0..tracks.len() {
         if tracks[i].kind == pv.DELETED { continue }
-        if !copper_bytes(&mut added, &b, tracks[i], &handoff.object_uuid(seed, i as u64 + 1, 200)) {
+        if !pv.enabled(tracks[i].kind, m.layers) || !copper_bytes(&mut added, &b, tracks[i], &handoff.object_uuid(seed, i as u64 + 1, 200)) {
             return fail(r, "Cannot write this copper segment", "")
         }
     }
     for i in 0..new_vias.len() {
-        if !via_bytes(&mut added, &b, &new_vias[i], &handoff.object_uuid(seed, i as u64 + 1, 201)) {
-            return fail(r, "Cannot write this through via", "")
+        let p = &new_vias[i]
+        if !pv.enabled(p.start_layer, m.layers) || !pv.enabled(p.end_layer, m.layers) ||
+            p.start_layer == p.end_layer || !via_bytes(&mut added, &b, p, &handoff.object_uuid(seed, i as u64 + 1, 201)) {
+            return fail(r, "Cannot write this via span", "")
         }
     }
     if added.len() > 0 {
@@ -176,6 +206,13 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
         !parse_board(&mut copy, r) || copy.placements.len() != m.parts.len() || copy.pads.len() != b.pads.len() ||
         copy.uses.len() != offset + count + new_vias.len() {
         return fail(r, "Cannot verify the edited board", "")
+    }
+    if m.layers != m.stack.count || board_nm(m.thickness) != board_nm(m.stack.thickness) {
+        var verify = pv.empty()
+        read_stack(&mut verify, &copy.src.tree)
+        if !verify.stack.explicit || verify.layers != m.layers || board_nm(verify.thickness) != board_nm(m.thickness) {
+            return fail(r, "Cannot verify edited stack thickness and layer count", "")
+        }
     }
     for i in 0..m.parts.len() {
         let v = &copy.placements[i]
@@ -195,7 +232,19 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
         if !str.eq(net_text(&copy, item.net), &m.names[net]) {
             return fail(r, "Copper changed net during export", "")
         }
+        if i < tracks.len() {
+            if pv.layer_id(attribute(&copy.src.tree, item.owner, "layer")) != tracks[i].kind {
+                return fail(r, "Track changed layer during export", "")
+            }
+        } else {
+            let span = sx.child(&copy.src.tree, item.owner, "layers")
+            let via = &new_vias[i - tracks.len()]
+            if pv.layer_id(sx.arg(&copy.src.tree, span, 1)) != via.start_layer ||
+                pv.layer_id(sx.arg(&copy.src.tree, span, 2)) != via.end_layer {
+                return fail(r, "Via changed span during export", "")
+            }
+        }
     }
-    if !write_new(path, &copy.src.data) { return fail(r, "Choose a new writable output path", path) }
+    if !write_pcb_document(path, &copy.src.data, project, custom, prefs) { return fail(r, "Choose a new writable output path", path) }
     true
 }

@@ -1,0 +1,105 @@
+use fabrication
+use storage.documents
+use os.file
+use os.path
+use str
+use win
+use hal.host
+use gpu.objc
+use gpu.objc.{msg, msg1, msg2, msg3, sel, class, CGRect, CGPoint, CGSize}
+
+#[link_name("objc_msgSend")]
+extern "C" {
+    fn init_plot_view(obj: usize, op: usize, frame: CGRect, config: usize) -> usize
+}
+
+// NSPanel keeps the editor as the app's main window. Gyr drives
+// AppKit manually, so closing the panel can otherwise leave no key window.
+#[c_callback]
+fn plot_window_closed(this: usize, op: usize, note: usize) {
+    let app = msg(class("NSApplication\0"), sel("sharedApplication\0"))
+    let key = msg(app, sel("keyWindow\0"))
+    if key != 0 && key != msg(note, sel("object\0")) { return }
+    let editor = msg(app, sel("mainWindow\0"))
+    if editor != 0 { let _ = msg(editor, sel("makeKeyWindow\0")) }
+}
+
+fn plot_view_class() -> usize {
+    let name = "RookCADPlotView\0"
+    if class(name) != 0 { return class(name) }
+    let view = objc.objc_allocateClassPair(class("WKWebView\0"), &name[0], 0)
+    if view == 0 { return 0 }
+    let _ = objc.add_method1(view, sel("windowWillClose:\0"), plot_window_closed, &"v@:@\0"[0])
+    objc.objc_registerClassPair(view)
+    view
+}
+
+fn show_plots(data: &[u8]) -> bool {
+    if class("WKWebView\0") == 0 {
+        let name = objc.nsstring("/System/Library/Frameworks/WebKit.framework\0")
+        let kit = msg1(class("NSBundle\0"), sel("bundleWithPath:\0"), name)
+        objc.release(name)
+        if kit == 0 || !objc.yes(objc.msg_bool(kit, sel("load\0"))) { return false }
+    }
+    let rect = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 1024.0, height: 680.0 } }
+    let cfg = objc.new("WKWebViewConfiguration\0")
+    if cfg == 0 { return false }
+    let store = msg(class("WKWebsiteDataStore\0"), sel("nonPersistentDataStore\0"))
+    let _ = msg1(cfg, sel("setWebsiteDataStore:\0"), store)
+    let _ = msg1(cfg, sel("setLimitsNavigationsToAppBoundDomains:\0"), 1)
+    let view = init_plot_view(msg(plot_view_class(), sel("alloc\0")), sel("initWithFrame:configuration:\0"), rect, cfg)
+    objc.release(cfg)
+    if view == 0 { return false }
+    let _ = msg1(view, sel("setAllowsLinkPreview:\0"), 0)
+    let _ = msg(view, sel("unregisterDraggedTypes\0"))
+    let html = msg3(msg(class("NSString\0"), sel("alloc\0")), sel("initWithBytes:length:encoding:\0"),
+        host.addr(data), data.len(), 4)
+    let loaded = html != 0 && msg2(view, sel("loadHTMLString:baseURL:\0"), html, 0) != 0
+    objc.release(html)
+    if !loaded { objc.release(view)
+        return false }
+    let window = objc.msg_window(msg(class("NSPanel\0"), sel("alloc\0")),
+        sel("initWithContentRect:styleMask:backing:defer:\0"), rect, 15, 2, 0)
+    if window == 0 { objc.release(view)
+        return false }
+    // AppKit releases this standalone window on close. The window retains
+    // its view, and WebKit copied the string during loadHTMLString.
+    let _ = msg1(window, sel("setReleasedWhenClosed:\0"), 1)
+    let title = objc.nsstring("Fabrication Review — RookCAD\0")
+    let _ = msg1(window, sel("setTitle:\0"), title)
+    objc.release(title)
+    let _ = objc.msg_set_size(window, sel("setContentMinSize:\0"), CGSize { width: 480.0, height: 360.0 })
+    let _ = msg1(window, sel("setHidesOnDeactivate:\0"), 0)
+    let _ = msg1(window, sel("setDelegate:\0"), view)
+    let _ = msg1(window, sel("setContentView:\0"), view)
+    let _ = msg1(window, sel("makeFirstResponder:\0"), view)
+    objc.release(view)
+    let _ = msg(window, sel("center\0"))
+    let _ = msg1(window, sel("makeKeyAndOrderFront:\0"), 0)
+    true
+}
+
+pub fn review_plots(name: &[u8]) -> bool {
+    // Limit synchronous readback. Larger previews remain available in the
+    // published directory alongside the manufacturing ZIP.
+    if !str.eq(path.basename(name), "preview.html") || file.is_link(name) || !file.is_file(name) { return false }
+    var data: [u8; >..] = []
+    if !documents.read_bytes(&mut data, name, 32 * 1024 * 1024) || !fabrication.plot_review_data(&data) { return false }
+    let pool = objc.pool()
+    let shown = show_plots(&data)
+    objc.drain(pool)
+    shown
+}
+
+// A secondary AppKit window has no Gyr event slot. Gyr forwards its menu
+// commands to the main window, so keep them away from the hidden editor.
+pub fn review_command(w: &win.Window, close: bool) -> bool {
+    let app = msg(class("NSApplication\0"), sel("sharedApplication\0"))
+    let key = msg(app, sel("keyWindow\0"))
+    if key == 0 { return false }
+    let view = msg(key, sel("contentView\0"))
+    if msg(view, sel("layer\0")) == win.metal_layer(w) { return false }
+    if !objc.yes(objc.msg1_bool(view, sel("isKindOfClass:\0"), class("RookCADPlotView\0"))) { return false }
+    if close { let _ = msg1(key, sel("performClose:\0"), 0) }
+    true
+}

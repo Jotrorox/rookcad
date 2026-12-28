@@ -9,13 +9,10 @@ const TOL: f64 = 0.0000005
 // a disc. This also covers oval, roundrect and rotated rectangular pads.
 struct Shape {
     vertices: [pv.XY; ..4], radius: f64, bounds: pv.Bounds,
-    layers: u8, net: usize, foot: usize, pad: bool, body: bool,
+    layers: u32, net: usize, foot: usize, pad: bool, body: bool, courtyard: bool,
 }
 
-fn pad_layers(p: &pv.Contact) -> u8 {
-    if p.drill_x > 0.0 || p.foot == pv.NO { 3 }
-    else if p.back { pv.BACK } else { pv.FRONT }
-}
+fn pad_layers(p: &pv.Contact) -> u32 { pv.contact_mask(p) }
 
 fn trace_shape(t: pv.Line) -> Shape {
     let edge = t.kind == pv.EDGE
@@ -23,7 +20,7 @@ fn trace_shape(t: pv.Line) -> Shape {
     var box = pv.box_at(t.a)
     pv.include(&mut box, t.a, r)
     pv.include(&mut box, t.b, r)
-    Shape { vertices: [t.a, t.b], radius: r, bounds: box, layers: t.kind, net: t.net, foot: pv.NO, pad: false, body: false }
+    Shape { vertices: [t.a, t.b], radius: r, bounds: box, layers: pv.layer_mask(t.kind), net: t.net, foot: pv.NO, pad: false, body: false, courtyard: false }
 }
 
 fn pad_shape(p: &pv.Contact) -> Shape {
@@ -37,7 +34,7 @@ fn pad_shape(p: &pv.Contact) -> Shape {
     if w <= 0.0 || h <= 0.0 { pts = [pts[0], pts[2]] }
     var bounds = pv.box_at(p.at)
     for q in &pts { pv.include(&mut bounds, q, p.radius) }
-    Shape { vertices: pts, radius: p.radius, bounds: bounds, layers: pad_layers(p), net: p.net, foot: p.foot, pad: true, body: false }
+    Shape { vertices: pts, radius: p.radius, bounds: bounds, layers: pad_layers(p), net: p.net, foot: p.foot, pad: true, body: false, courtyard: false }
 }
 
 fn separation(a: pv.XY, b: pv.XY) -> f64 {
@@ -111,10 +108,7 @@ fn close_boxes(a: pv.Bounds, b: pv.Bounds, pad: f64 = TOL) -> bool {
 }
 
 fn on_route(t: pv.Line, pad: &Shape) -> bool {
-    if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.INNER { return false }
-    if t.kind == pv.INNER {
-        if pad.layers != 3 { return false }
-    } else if (t.kind & pad.layers) == 0 { return false }
+    if (pv.layer_mask(t.kind) & pad.layers) == 0 { return false }
     let path = trace_shape(t)
     close_boxes(path.bounds, pad.bounds) && gap(&path, pad).size <= TOL
 }
@@ -145,6 +139,15 @@ fn package_body(m: &pv.BoardMap, id: usize) -> Option<Shape> {
         end = t.b
     }
     if points.len() != 4 || !near(end, points[0]) { return None }
+    placement_shape(m, id, points, false)
+}
+
+// Both fabrication and courtyard contours must be convex before the
+// separating axis check can use their edges.
+fn placement_shape(m: &pv.BoardMap, id: usize, corners: [pv.XY; ..4], courtyard: bool) -> Option<Shape> {
+    let f = &m.parts[id]
+    if corners.len() != 4 { return None }
+    var points = corners
     var box = pv.box_at(points[0])
     var turn: f64 = 0.0
     for i in 0..4 {
@@ -157,8 +160,8 @@ fn package_body(m: &pv.BoardMap, id: usize) -> Option<Shape> {
         pv.include(&mut box, a, 0.0)
     }
     if turn < 0.0 { points = [points[0], points[3], points[2], points[1]] }
-    Some(Shape { vertices: points, radius: 0.0, bounds: box, layers: if f.back { pv.BACK } else { pv.FRONT },
-        net: 0, foot: id, pad: false, body: true })
+    Some(Shape { vertices: points, radius: 0.0, bounds: box, layers: if f.back { 2 } else { 1 },
+        net: 0, foot: id, pad: false, body: true, courtyard: courtyard })
 }
 
 // Separating axis test for rotated bodies. Abutting edges are allowed.

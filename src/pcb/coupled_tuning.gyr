@@ -1,0 +1,120 @@
+use interchange.preview as pv
+
+// Project both lanes into the selected segment's frame. Skew at the
+// existing launches stays untouched. Only the common straight run moves.
+struct ParallelRun { id: usize, left: f64, right: f64, pitch: f64, reverse: bool }
+
+fn mate_run(d: &Design, t: pv.Line, f: Axis, mate: usize) -> ParallelRun {
+    var best = ParallelRun { id: pv.NO, left: 0.0, right: 0.0, pitch: 1000000.0, reverse: false }
+    if mate == pv.NO { return best }
+    for i in 0..track_count(d) {
+        let q = track(d, i)
+        if q.net != mate || q.kind != t.kind || !track_editable(d, i) { continue }
+        let pitch = normal(f, q.a)
+        if pitch.abs() >= best.pitch.abs() || (normal(f, q.b) - pitch).abs() > 0.000005 { continue }
+        let a = along(f, q.a)
+        let b = along(f, q.b)
+        let left = a.min(b).max(0.0)
+        let right = a.max(b).min(f.length)
+        if right - left < 6.0 * pitch.abs() ||
+            pitch.abs() < pair_clearance(d, mate, t.net) + (t.width + q.width) * 0.5 - TOL { continue }
+        best = ParallelRun { id: i, left: left, right: right, pitch: pitch, reverse: a > b }
+    }
+    best
+}
+
+// For a shallow adjustment a single 45-degree ramp on either side keeps
+// the offset lanes from folding at two tightly spaced corners. Larger
+// excursions include straight upright sections and chamfered shoulders.
+fn coupled_path(path: &mut Routing, t: pv.Line, extra: f64, n: usize, flip: bool) {
+    let f = axis(t.a, t.b)
+    let pitch = f.length / n as f64
+    let two: f64 = 2.0
+    let height = extra / (n as f64 * 2.0 * (two.sqrt() - 1.0))
+    if height > pitch * 0.20 {
+        meander(path, t, extra, n, flip)
+        return
+    }
+    let h = if flip { -height } else { height }
+    var prev = t.a
+    for i in 0..n {
+        let a = (i as f64 + 0.2) * pitch
+        let b = (i as f64 + 0.8) * pitch
+        route_to(path, t, &mut prev, local_point(f, a, 0.0))
+        route_to(path, t, &mut prev, local_point(f, a + height, h))
+        route_to(path, t, &mut prev, local_point(f, b - height, h))
+        route_to(path, t, &mut prev, local_point(f, b, 0.0))
+    }
+    route_to(path, t, &mut prev, t.b)
+}
+
+fn parallel_corner(p: Axis, q: Axis, offset: f64) -> pv.XY {
+    let k = offset / (1.0 + p.u * q.u + p.v * q.v)
+    pv.xy(q.at.x - k * (p.v + q.v), q.at.y + k * (p.u + q.u))
+}
+
+fn coupled_lane(r: &mut Routing, t: pv.Line, offset: f64, spine: &[pv.Line]) -> bool {
+    var prev = t.a
+    var p = axis(spine[0].a, spine[0].b)
+    for i in 1..spine.len() {
+        let q = axis(spine[i].a, spine[i].b)
+        let corner = parallel_corner(p, q, offset)
+        if along(p, corner) <= along(p, prev) + TOL { return false }
+        route_to(r, t, &mut prev, corner)
+        p = q
+    }
+    if along(p, t.b) <= along(p, prev) + TOL { return false }
+    route_to(r, t, &mut prev, t.b)
+    true
+}
+
+pub fn pair_tune_plan(d: &Design, id: usize, target: f64, flip: bool, checks: Option<&Analysis> = None) -> Routing {
+    let error = detour_error(d, id)
+    if error.len() != 0 { return routing(error) }
+    let t = track(d, id)
+    let f = axis(t.a, t.b)
+    let mate = mate_net(d, t.net)
+    let run = mate_run(d, t, f, mate)
+    if run.id == pv.NO { return routing("Choose a longer pair of parallel tracks on this layer.") }
+    let other_error = detour_error(d, run.id)
+    if other_error.len() != 0 { return routing(other_error) }
+    let length = net_length(d, t.net)
+    let other = net_length(d, mate)
+    let extra = target - length
+    if !(extra >= 0.00001 && extra < 50000.0) { return routing("Set a longer target for the pair.") }
+    var second = track(d, run.id)
+    if run.reverse { let a = second.a
+        second.a = second.b
+        second.b = a }
+    let pitch = run.pitch * 0.5
+    let offset = pitch + if pitch < 0.0 { -0.000003 } else { 0.000003 }
+    var centre = t
+    centre.a = local_point(f, run.left, pitch)
+    centre.b = local_point(f, run.right, pitch)
+    let limit = ((run.right - run.left) / (6.0 * run.pitch.abs())).min(7.0) as usize
+    let first = ((extra / 4.0).ceil() as usize).max(1).min(limit)
+    var r = routing("Choose a longer pair of parallel tracks.")
+    r.removed.push(id).unwrap()
+    r.removed.push(run.id).unwrap()
+    for i in 0..limit {
+        let n = if i < first { first - i } else { i + 1 }
+        var spine = routing("")
+        coupled_path(&mut spine, centre, extra, n, flip)
+        r.lines.clear()
+        r.reason = "Bends are too tight for this pair pitch."
+        if !coupled_lane(&mut r, t, -offset, &spine.lines) { continue }
+        let split = r.lines.len()
+        if !coupled_lane(&mut r, second, offset, &spine.lines) { continue }
+        let a = &r.lines[0..split]
+        let b = &r.lines[split..r.lines.len()]
+        r.length = length + trace_length(a) - f.length
+        r.other = other + trace_length(b) - separation(second.a, second.b).sqrt()
+        if (r.length - target).abs() > 0.0001 || (r.other - other - extra).abs() > 0.0001 { continue }
+        r.reason = replacement_check(d, &r.removed, &r.lines, &[], checks)
+        if r.reason.len() == 0 && (shortcut(d, id, a) || shortcut(d, run.id, b, run.reverse)) {
+            r.reason = "Tuning would touch another branch or pad."
+        }
+        if r.reason.len() == 0 { break }
+    }
+    r
+}

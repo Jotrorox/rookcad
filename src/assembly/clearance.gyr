@@ -1,0 +1,122 @@
+use collections.vec
+use interchange.preview as pv
+
+fn axis_gap(a: f64, b: f64, p: f64, q: f64) -> f64 { (a - q).max(p - b).max(0.0) }
+fn box_distance(a: Bounds, b: Bounds) -> f64 {
+    let v = point(axis_gap(a.lo.x, a.hi.x, b.lo.x, b.hi.x), axis_gap(a.lo.y, a.hi.y, b.lo.y, b.hi.y),
+        axis_gap(a.lo.z, a.hi.z, b.lo.z, b.hi.z))
+    dot(v, v)
+}
+
+fn unit_range(t: f64) -> f64 { t.max(0.0).min(1.0) }
+fn edge_distance(a: Point, x: Point, b: Point, y: Point) -> f64 {
+    let d = sub(a, b)
+    let xx = dot(x, x)
+    let yy = dot(y, y)
+    let xy = dot(x, y)
+    let dx = dot(d, x)
+    let dy = dot(d, y)
+    let det = xx * yy - xy * xy
+    var u = if det > 0.00000000000001 * xx * yy { unit_range((xy * dy - yy * dx) / det) } else { 0.0 }
+    let v = if yy > 0.0 { unit_range((xy * u + dy) / yy) } else { 0.0 }
+    if xx > 0.0 { u = unit_range((xy * v - dx) / xx) }
+    let gap = sub(add(d, mul(x, u)), mul(y, v))
+    dot(gap, gap)
+}
+fn inside(t: Face, q: Point, n: Point) -> bool {
+    side(t.a, t.b, q, n) >= 0.0 && side(t.b, t.c, q, n) >= 0.0 && side(t.c, t.a, q, n) >= 0.0
+}
+// Test edge/face intersections, projected vertex/face pairs and edge pairs.
+// The opposite orientation covers the other three edges and vertices.
+fn surface_distance(a: Face, b: Face, limit: f64, edges: bool) -> f64 {
+    let n = cross(sub(b.b, b.a), sub(b.c, b.a))
+    let xx = dot(n, n)
+    let x = [a.a, a.b, a.c, a.a]
+    let y = [b.a, b.b, b.c, b.a]
+    var best = limit
+    for i in 0..3 {
+        let v = x[i]
+        let delta = sub(x[i + 1], v)
+        let h = dot(n, sub(b.a, v))
+        let step = dot(n, delta)
+        if step != 0.0 && h / step >= 0.0 && h / step <= 1.0 && inside(b, add(v, mul(delta, h / step)), n) { return 0.0 }
+        if xx > 0.0 && h * h < best * xx && inside(b, v, n) { best = h * h / xx }
+        if edges {
+            for j in 0..3 { best = best.min(edge_distance(v, delta, y[j], sub(y[j + 1], y[j]))) }
+        }
+    }
+    best
+}
+fn compare_parts(s: &mut Scene, a: Part, b: Part, limit: f64, work: &mut usize) {
+    if box_distance(a.bounds, b.bounds) >= limit || work == 0 { return }
+    var best = limit
+    for i in a.start..a.end {
+        let x = s.faces[i]
+        let bounds = face_bounds(x)
+        if box_distance(bounds, b.bounds) >= best { continue }
+        for j in b.start..b.end {
+            if work == 0 { s.limited = true
+                return }
+            work -= 1
+            let y = s.faces[j]
+            if box_distance(bounds, face_bounds(y)) >= best { continue }
+            best = surface_distance(y, x, surface_distance(x, y, best, true), false)
+            if best < 0.000000000001 { best = 0.0
+                break }
+        }
+        if best == 0.0 { break }
+    }
+    if best < limit {
+        if s.hits.len() >= 1024 { s.limited = true
+            return }
+        s.hits.push(Collision { first: a.id, second: b.id, gap: best.sqrt() })
+    }
+}
+fn left_first(a: Part, b: Part) -> bool { a.bounds.lo.x < b.bounds.lo.x }
+fn close_first(a: Collision, b: Collision) -> bool { a.gap < b.gap }
+
+pub fn check(s: &mut Scene, mm: f64) {
+    s.hits.clear()
+    s.limited = false
+    let reach = mm.max(0.00005)
+    let limit = reach * reach
+    var order: [Part; >..] = []
+    for p in &s.parts { order.push(p) }
+    vec.sort(&mut order, left_first)
+    var work: usize = 8000000
+    if s.shell < s.faces.len() {
+        let shell = Part { id: CASE, start: s.shell, end: s.faces.len(), bounds: s.wall, source: IMPORTED, value: [] }
+        let board = Part { id: BOARD, start: 0, end: s.footprint_end, bounds: span(&s.faces[0..s.footprint_end]), source: GENERATED, value: [] }
+        compare_parts(s, board, shell, limit, &mut work)
+        for p in &order { compare_parts(s, p, shell, limit, &mut work) }
+    }
+    for i in 0..order.len() {
+        let a = order[i]
+        if work == 0 || s.hits.len() >= 1024 { s.limited = true
+            break }
+        for j in i + 1..order.len() {
+            if order[j].bounds.lo.x > a.bounds.hi.x + reach { break }
+            compare_parts(s, a, order[j], limit, &mut work)
+        }
+    }
+    if work == 0 { s.limited = true }
+    vec.sort(&mut s.hits, close_first)
+}
+
+// Orthographic picking compares the frontmost triangle along the view ray.
+pub fn pick(s: &Scene, origin: Point, dir: Point, board: bool, parts: bool) -> usize {
+    var best: f64 = 1000000000.0
+    var id = pv.NO
+    for t in &s.faces {
+        if t.owner == CASE || (t.owner == BOARD && !board) || (t.owner != BOARD && !parts) { continue }
+        let n = cross(sub(t.b, t.a), sub(t.c, t.a))
+        let scale = dot(n, dir)
+        if scale == 0.0 { continue }
+        let distance = dot(n, sub(t.a, origin)) / scale
+        if distance >= 0.0 && distance < best && inside(t, add(origin, mul(dir, distance)), n) {
+            best = distance
+            id = if t.owner == BOARD { pv.NO } else { t.owner }
+        }
+    }
+    id
+}

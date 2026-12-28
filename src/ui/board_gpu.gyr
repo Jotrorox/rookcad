@@ -6,8 +6,9 @@ use gpu
 use math.scalar64 as math
 
 // The PCB has no per-frame animation in its base strokes. Keep one
-// immutable image per analysis revision. The camera, highlighted net and
-// dragged footprint are uniforms, so pointer motion needs no new upload.
+// immutable image per edit. A second buffer holds the airwires so that a
+// new worker report need not upload all the copper again. The camera,
+// highlighted net and dragged footprint are uniforms.
 struct BoardStroke gpu {
     x: f32, y: f32, u: f32, v: f32,
     width: f32, minimum: f32, net: u32,
@@ -21,6 +22,31 @@ struct BoardView gpu {
     first: u32, end: u32, dx: f32, dy: f32,
     base: u32, pads: u32, active: u32,
     red: f32, green: f32, blue: f32,
+}
+
+// A close-up of the board can fill the viewport with thousands of grid
+// dots. Draw one instanced pass, leaving UI capacity for text and picks.
+struct GridView gpu {
+    width: f32, height: f32, left: f32, top: f32, step: f32,
+    radius: f32, rows: u32, red: f32, green: f32, blue: f32,
+}
+
+shader board_dots {
+    push grid: GridView
+
+    vertex dot(id: u32, v: u32) -> Position {
+        var dx = grid.radius + 1.0
+        var dy = grid.radius + 1.0
+        if v % 2 == 0 { dx = -dx }
+        if v < 2 { dy = -dy }
+        let x = grid.left + (id / grid.rows) as f32 * grid.step + dx
+        let y = grid.top + (id % grid.rows) as f32 * grid.step + dy
+        Position { clip: simd(x / grid.width * 2.0 - 1.0, 1.0 - y / grid.height * 2.0, 0.0, 1.0), @offset: simd(dx, dy) }
+    }
+
+    fragment shade(pixel: simd<f32, 4>, offset: simd<f32, 2>) -> simd<f32, 4> {
+        simd(grid.red, grid.green, grid.blue, clamp(grid.radius + 0.5 - length(offset), 0.0, 1.0))
+    }
 }
 
 shader board_strokes {
@@ -95,19 +121,22 @@ shader board_strokes {
 
 pub affine struct BoardLayer {
     sh: Shader<board_strokes, Loaded>, strokes: gpu.Buffer<BoardStroke>,
-    revision: u64, view: BoardView, pad_start: usize, legend: f32,
+    dots: Shader<board_dots, Loaded>, grid: GridView,
+    air: gpu.Buffer<BoardStroke>, air_count: usize,
+    revision: u64, stamp: u64, copper_stamp: u64, view: BoardView, pad_start: usize, legend: f32,
 }
 
 pub fn close_board_layer(dev: &mut gpu.Gpu, layer: Option<BoardLayer>) {
     if let Some(value) = layer {
-        let BoardLayer { strokes, .. } = value
+        let BoardLayer { strokes, air, .. } = value
         gpu.retire(dev, strokes)
+        gpu.retire(dev, air)
     }
 }
 
 fn board_stroke(t: pv.Line, minimum: f32) -> BoardStroke {
     let c = tint(canvas_ink(if minimum == 0.0 { 0x51736B } else { board_ink(t.kind) }))
-    let copper = minimum > 0.0 && (t.kind == pv.FRONT || t.kind == pv.BACK || t.kind == pv.INNER)
+    let copper = minimum > 0.0 && (pv.copper(t.kind) || t.kind == pv.INNER)
     BoardStroke { x: t.a.x as f32, y: t.a.y as f32, u: t.b.x as f32, v: t.b.y as f32,
         width: t.width as f32, net: t.net as u32, cs: 0.0, sn: 0.0, owner: if copper { 1 } else { 0 }, red: c.r, green: c.g, blue: c.b,
         minimum: if t.kind == pv.DELETED { -1.0 } else if t.kind == pv.EDGE { 1.5 } else { minimum } }
@@ -125,19 +154,43 @@ fn board_face(p: &pv.Contact, id: usize, drill: bool) -> BoardStroke {
         minimum: if drill { 0.0 } else { 1.0 }, net: if drill { 0 } else { p.net as u32 } }
 }
 
+fn air_buffer(dev: &mut gpu.Gpu, lines: &[pv.Line]) -> Result<gpu.Buffer<BoardStroke>, gpu.Error> {
+    var buf = gpu.buffer<BoardStroke>(dev, lines.len().max(1), gpu.Usage.Storage)?
+    let out = gpu.values_mut(&mut buf)
+    for i in 0..lines.len() { out[i] = board_stroke(lines[i], 0.0) }
+    Ok(buf)
+}
+
 fn stage_board(dev: &mut gpu.Gpu, old: Option<BoardLayer>, b: &ed.BoardEditor) -> Option<BoardLayer> {
     let m = &b.design.map
-    let pad_start = m.lines.len() + b.design.tracks.len() + b.checks.air.len()
-    if pad_start + m.pads.len() < 4096 || pad_start + 2 * m.pads.len() > 1048576 { close_board_layer(dev, old)
-        return None }
-    let sh = match old {
+    let pad_start = m.lines.len() + b.design.tracks.len()
+    let count = b.checks.air.len()
+    if pad_start + m.pads.len() + count < 4096 || pad_start + 2 * m.pads.len() + count > 1048576 {
+        close_board_layer(dev, old)
+        return None
+    }
+    let (sh, dots) = match old {
         Some(layer) => {
-            if layer.revision == b.checks.revision { return Some(layer) }
-            let BoardLayer { sh, strokes, .. } = layer
+            if layer.stamp == b.checker.stamp && layer.revision == b.checks.revision && layer.air_count == count { return Some(layer) }
+            let BoardLayer { sh, dots, strokes, air, stamp, copper_stamp, revision, legend, .. } = layer
+            gpu.retire(dev, air)
+            if (stamp == b.checker.stamp && revision == b.checks.revision) ||
+                (stamp != b.checker.stamp && copper_stamp != 0 && copper_stamp == b.checker.copper_stamp) {
+                // The worker has published the airwires, or a rules or
+                // pour edit left this entire geometry buffer intact.
+                if let Ok(new_air) = air_buffer(dev, &b.checks.air) {
+                    return Some(BoardLayer { sh: sh, dots: dots, strokes: strokes, air: new_air,
+                        air_count: count, stamp: b.checker.stamp, copper_stamp: copper_stamp,
+                        revision: b.checks.revision, view: undefined, grid: undefined,
+                        pad_start: pad_start, legend: legend })
+                }
+                gpu.retire(dev, strokes)
+                return None
+            }
             gpu.retire(dev, strokes)
-            sh
+            (sh, dots)
         }
-        None => board_strokes.load(dev),
+        None => (board_strokes.load(dev), board_dots.load(dev)),
     }
     // Never capture transient coordinates in a newly opened board.
     if b.drag { return None }
@@ -150,7 +203,6 @@ fn stage_board(dev: &mut gpu.Gpu, old: Option<BoardLayer>, b: &ed.BoardEditor) -
     for i in 0..m.lines.len() { out[i] = board_stroke(m.lines[i], 0.9) }
     let tracks = &b.design.tracks
     for i in 0..tracks.len() { out[m.lines.len() + i] = board_stroke(tracks[i], 1.0) }
-    for i in 0..b.checks.air.len() { out[m.lines.len() + tracks.len() + i] = board_stroke(b.checks.air[i], 0.0) }
     var cursor = pad_start
     var legend: f32 = 0.0
     for i in 0..m.pads.len() {
@@ -165,28 +217,56 @@ fn stage_board(dev: &mut gpu.Gpu, old: Option<BoardLayer>, b: &ed.BoardEditor) -
         }
         if p.number.len() > 0 { legend = legend.max(span as f32 * 0.62) }
     }
-    Some(BoardLayer { sh: sh, strokes: buf, revision: b.checks.revision, view: undefined,
-        pad_start: pad_start, legend: legend })
+    let air = match air_buffer(dev, &b.checks.air) {
+        Ok(data) => data,
+        Err(_) => {
+            gpu.retire(dev, buf)
+            return None
+        }
+    }
+    Some(BoardLayer { sh: sh, dots: dots, strokes: buf, air: air, air_count: count,
+        stamp: b.checker.stamp, copper_stamp: b.checker.copper_stamp, revision: b.checks.revision,
+        view: undefined, grid: undefined, pad_start: pad_start, legend: legend })
+}
+
+fn draw_board_dots(layer: &mut BoardLayer, b: &ed.BoardEditor, w: f32, h: f32, width: f32, height: f32, a: f32) {
+    let v = b.view
+    let step = board_spacing(v, b.grid as f32)
+    if step <= 0.0 { return }
+    let x = v.left + ((0.0 - v.left) / step).ceil() * step
+    let y = v.top + ((ed.TOP - v.top) / step).ceil() * step
+    if x >= w || y >= ed.TOP + h { return }
+    let cols = ((w - x) / step).ceil() as u32
+    let rows = ((ed.TOP + h - y) / step).ceil() as u32
+    let c = tint(FRAME)
+    layer.grid = GridView { width: width, height: height, left: x * a, top: y * a, step: step * a,
+        radius: 0.8 * a, rows: rows, red: c.r, green: c.g, blue: c.b }
+    layer.dots.bind(grid = &layer.grid)
+    layer.dots.draw(dot, shade, instances = cols * rows, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
 }
 
 fn draw_board_strokes(d: &mut Draw, layer: &mut BoardLayer, b: &ed.BoardEditor, w: f32, h: f32,
     net: usize, first: usize, end: usize) {
-    // Flush the background, fills and grid before drawing the copper.
+    // Flush the background and fills before drawing the grid and copper.
     gfx.end(d.r)
     let (width, height) = gfx.size(d.r)
     let c = tint(canvas_ink(MINT))
     let v = b.view
     let a = d.scale
+    draw_board_dots(layer, b, w, h, width, height, a)
     let moving = first != pv.NO
     let at = if moving { b.design.map.parts[b.selected].at } else { b.origin }
     layer.view = BoardView { width: width, height: height, right: w * a, top: ed.TOP * a, bottom: (ed.TOP + h) * a,
         base: 0, pads: 0, active: 0, left: v.left, y: v.top, zoom: v.zoom, scale: a, net: net as u32, first: first as u32, end: end as u32,
         dx: (at.x - b.origin.x) as f32 * v.zoom, dy: (at.y - b.origin.y) as f32 * v.zoom,
         red: c.r, green: c.g, blue: c.b }
-    let n = if b.air && !moving { layer.pad_start } else { b.design.map.lines.len() + b.design.tracks.len() }
-    if n > 0 {
+    if layer.pad_start > 0 {
         layer.sh.bind(cam = &layer.view, strokes = &layer.strokes)
-        layer.sh.draw(corner, paint, instances = n as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
+        layer.sh.draw(corner, paint, instances = layer.pad_start as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
+    }
+    if b.air && !moving && layer.air_count != 0 {
+        layer.sh.bind(cam = &layer.view, strokes = &layer.air)
+        layer.sh.draw(corner, paint, instances = layer.air_count as u32, vertices = 4, topology = TriangleStrip, blend = gpu.Blend.Alpha)
     }
 }
 

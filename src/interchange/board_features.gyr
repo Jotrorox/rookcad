@@ -83,11 +83,11 @@ fn straight_outline(t: &sx.Tree, k: usize) -> bool {
 
 fn pour_polygon(t: &sx.Tree, node: usize, net: usize) -> Option<pv.Zone> {
     let layer = attribute(t, node, "layer")
-    let front = str.eq(layer, "F.Cu")
+    let kind = pv.layer_id(layer)
     let connect = sx.child(t, node, "connect_pads")
     let fill = sx.child(t, node, "fill")
     if net == 0 || !str.eq(attribute(t, node, "name"), POUR_NAME) ||
-        (!front && !str.eq(layer, "B.Cu")) || !str.eq(sx.arg(t, connect, 1), "yes") ||
+        !pv.copper(kind) || !str.eq(sx.arg(t, connect, 1), "yes") ||
         sx.nm(t, sx.child(t, node, "min_thickness"), 1).unwrap_or(0) != 200000 ||
         !str.eq(sx.arg(t, fill, 1), "yes") || sx.child(t, fill, "mode") != sx.NONE ||
         sx.child(t, fill, "smoothing") != sx.NONE ||
@@ -114,7 +114,7 @@ fn pour_polygon(t: &sx.Tree, node: usize, net: usize) -> Option<pv.Zone> {
         i = sx.next(t, i)
     }
     if points.len() < 3 { return None }
-    Some(pv.Zone { net: net, layer: if front { pv.FRONT } else { pv.BACK }, points: points })
+    Some(pv.Zone { net: net, layer: kind, points: points })
 }
 
 // Editing a member in isolation can orphan a group reference. Protect
@@ -217,13 +217,22 @@ fn via_bytes(out: &mut [u8; >..], b: &Board, p: &pv.Contact, uid: &[u8]) -> bool
     if p.net == 0 || p.net >= b.nets.len() || p.foot != pv.NO || p.drill_x != p.drill_y ||
         !(p.drill_x > 0.0 && p.width == p.height && p.width <= 30.0) ||
         board_nm(p.drill_x) >= board_nm(p.width) || !out.try_reserve(800) { return false }
-    out.extend("\n\t(via (at ")
+    out.extend("\n\t(via")
+    if p.start_layer != pv.FRONT || p.end_layer != pv.BACK {
+        let buried = p.start_layer != pv.FRONT && p.end_layer != pv.BACK
+        out.extend(if buried && b.version >= 20260206 { " buried" } else { " blind" })
+    }
+    out.extend(" (at ")
     if !pcb_xy(out, p.at) { return false }
     out.extend(") (size ")
     mm(out, board_nm(p.width))
     out.extend(") (drill ")
     mm(out, board_nm(p.drill_x))
-    out.extend(") (layers \"F.Cu\" \"B.Cu\")")
+    out.extend(") (layers ")
+    quote(out, pv.layer_name(p.start_layer))
+    out.push(32)
+    quote(out, pv.layer_name(p.end_layer))
+    out.push(41)
     pcb_net(out, b, p.net)
     pcb_id(out, b, uid)
     out.push(41)
@@ -249,7 +258,7 @@ fn outline_bytes(out: &mut [u8; >..], b: &Board, m: &pv.BoardMap, seed: u64) -> 
 }
 
 fn pour_bytes(out: &mut [u8; >..], b: &Board, z: &pv.Zone, clearance: f64, uid: &[u8]) -> bool {
-    if z.net == 0 || z.net >= b.nets.len() || (z.layer != pv.FRONT && z.layer != pv.BACK) ||
+    if z.net == 0 || z.net >= b.nets.len() || !pv.copper(z.layer) ||
         z.points.len() < 3 || !out.try_reserve(1024 + z.points.len() * 48) { return false }
     out.extend("\n\t(zone")
     pcb_net(out, b, z.net)
@@ -258,7 +267,9 @@ fn pour_bytes(out: &mut [u8; >..], b: &Board, z: &pv.Zone, clearance: f64, uid: 
         quote(out, net_text(b, z.net))
         out.push(41)
     }
-    out.extend(if z.layer == pv.FRONT { " (layer \"F.Cu\")" } else { " (layer \"B.Cu\")" })
+    out.extend(" (layer ")
+    quote(out, pv.layer_name(z.layer))
+    out.push(41)
     pcb_id(out, b, uid)
     out.extend(" (name ")
     quote(out, POUR_NAME)

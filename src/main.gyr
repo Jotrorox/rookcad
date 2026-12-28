@@ -1,3 +1,5 @@
+use pcb
+use interchange as ix
 use presentation
 use board_output as jobs
 use scheduling
@@ -26,12 +28,13 @@ async fn main() -> u8 {
     let n = env.arg(1, &mut arg).unwrap_or(0)
     let op = &arg[0..n]
     if str.eq(op, "--help") || str.eq(op, "-h") {
-        fmt.println("rookcad [sheet.rooksch | design.rookpro | file.kicad_sch | board.kicad_pcb | --demo | --dense | --stress]")
+        fmt.println("rookcad [sheet.rooksch | design.rookpro | board.rookpcb | --demo | --dense | --stress]")
         fmt.println("rookcad --check INPUT")
-        fmt.println("rookcad --board-check BOARD.kicad_pcb")
-        fmt.println("rookcad --fabricate BOARD.kicad_pcb NEW_DIRECTORY")
-        fmt.println("rookcad --board-3d BOARD.kicad_pcb VIEW.html")
-        fmt.println("rookcad --capture PNG board BOARD.kicad_pcb")
+        fmt.println("rookcad --board-check BOARD")
+        fmt.println("rookcad --save-board BOARD NEW.rookpcb [LAYERS [THICKNESS_MM]]")
+        fmt.println("rookcad --fabricate BOARD NEW_DIRECTORY [--preset standard|prototype|assembly] [--panel COLS ROWS GAP_MM]")
+        fmt.println("rookcad --board-3d BOARD VIEW.html")
+        fmt.println("rookcad --capture PNG board BOARD")
         fmt.println("rookcad --bundle INPUT NEW_DIRECTORY")
         fmt.println("rookcad --kicad INPUT NEW_SCHEMATIC")
         fmt.println("rookcad --bom INPUT NEW_CSV")
@@ -53,6 +56,7 @@ async fn main() -> u8 {
     }
     if str.eq(op, "--board-check") { host.end(check_layout() as i32) }
     if str.eq(op, "--fabricate") { host.end(fabricate_cli() as i32) }
+    if str.eq(op, "--save-board") { host.end(save_board_cli() as i32) }
     if str.eq(op, "--board-3d") { host.end(board_3d_cli() as i32) }
     if let Some(rc) = drawing_cli(op) { host.end(rc as i32) }
     if let Some(rc) = erc_cli(op) { host.end(rc as i32) }
@@ -113,6 +117,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         }
     }
     win.set_min_size(&w, 900, 640)
+    if !capture && !smoke && !window_trace { ed.desktop_menus() }
     ui.set_app_icon(&w)
     var regular: [u8; >..] = []
     var fixed: [u8; >..] = []
@@ -319,22 +324,26 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
             if str.eq(&view[0..size_arg], "checks") { ed.action(&mut e, ed.CHECKS) }
         } else { ed.productivity_capture(&mut e, &view[0..size_arg]) }
     }
+    var model_layer: Option<ui.ModelLayer> = None
     var board_layer: Option<ui.BoardLayer> = None
     var recovery = project.recovery()
     let interactive = !smoke && !capture && !window_trace
+    board.layout.checker.enabled = interactive
     if interactive {
         ed.load_preferences(&mut e)
         ed.load_symbol_choices(&mut e)
     }
     let lock = if interactive { project.claim(&mut recovery, &mut e) } else { None }
+    layout_size(board, &e)
+    let board_lock = if interactive { ed.board_recovery_claim(board) } else { None }
     if interactive && recovery.name.len() == 0 { ed.note(&mut e, "Recovery storage unavailable. Save changes manually.") }
     var analysis = c.analysis()
     var output = jobs.job()
     var simulator = sim_session()
     var checker = h.checker()
     if interactive {
-        if n > 0 && !ed.dirty(&e) && !str.eq(op, "--demo") && !str.eq(op, "--dense") && !str.eq(op, "--stress") {
-            if str.ends_with(op, ".kicad_pcb") {
+        if n > 0 && !board.layout.active && !ed.dirty(&e) && !str.eq(op, "--demo") && !str.eq(op, "--dense") && !str.eq(op, "--stress") {
+            if ix.native_pcb(op) || str.ends_with(op, ".kicad_pcb") {
                 let _ = open_layout(board, &mut e, op)
             } else if symbol_drop(&mut e, op) {
                 ed.fit(&mut e)
@@ -351,6 +360,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         win.set_vsync(&w, true)
         fmt.println("Window {} x {}  scale {:.2}  vsync {}", size.width, size.height, e.scale, win.is_vsync(&w))
     }
+    var chrome = desktop_chrome()
     var cursor = win.Cursor.Arrow
     var dropped = win.dropped(&w)
     var frame: usize = 0
@@ -370,10 +380,22 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
                     if let win.Event.MouseMove { .. } = current {
                         if let Some(win.Event.MouseMove { .. }) = next { skip = true }
                     }
-                    if !skip && (!board.layout.active || !layout_input(board, current, &mut output)) {
-                        if !table_handle(&mut e, &mut recovery, &w, current, table) {
-                            quit = true
-                            break
+                    if !skip {
+                        if let Some(input) = desktop_event(&mut e, &mut recovery, &w, current, board, &mut output) {
+                            if !board.layout.active || !layout_input(board, input, &mut output) {
+                                if !table_handle(&mut e, &mut recovery, &w, input, table) {
+                                    quit = true
+                                    break
+                                }
+                            }
+                            // Mouse-selected menu commands have no OS key release.
+                            if let win.Event.Menu(_) = current {
+                                if let win.Event.KeyDown { key, .. } = input {
+                                    let up = win.Event.KeyUp { key: key, mods: win.NO_MODS }
+                                    if board.layout.active { let _ = layout_input(board, up, &mut output) }
+                                    else { let _ = table_handle(&mut e, &mut recovery, &w, up, table) }
+                                }
+                            }
                         }
                         if e.board_path.len() > 0 {
                             let path = e.board_path
@@ -384,7 +406,10 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
                     }
                     current = match next { Some(ev) => ev, None => break }
                 }
-                if quit { break }
+                if quit {
+                    if board.layout.active { ed.board_recovery_clean(board) }
+                    break
+                }
             } else { redraw = false }
             if win.dropped(&w) != dropped {
                 dropped = win.dropped(&w)
@@ -412,6 +437,7 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         let note = e.note
         let now = clock.monotonic_us()
         deadline = project.tick(&mut recovery, &mut e, now)
+        if interactive && ed.board_recovery_tick(board, now, &mut deadline) { redraw = true }
         hierarchy_tick(&mut e, &mut recovery)
         if ed.component_active(&e) && !table.loaded {
             if h.open_table(&mut table.data, &e.hierarchy.manifest) {
@@ -432,6 +458,11 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
             redraw = true
         }
         if interactive && h.poll_project(&mut checker, &mut e, now, &mut deadline) { redraw = true }
+        if pcb.poll_checks(&mut board.layout.checker, &board.layout.design, &mut board.layout.checks,
+            board.layout.active, board.layout.drag, now, &mut deadline) {
+            ed.refresh_assembly(board)
+            redraw = true
+        }
         if layout_output_tick(&mut output, board, &mut e, now, &mut deadline) { redraw = true }
         if sim_tick(&mut simulator, &mut e, now, &mut deadline) { redraw = true }
         if ed.poll_libraries(&mut e, now, &mut deadline) { redraw = true }
@@ -457,10 +488,15 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         ed.resize(&mut e, width, height, win.scale(&w))
         if smoke { smoke_step(&mut e, &mut recovery, &w, frame) }
         if board.layout.active { layout_size(board, &e) }
+        if interactive { update_chrome(&mut chrome, &w, &e, board) }
         let next = if board.layout.active { ed.board_cursor(board) } else if ed.component_active(&e) { ui.component_cursor(&e, table) } else { refresh_pointer(&mut e) }
         if cursor != next {
             cursor = next
             win.set_cursor(&w, cursor)
+        }
+        if !board.layout.active || !board.layout.space.active {
+            ui.close_model_layer(&mut dev, model_layer)
+            model_layer = None
         }
         if !board.layout.active {
             ui.close_board_layer(&mut dev, board_layer)
@@ -478,7 +514,11 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         }
         if window_trace { window_ui = clock.monotonic_ns() }
         if ed.productivity_menu(e.menu) { ed.refresh_work(&mut e) }
-        let complete = if board.layout.active {
+        let complete = if board.layout.active && board.layout.space.active {
+            let (layer, ok) = ui.model_frame(&mut r, &face, &mono, board, model_layer)
+            model_layer = layer
+            ok
+        } else if board.layout.active {
             let (layer, ok) = ui.board_frame(&mut r, &face, &mono, board, board_layer)
             board_layer = layer
             ok
@@ -525,10 +565,13 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
     if window_trace && win.is_borderless_fullscreen(&w) { win.set_borderless_fullscreen(&w, false) }
     ed.stop_libraries(&mut e)
     h.stop_checker(&mut checker)
+    ed.board_recovery_release(board, board_lock)
+    pcb.stop_checks(&mut board.layout.checker)
     jobs.shutdown(&mut output)
     sim_stop(&mut simulator)
     c.stop_analysis(&mut analysis)
     project.release(&mut recovery, lock)
+    ui.close_model_layer(&mut dev, model_layer)
     ui.close_board_layer(&mut dev, board_layer)
     scene.close(&mut dev, drawing)
     gfx.close(r)
@@ -583,7 +626,7 @@ fn batch(op: &[u8]) -> u8 {
                 errors += pads.issues.len()
             }
         } else {
-            fmt.println("Footprint pads unchecked. Set ROOKCAD_FOOTPRINT_PATH to a KiCad footprint directory.")
+            fmt.println("Footprint pads unchecked. Set ROOKCAD_FOOTPRINT_PATH to a footprint library folder.")
         }
     }
     fmt.println("{} {}, {} {}", errors, if errors == 1 { "error" } else { "errors" }, report.warnings, if report.warnings == 1 { "warning" } else { "warnings" })

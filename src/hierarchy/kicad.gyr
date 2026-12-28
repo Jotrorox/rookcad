@@ -9,6 +9,7 @@ use os.file
 use os.dir
 use storage
 use encoding.json
+use encoding.json.write as jw
 use collections.map
 
 // One physical KiCad file per instance keeps channel-specific value,
@@ -481,6 +482,75 @@ pub fn local_checks(p: &Project) -> (bool, bool, bool) {
     (different, native, waivers)
 }
 
+// Share the resolved board net names and class priorities between a
+// native placement draft and an optional interchange project.
+fn write_net_settings(w: &mut jw.Writer, p: &Project, b: &Book, standalone: bool) {
+    w.key("net_settings").begin_object()
+    if standalone && !p.priority_classes { w.key("rookcad_direct_first").boolean(true) }
+    w.key("meta").begin_object().key("version").uint(4).end()
+    w.key("classes").begin_array()
+    var standard = false
+    for i in 0..p.classes.len() {
+        let rule = &p.classes[i]
+        let default_class = str.eq(&rule.name, "Default")
+        if default_class { standard = true }
+        w.begin_object().key("name").str(&rule.name)
+        w.key("priority").uint(if default_class { 2147483647 } else { (i + p.pairs.len()) as u64 })
+        write_class_settings(w, rule, true)
+        if !p.priority_classes && !specified(rule, DIFF_WIDTH) && rule.width_nm > 0 {
+            w.key("diff_pair_width").float(rule.width_nm as f64 / 1000000.0)
+        }
+        w.end()
+    }
+    if !standard { w.begin_object().key("name").str("Default").key("priority").uint(2147483647).end() }
+    var pairs: [Qualified; >..] = []
+    pair_classes(p, standalone, &mut pairs)
+    for i in 0..p.pairs.len() {
+        let pair = &p.pairs[i]
+        if pairs[i].len() == 0 { continue }
+        w.begin_object().key("name").str(&pairs[i]).key("priority").uint(i as u64)
+        if pair.gap_nm > 0 { w.key("diff_pair_gap").float(pair.gap_nm as f64 / 1000000.0) }
+        w.end()
+    }
+    w.end().key("netclass_assignments").begin_object()
+    for n in &p.nets {
+        let pair = n.pair != NONE && pairs[n.pair].len() > 0
+        if !pair && !assigned_class(p, &n, standalone) { continue }
+        let name = k_net_name(p, b, &n)
+        w.key(&name).begin_array()
+        for j in n.class_start..n.class_start + n.class_count {
+            let item = &p.memberships[j]
+            if item.direct || (standalone && item.graphic) { w.str(&p.classes[item.class].name) }
+        }
+        if pair { w.str(&pairs[n.pair]) }
+        w.end()
+    }
+    w.end().key("netclass_patterns").begin_array()
+    explicit_patterns(w, p, b, standalone, &pairs)
+    for item in &p.assignments {
+        if item.pattern {
+            w.begin_object().key("netclass").str(&p.classes[item.class].name).key("pattern").str(&item.signal).end()
+        }
+    }
+    w.end().end()
+}
+
+fn board_settings_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
+    var w = json.pretty(data, 2)
+    w.begin_object()
+    write_net_settings(&mut w, p, b, true)
+    w.end()
+    w.written()
+}
+
+pub fn board_settings(p: &Project, data: &mut [u8; >..], limit: usize) -> bool {
+    var b = new_book()
+    if !p.compiled || data.len() > 0 || !layout(p, &mut b) { return false }
+    var dry: [u8; 1] = undefined
+    let size = board_settings_size(p, &b, &mut dry)
+    size > 0 && size <= limit && storage.grow(data, size) && board_settings_size(p, &b, data) == size
+}
+
 fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
     var w = json.pretty(data, 2)
     w.begin_object().key("meta").begin_object().key("filename").str("RookCAD.kicad_pro")
@@ -491,59 +561,7 @@ fn rules_size(p: &Project, b: &Book, data: &mut [u8]) -> usize {
         handoff.write_erc_settings(&mut w, &p.sheets[top].policy)
         handoff.write_grid(&mut w, p.sheets[top].grid)
     }
-    w.key("net_settings").begin_object()
-    w.key("meta").begin_object().key("version").uint(4).end()
-    w.key("classes").begin_array()
-    var standard = false
-    for i in 0..p.classes.len() {
-        let rule = &p.classes[i]
-        let default_class = str.eq(&rule.name, "Default")
-        if default_class { standard = true }
-        w.begin_object().key("name").str(&rule.name)
-        w.key("priority").uint(if default_class { 2147483647 } else { (i + p.pairs.len()) as u64 })
-        write_class_settings(&mut w, rule, true)
-        if !p.priority_classes && !specified(rule, DIFF_WIDTH) && rule.width_nm > 0 {
-            w.key("diff_pair_width").float(rule.width_nm as f64 / 1000000.0)
-        }
-        w.end()
-    }
-    if !standard { w.begin_object().key("name").str("Default").key("priority").uint(2147483647).end() }
-    for i in 0..p.pairs.len() {
-        let pair = &p.pairs[i]
-        if pair.gap_nm == 0 { continue }
-        var name: Qualified = []
-        name.extend("RookPair_")
-        name.extend(&pair.name)
-        w.begin_object().key("name").str(&name).key("priority").uint(i as u64)
-        w.key("diff_pair_gap").float(pair.gap_nm as f64 / 1000000.0).end()
-    }
-    w.end().key("netclass_assignments").begin_object()
-    for n in &p.nets {
-        let pair = n.pair != NONE && p.pairs[n.pair].gap_nm > 0
-        let explicit = n.explicit_class
-        if !explicit && !pair { continue }
-        let name = k_net_name(p, b, &n)
-        w.key(&name).begin_array()
-        for j in n.class_start..n.class_start + n.class_count {
-            let item = &p.memberships[j]
-            if item.direct { w.str(&p.classes[item.class].name) }
-        }
-        if pair {
-            var rule: Qualified = []
-            rule.extend("RookPair_")
-            rule.extend(&p.pairs[n.pair].name)
-            w.str(&rule)
-        }
-        w.end()
-    }
-    w.end().key("netclass_patterns").begin_array()
-    explicit_patterns(&mut w, p, b)
-    for item in &p.assignments {
-        if item.pattern {
-            w.begin_object().key("netclass").str(&p.classes[item.class].name).key("pattern").str(&item.signal).end()
-        }
-    }
-    w.end().end()
+    write_net_settings(&mut w, p, b, false)
     w.key("sheets").begin_array()
     for i in 0..b.pages.len() {
         w.begin_array().str(&b.pages[i].doc)

@@ -10,6 +10,8 @@ enum Step {
     Route { first: usize, count: usize, holes: usize, added: usize, start: usize, end: usize, motion: Motion },
     NetRules { net: usize, before: Option<pv.Rules>, after: Option<pv.Rules> },
     Rules { before: pv.Rules, after: pv.Rules },
+    Stack { before: u8, after: u8, old_mm: f64, new_mm: f64 },
+    ImpedanceChange { before: Impedance, after: Impedance },
     Outline(usize),
     Pour(usize),
 }
@@ -20,19 +22,23 @@ struct PourEdit { index: usize, before: Option<pv.Zone>, after: Option<pv.Zone> 
 pub struct Design {
     pub map: pv.BoardMap, pub tracks: [pv.Line; >..<], pub path: [u8; ..2048],
     pub error: [u8; ..256], pub dirty: bool, pub rules: pv.Rules,
+    file_stamp: u64, pub impedance: Impedance, check_epoch: u64, previous_step: usize,
     pub zones: [pv.Zone; >..<], pub editable: bool,
     source: [u8; >..<], history: [Step; >..<], cursor: usize, saved: usize,
     segments: [pv.Line; >..<], vias: [pv.Contact; >..<], original_pads: usize,
-    project: RuleProject, patches: [TrackPatch; >..<],
+    project: RuleProject, patches: [TrackPatch; >..<], moves: [Motion; >..<],
     outlines: [OutlineEdit; >..<], pours: [PourEdit; >..<],
 }
 
 pub fn design() -> Design {
     Design { map: pv.empty(), tracks: [], path: [], error: [], dirty: false,
         rules: pv.default_rules(), zones: [], editable: true, original_pads: 0,
-        project: empty_project(), patches: [],
+        file_stamp: 0, impedance: default_impedance(), check_epoch: 0, previous_step: pv.NO,
+        project: empty_project(), patches: [], moves: [],
         source: [], history: [], segments: [], vias: [], outlines: [], pours: [], cursor: 0, saved: 0 }
 }
+
+pub fn board_bytes(d: &Design) -> &[u8] { &d.source }
 
 pub fn locked(d: &Design, id: usize) -> bool {
     id >= d.map.parts.len() || d.map.parts[id].locked
@@ -45,30 +51,60 @@ fn board_error(d: &mut Design, text: &[u8]) -> bool {
 }
 
 pub fn load(d: &mut Design, path: &[u8]) -> bool {
+    var next = design()
     var r = ix.report()
-    if !ix.read_layout(&mut d.map, &mut d.source, path, &mut r, &mut d.rules, &mut d.zones, &mut d.editable) {
+    if !ix.stage_layout(&mut next.map, &mut next.source, path, &mut r, &mut next.rules, &mut next.zones, &mut next.editable) {
         return board_error(d, &r.message)
     }
+    next.path.extend(path)
+    if !load_project(&mut next, path) { return board_error(d, &next.error) }
+    // Reserve all destinations first. A failed parse, settings check or
+    // allocation cannot discard existing geometry, unsaved edits or undo.
+    if !d.project.source.try_reserve(next.project.source.len()) || !d.project.dru.try_reserve(next.project.dru.len()) ||
+        !d.project.nets.try_reserve(next.project.nets.len()) || !d.project.spans.try_reserve(next.project.spans.len()) ||
+        !ix.publish_layout(&mut d.map, &mut d.source, &mut d.zones, &next.map, &next.source, &next.zones) {
+        return board_error(d, "Cannot reserve board and net settings.")
+    }
+    d.project.source.clear()
+    d.project.dru.clear()
+    d.project.nets.clear()
+    d.project.spans.clear()
+    d.project.source.extend(&next.project.source)
+    d.project.dru.extend(&next.project.dru)
+    for value in &next.project.nets { d.project.nets.push(value) }
+    for value in &next.project.spans { d.project.spans.push(value) }
+    d.project.defaults = next.project.defaults
+    d.project.original = next.project.original
+    d.project.partial = next.project.partial
+    d.project.invalid = next.project.invalid
+    d.project.wrote_pro = false
+    d.project.wrote_dru = false
+    d.rules = next.rules
+    d.editable = next.editable
+    d.impedance = next.impedance
+    d.file_stamp = next.file_stamp
+    d.check_epoch += 1
+    d.previous_step = pv.NO
     if d.editable && d.map.edges > 0 && outline_points(&d.map).len() == 0 { d.editable = false }
     d.original_pads = d.map.pads.len()
     d.vias.clear()
     d.patches.clear()
+    d.moves.clear()
     d.outlines.clear()
     d.pours.clear()
     d.tracks.clear()
     d.history.clear()
     d.segments.clear()
-    d.path.clear()
-    d.path.extend(path)
+    d.path = next.path
     d.error.clear()
     d.cursor = 0
     d.saved = 0
     d.dirty = false
     extent(d)
-    load_project(d, path)
+    true
 }
 
-pub fn save(d: &mut Design, path: &[u8]) -> bool {
+pub fn save_copy(d: &mut Design, path: &[u8]) -> bool {
     var r = ix.report()
     var outline = false
     var zones = false
@@ -84,15 +120,29 @@ pub fn save(d: &mut Design, path: &[u8]) -> bool {
             _ => {}
         }
     }
-    if !save_project(d, path) { return false }
+    var project: [u8; >..] = []
+    var custom: [u8; >..] = []
+    var prefs: [u8; ..256] = []
+    if ix.native_pcb(path) {
+        if d.project.invalid || !encode_project(d, path, &mut project) || !custom_file(d, &mut custom) {
+            return board_error(d, "Cannot preserve board design rules.")
+        }
+        prefs = routing_preferences(d.impedance)
+    } else if !save_project(d, path) { return false }
     if !ix.write_layout(&d.map, &d.source, &d.tracks, path, &mut r, d.rules, &d.zones,
-        &d.map.pads[d.original_pads..d.map.pads.len()], outline, zones, rules) {
-        rollback_project(d, path)
+        &d.map.pads[d.original_pads..d.map.pads.len()], outline, zones, rules, &project, &custom, &prefs) {
+        if !ix.native_pcb(path) { rollback_project(d, path) }
         return board_error(d, &r.message)
     }
+    true
+}
+
+pub fn save(d: &mut Design, path: &[u8]) -> bool {
+    if !save_copy(d, path) { return false }
     d.error.clear()
     d.path.clear()
     d.path.extend(path)
+    d.file_stamp = ix.pcb_stamp(path)
     d.saved = d.cursor
     d.dirty = false
     true
@@ -118,6 +168,7 @@ fn translate_foot(m: &mut pv.BoardMap, id: usize, q: pv.XY) {
     f.bounds.y += delta.y
     f.bounds.v += delta.y
     if let Some(p) = f.caption { f.caption = Some(shift_xy(p, delta)) }
+    for i in 0..f.courtyard.len() { f.courtyard[i] = shift_xy(f.courtyard[i], delta) }
     for i in f.first..f.end {
         let pad = &mut m.pads[i]
         pad.at = shift_xy(pad.at, delta)
@@ -170,7 +221,10 @@ fn branch(d: &mut Design) {
     if d.saved > d.cursor { d.saved = pv.NO }
     while d.history.len() > d.cursor {
         match d.history.pop().unwrap() {
-            Step.Route { start, .. } => vec.truncate(&mut d.patches, start),
+            Step.Route { start, motion, .. } => {
+                vec.truncate(&mut d.patches, start)
+                if let Motion.Batch { first, .. } = motion { vec.truncate(&mut d.moves, first) }
+            }
             Step.Outline(_) => { let _ = d.outlines.pop() }
             Step.Pour(_) => { let _ = d.pours.pop() }
             _ => {}
@@ -181,6 +235,8 @@ fn branch(d: &mut Design) {
 }
 
 fn record(d: &mut Design, step: Step) {
+    d.check_epoch += 1
+    d.previous_step = d.cursor
     d.history.push(step)
     d.cursor += 1
     d.dirty = true
@@ -204,7 +260,7 @@ pub fn via(d: &Design, at: pv.XY, net: usize) -> pv.Contact {
     let hole = rules.via_drill
     pv.Contact { foot: pv.NO, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
         at: q, anchor: q, back: false, width: w, height: w, angle: 0.0, radius: w * 0.5,
-        drill_x: hole, drill_y: hole }
+        start_layer: pv.FRONT, end_layer: pv.BACK, drill_x: hole, drill_y: hole }
 }
 
 pub fn add_tracks(d: &mut Design, lines: &[pv.Line]) -> bool {
@@ -232,7 +288,7 @@ fn commit_path(d: &mut Design, removed: &[usize], lines: &[pv.Line], vias: &[pv.
         if p.foot != pv.NO || p.net == 0 || p.net >= d.map.names.len() || !valid_mm(p.at) {
             return board_error(d, "Invalid via")
         }
-        holes.push(via(d, p.at, p.net))
+        holes.push(span_via(d, p.at, p.net, p.start_layer, p.end_layer))
     }
     let reason = if single { route_check(d, &path, &holes) } else { replacement_check(d, removed, &path, &holes) }
     if reason.len() != 0 { return board_error(d, reason) }
@@ -247,6 +303,11 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
     if !can_undo(d, redo) { return board_error(d, if redo { "Nothing to redo" } else { "Nothing to undo" }) }
     let index = if redo { d.cursor } else { d.cursor - 1 }
     match d.history[index] {
+        Step.Stack { before, after, old_mm, new_mm } => {
+            d.map.layers = if redo { after } else { before }
+            d.map.thickness = if redo { new_mm } else { old_mm }
+        }
+        Step.ImpedanceChange { before, after } => { d.impedance = if redo { after } else { before } }
         Step.NetRules { net, before, after } => { d.project.nets[net].custom = if redo { after } else { before } }
         Step.Rules { before, after } => { d.rules = if redo { after } else { before } }
         Step.Route { first, count, holes, added, start, end, motion } => {
@@ -258,7 +319,7 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
                 vec.truncate(&mut d.tracks, first)
                 vec.truncate(&mut d.map.pads, d.original_pads + holes)
             }
-            apply_motion(&mut d.map, motion, redo)
+            replay_motion(d, motion, redo)
             for i in start..end {
                 let p = d.patches[i]
                 set_track(d, p.id, if redo { p.after } else { p.before })
@@ -275,6 +336,8 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
             if !apply_pour(&mut d.zones, &edit, redo) { return board_error(d, "Cannot restore pour") }
         }
     }
+    d.check_epoch += 1
+    d.previous_step = index
     d.cursor = if redo { index + 1 } else { index }
     d.dirty = d.cursor != d.saved
     d.error.clear()

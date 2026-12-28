@@ -1,0 +1,163 @@
+use hierarchy as h
+use collections.map
+use collections.vec
+use collections.intern
+use encoding.json
+use storage.documents
+use hal.host
+use str
+use fmt
+
+// Index the original names once. Reading every replacement from the
+// unmodified plan also handles swaps of generated net names.
+struct NetRenames {
+    signals: [map.Slot<&[u8], usize>; >..],
+    classes: [map.Slot<u64, usize>; >..],
+}
+
+// Raw JSON tokens are slices of the parsed document, quotes included.
+// Apply only those spans so extensions and unrelated fields survive.
+fn rule_token(edits: &mut Patches, src: &[u8], value: json.Value, name: &[u8]) -> bool {
+    let raw = json.raw(value)
+    if !json.is_string(value) || host.addr(raw) < host.addr(src) { return false }
+    let at = host.addr(raw) - host.addr(src)
+    if at > src.len() || raw.len() > src.len() - at { return false }
+    var buf: [u8; 4096] = undefined
+    var w = json.writer(&mut buf)
+    w.str(name)
+    let n = match w.finish() { Ok(n) => n, Err(_) => return false }
+    replace(edits, at, at + raw.len(), &buf[0..n])
+    !edits.failed
+}
+
+fn moved_id(p: &Plan, names: &NetRenames, name: &[u8]) -> Option<[u8; ..40]> {
+    if name.len() < 9 || name.len() > 28 || !str.starts_with(name, "RookCAD_") || name[8] == 48 { return None }
+    let key = str.parse_u64(&name[8..name.len()]).unwrap_or(0)
+    let i = match map.get(&names.classes, key) { Some(k) => k, None => return None }
+    let id = fmt.text(n = 40, "RookCAD_{}", sidecar_revision(&p.changes[i].schematic))
+    var next: [u8; ..40] = []
+    next.extend(fmt.bytes(&id))
+    Some(next)
+}
+
+fn class_token(edits: &mut Patches, src: &[u8], p: &Plan, names: &NetRenames, value: json.Value) -> bool {
+    let field = match json.decode<h.Path>(value) { Ok(k) => k, Err(_) => return false }
+    if let Some(next) = moved_id(p, names, &field) { return rule_token(edits, src, value, &next) }
+    true
+}
+
+fn rule_members(edits: &mut Patches, src: &[u8], p: &Plan, names: &NetRenames, settings: json.Value) -> bool {
+    var assigned = intern.new()
+    var assignments = json.iter(json.get(settings, "netclass_assignments"))
+    while let Some(row) = json.next(&mut assignments) {
+        var signal = match json.decode<h.Path>(json.key(row)) { Ok(k) => k, Err(_) => return false }
+        if let Some(i) = map.get(&names.signals, &signal) {
+            signal.clear()
+            signal.extend(&p.changes[i].schematic)
+            if !rule_token(edits, src, json.key(row), &signal) { return false }
+        }
+        if intern.lookup(&assigned, &signal).is_some() { return false }
+        let _ = intern.intern(&mut assigned, &signal)
+        if json.is_array(row) {
+            var members = json.iter(row)
+            while let Some(v) = json.next(&mut members) {
+                if !class_token(edits, src, p, names, v) { return false }
+            }
+        } else if !class_token(edits, src, p, names, row) { return false }
+    }
+    var seen = intern.new()
+    var classes = json.iter(json.get(settings, "classes"))
+    while let Some(row) = json.next(&mut classes) {
+        let field = json.get(row, "name")
+        var name = match json.decode<h.Path>(field) { Ok(k) => k, Err(_) => return false }
+        if let Some(next) = moved_id(p, names, &name) {
+            name.clear()
+            name.extend(&next)
+            if !rule_token(edits, src, field, &name) { return false }
+        }
+        if intern.lookup(&seen, &name).is_some() { return false }
+        let _ = intern.intern(&mut seen, &name)
+        var legacy = json.iter(json.get(row, "nets"))
+        while let Some(v) = json.next(&mut legacy) {
+            let signal = match json.decode<h.Path>(v) { Ok(k) => k, Err(_) => return false }
+            if let Some(i) = map.get(&names.signals, &signal) {
+                if !rule_token(edits, src, v, &p.changes[i].schematic) { return false }
+            }
+        }
+    }
+    var patterns = json.iter(json.get(settings, "netclass_patterns"))
+    while let Some(row) = json.next(&mut patterns) {
+        let pattern = json.get(row, "pattern")
+        let body = match json.decode<h.ExactRule>(pattern) { Ok(k) => k, Err(_) => return false }
+        // A plain literal and an anchored literal both name one net.
+        // Preserve wildcard and regex selectors, including their order.
+        if let Some(signal) = h.exact_target(&body) {
+            if let Some(i) = map.get(&names.signals, &signal) {
+                if !rule_token(edits, src, pattern, &h.exact_pattern(&p.changes[i].schematic)) { return false }
+            }
+        } else if let Some(i) = map.get(&names.signals, &body) {
+            if h.exact_pattern(&body).len() == body.len() + 2 &&
+                !rule_token(edits, src, pattern, &h.exact_pattern(&p.changes[i].schematic)) { return false }
+        }
+        if !class_token(edits, src, p, names, json.get(row, "netclass")) { return false }
+    }
+    true
+}
+
+fn commit_rule_edits(edits: &mut Patches, data: &mut [u8; >..<]) -> bool {
+    if edits.edits.len() == 0 { return !edits.failed }
+    var out: [u8; >..] = []
+    if !patch_bytes(edits, data, &mut out) || out.len() > PCB_SETTINGS_LIMIT { return false }
+    data.clear()
+    vec.try_append(data, &out)
+}
+
+// The class identifier appears in both the generated rule's name and
+// condition. Never substitute arbitrary strings inside user expressions.
+fn custom_edits(edits: &mut Patches, p: &Plan, names: &NetRenames, custom: &[u8]) -> bool {
+    var at: usize = 0
+    while at < custom.len() {
+        let end = str.find_from(custom, 10, at).unwrap_or(custom.len())
+        let line = str.trim(&custom[at..end])
+        at = end + 1
+        if line.len() == 0 || line[0] == 35 || str.eq(line, "(version 1)") { continue }
+        if str.contains(line, "NetName") { return false }
+        if !str.starts_with(line, "(rule \"RookCAD_") {
+            if str.contains(line, "RookCAD_") { return false }
+            continue
+        }
+        let close = str.find_from(line, 34, 7).unwrap_or(line.len())
+        let id = &line[7..close]
+        if let Some(next) = moved_id(p, names, id) {
+            let old = fmt.text(n = 128, "(rule \"{}\" (condition \"A.hasNetclass('{}')\")", id, id)
+            if !str.starts_with(line, fmt.bytes(&old)) { return false }
+            let prefix = fmt.text(n = 128, "(rule \"{}\" (condition \"A.hasNetclass('{}')\")", &next, &next)
+            let start = host.addr(line) - host.addr(custom)
+            replace(edits, start, start + fmt.bytes(&old).len(), fmt.bytes(&prefix))
+        }
+    }
+    !edits.failed
+}
+
+fn rename_rules(p: &Plan, project: &mut [u8; >..<], custom: &mut [u8; >..<], native: bool) -> bool {
+    if project.len() == 0 && custom.len() == 0 { return true }
+    var names = NetRenames { signals: [], classes: [] }
+    for i in 0..p.changes.len() {
+        let v = &p.changes[i]
+        if !v.selected || !v.forward || v.kind != RENAME_NET { continue }
+        if map.insert(&mut names.signals, &v.board, i).is_some() ||
+            map.insert(&mut names.classes, sidecar_revision(&v.board), i).is_some() { return false }
+    }
+    if map.len(&names.signals) == 0 { return true }
+    if project.len() != 0 {
+        var doc = documents.document()
+        if !vec.try_append(&mut doc.bytes, project) { return false }
+        let root = match documents.parse(&mut doc, 2000000) { Some(v) => v, None => return false }
+        var edits = patches()
+        if !rule_members(&mut edits, &doc.bytes, p, &names, json.get(root, "net_settings")) ||
+            (!native && edits.edits.len() > 0) ||
+            !commit_rule_edits(&mut edits, project) { return false }
+    }
+    var lines = patches()
+    custom_edits(&mut lines, p, &names, custom) && (native || lines.edits.len() == 0) && commit_rule_edits(&mut lines, custom)
+}

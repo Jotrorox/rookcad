@@ -1,0 +1,171 @@
+// Geometry is in board millimetres. X and Y follow the layout. Z starts
+// at the rear surface and increases through the board towards the front.
+use interchange.preview as pv
+use math.scalar64 as math
+
+pub const BOARD: usize = 0xfffffffe
+pub const CASE: usize = 0xfffffffd
+pub const CORE: u32 = 0
+pub const MASK: u32 = 1
+pub const TRACE: u32 = 2
+pub const SILK: u32 = 3
+pub const GOLD: u32 = 4
+pub const SILVER: u32 = 5
+pub const BODY: u32 = 6
+pub const CERAMIC: u32 = 7
+pub const MARK: u32 = 8
+pub const RESIN: u32 = 9
+pub const COVER: u32 = 10
+pub const HOLE: u32 = 11
+pub const MODEL: u32 = 12
+
+pub fn color(mat: u32) -> u32 {
+    match mat {
+        CORE => 0xAD955F, MASK => 0x116447, TRACE => 0x278257, SILK => 0xF5F7E5,
+        GOLD => 0xEBB858, SILVER => 0xC0C6CB, BODY => 0x252A32, CERAMIC => 0xC48A52,
+        MARK => 0xE2DFD9, RESIN => 0x333C43, COVER => 0x73B8DC, HOLE => 0x111823,
+        _ => 0x798795,
+    }
+}
+
+pub struct Point { pub x: f64, pub y: f64, pub z: f64 }
+pub struct Bounds { pub lo: Point, pub hi: Point }
+pub struct Face { pub a: Point, pub b: Point, pub c: Point, pub material: u32, pub owner: usize }
+pub struct Part {
+    pub id: usize, pub start: usize, pub end: usize, pub bounds: Bounds,
+    pub source: u8, pub value: [u8; ..192],
+}
+pub const GENERATED: u8 = 0
+pub const IMPORTED: u8 = 1
+pub const APPROXIMATE: u8 = 2
+pub const MISSING: u8 = 3
+pub struct Collision { pub first: usize, pub second: usize, pub gap: f64 }
+pub struct Scene {
+    pub faces: [Face; >..<], pub parts: [Part; >..<], pub hits: [Collision; >..<],
+    pub bounds: Bounds, pub wall: Bounds, pub shell: usize, pub revision: u64,
+    pub partial: bool, pub limited: bool, pub estimated: usize, pub linked: usize,
+    pub missing: usize, pub footprint_end: usize, pub reduced: bool,
+}
+pub fn scene() -> Scene {
+    Scene { faces: [], parts: [], hits: [], bounds: empty_bounds(), wall: empty_bounds(), shell: 0,
+        revision: 0, partial: false, limited: false, estimated: 0, linked: 0, missing: 0,
+        footprint_end: 0, reduced: false }
+}
+pub fn point(x: f64, y: f64, z: f64) -> Point { Point { x: x, y: y, z: z } }
+pub fn add(a: Point, b: Point) -> Point { point(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn sub(a: Point, b: Point) -> Point { point(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn mul(a: Point, s: f64) -> Point { point(a.x * s, a.y * s, a.z * s) }
+pub fn dot(a: Point, b: Point) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn cross(a: Point, b: Point) -> Point { point(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+pub fn magnitude(a: Point) -> f64 { dot(a, a).sqrt() }
+pub fn normal(t: Face) -> Point {
+    let v = cross(sub(t.b, t.a), sub(t.c, t.a))
+    mul(v, 1.0 / magnitude(v).max(0.000000000001))
+}
+pub fn empty_bounds() -> Bounds {
+    let p = point(1000000000.0, 1000000000.0, 1000000000.0)
+    Bounds { lo: p, hi: mul(p, -1.0) }
+}
+fn include(b: &mut Bounds, p: Point) {
+    b.lo.x = b.lo.x.min(p.x)
+    b.lo.y = b.lo.y.min(p.y)
+    b.lo.z = b.lo.z.min(p.z)
+    b.hi.x = b.hi.x.max(p.x)
+    b.hi.y = b.hi.y.max(p.y)
+    b.hi.z = b.hi.z.max(p.z)
+}
+pub fn join(b: &mut Bounds, a: Bounds) { include(b, a.lo)
+    include(b, a.hi) }
+pub fn center(b: Bounds) -> Point { mul(add(b.lo, b.hi), 0.5) }
+fn face_bounds(t: Face) -> Bounds {
+    var b = Bounds { lo: t.a, hi: t.a }
+    include(&mut b, t.b)
+    include(&mut b, t.c)
+    b
+}
+fn span(faces: &[Face]) -> Bounds {
+    var b = empty_bounds()
+    for t in faces { join(&mut b, face_bounds(t)) }
+    b
+}
+
+const MAX_TRIANGLES: usize = 1000000
+fn triangle(s: &mut Scene, owner: usize, material: u32, a: Point, b: Point, c: Point) {
+    if s.faces.len() >= MAX_TRIANGLES || !s.faces.try_reserve(1) { s.partial = true
+        return }
+    let n = cross(sub(b, a), sub(c, a))
+    if dot(n, n) < 0.0000000000000000000001 { return }
+    s.faces.push(Face { a: a, b: b, c: c, material: material, owner: owner })
+}
+fn quad(s: &mut Scene, owner: usize, mat: u32, a: Point, b: Point, c: Point, d: Point) {
+    triangle(s, owner, mat, a, b, c)
+    triangle(s, owner, mat, c, d, a)
+}
+
+struct Axes { base: Point, x: Point, y: Point, z: Point }
+fn axes(at: pv.XY, angle: f64, back: bool, thickness: f64) -> Axes {
+    let (sn, cs) = math.sincos_f64(angle)
+    let side: f64 = if back { -1.0 } else { 1.0 }
+    Axes { base: point(at.x, at.y, if back { 0.0 } else { thickness }),
+        x: point(cs, -sn, 0.0), y: point(sn * side, cs * side, 0.0), z: point(0.0, 0.0, side) }
+}
+fn local(a: Axes, x: f64, y: f64, z: f64) -> Point {
+    add(a.base, add(mul(a.x, x), add(mul(a.y, y), mul(a.z, z))))
+}
+fn block(s: &mut Scene, owner: usize, mat: u32, f: Axes, at: Point, size: Point) {
+    let p = sub(at, mul(size, 0.5))
+    let a = local(f, p.x, p.y, p.z)
+    let b = add(a, mul(f.x, size.x))
+    let c = add(b, mul(f.y, size.y))
+    let d = add(a, mul(f.y, size.y))
+    let h = mul(f.z, size.z)
+    quad(s, owner, mat, a, b, c, d)
+    quad(s, owner, mat, add(d, h), add(c, h), add(b, h), add(a, h))
+    let edge = [a, b, c, d, a]
+    for i in 0..4 { quad(s, owner, mat, edge[i], add(edge[i], h), add(edge[i + 1], h), edge[i + 1]) }
+}
+
+// Ear clipping preserves concave board outlines and imported planar faces.
+fn side(a: Point, b: Point, p: Point, normal: Point) -> f64 {
+    dot(normal, cross(sub(b, a), sub(p, a)))
+}
+fn polygon(s: &mut Scene, owner: usize, mat: u32, loop_points: &[Point]) -> bool {
+    if loop_points.len() < 3 || loop_points.len() > 256 { return false }
+    var order: [usize; ..256] = []
+    var n = point(0.0, 0.0, 0.0)
+    for i in 0..loop_points.len() {
+        order.push(i).unwrap()
+        n = add(n, cross(sub(loop_points[i], loop_points[0]), sub(loop_points[(i + 1) % loop_points.len()], loop_points[0])))
+    }
+    if dot(n, n) < 0.00000000000000000001 { return false }
+    while order.len() > 2 {
+        var found = false
+        let count = order.len()
+        for i in 0..count {
+            let a = loop_points[order[(i + count - 1) % count]]
+            let b = loop_points[order[i]]
+            let c = loop_points[order[(i + 1) % count]]
+            let turn = side(a, b, c, n)
+            if turn < -0.00000000000001 { continue }
+            if turn > 0.00000000000001 {
+                var busy = false
+                for j in 0..count {
+                    if j == i || j == (i + count - 1) % count || j == (i + 1) % count { continue }
+                    let p = loop_points[order[j]]
+                    if side(a, b, p, n) >= 0.0 && side(b, c, p, n) >= 0.0 && side(c, a, p, n) >= 0.0 {
+                        busy = true
+                        break
+                    }
+                }
+                if busy { continue }
+                triangle(s, owner, mat, a, b, c)
+            }
+            for j in i + 1..count { order[j - 1] = order[j] }
+            let _ = order.pop()
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    true
+}

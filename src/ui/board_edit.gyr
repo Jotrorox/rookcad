@@ -1,0 +1,89 @@
+use editor as ed
+use interchange.preview as pv
+use pcb
+use gfx
+use fmt
+
+fn edit_frame(d: &mut Draw, v: pv.Window, a: pv.XY, b: pv.XY, ink: u32) {
+    let (x, y) = pv.screen(v, a)
+    let (u, t) = pv.screen(v, b)
+    let s = d.scale
+    gfx.border(d.r, x.min(u) * s, y.min(t) * s, (u - x).abs().max(1.0) * s,
+        (t - y).abs().max(1.0) * s, 2.0 * s, 1.6 * s, gfx.rgb(ink))
+}
+
+fn layout_edit(d: &mut Draw, e: &ed.BoardWindow) -> bool {
+    let b = &e.layout
+    let edit = &b.edit
+    if edit.items.len() == 0 && edit.active == 0 { return true }
+    let moving = edit.active != 0 && edit.active != ed.EDIT_BOX
+    let v = b.view
+    let ink = if moving && edit.draft.reason.len() > 0 { RED } else { MINT }
+    let q = if moving { edit.draft.delta } else { pv.xy(0.0, 0.0) }
+    if edit.active == ed.EDIT_BOX { edit_frame(d, v, edit.start, edit.end, MINT) }
+    for item in &edit.items {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+        if item.kind == pcb.PICK_TRACE {
+            if !moving { trace_line(d, v, pcb.track(&b.design, item.id), ink) }
+        } else if item.kind == pcb.PICK_VIA {
+            let p = &b.design.map.pads[item.id]
+            let at = pv.xy(p.at.x + q.x, p.at.y + q.y)
+            let (x, y) = pv.screen(v, at)
+            let r = (p.width as f32 * v.zoom * 0.5).max(3.0) + 3.0
+            gfx.ring(d.r, x * d.scale, y * d.scale, r * d.scale, 1.6 * d.scale, gfx.rgb(ink))
+            if moving { layout_via(d, v, at, p.width, p.drill_x, ink) }
+        } else {
+            let f = &b.design.map.parts[item.id]
+            edit_frame(d, v, pv.xy(f.bounds.x + q.x, f.bounds.y + q.y), pv.xy(f.bounds.u + q.x, f.bounds.v + q.y), ink)
+            if moving {
+                for j in f.first..f.end {
+                    if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+                    let p = b.design.map.pads[j].at
+                    let (x, y) = pv.screen(v, pv.xy(p.x + q.x, p.y + q.y))
+                    gfx.circle(d.r, x * d.scale, y * d.scale, 3.0 * d.scale, gfx.rgb(ink))
+                }
+            }
+        }
+    }
+    if moving {
+        for line in &edit.draft.lines {
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
+            trace_line(d, v, line, ink)
+        }
+    }
+    true
+}
+
+fn layout_edit_status(b: &ed.BoardEditor) -> &[u8] {
+    if b.edit.active == ed.EDIT_BOX { return "Release to add enclosed objects    Esc  Cancel" }
+    if b.edit.active == 0 { return "Shift+click  Toggle    Drag  Move selection    Esc  Deselect" }
+    if b.edit.draft.reason.len() > 0 { return b.edit.draft.reason }
+    "Release to apply the move and check copper    Esc  Cancel"
+}
+
+fn layout_edit_panel(d: &mut Draw, b: &ed.BoardEditor, x: f32) {
+    let edit = &b.edit
+    let title: &[u8] = match edit.active {
+        ed.EDIT_CORNER => "Move trace end", ed.EDIT_STRETCH => "Stretch trace",
+        ed.EDIT_BOX => "Box selection", ed.EDIT_GROUP => "Move selection", _ => "Selection",
+    }
+    text(d, x, 266.0, 14.0, title, BRIGHT)
+    let count = fmt.text(n = 80, "{} selected", edit.items.len())
+    mono(d, x, 291.0, 12.0, fmt.bytes(&count), MINT, false)
+    if edit.active != 0 && edit.active != ed.EDIT_BOX {
+        let q = edit.draft.delta
+        let delta = fmt.text(n = 96, "Δ {:.2}, {:.2} mm", q.x, q.y)
+        fitted_label(d, d.mono, 12.0, x, 314.0, 216.0, fmt.bytes(&delta), FG)
+        let bad = edit.draft.reason.len() > 0
+        fitted_label(d, d.face, 12.0, x, 338.0, 216.0, if bad { edit.draft.reason } else { "Release to apply" }, if bad { RED } else { MUTED })
+    } else {
+        text(d, x, 314.0, 12.0, "Shift+click to add or remove.", FG)
+        text(d, x, 338.0, 12.0, "Drag a selected item to move.", MUTED)
+    }
+}
+
+fn layout_track_tools(d: &mut Draw, b: &ed.BoardEditor, x: f32) {
+    let label = fmt.text(n = 96, "C  Fillet {:.1} mm     K  Clean up", b.edit.radius)
+    fitted_label(d, d.face, 12.0, x, 338.0, 216.0,
+        if pcb.track_editable(&b.design, b.track) { fmt.bytes(&label) } else { "Read-only track" }, MUTED)
+}

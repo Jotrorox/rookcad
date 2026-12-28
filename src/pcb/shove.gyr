@@ -17,7 +17,7 @@ fn expand_corridor(box: &mut Corridor, f: Axis, s: &Shape, extra: f64) {
     }
 }
 
-fn shove_corridor(d: &Design, f: Axis, t: pv.Line, lines: &[pv.Line]) -> Corridor {
+fn shove_corridor(d: &Design, f: Axis, t: pv.Line, lines: &[pv.Line], vias: &[pv.Contact]) -> Corridor {
     var box = Corridor { left: f.length, right: 0.0, low: 0.0, high: 0.0 }
     let old = trace_shape(t)
     for line in lines {
@@ -32,6 +32,12 @@ fn shove_corridor(d: &Design, f: Axis, t: pv.Line, lines: &[pv.Line]) -> Corrido
             if p.net == line.net && can_route(&p, line.kind) && (near(p.at, line.a) || near(p.at, line.b)) {
                 expand_corridor(&mut box, f, &pad_shape(&p), extra)
             }
+        }
+    }
+    for p in vias {
+        let pad = pad_shape(&p)
+        if proposed_conflict(d, &old, &pad) {
+            expand_corridor(&mut box, f, &pad, t.width * 0.5 + pair_clearance(d, t.net, p.net))
         }
     }
     box
@@ -71,7 +77,7 @@ fn include_obstructions(d: &Design, f: Axis, t: pv.Line, lines: &[pv.Line], box:
     var blocked = false
     let area = shove_area(d, lines)
     for p in &d.map.pads {
-        if p.net == t.net || (pad_layers(&p) & t.kind) == 0 { continue }
+        if p.net == t.net || (pad_layers(&p) & pv.layer_mask(t.kind)) == 0 { continue }
         let reach = p.width.max(p.height) + net_rules(d, p.net).clearance
         if !close_boxes(area, pv.box_at(p.at), reach) { continue }
         let pad = pad_shape(&p)
@@ -91,15 +97,30 @@ fn displaced(r: &Routing, i: usize) -> bool {
     false
 }
 
-fn next_shove(d: &Design, r: &Routing) -> usize {
-    let area = shove_area(d, &r.lines)
-    for i in 0..track_count(d) {
-        let t = track(d, i)
-        if t.kind != r.lines[0].kind { continue }
-        let old = trace_shape(t)
-        if !close_boxes(area, old.bounds, net_rules(d, t.net).clearance) || displaced(r, i) { continue }
-        for line in &r.lines {
-            if line.net != t.net && proposed_conflict(d, &old, &trace_shape(line)) { return i }
+fn next_shove(d: &Design, r: &Routing, vias: &[pv.Contact], checks: Option<&Analysis>) -> usize {
+    var area = shove_area(d, &r.lines)
+    for p in vias { pv.include(&mut area, p.at, p.width * 0.5) }
+    let reach = largest_clearance(d)
+    area.x -= reach
+    area.y -= reach
+    area.u += reach
+    area.v += reach
+    var cursor: usize = 0
+    while cursor < track_count(d) {
+        let (first, last) = if let Some(index) = checks { track_range(d, index, cursor, area, false) }
+            else { (cursor, track_count(d)) }
+        cursor = last
+        for i in first..last {
+            let t = track(d, i)
+            if !pv.copper(t.kind) { continue }
+            if t.a.x.min(t.b.x) > area.u + t.width * 0.5 || t.a.x.max(t.b.x) < area.x - t.width * 0.5 ||
+                t.a.y.min(t.b.y) > area.v + t.width * 0.5 || t.a.y.max(t.b.y) < area.y - t.width * 0.5 ||
+                displaced(r, i) { continue }
+            let old = trace_shape(t)
+            for line in &r.lines {
+                if line.kind == t.kind && line.net != t.net && proposed_conflict(d, &old, &trace_shape(line)) { return i }
+            }
+            for p in vias { if proposed_conflict(d, &old, &pad_shape(&p)) { return i } }
         }
     }
     pv.NO
@@ -107,19 +128,19 @@ fn next_shove(d: &Design, r: &Routing) -> usize {
 
 // New bypasses can themselves hit movable copper. Try the shorter side
 // first, backtrack on a blocked exit and cap work per pointer sample.
-// At most 2 initial segments + 14 * 9 replacements fit the preview.
+// Leave room for all nine segments of a bypass before entering it.
 #[recursive(max_depth = 16)]
-fn push_aside(d: &Design, r: &mut Routing, budget: &mut usize) -> &[u8] {
+fn push_aside(d: &Design, r: &mut Routing, budget: &mut usize, vias: &[pv.Contact], checks: Option<&Analysis>) -> &[u8] {
     if budget == 0 { return "Shove search limit reached. Choose another bend." }
     budget -= 1
-    let id = next_shove(d, r)
-    if id == pv.NO { return replacement_check(d, &r.removed, &r.lines, &[]) }
-    if r.removed.len() >= 14 { return "Too many tracks in the way." }
+    let id = next_shove(d, r, vias, checks)
+    if id == pv.NO { return replacement_check(d, &r.removed, &r.lines, vias, checks) }
+    if r.removed.len() >= 14 || r.lines.len() + 9 > 128 { return "Too many tracks in the way." }
     let reason = detour_error(d, id)
     if reason.len() != 0 { return reason }
     let old = track(d, id)
     let f = axis(old.a, old.b)
-    let box = shove_corridor(d, f, old, &r.lines)
+    let box = shove_corridor(d, f, old, &r.lines, vias)
     if box.left <= TOL || box.right >= f.length - TOL { return "Cannot shove a fixed track endpoint." }
     let first = r.lines.len()
     r.removed.push(id).unwrap()
@@ -133,7 +154,7 @@ fn push_aside(d: &Design, r: &mut Routing, budget: &mut usize) -> &[u8] {
             let blocked = include_obstructions(d, f, old, &r.lines[first..r.lines.len()], &mut area)
             if blocked { failure = "A pad or via blocks the shove." }
             else if !shortcut(d, id, &r.lines[first..r.lines.len()]) {
-                failure = push_aside(d, r, budget)
+                failure = push_aside(d, r, budget, vias, checks)
                 if failure.len() == 0 { return "" }
             }
             while r.lines.len() > first { let _ = r.lines.pop() }
@@ -146,16 +167,80 @@ fn push_aside(d: &Design, r: &mut Routing, budget: &mut usize) -> &[u8] {
 
 pub fn shove_plan(d: &Design, start: usize, target: usize, end: pv.XY, layer: u8,
         width: f64, flip: bool) -> Routing {
-    let reason = route_end_error(d, start, target, layer)
-    if reason.len() != 0 { return routing(reason) }
-    let pad = &d.map.pads[start]
-    let q = if target == pv.NO { end } else { d.map.pads[target].at }
-    let path = elbow(on_nm(pad.at), on_nm(q), pad.net, layer, width, flip)
-    if path.lines.len() == 0 { return routing("Choose a different destination.") }
-    var r = routing("")
-    for t in &path.lines { r.lines.push(t).unwrap() }
+    route_chain(d, start, target, end, layer, width, flip, &[], &[], false, false)
+}
+
+// All waypoints remain private to the editor. Recompute the displacements
+// for the entire chain so moving the latest bend can release a displaced
+// track. No previous preview is ever a source of copper geometry.
+fn chain_error(d: &Design, start: usize, target: usize, layer: u8, path: &[pv.Line], vias: &[pv.Contact]) -> &[u8] {
+    let initial = if path.len() > 0 { path[0].kind } else { layer }
+    let reason = route_end_error(d, start, pv.NO, initial)
+    if reason.len() != 0 { return reason }
+    let p = d.map.pads[start]
+    if target != pv.NO && (target >= d.map.pads.len() || start == target ||
+        p.net != d.map.pads[target].net || !can_route(&d.map.pads[target], layer)) {
+        return "Choose a destination on this net and layer."
+    }
+    var prev = on_nm(p.at)
+    var current = initial
+    for line in path {
+        if line.net != p.net || !near(line.a, prev) { return "Track segments must meet." }
+        if current != line.kind && !through_at(d, vias, prev, p.net, current, line.kind) {
+            return "Place a via between these layers."
+        }
+        prev = line.b
+        current = line.kind
+    }
+    if layer != current && !through_at(d, vias, prev, p.net, current, layer) {
+        return "Place a via before switching layers."
+    }
+    ""
+}
+
+fn chain_check(d: &Design, r: &mut Routing, vias: &[pv.Contact], checks: Option<&Analysis>, push: bool) {
+    if r.lines.len() == 0 { r.reason = "Choose a destination."
+        return }
+    for p in vias {
+        if p.net != r.lines[0].net || !valid_span(d, &p) { r.reason = "Check via net and span."
+            return }
+        var joined = false
+        for t in &r.lines {
+            if can_route(&p, t.kind) && (near(t.a, p.at) || near(t.b, p.at)) { joined = true
+                break }
+        }
+        if !joined { r.reason = "Place vias on the route."
+            return }
+    }
+    r.routed = r.lines.len()
     r.length = trace_length(&r.lines)
-    var budget: usize = 32
-    r.reason = push_aside(d, &mut r, &mut budget)
-    r
+    if push {
+        var budget: usize = 32
+        r.reason = push_aside(d, r, &mut budget, vias, checks)
+    } else { r.reason = replacement_check(d, &[], &r.lines, vias, checks) }
+}
+
+pub fn route_chain(d: &Design, start: usize, target: usize, end: pv.XY, layer: u8,
+        width: f64, flip: bool, path: &[pv.Line], vias: &[pv.Contact], avoid: bool,
+        fallback: bool = true, checks: Option<&Analysis> = None) -> Routing {
+    let reason = chain_error(d, start, target, layer, path, vias)
+    if reason.len() != 0 { return routing(reason) }
+    if path.len() > 64 { return routing("Finish this route before adding more waypoints.") }
+    let pad = &d.map.pads[start]
+    let a = if path.len() > 0 { path[path.len() - 1].b } else { on_nm(pad.at) }
+    let q = on_nm(if target == pv.NO { end } else { d.map.pads[target].at })
+    var r = routing("")
+    for t in path { r.lines.push(t).unwrap() }
+    let leg = elbow(a, q, pad.net, layer, width, flip)
+    for line in &leg.lines { r.lines.push(line).unwrap() }
+    // Most samples are clear. A straight walk needs neither a graph
+    // nor displacements, even on a densely populated board.
+    chain_check(d, &mut r, vias, checks, !avoid || near(a, q))
+    if !fallback || r.reason.len() == 0 || near(a, q) { return r }
+    var walk = routing("")
+    for t in path { walk.lines.push(t).unwrap() }
+    let span = pv.Line { a: a, b: q, width: width, net: pad.net, kind: layer }
+    if !walk_around(d, &mut walk, span, flip, checks) { return r }
+    chain_check(d, &mut walk, vias, checks, true)
+    walk
 }

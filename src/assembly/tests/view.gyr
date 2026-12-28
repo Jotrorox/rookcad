@@ -1,5 +1,8 @@
-use assembly
-use interchange as ix
+use assembly as a
+use editor as ed
+use interchange.preview as pv
+use pcb
+use win
 use os.dir
 use os.file
 use os.path
@@ -7,22 +10,77 @@ use os.temp
 use storage.documents
 use str
 
+fn assembly_key(e: &mut ed.BoardWindow, key: win.Key, ctrl: bool = false) {
+    var mods = win.NO_MODS
+    mods.ctrl = ctrl
+    let _ = ed.board_event(e, win.Event.KeyDown { key: key, mods: mods, repeat: false })
+}
+
 #[test]
-fn assembly_counts_visible_model_links_and_protects_output() {
+fn live_assembly_and_enclosure_follow_placement() {
+    var e = ed.board_window()
+    assert(pcb.load(&mut e.layout.design, "examples/layout/signal-link.kicad_pcb"))
+    ed.board_begin(&mut e)
+    assembly_key(&mut e, win.Key.Num3)
+    let v = &mut e.layout.space
+    assert(v.active && v.model.parts.len() == 4 && v.model.hits.len() == 0)
+    a.check(&mut v.model, 1.5)
+    assert(v.model.hits.len() == 1 && (v.model.hits[0].gap - 1.34).abs() < 0.0001)
+    assert(a.pick(&v.model, a.point(112.0, 76.0, 20.0), a.point(0.0, 0.0, -1.0), true, true) == 2)
+    let rev = v.model.revision
+    e.layout.selected = 2
+    assembly_key(&mut e, win.Key.Right)
+    assert(e.layout.design.dirty && v.model.revision > rev)
+    assert(a.center(v.model.parts[2].bounds).x == 112.0 + e.layout.grid)
+    assembly_key(&mut e, win.Key.Z, true)
+    assert(!e.layout.design.dirty && a.center(v.model.parts[2].bounds).x == 112.0)
+    assembly_key(&mut e, win.Key.M)
+    assert(v.model.parts[2].bounds.hi.z < 0.0)
+    assembly_key(&mut e, win.Key.Z, true)
+    var folder: [u8; >..] = []
+    var input: [u8; >..] = []
+    temp.create_dir("rookcad-3d-test-", &mut folder).unwrap()
+    path.join(&mut input, &folder, "case.stl")
+    file.write_all(&input, "solid case\nfacet normal 0 0 1\nouter loop\nvertex 108 75 1.8\nvertex 116 75 1.8\nvertex 112 77.5 1.8\nendloop\nendfacet\nendsolid\n").unwrap()
+    assert(ed.board_enclosure(&mut e, &input))
+    let s = &v.model
+    assert(s.hits.len() >= 1 && s.hits[0].first == 2 && s.hits[0].second == a.CASE && s.hits[0].gap == 0.0)
+    let before = s.shell
+    let line = pv.Line { a: pv.xy(107.0, 76.0), b: pv.xy(108.0, 76.0), width: 0.1, kind: pv.FRONT, net: 0 }
+    a.add_pours(&mut v.model, &e.layout.design.map, &[line])
+    assert(s.shell == before + 2 && s.faces[before].owner == a.BOARD && s.faces[s.shell].owner == a.CASE)
+    file.write_all(&input, "solid invalid\nvertex nan 0 1").unwrap()
+    assert(!ed.board_enclosure(&mut e, &input) && s.shell < s.faces.len())
+    assert(ed.board_enclosure(&mut e, "") && s.hits.len() == 0)
+    assembly_key(&mut e, win.Key.Escape)
+    assert(!v.active)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn native_stackup_sets_front_surface() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/four-layer.rookpcb"))
+    var model = a.scene()
+    a.build(&mut model, &d, &[])
+    assert(d.map.layers == 4 && model.parts.len() == 4 && (model.parts[2].bounds.lo.z - 1.83).abs() < 0.0001)
+}
+
+#[test]
+fn assembly_protects_output_and_imports_local_step() {
     var folder: [u8; >..] = []
     temp.create_dir("rookcad-3d-test-", &mut folder).unwrap()
     var input: [u8; >..] = []
     var output: [u8; >..] = []
-    path.join(&mut input, &folder, "assembly.kicad_pcb")
+    path.join(&mut input, &folder, "case.step")
     path.join(&mut output, &folder, "view.html")
-    file.write_all(&input, "(kicad_pcb (version 20260206)(footprint \"Test\"(at 10 5)(layer \"F.Cu\")(property \"Reference\" \"R1\")(model \"a.step\")(model \"b.step\" hide)(model \"c.step\"(hide yes))(model \"d.step\"(hide no))))").unwrap()
-    var board = ix.board()
-    var report = ix.report()
-    assert(ix.read_board(&mut board, &input, &mut report))
-    assert(ix.visible_models(&board, 0) == 2)
-    assert(assembly.write_view(&input, &input).len() > 0)
+    file.write_all(&input, "ISO-10303-21;DATA;#1=POLY_LOOP('',(#2,#3,#4));#2=CARTESIAN_POINT('',(2.,0.,1.));#3=CARTESIAN_POINT('',(0.,3.,0.));#4=CARTESIAN_POINT('',(0.,0.,0.));ENDSEC;END-ISO-10303-21;").unwrap()
+    var model = a.scene()
+    assert(a.enclosure(&mut model, &input))
+    assert(model.faces.len() == 1 && model.wall.hi.x == 2.0 && model.wall.hi.y == 3.0 && model.wall.hi.z == 1.0)
+    assert(a.write_view(&input, &input).len() > 0)
     file.write_all(&output, "existing").unwrap()
-    assert(assembly.write_view(&input, &output).len() > 0)
+    assert(a.write_view(&input, &output).len() > 0)
     var bytes: [u8; >..] = []
     assert(documents.read_bytes(&mut bytes, &output, 8) && str.eq(&bytes, "existing"))
     dir.remove_all(&folder).unwrap()

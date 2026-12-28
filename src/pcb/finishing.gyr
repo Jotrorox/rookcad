@@ -1,0 +1,178 @@
+use interchange.preview as pv
+use math.scalar64 as math
+use collections.map
+use circuit as c
+
+// Round one free two-track joint. Short chords preserve the exact
+// centreline used for clearance, history and KiCad segment export.
+pub fn fillet(d: &mut Design, id: usize, cursor: pv.XY, radius: f64) -> bool {
+    if !track_editable(d, id) { return board_error(d, "Choose an unlocked straight track") }
+    var a = track(d, id)
+    if a.net == 0 || !(radius >= a.width * 0.5 && radius <= 100.0) {
+        return board_error(d, "Choose a radius at least half the track width")
+    }
+    let at = if separation(cursor, a.a) <= separation(cursor, a.b) { a.a } else { a.b }
+    let dot = endpoint(a, at)
+    for p in &d.map.pads {
+        if p.net == a.net && can_route(&p, a.kind) && touches(&dot, &pad_shape(&p)) {
+            return board_error(d, "Cannot round a pad or via landing")
+        }
+    }
+    var mate = pv.NO
+    for i in 0..track_count(d) {
+        if i == id { continue }
+        let t = track(d, i)
+        if t.kind != a.kind || t.net != a.net || !touches(&dot, &trace_shape(t)) { continue }
+        if mate != pv.NO || (!near(at, t.a) && !near(at, t.b)) || t.width != a.width || !track_editable(d, i) {
+            return board_error(d, "Choose two unbranched, equal-width tracks meeting at a corner")
+        }
+        mate = i
+    }
+    if mate == pv.NO { return board_error(d, "Point at the joint of two tracks") }
+    var b = track(d, mate)
+    let u = axis(at, if near(at, a.a) { a.b } else { a.a })
+    let v = axis(at, if near(at, b.a) { b.b } else { b.a })
+    let sine = (u.u * v.v - u.v * v.u).abs()
+    if sine < 0.000001 { return board_error(d, "These tracks do not form a corner") }
+    let k = radius / sine
+    let trim = k * (1.0 + u.u * v.u + u.v * v.v)
+    if trim >= u.length - TOL || trim >= v.length - TOL { return board_error(d, "Use a smaller fillet radius") }
+    let center = pv.xy(at.x + (u.u + v.u) * k, at.y + (u.v + v.v) * k)
+    let start = on_nm(local_point(u, trim, 0.0))
+    let finish = on_nm(local_point(v, trim, 0.0))
+    if near(at, a.a) { a.a = start } else { a.b = start }
+    if near(at, b.a) { b.a = finish } else { b.b = finish }
+    let x = start.x - center.x
+    let y = start.y - center.y
+    let dx = finish.x - center.x
+    let dy = finish.y - center.y
+    let sweep = math.atan2_f64(x * dy - y * dx, x * dx + y * dy)
+    let count = (sweep.abs() * 24.0 / math.PI_F64) as usize + 1
+    var lines: [pv.Line; ..28] = [a, b]
+    var prev = start
+    for i in 1..count + 1 {
+        let (sn, cs) = math.sincos_f64(sweep * i as f64 / count as f64)
+        let q = if i == count { finish }
+            else { on_nm(pv.xy(center.x + x * cs - y * sn, center.y + y * cs + x * sn)) }
+        if near(prev, q) { return board_error(d, "Corner is too shallow to round") }
+        lines.push(pv.Line { a: prev, b: q, width: a.width, net: a.net, kind: a.kind }).unwrap()
+        prev = q
+    }
+    let ids = [id, mate]
+    if !keeps_junctions(d, track(d, id), &lines, 0, 0, &ids) ||
+        !keeps_junctions(d, track(d, mate), &lines, 0, 0, &ids) {
+        return board_error(d, "Rounding would disconnect another track")
+    }
+    let reason = replacement_check(d, &ids, &lines, &[])
+    if reason.len() != 0 { return board_error(d, reason) }
+    commit_copper(d, Motion.Still, &ids, &[a, b], &lines[2..lines.len()], &[])
+}
+
+// Preserve the union of copper exactly. Endpoints are hashed on KiCad's
+// nanometre lattice. An interior junction with a branch, pad, or via
+// remains split, even where the two principal legs are collinear.
+struct SegmentKey { a: c.Point, b: c.Point, width: i64, layer: u8 }
+struct JointKey { q: c.Point, layer: u8 }
+struct Neighbours { first: usize, second: usize, count: usize }
+
+fn segment_key(t: pv.Line) -> SegmentKey {
+    let a = vertex(t.a)
+    let b = vertex(t.b)
+    let forward = a.x < b.x || (a.x == b.x && a.y < b.y)
+    SegmentKey { a: if forward { a } else { b }, b: if forward { b } else { a },
+        width: (t.width * 1000000.0).round() as i64, layer: t.kind }
+}
+
+fn root_line(parents: &mut [usize], index: usize) -> usize {
+    var i = index
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+pub fn cleanup_tracks(d: &mut Design, net: usize) -> bool {
+    if net == 0 || net >= d.map.names.len() { return board_error(d, "Choose a track to clean up its net") }
+    var ids: [usize; >..] = []
+    var lines: [pv.Line; >..] = []
+    var parents: [usize; >..] = []
+    var seen: [map.Slot<SegmentKey, usize>; >..] = []
+    var joints: [map.Slot<JointKey, Neighbours>; >..] = []
+    var removed: usize = 0
+    for i in 0..track_count(d) {
+        let t = track(d, i)
+        if !pv.copper(t.kind) || t.net != net { continue }
+        if !ids.try_reserve(1) || !lines.try_reserve(1) || !parents.try_reserve(1) ||
+            !map.try_reserve(&mut seen, 1) || !map.try_reserve(&mut joints, 2) {
+            return board_error(d, "Cannot reserve track cleanup")
+        }
+        let index = ids.len()
+        ids.push(i)
+        lines.push(t)
+        parents.push(index)
+        let key = segment_key(t)
+        if let Some(previous) = map.get(&seen, key) {
+            if track_editable(d, i) {
+                lines[index].kind = pv.DELETED
+                removed += 1
+                continue
+            }
+            if track_editable(d, ids[previous]) {
+                lines[previous].kind = pv.DELETED
+                removed += 1
+            }
+        }
+        let _ = map.insert(&mut seen, key, index)
+        for q in [key.a, key.b] {
+            let item = map.entry(&mut joints, JointKey { q: q, layer: t.kind },
+                Neighbours { first: index, second: index, count: 0 })
+            item.second = index
+            item.count += 1
+        }
+    }
+    for pad in &d.map.pads {
+        if pad.net != net { continue }
+        for i in 0..d.map.layers {
+            let layer = pv.layer_at(i, d.map.layers)
+            if !can_route(&pad, layer) { continue }
+            let key = JointKey { q: vertex(pad.at), layer: layer }
+            if let Some(item) = map.get(&joints, key) {
+                var joint = item
+                joint.count += 1
+                let _ = map.insert(&mut joints, key, joint)
+            }
+        }
+    }
+    for entry in map.entries(&joints) {
+        let joint = entry.val
+        if joint.count != 2 { continue }
+        let a = root_line(&mut parents, joint.first)
+        let b = root_line(&mut parents, joint.second)
+        if a == b || !track_editable(d, ids[a]) || !track_editable(d, ids[b]) { continue }
+        let x = lines[a]
+        let y = lines[b]
+        if x.kind != y.kind || x.kind == pv.DELETED || x.width != y.width { continue }
+        let q = entry.key.q
+        let first = if c.same(vertex(x.a), q) { x.b } else { x.a }
+        let last = if c.same(vertex(y.a), q) { y.b } else { y.a }
+        if !c.on(boundary(vertex(first), vertex(last)), q) || c.same(vertex(first), vertex(last)) { continue }
+        lines[a].a = first
+        lines[a].b = last
+        lines[b].kind = pv.DELETED
+        parents[b] = a
+        removed += 1
+    }
+    if removed == 0 { return board_error(d, "No duplicate or collinear tracks to simplify on this net") }
+    var changed: [usize; >..] = []
+    var values: [pv.Line; >..] = []
+    if !changed.try_reserve(lines.len()) || !values.try_reserve(lines.len()) { return board_error(d, "Cannot reserve track cleanup") }
+    for i in 0..ids.len() {
+        let old = track(d, ids[i])
+        let next = lines[i]
+        if old.kind == next.kind && near(old.a, next.a) && near(old.b, next.b) { continue }
+        changed.push(ids[i])
+        values.push(next)
+    }
+    commit_copper(d, Motion.Still, &changed, &values, &[], &[])
+}

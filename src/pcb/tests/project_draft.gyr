@@ -1,0 +1,120 @@
+use circuit as c
+use hierarchy as h
+use interchange as ix
+use os.env
+use os.temp
+use os.path
+use os.dir
+use pcb
+use str
+
+fn draft_net(d: &pcb.Design, name: &[u8]) -> usize {
+    for i in 1..d.map.names.len() {
+        let net = &d.map.names[i]
+        if str.eq(net, name) || (net.len() > 0 && net[0] == 47 && str.eq(&net[1..net.len()], name)) { return i }
+    }
+    0
+}
+
+fn controller_limits(d: &pcb.Design) {
+    let power = draft_net(d, "+3V3")
+    let minus = draft_net(d, "USB_D-")
+    let plus = draft_net(d, "USB_D+")
+    assert(power != 0 && minus != 0 && plus != 0)
+    assert(pcb.track_width(d, power, 0.25) == 0.50)
+    assert(pcb.net_rules(d, power).clearance == 0.20)
+    assert(pcb.track_width(d, minus, 0.25) == 0.18)
+    assert(pcb.pair_width(d, plus, 0.25) == 0.18)
+    assert(pcb.mate_net(d, plus) == minus)
+    // The requested 0.16 mm gap cannot violate the USB class's 0.18 mm clearance.
+    assert(pcb.pair_gap(d, minus, 0.25) == 0.18)
+}
+
+#[test]
+fn native_project_board_retains_class_and_pair_constraints() {
+    env.set("ROOKCAD_BUILTINS_ONLY", "1").unwrap()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-project-board-", &mut folder).unwrap()
+    var initial: [u8; >..] = []
+    var revised: [u8; >..] = []
+    path.join(&mut initial, &folder, "Draft.rookpcb")
+    path.join(&mut revised, &folder, "Controller.rookpcb")
+    let source = "examples/controller/f405.rookpro"
+    var p = ix.plan()
+    var s = c.empty()
+    assert(ix.project_plan(&mut p, &mut s, source, "") && p.conflicts == 0)
+    assert(ix.forward(&p, &s, &initial))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &initial))
+    controller_limits(&d)
+    assert(pcb.set_stack(&mut d, 4, 1.6) && pcb.save(&mut d, &revised))
+    assert(pcb.load(&mut d, &revised) && d.map.layers == 4)
+    controller_limits(&d)
+    assert(ix.project_plan(&mut p, &mut s, source, &revised))
+    assert(p.changes.len() == 0 && p.conflicts == 0)
+    dir.remove_all(&folder).unwrap()
+    env.unset("ROOKCAD_BUILTINS_ONLY").unwrap()
+}
+
+#[test]
+fn native_project_board_resolves_hierarchical_classes_and_aliases() {
+    env.set("ROOKCAD_BUILTINS_ONLY", "1").unwrap()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-classes-", &mut folder).unwrap()
+    var output: [u8; >..] = []
+    path.join(&mut output, &folder, "Channels.rookpcb")
+    var p = ix.plan()
+    var s = c.empty()
+    assert(ix.project_plan(&mut p, &mut s, "examples/hierarchy/blocks.rookpro", "") && p.conflicts == 0)
+    assert(ix.forward(&p, &s, &output))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &output))
+    for signal in ["IN1", "IN2", "OUT1", "OUT2"] {
+        let net = draft_net(&d, signal)
+        assert(net != 0 && pcb.track_width(&d, net, 0.1) == 0.25)
+    }
+    let gnd = draft_net(&d, "GND")
+    assert(gnd != 0 && pcb.net_rules(&d, gnd).clearance == 0.25)
+    assert(pcb.track_width(&d, gnd, 0.1) == 0.5)
+    dir.remove_all(&folder).unwrap()
+    env.unset("ROOKCAD_BUILTINS_ONLY").unwrap()
+}
+
+#[test]
+fn native_project_board_preserves_the_project_class_precedence() {
+    env.set("ROOKCAD_BUILTINS_ONLY", "1").unwrap()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-class-order-", &mut folder).unwrap()
+    var design = h.empty()
+    assert(h.load(&mut design, "examples/hierarchy/blocks.rookpro"))
+    design.classes.clear()
+    design.assignments.clear()
+    assert(h.set_class(&mut design, "Inputs", "pattern /IN?", 220000, 150000))
+    assert(h.set_class(&mut design, "Override", "headers:IN2", 240000, 200000))
+    // Implicit gaps allow a pair name that overlaps a hand-written class.
+    assert(h.set_class(&mut design, "RookPair_Data", "GND", 480000, 230000))
+    assert(h.set_pair(&mut design, "Data", "headers:IN1", "headers:IN2", 0))
+    for priority in [false, true] {
+        design.priority_classes = priority
+        var source: [u8; >..] = []
+        var output: [u8; >..] = []
+        path.join(&mut source, &folder, if priority { "Priority.rookpro" } else { "Explicit.rookpro" })
+        path.join(&mut output, &folder, if priority { "Priority.rookpcb" } else { "Explicit.rookpcb" })
+        assert(h.compile(&mut design) && design.errors == 0 && h.write(&design, &source))
+        var p = ix.plan()
+        var s = c.empty()
+        assert(ix.project_plan(&mut p, &mut s, &source, "") && p.conflicts == 0)
+        assert(ix.forward(&p, &s, &output))
+        var d = pcb.design()
+        assert(pcb.load(&mut d, &output))
+        let a = draft_net(&d, "IN1")
+        let b = draft_net(&d, "IN2")
+        assert(a != 0 && b != 0 && pcb.track_width(&d, a, 0.1) == 0.22)
+        assert(pcb.track_width(&d, b, 0.1) == if priority { 0.22 } else { 0.24 })
+        assert(pcb.mate_net(&d, a) == b && pcb.mate_net(&d, b) == a)
+        assert(pcb.pair_gap(&d, a, 0.33) == 0.33)
+        assert(pcb.track_width(&d, draft_net(&d, "GND"), 0.1) == 0.48)
+    }
+    dir.remove_all(&folder).unwrap()
+    env.unset("ROOKCAD_BUILTINS_ONLY").unwrap()
+}

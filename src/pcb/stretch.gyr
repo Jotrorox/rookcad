@@ -1,0 +1,229 @@
+use interchange.preview as pv
+use collections.vec
+
+pub const PICK_FOOT: u8 = 1
+pub const PICK_VIA: u8 = 2
+pub const PICK_TRACE: u8 = 3
+pub struct Pick { pub kind: u8, pub id: usize }
+
+pub fn pick_index(items: &[Pick], item: Pick) -> usize {
+    for i in 0..items.len() {
+        if items[i].kind == item.kind && items[i].id == item.id { return i }
+    }
+    pv.NO
+}
+
+fn has_id(ids: &[usize], id: usize) -> bool {
+    for i in ids { if i == id { return true } }
+    false
+}
+
+// A group move translates selected copper rigidly. At the boundary, only
+// the moving endpoint of a neighbouring track follows. A fixed landing
+// instead gets a short bridge to the moved trace. No history is touched
+// during pointer motion.
+struct Handle { id: usize, at: pv.XY, held: bool }
+struct Arm { a: bool, b: bool, hold_a: bool, hold_b: bool }
+pub struct Stretch {
+    pub lines: [pv.Line; >..<], pub delta: pv.XY, pub reason: &[u8],
+    ids: [usize; >..<], arms: [Arm; >..<], pads: [usize; >..<],
+}
+
+pub fn stretch() -> Stretch {
+    Stretch { lines: [], delta: pv.xy(0.0, 0.0), reason: "", ids: [], arms: [], pads: [] }
+}
+
+fn add_handle(d: &Design, p: &Stretch, handles: &mut [Handle; >..], id: usize, at: pv.XY, corner: bool) -> &[u8] {
+    let line = track(d, id)
+    let dot = endpoint(line, at)
+    var fixed = false
+    for i in 0..d.map.pads.len() {
+        let pad = &d.map.pads[i]
+        if pad.net != line.net || !can_route(pad, line.kind) || has_id(&p.pads, i) { continue }
+        if touches(&dot, &pad_shape(pad)) { fixed = true
+            break }
+    }
+    if fixed && corner { return "The endpoint is fixed to a pad or via" }
+    if !vec.try_push(handles, Handle { id: id, at: at, held: fixed }) { return "Cannot reserve track handles" }
+    ""
+}
+
+fn stretch_objects(d: &Design, p: &mut Stretch, items: &[Pick], corner: Option<pv.XY>) -> &[u8] {
+    if items.len() == 0 { return "Select a footprint, track or via" }
+    if corner.is_some() && (items.len() != 1 || items[0].kind != PICK_TRACE) { return "Choose one trace end" }
+    for i in 0..items.len() {
+        let item = items[i]
+        if pick_index(&items[0..i], item) != pv.NO { return "Item selected twice" }
+        if item.kind == PICK_FOOT {
+            if locked(d, item.id) { return "Selection contains a locked footprint" }
+            let f = &d.map.parts[item.id]
+            if !p.pads.try_reserve(f.end - f.first) { return "Cannot reserve footprint pads" }
+            for n in f.first..f.end { p.pads.push(n) }
+        } else if item.kind == PICK_VIA {
+            if !via_editable(d, item.id) { return "Selection contains a locked or unsupported via" }
+            if !vec.try_push(&mut p.pads, item.id) { return "Cannot reserve vias" }
+        } else if item.kind != PICK_TRACE || !track_editable(d, item.id) || track(d, item.id).net == 0 {
+            return "Choose assigned, unlocked straight tracks"
+        }
+    }
+    var handles: [Handle; >..] = []
+    for item in items {
+        if item.kind != PICK_TRACE { continue }
+        let t = track(d, item.id)
+        for q in [t.a, t.b] {
+            if let Some(point) = corner { if !near(q, point) { continue } }
+            let why = add_handle(d, p, &mut handles, item.id, q, corner.is_some())
+            if why.len() != 0 { return why }
+        }
+    }
+    if corner.is_some() && handles.len() == 0 { return "Choose an endpoint of this track" }
+    for i in 0..track_count(d) {
+        let t = track(d, i)
+        if (!pv.copper(t.kind) && t.kind != pv.INNER) || t.net == 0 { continue }
+        var arm = Arm { a: false, b: false, hold_a: false, hold_b: false }
+        for h in &handles {
+            let source = track(d, h.id)
+            if source.kind != t.kind || source.net != t.net || (h.held && h.id != i) { continue }
+            if near(h.at, t.a) { arm.a = true
+                arm.hold_a = arm.hold_a || h.held }
+            if near(h.at, t.b) { arm.b = true
+                arm.hold_b = arm.hold_b || h.held }
+        }
+        for j in &p.pads {
+            let pad = &d.map.pads[j]
+            if pad.net != t.net { continue }
+            let shape = pad_shape(pad)
+            if !on_route(t, &shape) { continue }
+            let a = touches(&endpoint(t, t.a), &shape)
+            let b = touches(&endpoint(t, t.b), &shape)
+            if !a && !b && !(arm.a && arm.b) { return "A moving pad taps the middle of a trace" }
+            arm.a = arm.a || a
+            arm.b = arm.b || b
+        }
+        if !arm.a && !arm.b { continue }
+        if !track_editable(d, i) { return "A connected track is locked or unsupported" }
+        if !vec.try_push(&mut p.ids, i) || !vec.try_push(&mut p.arms, arm) { return "Cannot reserve connected tracks" }
+    }
+    ""
+}
+
+pub fn prepare_stretch(d: &Design, p: &mut Stretch, items: &[Pick], corner: Option<pv.XY> = None) -> bool {
+    p.lines.clear()
+    p.ids.clear()
+    p.arms.clear()
+    p.pads.clear()
+    p.delta = pv.xy(0.0, 0.0)
+    p.reason = stretch_objects(d, p, items, corner)
+    if p.reason.len() > 0 { return false }
+    if !p.lines.try_reserve(p.ids.len() * 3) { p.reason = "Cannot reserve trace preview"
+        return false }
+    true
+}
+
+fn stretch_lines(old: pv.Line, arm: Arm, delta: pv.XY) -> [pv.Line; ..3] {
+    var t = old
+    if arm.a { t.a = on_nm(shift_xy(t.a, delta)) }
+    if arm.b { t.b = on_nm(shift_xy(t.b, delta)) }
+    var path: [pv.Line; ..3] = [t]
+    if arm.hold_a && !near(old.a, t.a) {
+        var lead = t
+        lead.a = old.a
+        lead.b = t.a
+        path.push(lead).unwrap()
+    }
+    if arm.hold_b && !near(old.b, t.b) {
+        var lead = t
+        lead.a = t.b
+        lead.b = old.b
+        path.push(lead).unwrap()
+    }
+    path
+}
+
+pub fn stretch_preview(d: &Design, p: &mut Stretch, delta: pv.XY, checks: Option<&Analysis> = None) {
+    p.lines.clear()
+    p.reason = ""
+    if !valid_mm(delta) {
+        // Release must reject this displacement, even after a valid preview.
+        p.delta = delta
+        p.reason = "Outside board coordinate range"
+        return
+    }
+    p.delta = on_nm(delta)
+    for i in 0..p.ids.len() { p.lines.push(track(d, p.ids[i])) }
+    for i in 0..p.ids.len() {
+        let path = stretch_lines(p.lines[i], p.arms[i], p.delta)
+        p.lines[i] = path[0]
+        for j in 1..path.len() { p.lines.push(path[j]) }
+    }
+    // With moving pads the index describes the previous locations.
+    // Validate those moves only against the final geometry at drop.
+    if p.pads.len() == 0 && p.ids.len() > 0 {
+        p.reason = replacement_check(d, &p.ids, &p.lines, &[], checks)
+    }
+}
+
+fn group_continuity(d: &Design, p: &Stretch) -> bool {
+    for i in &p.pads {
+        let pad = &d.map.pads[i]
+        if pad.net == 0 { continue }
+        let shape = pad_shape(pad)
+        for j in 0..d.map.pads.len() {
+            let other = &d.map.pads[j]
+            if pad.net != other.net || (shape.layers & pad_layers(other)) == 0 || has_id(&p.pads, j) { continue }
+            if touches(&shape, &pad_shape(other)) { return false }
+        }
+    }
+    for i in 0..p.ids.len() {
+        let old = track(d, p.ids[i])
+        let leg = stretch_lines(old, p.arms[i], p.delta)
+        if !keeps_junctions(d, old, &leg, 0, 0, &p.ids, &p.pads) { return false }
+        for j in 0..i {
+            let t = track(d, p.ids[j])
+            if t.kind != old.kind || t.net != old.net || !touches(&trace_shape(old), &trace_shape(t)) { continue }
+            if !paths_join(&leg, &stretch_lines(t, p.arms[j], p.delta)) { return false }
+        }
+    }
+    true
+}
+
+fn validate_group(d: &mut Design, p: &Stretch) -> bool {
+    for i in &p.pads {
+        let pad = &d.map.pads[i]
+        if !valid_mm(pad.at) { return board_error(d, "Outside board coordinate range") }
+        let reason = copper_except(d, &pad_shape(pad), &p.ids, i)
+        if reason.len() != 0 { return board_error(d, reason) }
+    }
+    if p.pads.len() != 0 && p.ids.len() != 0 {
+        let reason = replacement_check(d, &p.ids, &p.lines, &[])
+        if reason.len() > 0 { return board_error(d, reason) }
+    }
+    true
+}
+
+// Rebuild the edit from the committed board on release. The preview
+// cannot be replayed against a later revision or bypass a lock.
+pub fn move_selection(d: &mut Design, items: &[Pick], delta: pv.XY, corner: Option<pv.XY> = None) -> bool {
+    var p = stretch()
+    if !prepare_stretch(d, &mut p, items, corner) { return board_error(d, p.reason) }
+    stretch_preview(d, &mut p, delta)
+    if p.reason.len() > 0 { return board_error(d, p.reason) }
+    if near(p.delta, pv.xy(0.0, 0.0)) { return true }
+    if !group_continuity(d, &p) { return board_error(d, "Move would disconnect a branch, pad or via") }
+    var moves: [Motion; >..] = []
+    if !moves.try_reserve(items.len()) { return board_error(d, "Cannot reserve group move") }
+    for item in items {
+        if item.kind == PICK_TRACE { continue }
+        let id = item.id
+        let a = if item.kind == PICK_FOOT { d.map.parts[id].at } else { d.map.pads[id].at }
+        let b = on_nm(shift_xy(a, p.delta))
+        if !valid_mm(b) { return board_error(d, "Outside board coordinate range") }
+        if item.kind == PICK_FOOT { moves.push(Motion.Place { id: id, before: a, after: b }) }
+        else { moves.push(Motion.Via { id: id, before: a, after: b }) }
+    }
+    for motion in &moves { apply_motion(&mut d.map, motion, true) }
+    if validate_group(d, &p) && commit_copper(d, Motion.Still, &p.ids, &p.lines[0..p.ids.len()],
+        &p.lines[p.ids.len()..p.lines.len()], &[], &moves) { return true }
+    for motion in &moves { apply_motion(&mut d.map, motion, false) }
+    false
+}

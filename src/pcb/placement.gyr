@@ -4,6 +4,7 @@ use collections.vec
 
 enum Motion {
     Still,
+    Batch { first: usize, end: usize },
     Place { id: usize, before: pv.XY, after: pv.XY },
     Orient { id: usize, mirror: bool, clockwise: bool, before: f64, after: f64 },
     Via { id: usize, before: pv.XY, after: pv.XY },
@@ -25,6 +26,7 @@ fn orient_foot(m: &mut pv.BoardMap, id: usize, mirror: bool, clockwise: bool, an
     f.angle = angle
     if mirror { f.back = !f.back }
     if let Some(q) = f.caption { f.caption = Some(oriented(q, origin, mirror, clockwise)) }
+    for i in 0..f.courtyard.len() { f.courtyard[i] = oriented(f.courtyard[i], origin, mirror, clockwise) }
     let a = oriented(pv.xy(f.bounds.x, f.bounds.y), origin, mirror, clockwise)
     let b = oriented(pv.xy(f.bounds.u, f.bounds.v), origin, mirror, clockwise)
     f.bounds = pv.box_at(a)
@@ -49,7 +51,7 @@ fn orient_foot(m: &mut pv.BoardMap, id: usize, mirror: bool, clockwise: bool, an
 
 fn apply_motion(m: &mut pv.BoardMap, motion: Motion, redo: bool) {
     match motion {
-        Motion.Still => {}
+        Motion.Still | Motion.Batch { .. } => {}
         Motion.Place { id, before, after } => translate_foot(m, id, if redo { after } else { before }),
         Motion.Orient { id, mirror, clockwise, before, after } =>
             orient_foot(m, id, mirror, clockwise == redo, if redo { after } else { before }),
@@ -59,6 +61,12 @@ fn apply_motion(m: &mut pv.BoardMap, motion: Motion, redo: bool) {
             m.pads[id].anchor = at
         }
     }
+}
+
+fn replay_motion(d: &mut Design, motion: Motion, redo: bool) {
+    if let Motion.Batch { first, end } = motion {
+        for i in first..end { apply_motion(&mut d.map, d.moves[i], redo) }
+    } else { apply_motion(&mut d.map, motion, redo) }
 }
 
 pub fn rotate_foot(d: &mut Design, id: usize, clockwise: bool) -> bool {
@@ -114,7 +122,7 @@ fn move_contacts(d: &mut Design, first: usize, end: usize, motion: Motion) -> bo
     }
     for id in 0..track_count(d) {
         let t = track(d, id)
-        if t.kind != pv.FRONT && t.kind != pv.BACK && t.kind != pv.INNER { continue }
+        if !pv.copper(t.kind) && t.kind != pv.INNER { continue }
         var link = Attachment { a: pv.NO, b: pv.NO }
         for i in first..end {
             let pad = &pads[i - first]
@@ -181,12 +189,12 @@ fn stretch_leg(d: &Design, ids: &[usize], t: pv.Line, link: Attachment,
 // routing alone could otherwise leave a like-net T or crossing behind.
 // Contacts on the moving part have already followed their new landing.
 fn keeps_junctions(d: &Design, old: pv.Line, path: &[pv.Line], first: usize, end: usize,
-        ids: &[usize]) -> bool {
+        ids: &[usize], moving: &[usize] = &[]) -> bool {
     let source = trace_shape(old)
     for i in 0..d.map.pads.len() {
-        if i >= first && i < end { continue }
+        if (i >= first && i < end) || has_id(moving, i) { continue }
         let p = &d.map.pads[i]
-        if p.net != old.net || (pad_layers(p) & old.kind) == 0 { continue }
+        if p.net != old.net || (pad_layers(p) & pv.layer_mask(old.kind)) == 0 { continue }
         let shape = pad_shape(p)
         if !touches(&source, &shape) { continue }
         var kept = false

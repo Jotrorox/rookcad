@@ -102,7 +102,8 @@ fn review_gui(e: &mut Editor, path: &[u8], creating: bool, book: bool) {
     }
     for v in &p.changes {
         var row = ed.ReviewRow { key: v.reference, field: [], pad: v.pad, schematic: v.schematic, board: v.board,
-            forward: v.forward, back: v.back, selected: v.forward, part: v.part }
+            forward: v.forward, back: v.back, selected: v.forward, part: v.part,
+            decision: pv.DEFER, repair: ix.repair_choice(&v), guidance: ix.sync_guidance(v.kind) }
         if v.kind == ix.PROPERTY { row.field.extend(&v.field) } else { row.field.extend(ix.title(v.kind)) }
         if !ed.review_push(e, row) { return }
     }
@@ -115,7 +116,8 @@ fn review_gui(e: &mut Editor, path: &[u8], creating: bool, book: bool) {
         let q = e.exchange.board.parts[i]
         let at = c.nm((q.at.x * 1000000.0).round() as i64, (q.at.y * 1000000.0).round() as i64)
         var row = ed.ReviewRow { key: q.reference, field: [], pad: [], schematic: [],
-            board: review_position(at), forward: false, back: false, selected: false, part: q.part }
+            board: review_position(at), forward: false, back: false, selected: false, part: q.part,
+            decision: pv.DEFER, repair: pv.DEFER, guidance: "" }
         if q.part < e.exchange.part_count {
             if let Some(item) = h.board_origin(&p.sources, q.part) {
                 row.schematic.extend(h.board_sheet_id(&p.sources, item.sheet))
@@ -133,6 +135,7 @@ fn review_gui(e: &mut Editor, path: &[u8], creating: bool, book: bool) {
     if p.changes.len() > 0 && ix.selected(&p, false) == 0 && ix.selected(&p, true) > 0 {
         ed.exchange_direction(e, true)
     }
+    if !creating && p.changes.len() != 0 && ix.native_pcb(path) { ed.exchange_resolve(e) }
     ed.exchange_start(e)
 }
 
@@ -147,18 +150,18 @@ fn stale_review(e: &mut Editor) {
     ed.note(e, "Schematic, PCB or library changed. Open the review again.")
 }
 
-fn focus_project_pad(e: &mut Editor, recovery: &mut project.Recovery, v: &ed.ReviewRow, pad: usize) {
+fn focus_project_pad(e: &mut Editor, recovery: &mut project.Recovery, v: &ed.ReviewRow, pad: usize) -> bool {
     var p = ix.plan()
     var flat = c.empty()
     if e.revision != e.exchange.revision || (e.exchange.project && !project.saved_source(e)) ||
         !reviewed(&e.exchange, &e.sheet, &e.hierarchy.manifest, &mut p, &mut flat, &e.path) {
         stale_review(e)
-        return
+        return false
     }
     let part = if pad == pv.NO { v.part } else { e.exchange.board.pads[pad].part }
     let src = match h.board_origin(&p.sources, part) { Some(src) => src, None => {
         ed.note(e, "No project component for this pad")
-        return
+        return false
     } }
     let a = flat.parts[part].at
     let at = if pad != pv.NO { e.exchange.board.pads[pad].schematic } else { c.nm(a.x + src.delta.x, a.y + src.delta.y) }
@@ -171,46 +174,45 @@ fn focus_project_pad(e: &mut Editor, recovery: &mut project.Recovery, v: &ed.Rev
     name.extend("    Local ")
     name.extend(&src.local)
     e.menu = 0
-    if !h.board_jump(e, recovery, &p.sources, part, at, &name) { ed.note(e, "Project changed. Open the review again.") }
+    if !h.board_jump(e, recovery, &p.sources, part, at, &name) {
+        ed.note(e, "Project changed. Open the review again.")
+        return false
+    }
+    true
 }
 
-fn focus_from_review(e: &mut Editor, recovery: &mut project.Recovery) {
-    if e.row >= ed.exchange_rows(e) { return }
+fn focus_from_review(e: &mut Editor, recovery: &mut project.Recovery) -> bool {
+    if e.row >= ed.exchange_rows(e) { return false }
     let v = ed.exchange_row(e, e.row)
     if e.exchange.project {
-        focus_project_pad(e, recovery, &v, ed.exchange_pad(e))
-        return
+        return focus_project_pad(e, recovery, &v, ed.exchange_pad(e))
     }
     if v.part >= e.sheet.parts.len() || e.revision != e.exchange.revision {
         e.menu = 0
         ed.note(e, "No matching symbol on this sheet")
-        return
+        return false
     }
     let pad = ed.exchange_pad(e)
     if pad != pv.NO && e.exchange.board.pads[pad].part >= e.sheet.parts.len() {
         ed.note(e, "No schematic terminal for this pad")
-        return
+        return false
     }
-    e.menu = 0
-    ed.clear_group(e)
     if pad != pv.NO {
         let q = e.exchange.board.pads[pad]
-        e.selected = q.part
-        ed.focus(e, q.schematic)
-        e.highlight = Some(q.schematic)
+        let _ = ed.select_terminal(e, q.part, q.schematic, true)
         var buf: [u8; 448] = undefined
         let n = fmt.write(&mut buf, "{}.{}    {}    PCB  {:.4}, {:.4} mm", &v.key, &q.number,
             &e.exchange.board.names[q.net], q.anchor.x, q.anchor.y).unwrap()
         ed.note(e, &buf[0..n])
-        return
+        return true
     }
-    e.selected = v.part
-    ed.focus(e, e.sheet.parts[v.part].at)
+    let _ = ed.select_terminal(e, v.part, e.sheet.parts[v.part].at, false)
     if e.exchange.placements {
         var buf: [u8; 416] = undefined
         let n = fmt.write(&mut buf, "{}    PCB  {}    {} mm", &v.key, &v.field, &v.board).unwrap()
         ed.note(e, &buf[0..n])
     } else { ed.note(e, &v.field) }
+    true
 }
 
 fn apply_review(e: &mut Editor, reverse: bool) {
@@ -219,6 +221,10 @@ fn apply_review(e: &mut Editor, reverse: bool) {
     if e.revision != e.exchange.revision || (e.exchange.project && !project.saved_source(e)) ||
         !reviewed(&e.exchange, &e.sheet, &e.hierarchy.manifest, &mut p, &mut flat, &e.path) {
         stale_review(e)
+        return
+    }
+    if e.exchange.resolving {
+        apply_resolutions(e, &mut p, &mut flat)
         return
     }
     for i in 0..p.changes.len() { p.changes[i].selected = e.exchange.rows[i].selected }
@@ -249,18 +255,14 @@ fn apply_review(e: &mut Editor, reverse: bool) {
             ed.note(e, &result.message)
         }
     } else {
-        var path: [u8; 2048] = undefined
-        let n = win.save_file_dialog("Save updated PCB to a new file", "Updated.kicad_pcb", &mut path)
-        if n == 0 { return }
+        let path = sync_output(e, p.creating)
+        if path.len() == 0 { return }
         var result = ix.report()
-        e.menu = 0
-        let ok = if e.exchange.project { ix.forward_report(&p, &flat, &path[0..n], &mut result) } else { ix.forward_report(&p, &e.sheet, &path[0..n], &mut result) }
-        if ok && p.creating {
-            e.board_path.clear()
-            e.board_path.extend(&path[0..n])
-        } else if ok {
-            ed.note(e, "Saved PCB copy. Check new placements and run DRC in KiCad.")
-        } else { ed.note(e, &result.message) }
+        let ok = if e.exchange.project { ix.forward_report(&p, &flat, &path, &mut result) } else { ix.forward_report(&p, &e.sheet, &path, &mut result) }
+        if ok {
+            e.menu = 0
+            e.board_path = path
+        } else { sync_error(e, &result.message) }
     }
 }
 
@@ -313,9 +315,15 @@ fn update_gui(e: &mut Editor) {
 }
 
 fn exchange_drop(e: &mut Editor, r: &mut project.Recovery, path: &[u8]) -> bool {
-    if !str.ends_with(path, ".kicad_sch") && !str.ends_with(path, ".kicad_pcb") && !str.ends_with(path, ".kicad_pro") { return false }
+    let layout = ix.native_pcb(path) || str.ends_with(path, ".kicad_pcb")
+    if !str.ends_with(path, ".kicad_sch") && !layout && !str.ends_with(path, ".kicad_pro") { return false }
     project.flush(r, e)
-    if str.ends_with(path, ".kicad_pcb") {
+    if layout {
+        if e.sheet.parts.len() == 0 && e.hierarchy.manifest.len() == 0 && path.len() <= 2048 {
+            e.board_path.clear()
+            e.board_path.extend(path)
+            return true
+        }
         let book = e.hierarchy.manifest.len() > 0
         if !book || project_review_ready(e) { review_gui(e, path, false, book) }
     } else if str.ends_with(path, ".kicad_pro") { import_book(e, r, path) } else { import_gui(e, r, path) }
@@ -326,7 +334,7 @@ fn exchange_gui(e: &mut Editor, r: &mut project.Recovery, code: u8) {
     if e.blocked || e.verifying { return }
     project.flush(r, e)
     if code == ed.FOCUS_PCB {
-        focus_from_review(e, r)
+        let _ = focus_from_review(e, r)
         return
     }
     if code == ed.TO_PCB || code == ed.FROM_PCB {

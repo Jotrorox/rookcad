@@ -1,4 +1,6 @@
 use str
+use fmt
+use collections.map
 use encoding.json.write.Writer
 
 // KiCad can rebuild the netclass_assignments cache from sheet flags,
@@ -38,21 +40,57 @@ fn exact_rule(w: &mut Writer, name: &[u8], rule: &[u8]) {
     w.begin_object().key("netclass").str(rule).key("pattern").str(&exact_pattern(name)).end()
 }
 
-fn explicit_patterns(w: &mut Writer, p: &Project, b: &Book) {
+// A standalone board has no schematic drawing to reapply class markers.
+fn assigned_class(p: &Project, net: &Net, standalone: bool) -> bool {
+    if net.explicit_class { return true }
+    if standalone {
+        for j in net.class_start..net.class_start + net.class_count {
+            if p.memberships[j].graphic { return true }
+        }
+    }
+    false
+}
+
+// A pair without an explicit gap still needs a mate on a standalone board.
+// Such a pair reserves no interchange class name in the schematic editor.
+fn pair_classes(p: &Project, standalone: bool, names: &mut [Qualified; >..]) {
+    var reserved: [map.Slot<&[u8], bool>; >..] = []
+    if standalone {
+        for i in 0..p.pairs.len() { let _ = map.insert(&mut reserved, &p.pairs[i].name, false) }
+        for i in 0..p.classes.len() {
+            if str.starts_with(&p.classes[i].name, "RookPair_") {
+                let _ = map.insert(&mut reserved, &p.classes[i].name[9..p.classes[i].name.len()], true)
+            }
+        }
+    }
+    var serial: usize = 0
+    for pair in &p.pairs {
+        var name: Qualified = []
+        if standalone || pair.gap_nm > 0 {
+            name.extend("RookPair_")
+            if standalone && (pair.name.len() > 183 || map.get(&reserved, &pair.name).unwrap_or(false)) {
+                loop {
+                    serial += 1
+                    let id = fmt.text(n = 32, "Pair_{}", serial)
+                    if map.contains(&reserved, fmt.bytes(&id)) { continue }
+                    name.extend(fmt.bytes(&id))
+                    break
+                }
+            } else { name.extend(&pair.name) }
+        }
+        names.push(name)
+    }
+}
+
+fn explicit_patterns(w: &mut Writer, p: &Project, b: &Book, standalone: bool, pairs: &[Qualified]) {
     for net in &p.nets {
-        let pair = net.pair != NONE && p.pairs[net.pair].gap_nm > 0
-        let direct = net.explicit_class
-        if !direct && !pair { continue }
+        let pair = net.pair != NONE && pairs[net.pair].len() > 0
+        if !pair && !assigned_class(p, &net, standalone) { continue }
         let name = k_net_name(p, b, &net)
         for j in net.class_start..net.class_start + net.class_count {
             let item = &p.memberships[j]
-            if item.direct { exact_rule(w, &name, &p.classes[item.class].name) }
+            if item.direct || (standalone && item.graphic) { exact_rule(w, &name, &p.classes[item.class].name) }
         }
-        if pair {
-            var rule: Qualified = []
-            rule.extend("RookPair_")
-            rule.extend(&p.pairs[net.pair].name)
-            exact_rule(w, &name, &rule)
-        }
+        if pair { exact_rule(w, &name, &pairs[net.pair]) }
     }
 }

@@ -1,5 +1,6 @@
 // Exercise the real PCB input and canvas paths on a synthetic, in-memory board.
-// GPU completion is a blocking finish. No display sync or file I/O is timed.
+// By default each offscreen frame waits for GPU completion. An explicit
+// --window instead measures intervals between vsynced present returns.
 use collections.vec
 use editor as ed
 use fmt
@@ -8,6 +9,9 @@ use gfx.sysfont
 use gpu
 use interchange.preview as pv
 use os.clock
+use os.env
+use str
+use presentation
 use pcb
 use ui
 use scheduling
@@ -84,8 +88,64 @@ fn report(label: &[u8], samples: &mut [u64]) {
         samples[(n * 99 + 99) / 100 - 1] as f64 / 1000000.0, samples[n - 1] as f64 / 1000000.0, missed)
 }
 
-fn main() {
-    scheduling.interactive_priority()
+fn phase_label(phase: usize) -> &[u8] {
+    if phase == 0 { "overview pan" } else if phase == 1 { "detail pan" }
+    else if phase == 2 { "detail drag" } else { "route preview" }
+}
+
+fn prepare_phase(e: &mut ed.BoardWindow, phase: usize, fit: pv.Window) {
+    let m = &e.layout.design.map
+    let center = m.parts[24 * 64 + 32].at
+    let x = ed.board_width(e) * 0.5
+    let y = e.h * 0.5
+    e.layout.view = if phase == 0 { fit } else {
+        pv.Window { left: x - center.x as f32 * 36.0, top: y - center.y as f32 * 36.0, zoom: 36.0 }
+    }
+    if phase == 2 {
+        let _ = ed.board_event(e, win.Event.MouseDown { button: win.Button.Left, x: x * e.scale,
+            y: y * e.scale, clicks: 1, mods: win.NO_MODS })
+        assert(e.layout.drag)
+    }
+    if phase == 3 {
+        let _ = ed.board_event(e, win.Event.KeyDown { key: win.Key.X, mods: win.NO_MODS, repeat: false })
+        let start = m.parts[24 * 64 + 32].first
+        let (u, t) = pv.screen(e.layout.view, m.pads[start].at)
+        let _ = ed.board_event(e, win.Event.MouseDown { button: win.Button.Left, x: u * e.scale,
+            y: t * e.scale, clicks: 1, mods: win.NO_MODS })
+        assert(e.layout.start == start)
+    }
+}
+
+fn replay(e: &mut ed.BoardWindow, phase: usize, i: usize) {
+    let delta = (i % 80) as f32 - 40.0
+    if phase < 2 { e.layout.view.left += if i % 80 < 40 { 1.0 } else { -1.0 } }
+    let _ = ed.board_event(e, win.Event.MouseMove { x: (ed.board_width(e) * 0.5 + delta) * e.scale,
+        y: (e.h * 0.5 + delta * 0.5) * e.scale })
+}
+
+fn wait_checks(e: &mut ed.BoardWindow, label: &[u8], start: u64) {
+    let b = &mut e.layout
+    assert(b.checker.pending)
+    let accepted = clock.monotonic_ns()
+    var polls: usize = 0
+    var worst: u64 = 0
+    while b.checker.pending {
+        var deadline: u64 = 0
+        let then = clock.monotonic_ns()
+        let _ = pcb.poll_checks(&mut b.checker, &b.design, &mut b.checks, true, false, then / 1000, &mut deadline)
+        let now = clock.monotonic_ns()
+        worst = worst.max(now - then)
+        polls += 1
+        if b.checker.pending { clock.sleep(1.ms()) }
+    }
+    let done = clock.monotonic_ns()
+    fmt.println("{} input {:.3} ms, {} polls, worst {:.3} ms, result {:.3} ms, {} records sent", label,
+        (accepted - start) as f64 / 1000000.0, polls, worst as f64 / 1000000.0,
+        (done - start) as f64 / 1000000.0, b.checker.transferred)
+    assert(!b.checks.partial && b.checks.issues.len() == 0 && b.checks.air.len() == 7 * b.design.map.parts.len())
+}
+
+fn offscreen() {
     var dev = gpu.open_compute().unwrap()
     let target = gpu.texture(&dev, 2560, 1440, gpu.Format.U8x4).unwrap()
     assert(gpu.target(&mut dev, &target))
@@ -99,43 +159,36 @@ fn main() {
     e.w = 2560.0
     e.h = 1440.0
     populate(&mut e.layout.design, 64, 48)
+    e.layout.checker.enabled = true
     let t0 = clock.monotonic_ns()
     ed.board_begin(&mut e)
-    let t1 = clock.monotonic_ns()
+    wait_checks(&mut e, "Open", t0)
     let m = &e.layout.design.map
     fmt.println("{} footprints, {} pads, {} imported lines, {} added tracks, {} airwires", m.parts.len(),
         m.pads.len(), m.lines.len(), e.layout.design.tracks.len(), e.layout.checks.air.len())
-    fmt.println("Initial analysis {:.3} ms, partial {}, issues {}", (t1 - t0) as f64 / 1000000.0,
-        e.layout.checks.partial, e.layout.checks.issues.len())
-    let center = m.parts[24 * 64 + 32].at
+    var rule = e.layout.design.rules
+    rule.clearance += 0.01
+    for undo in [false, true] {
+        let start = clock.monotonic_ns()
+        if undo { assert(pcb.undo(&mut e.layout.design, false)) }
+        else { assert(pcb.set_rules(&mut e.layout.design, rule)) }
+        pcb.refresh_checks(&mut e.layout.checker, &e.layout.design, &mut e.layout.checks)
+        wait_checks(&mut e, if undo { "Undo" } else { "Change clearance" }, start)
+        assert(e.layout.checker.transferred == 0)
+    }
+    pcb.stop_checks(&mut e.layout.checker)
     let fit = e.layout.view
     fmt.println("{} warmup and {} measured frames per phase, 2560 x 1440", WARM, SAMPLES)
     assert(!e.layout.checks.partial && e.layout.checks.issues.len() == 0)
     assert(e.layout.checks.air.len() == 7 * m.parts.len())
     for phase in 0..4 {
-        let drag = phase == 2
-        e.layout.view = if phase == 0 { fit } else {
-            pv.Window { left: 1156.0 - center.x as f32 * 36.0, top: 720.0 - center.y as f32 * 36.0, zoom: 36.0 }
-        }
-        if drag {
-            let _ = ed.board_event(&mut e, win.Event.MouseDown { button: win.Button.Left, x: 1156.0, y: 720.0, clicks: 1, mods: win.NO_MODS })
-            assert(e.layout.drag)
-        }
-        if phase == 3 {
-            let _ = ed.board_event(&mut e, win.Event.KeyDown { key: win.Key.X, mods: win.NO_MODS, repeat: false })
-            let start = m.parts[24 * 64 + 32].first
-            let (x, y) = pv.screen(e.layout.view, m.pads[start].at)
-            let _ = ed.board_event(&mut e, win.Event.MouseDown { button: win.Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS })
-            assert(e.layout.start == start)
-        }
+        prepare_phase(&mut e, phase, fit)
         var pick: [u64; SAMPLES] = undefined
         var cpu: [u64; SAMPLES] = undefined
         var elapsed: [u64; SAMPLES] = undefined
         for i in 0..WARM + SAMPLES {
-            let delta = (i % 80) as f32 - 40.0
             let t = clock.monotonic_ns()
-            if phase < 2 { e.layout.view.left += if i % 80 < 40 { 1.0 } else { -1.0 } }
-            let _ = ed.board_event(&mut e, win.Event.MouseMove { x: 1156.0 + delta, y: 720.0 + delta * 0.5 })
+            replay(&mut e, phase, i)
             let picked = clock.monotonic_ns()
             gfx.begin(&mut r)
             gfx.target_size(&mut r, e.w, e.h)
@@ -153,8 +206,7 @@ fn main() {
                 elapsed[i - WARM] = end - t
             }
         }
-        fmt.println("{} ({:.2} px/mm), {} quads on final frame", if phase == 0 { "overview pan" }
-            else if drag { "detail drag" } else if phase == 3 { "route preview" } else { "detail pan" }, e.layout.view.zoom, gfx.quads(&r))
+        fmt.println("{} ({:.2} px/mm), {} quads on final frame", phase_label(phase), e.layout.view.zoom, gfx.quads(&r))
         report("input", &mut pick)
         report("through CPU encode", &mut cpu)
         report("through completion", &mut elapsed)
@@ -165,4 +217,97 @@ fn main() {
     gpu.target_window(&mut dev)
     gpu.release_texture(target)
     gpu.close(dev)
+}
+
+
+// Optional presentation probe. Keep the synthetic input identical to the
+// offscreen replay and use the desktop's logical-to-drawable scale.
+async fn display(fastest: bool, fullscreen: bool) {
+    var (w, dev) = (await gfx.open_window("RookCAD PCB timing", 1280, 720)).unwrap()
+    var r = gfx.with_capacity(&mut dev, 131072).unwrap()
+    presentation.display_only(&w)
+    if fastest { presentation.fastest(&w) }
+    if fullscreen { win.set_borderless_fullscreen(&w, true) }
+    win.set_vsync(&w, true)
+    var regular: [u8; >..] = []
+    var fixed: [u8; >..] = []
+    let face = sysfont.text(&mut regular)
+    let mono = sysfont.mono(&mut fixed)
+    var layer: Option<ui.BoardLayer> = None
+    var e = ed.board_window()
+    populate(&mut e.layout.design, 64, 48)
+    let sz = win.size(&w)
+    e.scale = win.scale(&w)
+    e.w = sz.width as f32 / e.scale
+    e.h = sz.height as f32 / e.scale
+    ed.board_begin(&mut e)
+    assert(!e.layout.checks.partial && e.layout.checks.issues.len() == 0)
+    fmt.println("Window {} x {}, scale {:.2}, vsync {}", sz.width, sz.height, e.scale, win.is_vsync(&w))
+    let fit = e.layout.view
+    var stop = false
+    for phase in 0..4 {
+        prepare_phase(&mut e, phase, fit)
+        var elapsed: [u64; SAMPLES] = undefined
+        var prev: u64 = 0
+        for i in 0..WARM + SAMPLES {
+            while let Some(event) = w.poll() {
+                match event {
+                    win.Event.Close | win.Event.Quit | win.Event.KeyDown { key: win.Key.Escape, .. } => { stop = true }
+                    _ => {}
+                }
+            }
+            if stop { break }
+            let size = win.size(&w)
+            if size.width != sz.width || size.height != sz.height || win.scale(&w) != e.scale {
+                fmt.println("Window dimensions changed, stopping replay.")
+                stop = true
+                break
+            }
+            replay(&mut e, phase, i)
+            gfx.begin(&mut r)
+            let (next, ok) = ui.board_frame(&mut r, &face, &mono, &e, layer)
+            layer = next
+            gfx.end(&mut r)
+            assert(ok && r.dropped == 0)
+            await dev.present()
+            let now = clock.monotonic_ns()
+            if i >= WARM { elapsed[i - WARM] = now - prev }
+            prev = now
+        }
+        if stop { break }
+        var slow: usize = 0
+        var total: u64 = 0
+        for ns in &elapsed {
+            if ns > 12500000 { slow += 1 }
+            total += ns
+        }
+        fmt.println("{} {:.2} presents/s, {} of {} above 12.5 ms", phase_label(phase),
+            SAMPLES as f64 * 1000000000.0 / total as f64, slow, SAMPLES)
+        report("present interval", &mut elapsed)
+        if phase >= 2 { ed.board_interrupt(&mut e) }
+    }
+    if fullscreen { win.set_borderless_fullscreen(&w, false) }
+    ui.close_board_layer(&mut dev, layer)
+    gfx.close(r)
+    gfx.close_window(dev, w)
+}
+
+async fn main() {
+    scheduling.interactive_priority()
+    var window = false
+    var fastest = false
+    var fullscreen = false
+    for i in 1..env.count() {
+        var arg: [u8; 32] = undefined
+        let n = env.arg(i, &mut arg).unwrap_or(0)
+        if str.eq(&arg[0..n], "--window") { window = true }
+        else if str.eq(&arg[0..n], "--fastest") { fastest = true }
+        else if str.eq(&arg[0..n], "--fullscreen") { fullscreen = true }
+        else {
+            fmt.println("Expected --window [--fastest] [--fullscreen] or no options for offscreen")
+            return
+        }
+    }
+    if window { await display(fastest, fullscreen) }
+    else { offscreen() }
 }

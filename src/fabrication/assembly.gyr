@@ -1,0 +1,124 @@
+use fmt
+use fmt.Writer
+use interchange.preview as pv
+use str
+
+fn package_id(s: &[u8]) -> &[u8] {
+    if let Some(i) = str.rfind(s, b':') { &s[i+1..s.len()] } else { s }
+}
+
+fn csv_cell(w: &mut Writer, s: &[u8]) {
+    fmt.add_str(w, "\"")
+    var start: usize = 0
+    for i in 0..s.len() {
+        if s[i] != b'"' { continue }
+        fmt.add_str(w, &s[start..i])
+        fmt.add_str(w, "\"\"")
+        start = i + 1
+    }
+    fmt.add_str(w, &s[start..s.len()])
+    fmt.add_str(w, "\",")
+}
+
+fn label(j: &Job, index: usize, copy: usize) -> [u8; ..48] {
+    var ref: [u8; ..48] = []
+    ref.extend(&j.d.map.parts[index].reference)
+    if j.copies > 1 {
+        let suffix = fmt.text(n = 12, "_{}", copy + 1)
+        ref.extend(fmt.bytes(&suffix))
+    }
+    ref
+}
+
+fn placements(w: &mut Writer, j: &Job) {
+    fmt.add_str(w, "Ref,Val,Package,PosX,PosY,Rot,Side\n")
+    for copy in 0..j.copies {
+        let delta = offset(j, copy)
+        for i in 0..j.parts.len() {
+            if !j.parts[i].placed { continue }
+            let f = &j.d.map.parts[i]
+            let q = shift(f.at, delta)
+            csv_cell(w, &label(j, i, copy))
+            csv_cell(w, &j.parts[i].value)
+            csv_cell(w, package_id(&f.footprint))
+            emit(w, "{:.6},{:.6},{:.6},{}\n", q.x, -q.y, f.angle, if f.back { "bottom" } else { "top" })
+        }
+    }
+}
+
+fn xml(w: &mut Writer, data: &[u8]) {
+    var start: usize = 0
+    for i in 0..data.len() {
+        let ch = data[i]
+        if ch != 38 && ch != 60 && ch != 62 && ch >= 32 { continue }
+        fmt.add_str(w, &data[start..i])
+        fmt.add_str(w, if ch == 38 { "&amp;" } else if ch == 60 { "&lt;" } else if ch == 62 { "&gt;" } else { " " })
+        start = i + 1
+    }
+    fmt.add_str(w, &data[start..data.len()])
+}
+
+fn assembly_view(w: &mut Writer, j: &Job, back: bool, width: f64) {
+    let base = j.box.x
+    for copy in 0..j.copies {
+        let delta = offset(j, copy)
+        emit(w, "<polygon fill='#f1f5f4' stroke='#26423e' stroke-width='0.1' points='")
+        for p in &j.outline {
+            let x = p.x + delta.x - base
+            emit(w, "{:.5},{:.5} ", if back { width - x } else { x }, p.y - j.box.y + delta.y)
+        }
+        fmt.add_str(w, "'/>\n")
+        for i in 0..j.parts.len() {
+            let f = &j.d.map.parts[i]
+            if f.back != back { continue }
+            let b = f.bounds
+            let x = if back { width - (b.u + delta.x - base) } else { b.x + delta.x - base }
+            let y = b.y - j.box.y + delta.y
+            let label = label(j, i, copy)
+            let size = (b.u - b.x) / (label.len() as f64 * 0.76)
+            let inactive = j.parts[i].dnp
+            let colour = if inactive { "#aa5145" } else { "#10685b" }
+            emit(w, "<g fill='{}'><title>", colour)
+            xml(w, &label)
+            fmt.add_str(w, " · ")
+            xml(w, &j.parts[i].value)
+            fmt.add_str(w, " · ")
+            xml(w, &f.footprint)
+            if inactive { fmt.add_str(w, " · DNP") }
+            emit(w, "</title><rect x='{:.5}' y='{:.5}' width='{:.5}' height='{:.5}' rx='0.15' fill='white' stroke='{}' stroke-width='0.08'{} />",
+                x, y, b.u - b.x, b.v - b.y, colour, if inactive { " stroke-dasharray='0.25 0.16'" } else { "" })
+            for k in f.first..f.end {
+                let p = &j.d.map.pads[k]
+                if str.eq(&p.number, "1") || str.eq(&p.number, "A1") {
+                    let px = p.at.x + delta.x - base
+                    emit(w, "<circle cx='{:.5}' cy='{:.5}' r='0.16'/>", if back { width - px } else { px }, p.at.y - j.box.y + delta.y)
+                }
+            }
+            emit(w, "<text text-anchor='middle' dominant-baseline='central' x='{:.5}' y='{:.5}' font-size='{:.4}'>",
+                x + (b.u - b.x) * 0.5, y + (b.v - b.y) * 0.5, size.min((b.v - b.y) * 0.55).min(1.3))
+            xml(w, &label)
+            fmt.add_str(w, "</text></g>\n")
+        }
+    }
+}
+
+fn assembly_drawing(w: &mut Writer, j: &Job) {
+    let last = offset(j, j.copies - 1)
+    let width = j.box.u - j.box.x + last.x
+    let height = j.box.v - j.box.y + last.y
+    let pad = (width * 0.08).max(2.0)
+    let total = width + pad * 2.0
+    let full = 2.0 * height + 5.0 * pad
+    emit(w, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {:.4} {:.4}' width='960' height='{:.0}' font-family='monospace' font-size='{:.4}'>\n",
+        total, full, 960.0 * full / total, pad * 0.43)
+    fmt.add_str(w, "<title>Assembly drawing</title><rect width='100%' height='100%' fill='white'/>")
+    for back in [false, true] {
+        let y = if back { height + pad * 3.8 } else { pad * 1.8 }
+        emit(w, "<g transform='translate({:.4} {:.4})'><text y='{:.3}' fill='#19463c'>{}</text>",
+            pad, y, -pad * 0.55, if back { "BOTTOM · viewed from below" } else { "TOP · component locations" })
+        assembly_view(w, j, back, width)
+        fmt.add_str(w, "</g>\n")
+    }
+    emit(w, "<text x='{:.4}' y='{:.4}' font-size='{:.4}' fill='#455b56'>Dot = pin 1 / A1     Dashed = DNP     mm</text></svg>\n",
+        pad, full - pad * 0.38, width / 30.0)
+}

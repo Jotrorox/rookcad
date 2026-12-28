@@ -1,0 +1,135 @@
+use pcb
+use interchange.preview as pv
+use str
+use os.clock
+
+fn worker_board(d: &mut pcb.Design, detail: usize) {
+    assert(pcb.load(d, "examples/layout/signal-link.kicad_pcb"))
+    for i in 0..detail {
+        let q = pv.xy(101.0 + (i % 22) as f64, 72.0)
+        d.map.lines.push(conductor_line(q, pv.xy(q.x, 73.0), pv.SILK, 0))
+    }
+}
+
+fn same_check_lines(a: &[pv.Line], b: &[pv.Line]) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() {
+        assert(a[i].a.x == b[i].a.x && a[i].a.y == b[i].a.y && a[i].b.x == b[i].b.x && a[i].b.y == b[i].b.y)
+        assert(a[i].net == b[i].net && a[i].width == b[i].width && a[i].kind == b[i].kind)
+    }
+}
+
+fn compare_bounds(a: &[pv.Bounds], b: &[pv.Bounds]) {
+    assert(a.len() == b.len())
+    for i in 0..a.len() {
+        assert(a[i].x == b[i].x && a[i].y == b[i].y && a[i].u == b[i].u && a[i].v == b[i].v)
+    }
+}
+
+fn drain_check(w: &mut pcb.CheckWorker, d: &pcb.Design, r: &mut pcb.Analysis) {
+    assert(w.pending && r.partial && r.air.len() == 0 && r.fill.len() == 0 && r.issues.len() == 0)
+    var exact = pcb.analysis()
+    pcb.analyze(d, &mut exact)
+    // The picking index must already be current before the first poll.
+    compare_bounds(&r.blocks.pads, &exact.blocks.pads)
+    compare_bounds(&r.blocks.feet, &exact.blocks.feet)
+    compare_bounds(&r.blocks.lines, &exact.blocks.lines)
+    compare_bounds(&r.blocks.tracks, &exact.blocks.tracks)
+    var deadline: u64 = 0
+    var redraw = false
+    while w.pending {
+        redraw = pcb.poll_checks(w, d, r, true, false, clock.monotonic_us(), &mut deadline)
+        if w.pending {
+            assert(!redraw && deadline > 0)
+            clock.sleep(1.ms())
+        }
+    }
+    assert(redraw)
+    assert(r.partial == exact.partial && r.issues.len() == exact.issues.len())
+    for i in 0..r.issues.len() {
+        let a = r.issues[i]
+        let b = exact.issues[i]
+        assert(a.at.x == b.at.x && a.at.y == b.at.y && a.net == b.net && str.eq(a.reason, b.reason))
+    }
+    same_check_lines(&r.air, &exact.air)
+    same_check_lines(&r.fill, &exact.fill)
+}
+
+fn recheck_board(w: &mut pcb.CheckWorker, d: &pcb.Design, r: &mut pcb.Analysis) {
+    pcb.refresh_checks(w, d, r)
+    drain_check(w, d, r)
+}
+
+#[test]
+fn pcb_worker_patches_edits_and_rechecks_after_undo_and_redo() {
+    var w = pcb.check_worker()
+    var d = pcb.design()
+    var r = pcb.analysis()
+    w.enabled = true
+    worker_board(&mut d, 1024)
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.transferred > 1024 && r.air.len() == 3)
+    let path = pcb.plan(&d, 0, 6, pv.FRONT, 0.25, false)
+    assert(pcb.add_tracks(&mut d, &path.lines))
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.transferred == 1 && r.air.len() == 2)
+    assert(pcb.remove_track(&mut d, d.map.lines.len()))
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.transferred == 1 && r.air.len() == 3)
+    for redo in [false, false, true, true] {
+        assert(pcb.undo(&mut d, redo))
+        recheck_board(&mut w, &d, &mut r)
+        assert(w.transferred <= 1)
+    }
+    assert(pcb.move_foot(&mut d, 2, d.map.parts[3].at))
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.transferred < 1024 && r.issues.len() > 0)
+    assert(pcb.undo(&mut d, false))
+    recheck_board(&mut w, &d, &mut r)
+    let stamp = w.copper_stamp
+    var rule = d.rules
+    rule.min_width = 0.4
+    assert(pcb.set_net_rules(&mut d, d.map.pads[2].net, rule))
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.copper_stamp == stamp && r.issues.len() > 0)
+    let zone = pv.Zone { net: d.map.pads[0].net, layer: pv.FRONT, points: pour_box(98.0, 68.0, 128.0, 90.0) }
+    assert(pcb.set_zone(&mut d, pv.NO, zone))
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.copper_stamp == stamp && r.fill.len() > 0 && w.transferred == 1)
+    assert(pcb.undo(&mut d, false))
+    recheck_board(&mut w, &d, &mut r)
+    assert(r.fill.len() == 0)
+    pcb.stop_checks(&mut w)
+}
+
+#[test]
+fn pcb_worker_discards_partial_snapshots_stale_replies_and_closed_boards() {
+    var w = pcb.check_worker()
+    var d = pcb.design()
+    var r = pcb.analysis()
+    w.enabled = true
+    worker_board(&mut d, 12000)
+    pcb.refresh_checks(&mut w, &d, &mut r)
+    var deadline: u64 = 0
+    assert(!pcb.poll_checks(&mut w, &d, &mut r, true, false, 1, &mut deadline))
+    assert(w.transferred < 12000)
+    assert(pcb.move_foot(&mut d, 2, d.map.parts[3].at))
+    recheck_board(&mut w, &d, &mut r)
+    assert(r.issues.len() > 0 && w.transferred > 12000)
+    assert(pcb.undo(&mut d, false))
+    pcb.refresh_checks(&mut w, &d, &mut r)
+    assert(!pcb.poll_checks(&mut w, &d, &mut r, true, true, 1, &mut deadline))
+    assert(w.pending && r.issues.len() == 0)
+    assert(!pcb.poll_checks(&mut w, &d, &mut r, true, false, 1, &mut deadline))
+    // A completed worker can be waiting in the response queue at close.
+    assert(!pcb.poll_checks(&mut w, &d, &mut r, false, false, 1, &mut deadline))
+    assert(!w.pending)
+    worker_board(&mut d, 1100)
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.transferred > 1100 && r.issues.len() == 0 && r.air.len() == 3)
+    worker_board(&mut d, 12000)
+    pcb.refresh_checks(&mut w, &d, &mut r)
+    assert(!pcb.poll_checks(&mut w, &d, &mut r, true, false, 1, &mut deadline))
+    pcb.stop_checks(&mut w)
+    assert(!w.pending)
+}

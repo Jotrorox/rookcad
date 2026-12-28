@@ -18,7 +18,7 @@ fn set_track(d: &mut Design, id: usize, t: pv.Line) {
 pub fn track_editable(d: &Design, id: usize) -> bool {
     if id >= track_count(d) { return false }
     let t = track(d, id)
-    (t.kind == pv.FRONT || t.kind == pv.BACK) &&
+    pv.enabled(t.kind, d.map.layers) &&
         (id >= d.map.lines.len() || pv.editable_line(&d.map, id))
 }
 
@@ -33,13 +33,19 @@ struct TrackPatch { id: usize, before: pv.Line, after: pv.Line }
 // segments, and any extra elbows or plated transitions form a single step.
 // An empty 'kept' slice means delete all segments in 'ids'.
 fn commit_copper(d: &mut Design, motion: Motion, ids: &[usize], kept: &[pv.Line],
-        path: &[pv.Line], holes: &[pv.Contact]) -> bool {
-    if !d.history.try_reserve(1) || !d.patches.try_reserve(ids.len()) ||
+        path: &[pv.Line], holes: &[pv.Contact], moves: &[Motion] = &[]) -> bool {
+    if !d.history.try_reserve(1) || !d.patches.try_reserve(ids.len()) || !d.moves.try_reserve(moves.len()) ||
         !d.tracks.try_reserve(path.len()) || !d.segments.try_reserve(path.len()) ||
         !d.map.pads.try_reserve(holes.len()) || !d.vias.try_reserve(holes.len()) {
         return board_error(d, "Cannot reserve copper history")
     }
     branch(d)
+    var action = motion
+    if moves.len() > 0 {
+        let first = d.moves.len()
+        vec.append(&mut d.moves, moves)
+        action = Motion.Batch { first: first, end: d.moves.len() }
+    }
     let start = d.patches.len()
     for i in 0..ids.len() {
         let id = ids[i]
@@ -50,7 +56,7 @@ fn commit_copper(d: &mut Design, motion: Motion, ids: &[usize], kept: &[pv.Line]
         set_track(d, id, next)
     }
     record(d, Step.Route { first: d.tracks.len(), count: path.len(), holes: d.vias.len(),
-        added: holes.len(), start: start, end: d.patches.len(), motion: motion })
+        added: holes.len(), start: start, end: d.patches.len(), motion: action })
     vec.append(&mut d.segments, path)
     vec.append(&mut d.tracks, path)
     vec.append(&mut d.vias, holes)
@@ -68,7 +74,8 @@ fn proposed_conflict(d: &Design, a: &Shape, b: &Shape) -> bool {
 // Shove and paired routing can supply several nets and disconnected
 // chains. Check against the board minus displaced copper AND all other
 // proposed conductors. The caller constructs the electrical topology.
-pub fn replacement_check(d: &Design, removed: &[usize], lines: &[pv.Line], vias: &[pv.Contact]) -> &[u8] {
+pub fn replacement_check(d: &Design, removed: &[usize], lines: &[pv.Line], vias: &[pv.Contact],
+        checks: Option<&Analysis> = None) -> &[u8] {
     if removed.len() == 0 && lines.len() == 0 && vias.len() == 0 { return "Choose a destination" }
     for i in 0..removed.len() {
         if !track_editable(d, removed[i]) { return "Locked or unsupported track" }
@@ -77,13 +84,13 @@ pub fn replacement_check(d: &Design, removed: &[usize], lines: &[pv.Line], vias:
     for i in 0..lines.len() {
         let t = lines[i]
         if t.net == 0 || t.net >= d.map.names.len() ||
-            (t.kind != pv.FRONT && t.kind != pv.BACK) ||
+            !pv.enabled(t.kind, d.map.layers) ||
             !valid_mm(t.a) || !valid_mm(t.b) || near(t.a, t.b) { return "Invalid track" }
         if !(t.width >= net_rules(d, t.net).min_width && t.width <= 30.0) {
             return "Check track width against layout rules"
         }
         let a = trace_shape(t)
-        let reason = copper_except(d, &a, removed)
+        let reason = copper_except(d, &a, removed, pv.NO, checks)
         if reason.len() != 0 { return reason }
         for j in 0..i {
             if lines[j].net == t.net || lines[j].kind != t.kind { continue }
@@ -92,11 +99,11 @@ pub fn replacement_check(d: &Design, removed: &[usize], lines: &[pv.Line], vias:
     }
     for i in 0..vias.len() {
         let p = &vias[i]
-        if p.foot != pv.NO || p.net == 0 || p.net >= d.map.names.len() || !valid_mm(p.at) {
+        if p.foot != pv.NO || p.net == 0 || p.net >= d.map.names.len() || !valid_mm(p.at) || !valid_span(d, p) {
             return "Invalid via"
         }
         let a = pad_shape(p)
-        let reason = copper_except(d, &a, removed)
+        let reason = copper_except(d, &a, removed, pv.NO, checks)
         if reason.len() != 0 { return reason }
         for t in lines {
             if proposed_conflict(d, &a, &trace_shape(t)) { return "New via too close to track" }
@@ -185,7 +192,7 @@ pub fn move_track(d: &mut Design, id: usize, delta: pv.XY) -> bool {
             shape = trace_shape(other)
         } else {
             let p = &d.map.pads[i - track_count(d)]
-            if p.net != t.net || (pad_layers(p) & t.kind) == 0 { continue }
+            if p.net != t.net || (pad_layers(p) & pv.layer_mask(t.kind)) == 0 { continue }
             shape = pad_shape(p)
         }
         if !touches(&line, &shape) { continue }

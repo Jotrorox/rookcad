@@ -1,0 +1,90 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+use os.file
+use str
+
+fn courtyard_fixture(d: &mut pcb.Design, path: &[u8], art: &[u8]) {
+    var data: [u8; >..] = []
+    data.extend("(kicad_pcb(version 20260206)(gr_rect(start 0 0)(end 30 20)(layer \"Edge.Cuts\"))")
+    data.extend("(footprint \"Test:One\" (layer \"F.Cu\")(at 10 10)(property \"Reference\" \"R1\")")
+    data.extend("(fp_rect(start -2 -1)(end 2 1)(layer \"F.CrtYd\"))")
+    data.extend("(fp_rect(start -0.5 -0.5)(end 0.5 0.5)(layer \"F.Fab\")))")
+    data.extend("(footprint \"Test:Two\" (layer \"F.Cu\")(at 14 10)(property \"Reference\" \"R2\")")
+    data.extend("(fp_rect(start -0.5 -0.5)(end 0.5 0.5)(layer \"F.Fab\"))")
+    data.extend(art)
+    data.extend("))")
+    file.write_all(path, &data).unwrap()
+    assert(pcb.load(d, path))
+    assert(d.map.lines.len() == 12 && d.map.pads.len() == 0)
+}
+
+fn courtyard_check(d: &pcb.Design, reason: &[u8]) {
+    var r = pcb.analysis()
+    pcb.analyze(d, &mut r)
+    assert(!r.partial && r.air.len() == 0)
+    if reason.len() == 0 { assert(r.issues.len() == 0) }
+    else { assert(r.issues.len() == 1 && str.eq(r.issues[0].reason, reason)) }
+}
+
+#[test]
+fn courtyard_edge_contact_and_overlap_follow_placement_history() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-courtyard-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/input.kicad_pcb")
+    var out: [u8; >..] = []
+    out.extend(&folder)
+    out.extend("/result.rookpcb")
+    // Deliberately unordered lines, with two edges reversed.
+    var art: [u8; >..] = []
+    art.extend("(fp_line(start -2 -1)(end 2 -1)(layer \"F.CrtYd\"))")
+    art.extend("(fp_line(start -2 1)(end 2 1)(layer \"F.CrtYd\"))")
+    art.extend("(fp_line(start 2 1)(end 2 -1)(layer \"F.CrtYd\"))")
+    art.extend("(fp_line(start -2 1)(end -2 -1)(layer \"F.CrtYd\"))")
+    var d = pcb.design()
+    courtyard_fixture(&mut d, &path, &art)
+    courtyard_check(&d, "")
+    assert(pcb.move_foot(&mut d, 1, pv.xy(13.7, 10.0)))
+    courtyard_check(&d, "Footprint courtyards overlap")
+    assert(pcb.rotate_foot(&mut d, 1, true))
+    courtyard_check(&d, "")
+    assert(pcb.undo(&mut d, false))
+    courtyard_check(&d, "Footprint courtyards overlap")
+    assert(pcb.flip_foot(&mut d, 1))
+    courtyard_check(&d, "")
+    assert(pcb.save(&mut d, &out) && pcb.load(&mut d, &out))
+    assert(d.map.parts[1].back && d.map.parts[1].courtyard.len() == 4)
+    courtyard_check(&d, "")
+    assert(pcb.flip_foot(&mut d, 1))
+    courtyard_check(&d, "Footprint courtyards overlap")
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn courtyard_accepts_convex_polygons_and_ignores_unsupported_or_open_contours() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-contours-", &mut folder).unwrap()
+    var path: [u8; >..] = []
+    path.extend(&folder)
+    path.extend("/input.kicad_pcb")
+    var d = pcb.design()
+    courtyard_fixture(&mut d, &path, "(fp_poly(pts(xy -2 -1)(xy -2 1)(xy 2 1)(xy 1 -1)(xy -2 -1))(layer \"F.CrtYd\"))")
+    assert(pcb.move_foot(&mut d, 1, pv.xy(13.7, 10.0)))
+    courtyard_check(&d, "Footprint courtyards overlap")
+    for art in [
+        "(fp_rect(start -2 -1)(end 2 1)(layer \"B.CrtYd\"))",
+        "(fp_rect(start -2 -1)(end 2 1)(layer \"F.CrtYd\"))(fp_circle(center 0 0)(end 1 1)(layer \"F.CrtYd\"))",
+        "(fp_poly(pts(xy -2 -1)(xy -2 1)(xy -1 0)(xy 2 1))(layer \"F.CrtYd\"))",
+        "(fp_line(start -2 -1)(end 2 -1)(layer \"F.CrtYd\"))(fp_line(start 2 -1)(end 2 1)(layer \"F.CrtYd\"))(fp_line(start 2 1)(end -2 1)(layer \"F.CrtYd\"))(fp_line(start -2 1)(end -2 0)(layer \"F.CrtYd\"))"
+    ] {
+        courtyard_fixture(&mut d, &path, art)
+        assert(pcb.move_foot(&mut d, 1, pv.xy(13.7, 10.0)))
+        courtyard_check(&d, "")
+        assert(pcb.move_foot(&mut d, 1, pv.xy(10.3, 10.0)))
+        courtyard_check(&d, "Footprint bodies overlap")
+    }
+    dir.remove_all(&folder).unwrap()
+}

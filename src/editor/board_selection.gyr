@@ -1,0 +1,65 @@
+use circuit as c
+use interchange.preview as pv
+use str
+
+// A preview and a saved layout have different lifetimes. Carry a durable
+// footprint identity and a pad number across the layout open, not indices.
+pub struct BoardSelection {
+    pub uuid: [u8; ..36], pub reference: [u8; ..32], pub pad: [u8; ..32],
+}
+pub fn board_selection() -> BoardSelection { BoardSelection { uuid: [], reference: [], pad: [] } }
+
+pub fn board_identity(m: &pv.BoardMap, foot: usize, pad: usize) -> BoardSelection {
+    var key = board_selection()
+    if foot >= m.parts.len() { return key }
+    let f = &m.parts[foot]
+    key.uuid = f.uuid
+    key.reference = f.source
+    if pad >= f.first && pad < f.end { key.pad = m.pads[pad].number }
+    key
+}
+
+pub fn board_match(m: &pv.BoardMap, key: &BoardSelection) -> (usize, usize) {
+    var id = pv.NO
+    for i in 0..m.parts.len() {
+        let f = &m.parts[i]
+        if key.uuid.len() != 0 {
+            if !str.eq_ignore_case(&key.uuid, &f.uuid) { continue }
+        } else if key.reference.len() == 0 || !str.eq_ignore_case(&key.reference, &f.source) { continue }
+        if id != pv.NO { return (pv.NO, pv.NO) }
+        id = i
+    }
+    if id == pv.NO || key.pad.len() == 0 { return (id, pv.NO) }
+    let f = &m.parts[id]
+    for i in f.first..f.end { if str.eq(&key.pad, &m.pads[i].number) { return (id, i) } }
+    (pv.NO, pv.NO)
+}
+
+pub fn remember_board_selection(e: &mut Editor) {
+    let foot = exchange_foot(e, e.row)
+    e.exchange.pending = board_identity(&e.exchange.board, foot, exchange_pad(e))
+}
+
+pub fn select_layout(b: &mut BoardWindow, key: &BoardSelection) -> bool {
+    let m = &b.layout.design.map
+    let (id, pad) = board_match(m, key)
+    if id == pv.NO { return false }
+    b.layout.selected = id
+    b.layout.pad = pad
+    b.layout.layer = if m.parts[id].back { pv.BACK } else { pv.FRONT }
+    b.layout.via_to = board_via_target(&b.layout)
+    if pad != pv.NO { b.layout.net = m.pads[pad].net }
+    board_fit(b, id)
+    board_hover(b)
+    true
+}
+
+pub fn select_terminal(e: &mut Editor, part: usize, at: c.Point, pin: bool) -> bool {
+    if part >= e.sheet.parts.len() { return false }
+    e.menu = 0
+    clear_group(e)
+    e.selected = part
+    focus(e, at)
+    e.highlight = if pin { Some(at) } else { None }
+    true
+}

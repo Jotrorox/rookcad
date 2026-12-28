@@ -1,0 +1,41 @@
+use editor as ed
+use interchange.preview as pv
+use pcb
+use os.file
+use os.temp
+use os.dir
+
+#[test]
+fn board_recovery_waits_out_drag_saves_in_route_mode_and_cleans_on_undo() {
+    var e = ed.board_window()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-pcb-drag-", &mut folder).unwrap()
+    let lock = pcb.recovery_slot(&mut e.layout.recovery, &folder, 0, false)
+    let name = e.layout.recovery.name
+    assert(pcb.load(&mut e.layout.design, "examples/layout/signal-link.kicad_pcb"))
+    ed.board_begin(&mut e)
+    var rules = e.layout.design.rules
+    rules.edge = 0.4
+    assert(pcb.set_rules(&mut e.layout.design, rules))
+    var deadline: u64 = 100
+    assert(!ed.board_recovery_tick(&mut e, 10, &mut deadline) && deadline == 100)
+    deadline = 0
+    e.layout.drag = true
+    let old = e.layout.design.map.parts[2].at
+    assert(pcb.preview_foot(&mut e.layout.design, 2, pv.xy(110.0, 75.0)))
+    assert(!ed.board_recovery_tick(&mut e, 3000000, &mut deadline) && deadline == 0 && !file.exists(&name))
+    assert(pcb.preview_foot(&mut e.layout.design, 2, old))
+    e.layout.drag = false
+    e.layout.vertex = 1
+    assert(!ed.board_recovery_tick(&mut e, 3000001, &mut deadline) && !file.exists(&name))
+    e.layout.vertex = pv.NO
+    e.layout.routing = true
+    e.layout.tool = ed.BOARD_ROUTE
+    assert(!ed.board_recovery_tick(&mut e, 3000002, &mut deadline) && file.exists(&name))
+    var restored = pcb.design()
+    assert(pcb.load(&mut restored, &name) && restored.map.parts[2].at.x == old.x && restored.rules.edge == 0.4)
+    assert(pcb.undo(&mut e.layout.design, false) && !e.layout.design.dirty)
+    assert(!ed.board_recovery_tick(&mut e, 3000003, &mut deadline) && !file.exists(&name))
+    ed.board_recovery_release(&mut e, lock)
+    dir.remove_all(&folder).unwrap()
+}

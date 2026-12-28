@@ -1,0 +1,76 @@
+use editor as ed
+use symbols as sy
+use str
+use os.file
+use os.temp
+use os.path
+use os.dir
+
+#[test]
+fn native_library_roundtrip_and_exchange_copy_keep_the_active_design() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-native-symbol-", &mut root).unwrap()
+    var dest: [u8; >..] = []
+    var copy: [u8; >..] = []
+    path.join(&mut dest, &root, "LocalParts.rooksym")
+    path.join(&mut copy, &root, "LocalParts.kicad_sym")
+    var d = ed.designer()
+    assert(ed.design_csv(&mut d, "number,name,unit\n1,IN,1\n2,OUT,1\n3,OUT,2\n4,EN,2", "Dual", true))
+    assert(ed.design_expand(&mut d, true))
+    assert(ed.design_switch(&mut d, 2, 2))
+    assert(ed.design_save(&mut d, &dest, false, sy.NEW_FILE))
+    assert(!ed.design_dirty(&d) && str.eq(&d.id, "LocalParts:Dual"))
+    ed.design_close(&mut d)
+    assert(ed.design_browse(&mut d, &dest) && ed.design_choose(&mut d))
+    assert(d.symbol.units == 2 && d.symbol.styles == 2)
+    assert(ed.design_action(&mut d, ed.SD_NO_SIM))
+    assert(ed.design_export_library(&d, &copy) && !ed.design_export_library(&d, &copy))
+    assert(ed.design_dirty(&d) && str.eq(&d.path, &dest))
+    var s = sy.empty()
+    assert(sy.load_file(&mut s, &copy, "Dual", 2, 2) && s.exclude_sim)
+    var cat = sy.catalog()
+    assert(sy.discover(&mut cat, &root) && sy.index_all(&mut cat))
+    assert(cat.libraries.len() == 1 && str.eq(&cat.libraries[0].path, &dest))
+    assert(sy.load(&mut s, &root, "LocalParts:Dual", 1, 1) && !s.exclude_sim)
+    let prior = d.expected
+    assert(ed.design_save(&mut d, &dest, true, prior))
+    assert(sy.load_file(&mut s, &dest, "Dual", 2, 2) && s.exclude_sim)
+    ed.design_undo(&mut d, false)
+    assert(!d.symbol.exclude_sim && ed.design_dirty(&d))
+    dir.remove_all(&root).unwrap()
+}
+
+fn reject_library(dest: &[u8], source: &[u8], s: &sy.Symbol) {
+    file.write_all(dest, source).unwrap()
+    var cat = sy.catalog()
+    assert(sy.discover(&mut cat, dest) && !sy.index_all(&mut cat))
+    var read = sy.empty()
+    assert(!sy.load_file(&mut read, dest, "Demo", 1, 1))
+    assert(!sy.write(dest, s, false))
+    var after: [u8; >..] = []
+    let _ = file.read_to(dest, &mut after).unwrap()
+    assert(str.eq(&after, source))
+}
+
+#[test]
+fn native_library_validates_versions_before_index_load_or_update() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-native-version-", &mut root).unwrap()
+    var dest: [u8; >..] = []
+    path.join(&mut dest, &root, "Test.ROOKSYM")
+    var s = sy.empty()
+    assert(sy.from_csv(&mut s, "number,name\n1,A\n2,B", "New", "U", 1))
+    reject_library(&dest, "(rookcad_symbol_lib (version 2) (symbol \"Demo\"))", &s)
+    reject_library(&dest, "(rookcad_symbol_lib (symbol \"Demo\"))", &s)
+    reject_library(&dest, "(rookcad_symbol_lib (version 1) (version 1) (symbol \"Demo\"))", &s)
+    reject_library(&dest, "(kicad_symbol_lib (symbol \"Demo\"))", &s)
+    var other: [u8; >..] = []
+    path.join(&mut other, &root, "Copy.kicad_sym")
+    reject_library(&other, "(rookcad_symbol_lib (version 1) (symbol \"Demo\"))", &s)
+    file.write_all(&dest, "(rookcad_symbol_lib (version 1) (extra hello) (symbol \"Demo\" (symbol \"Demo_1_1\")))").unwrap()
+    assert(sy.write(&dest, &s, false))
+    var raw: [u8; >..] = []
+    let _ = file.read_to(&dest, &mut raw).unwrap()
+    assert(str.contains(&raw, "(extra hello) (symbol \"Demo\" (symbol \"Demo_1_1\"))"))
+    dir.remove_all(&root).unwrap()
+}

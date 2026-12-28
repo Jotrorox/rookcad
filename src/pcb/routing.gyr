@@ -4,17 +4,17 @@ use interchange.preview as pv
 // immutable until the whole set of insertions and removals passes DRC.
 pub struct Routing {
     pub lines: [pv.Line; ..128], pub removed: [usize; ..16],
-    pub reason: &[u8], pub length: f64, pub other: f64,
+    pub routed: usize, pub reason: &[u8], pub length: f64, pub other: f64,
 }
 
 pub fn routing(reason: &[u8]) -> Routing {
-    Routing { lines: [], removed: [], reason: reason, length: 0.0, other: 0.0 }
+    Routing { lines: [], removed: [], routed: 0, reason: reason, length: 0.0, other: 0.0 }
 }
 
-pub fn apply_routing(d: &mut Design, r: &Routing) -> bool {
+pub fn apply_routing(d: &mut Design, r: &Routing, vias: &[pv.Contact] = &[]) -> bool {
     if r.reason.len() > 0 { return board_error(d, r.reason) }
     if r.lines.len() == 0 { return board_error(d, "Choose a destination.") }
-    replace_route(d, &r.removed, &r.lines, &[])
+    replace_route(d, &r.removed, &r.lines, vias)
 }
 
 fn route_end_error(d: &Design, start: usize, target: usize, layer: u8) -> &[u8] {
@@ -64,7 +64,7 @@ pub fn net_length(d: &Design, net: usize) -> f64 {
     var total: f64 = 0.0
     for i in 0..track_count(d) {
         let t = track(d, i)
-        if t.net == net && (t.kind == pv.FRONT || t.kind == pv.BACK || t.kind == pv.INNER) {
+        if t.net == net && (pv.copper(t.kind) || t.kind == pv.INNER) {
             total += separation(t.a, t.b).sqrt()
         }
     }
@@ -80,8 +80,8 @@ fn mid_contact(t: pv.Line, path: &Shape, other: &Shape) -> bool {
 fn detour_error(d: &Design, id: usize) -> &[u8] {
     if id >= track_count(d) || !track_editable(d, id) { return "Choose an unlocked straight track." }
     let t = track(d, id)
-    if t.net == 0 || t.net >= d.map.names.len() || near(t.a, t.b) || (t.kind != pv.FRONT && t.kind != pv.BACK) {
-        return "Choose a routed net on an outer layer."
+    if t.net == 0 || t.net >= d.map.names.len() || near(t.a, t.b) || !pv.enabled(t.kind, d.map.layers) {
+        return "Choose a routed net on an enabled copper layer."
     }
     let path = trace_shape(t)
     for p in &d.map.pads {
@@ -107,8 +107,11 @@ fn new_contact(old: pv.Line, t: pv.Line, path: &Shape, other: &Shape) -> bool {
     true
 }
 
-fn shortcut(d: &Design, id: usize, lines: &[pv.Line]) -> bool {
-    let old = track(d, id)
+fn shortcut(d: &Design, id: usize, lines: &[pv.Line], reverse: bool = false) -> bool {
+    var old = track(d, id)
+    if reverse { let a = old.a
+        old.a = old.b
+        old.b = a }
     for p in &d.map.pads {
         if p.net != old.net || !can_route(&p, old.kind) { continue }
         let pad = pad_shape(&p)

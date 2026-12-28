@@ -1,12 +1,15 @@
 # Choosing and checking footprints
 
+The [built-in parts](libraries.md) cover the included examples. You can
+also add project-specific packages and optional external libraries.
+
 Select a component and click **Browse…** beside **Footprint** in the inspector.
 For several components, select them together and choose **Browse and assign
 footprints** from **Commands**. You can also browse without a selection and
 copy a footprint ID for later use.
 
 1. Type part of a library or footprint name. For example, `0805 resistor_smd`
-   finds both the standard and hand-soldering versions. All words must match,
+   finds the included 0805 resistor. All words must match,
    in any order. ASCII case is ignored.
 2. **Symbol filter** uses the first selected component's KiCad footprint
    patterns when available. Turn it off to see alternatives. **Match pads**
@@ -19,7 +22,7 @@ copy a footprint ID for later use.
    mm. All pads sharing that electrical number light up together. Red marks
    a pad with no corresponding symbol pin. The reported outer dimensions
    include drawing strokes and courtyard lines.
-4. Choose **Assign footprint**. RookCAD reopens the file and checks the entire
+4. Choose **Assign footprint**. RookCAD reloads the package and checks the entire
    selection before editing. A locked unit or incompatible package prevents
    all changes. Undo restores all affected units together.
 
@@ -109,9 +112,9 @@ the configured mapping directory.
 
 ## Library search paths
 
-A footprint ID such as `Resistor_SMD:R_0805_2012Metric` resolves to
-`Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod`. The first matching file
-wins. RookCAD looks in the following locations in order.
+A footprint ID such as `Resistor_SMD:R_0805_2012Metric` can refer to a built-in
+part or to a file named `Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod`.
+RookCAD uses the first match in the following order.
 
 1. The project directory, then the active sheet or PCB directory. Each
    directory's `fp-lib-table` supplies aliases first, followed by its
@@ -123,7 +126,8 @@ wins. RookCAD looks in the following locations in order.
 3. The mapped-copy directory above, under the nickname `RookCAD_Mapped`.
 4. `ROOKCAD_FOOTPRINT_DIR`, `KICAD10_FOOTPRINT_DIR`,
    `KICAD9_FOOTPRINT_DIR`, `KICAD8_FOOTPRINT_DIR` and `KISYSMOD`.
-5. Standard KiCad application locations on macOS, common Linux system,
+5. The built-in footprint library.
+6. Standard KiCad application locations on macOS, common Linux system,
    Flatpak and Snap paths, and KiCad 10 under Windows Program Files.
 
 For a project-specific table and an extra library in a shell, run
@@ -156,9 +160,8 @@ alternatives. A pattern without a library prefix matches only the footprint
 name. Quote globs to keep the shell from expanding them. Omitting the SVG
 path prints package metadata. SVG output requires a new file.
 
-With libraries available, the sheet check and KiCad handoff reject missing,
-unreadable and incompatible assignments. A library-free command-line run
-reports that pad checks were skipped and can still run electrical checks.
+The sheet check and KiCad handoff reject missing, unreadable and incompatible
+assignments. The built-in library enables pad checks on a fresh installation.
 BOM export works independently.
 
 ## Interpreting a match
@@ -176,8 +179,8 @@ A match establishes numbering only. Check polarity, package dimensions,
 pitch, manufacturer pin functions and the datasheet before layout. The
 2D preview approximates graphics and custom pads. It omits text, 3D models,
 zones and manufacturing-specific clearances. Use a PCB editor for fabrication
-review. RookCAD stores footprint IDs in the schematic. Keep the corresponding
-libraries available to everyone editing the project.
+review. RookCAD stores footprint IDs in the schematic. Share any custom
+libraries with everyone editing the project.
 
 KiCad documents the [footprint file format](https://dev-docs.kicad.org/en/file-formats/sexpr-footprint/)
 and [pad and drawing syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/).

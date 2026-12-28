@@ -1,0 +1,194 @@
+use pcb
+use sexpr as sx
+use hal.host
+use storage.documents
+use os.path
+use os.file
+use str
+use collections.map
+use collections.vec
+use math.scalar64 as math
+
+const MAX_MODEL: usize = 32 * 1024 * 1024
+fn finite(p: Point) -> bool { p.x.abs() < 100000.0 && p.y.abs() < 100000.0 && p.z.abs() < 100000.0 }
+fn word(b: &[u8], i: usize) -> u32 {
+    b[i] as u32 | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+fn ieee(b: &[u8], i: usize) -> f64 {
+    let v = word(b, i)
+    host.view_as<f32, u32>(&v, host.addr_of(&v), 1)[0] as f64
+}
+fn vertex(b: &[u8], i: usize) -> Point { point(ieee(b, i), ieee(b, i + 4), ieee(b, i + 8)) }
+fn read_stl(s: &mut Scene, b: &[u8]) -> bool {
+    if b.len() >= 84 && (word(b, 80) as usize) * 50 + 84 == b.len() {
+        for i in 0..word(b, 80) as usize {
+            let at = 96 + 50 * i
+            let a = vertex(b, at)
+            let v = vertex(b, at + 12)
+            let c = vertex(b, at + 24)
+            if !finite(a) || !finite(v) || !finite(c) { return false }
+            triangle(s, CASE, COVER, a, v, c)
+        }
+        return true
+    }
+    if !str.starts_with(str.trim(b), "solid") { return false }
+    var lines = str.lines(b)
+    var tri: [Point; ..3] = []
+    while let Some(row) = lines.next() {
+        var fields = str.fields(row)
+        if !str.eq(fields.next().unwrap_or(""), "vertex") { continue }
+        let p = point(str.parse_f64(fields.next().unwrap_or("")).unwrap_or(100001.0),
+            str.parse_f64(fields.next().unwrap_or("")).unwrap_or(100001.0),
+            str.parse_f64(fields.next().unwrap_or("")).unwrap_or(100001.0))
+        if !finite(p) { return false }
+        tri.push(p).unwrap()
+        if tri.len() == 3 { triangle(s, CASE, COVER, tri[0], tri[1], tri[2])
+            tri.clear() }
+    }
+    tri.len() == 0
+}
+
+// Resolve a bounded Part 21 entity table in two passes so forward references
+// are legal. POLY_LOOP is the faceted form. EDGE_LOOP uses directed start
+// vertices and therefore chords for curved B-rep edges.
+type Records = [map.Slot<u32, &[u8]>; >..]
+fn references(row: &[u8]) -> [u32; ..256] {
+    var refs: [u32; ..256] = []
+    var i: usize = 0
+    while i < row.len() {
+        let c = row[i]
+        i += 1
+        if c != b'#' { continue }
+        let start = i
+        while i < row.len() && row[i] >= 48 && row[i] <= 57 { i += 1 }
+        if refs.push(str.parse_u32(&row[start..i]).unwrap_or(0)).is_none() { return [] }
+    }
+    refs
+}
+fn entity(r: &Records, key: u32) -> &[u8] { map.get(r, key).unwrap_or("") }
+fn ref_at(row: &[u8], i: usize) -> u32 {
+    let refs = references(row)
+    if i < refs.len() { refs[i] } else { 0 }
+}
+fn step_point(r: &Records, idx: u32, edge: bool) -> Option<Point> {
+    var node = entity(r, idx)
+    if edge {
+        if !str.starts_with(node, "ORIENTED_EDGE") { return None }
+        let curve = entity(r, ref_at(node, 0))
+        if !str.starts_with(curve, "EDGE_CURVE") { return None }
+        let v = entity(r, ref_at(curve, if str.contains(node, ".F.") { 1 } else { 0 }))
+        node = entity(r, ref_at(v, 0))
+    }
+    if !str.starts_with(node, "CARTESIAN_POINT") { return None }
+    let start = match str.rfind(node, b'(') { Some(j) => j + 1, None => return None }
+    let stop = match str.find_from(node, b')', start) { Some(j) => j, None => return None }
+    var values = str.split(&node[start..stop], b',')
+    var xyz: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        let text = str.trim(values.next().unwrap_or(""))
+        xyz[i] = match str.parse_f64(text) { Some(v) => v, None => return None }
+    }
+    let v = point(xyz[0], xyz[1], xyz[2])
+    if finite(v) { Some(v) } else { None }
+}
+
+fn read_step(s: &mut Scene, b: &[u8]) -> bool {
+    if !str.contains(b, "ISO-10303-21") || str.contains(b, "CONVERSION_BASED_UNIT") ||
+        str.contains(b, "SI_UNIT($,.METRE.)") { return false }
+    let start = match str.find_str(b, "DATA;") { Some(v) => v + 5, None => return false }
+    var rows = str.split(&b[start..b.len()], b';')
+    var table: Records = []
+    var loops: [u32; >..] = []
+    while let Some(row) = rows.next() {
+        let line = str.trim(row)
+        if !str.starts_with(line, "#") { continue }
+        let at = match str.find(line, b'=') { Some(v) => v, None => return false }
+        let id = str.parse_u32(str.trim(&line[1..at])).unwrap_or(0)
+        let item = str.trim(&line[at + 1..line.len()])
+        if id == 0 || map.len(&table) >= 300000 || map.insert(&mut table, id, item).is_some() { return false }
+        if str.starts_with(item, "POLY_LOOP") || str.starts_with(item, "EDGE_LOOP") { loops.push(id) }
+        if str.starts_with(item, "CYLINDRICAL_SURFACE") || str.starts_with(item, "B_SPLINE") ||
+            str.starts_with(item, "CIRCLE") || str.starts_with(item, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
+            s.reduced = true
+        }
+    }
+    for id in &loops {
+        let row = entity(&table, id)
+        let edge = str.starts_with(row, "EDGE_LOOP")
+        let indices = references(row)
+        var loop_points: [Point; ..256] = []
+        for ix in &indices {
+            let q = match step_point(&table, ix, edge) { Some(p) => p, None => return false }
+            loop_points.push(q).unwrap()
+        }
+        if !polygon(s, CASE, COVER, &loop_points) { s.reduced = true }
+    }
+    true
+}
+
+fn read_model(s: &mut Scene, file_name: &[u8]) -> bool {
+    let ext = path.ext(file_name)
+    let step = str.eq_ignore_case(ext, "step") || str.eq_ignore_case(ext, "stp")
+    if !step && !str.eq_ignore_case(ext, "stl") { return false }
+    var data: [u8; >..] = []
+    if !file.is_file(file_name) || !documents.read_bytes(&mut data, file_name, MAX_MODEL) { return false }
+    let ok = if step { read_step(s, &data) } else { read_stl(s, &data) }
+    ok && !s.partial && s.faces.len() > 0
+}
+
+fn triple(t: &sx.Tree, node: usize, key: &[u8], d: f64) -> Point {
+    let coords = sx.child(t, sx.child(t, node, key), "xyz")
+    point(sx.number(t, coords, 1).unwrap_or(d), sx.number(t, coords, 2).unwrap_or(d), sx.number(t, coords, 3).unwrap_or(d))
+}
+fn rotate_pair(x: f64, y: f64, deg: f64) -> (f64, f64) {
+    let (sn, cs) = math.sincos_f64(-deg * math.PI_F64 / 180.0)
+    (x * cs - y * sn, y * cs + x * sn)
+}
+fn to_board(q: Point, axis: Axes, scale: Point, rot: Point, offset: Point) -> Point {
+    let (y, z) = rotate_pair(q.y * scale.y, q.z * scale.z, rot.x)
+    let (w, x) = rotate_pair(z, q.x * scale.x, rot.y)
+    let (u, v) = rotate_pair(x, y, rot.z)
+    local(axis, u + offset.x, -v - offset.y, w + offset.z)
+}
+fn linked_model(s: &mut Scene, d: &pcb.Design, id: usize, t: &sx.Tree, node: usize) -> bool {
+    let original = sx.arg(t, node, 1)
+    let name = if str.starts_with(original, "${KIPRJMOD}/") { &original[12..original.len()] } else { original }
+    // Standard library placeholders are fulfilled by built-in packages.
+    if str.starts_with(name, "${KICAD") { return true }
+    if name.len() == 0 || name.len() > 2048 || str.find(name, 0).is_some() { return false }
+    var file_name: [u8; >..] = []
+    path.join(&mut file_name, path.dirname(&d.path), name)
+    var model = scene()
+    if !read_model(&mut model, &file_name) { return false }
+    let scale = triple(t, node, "scale", 1.0)
+    let rot = triple(t, node, "rotate", 0.0)
+    let offset = triple(t, node, "offset", 0.0)
+    if !finite(scale) || !finite(rot) || !finite(offset) || scale.x * scale.y * scale.z == 0.0 { return false }
+    let p = &d.map.parts[id]
+    let axis = axes(p.at, p.angle * math.PI_F64 / 180.0, p.back, d.map.thickness)
+    let start = s.faces.len()
+    for face in &model.faces {
+        let a = to_board(face.a, axis, scale, rot, offset)
+        let b = to_board(face.b, axis, scale, rot, offset)
+        let c = to_board(face.c, axis, scale, rot, offset)
+        if !finite(a) || !finite(b) || !finite(c) { vec.truncate(&mut s.faces, start)
+            return false }
+        triangle(s, id, MODEL, a, b, c)
+    }
+    if model.reduced { s.reduced = true }
+    true
+}
+
+// Import atomically. A malformed replacement leaves the current enclosure
+// visible. Enclosure coordinates share board X/Y and the rear Z datum.
+pub fn enclosure(s: &mut Scene, file_name: &[u8]) -> bool {
+    var model = scene()
+    if file_name.len() > 0 && !read_model(&mut model, file_name) { return false }
+    if s.shell + model.faces.len() > MAX_TRIANGLES || !s.faces.try_reserve(model.faces.len()) { return false }
+    vec.truncate(&mut s.faces, s.shell)
+    s.wall = span(&model.faces)
+    vec.append(&mut s.faces, &model.faces)
+    if model.reduced { s.reduced = true }
+    s.revision += 1
+    true
+}

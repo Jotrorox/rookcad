@@ -1,0 +1,118 @@
+use str
+
+// A line carries a layer identifier, not a bit mask. Preserve the two
+// outer identifiers and the legacy unknown-layer sentinel in old callers.
+pub fn inner(n: u8) -> u8 { if n > 0 && n <= 30 { DELETED + n } else { INNER } }
+
+pub fn copper(layer: u8) -> bool {
+    layer == FRONT || layer == BACK || (layer > DELETED && layer <= DELETED + 30)
+}
+
+pub fn enabled(layer: u8, count: u8) -> bool {
+    count >= 2 && count <= 32 && (layer == FRONT || layer == BACK ||
+        (layer > DELETED && layer <= DELETED + count - 2))
+}
+
+pub fn layer_at(index: u8, count: u8) -> u8 {
+    if index >= count { INNER } else if index == 0 { FRONT }
+    else if index + 1 == count { BACK } else { inner(index) }
+}
+
+pub fn layer_index(layer: u8, count: u8) -> u8 {
+    if !enabled(layer, count) { count }
+    else if layer == FRONT { 0 } else if layer == BACK { count - 1 } else { layer - DELETED }
+}
+
+pub fn next_layer(layer: u8, count: u8, reverse: bool = false) -> u8 {
+    if !enabled(layer, count) { return FRONT }
+    let i = layer_index(layer, count)
+    layer_at((i + if reverse { count - 1 } else { 1 }) % count, count)
+}
+
+pub fn layer_name(layer: u8) -> &[u8] {
+    let names: [&[u8]; 32] = ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu",
+        "In7.Cu", "In8.Cu", "In9.Cu", "In10.Cu", "In11.Cu", "In12.Cu", "In13.Cu", "In14.Cu",
+        "In15.Cu", "In16.Cu", "In17.Cu", "In18.Cu", "In19.Cu", "In20.Cu", "In21.Cu", "In22.Cu",
+        "In23.Cu", "In24.Cu", "In25.Cu", "In26.Cu", "In27.Cu", "In28.Cu", "In29.Cu", "In30.Cu", "B.Cu"]
+    if !copper(layer) { return "" }
+    names[layer_index(layer, 32) as usize]
+}
+
+pub fn layer_id(name: &[u8]) -> u8 {
+    if str.eq(name, "F.Cu") { return FRONT }
+    if str.eq(name, "B.Cu") { return BACK }
+    let n = name.len()
+    if (n != 6 && n != 7) || !str.starts_with(name, "In") || !str.ends_with(name, ".Cu") { return INNER }
+    if name[2] == b'0' { return INNER }
+    var number: u8 = 0
+    for i in 2..n - 3 {
+        if name[i] < b'0' || name[i] > b'9' { return INNER }
+        number = number * 10 + (name[i] - b'0')
+    }
+    inner(number)
+}
+
+// Bits 0 and 1 are F.Cu and B.Cu, followed by In1.Cu through In30.Cu.
+// The through mask covers future inner layers if the stack grows.
+pub fn layer_mask(layer: u8) -> u32 {
+    if layer == FRONT || layer == BACK { return layer as u32 }
+    if !copper(layer) { return 0 }
+    (1 as u32) << (layer - DELETED + 1) as u32
+}
+
+pub fn contact_mask(p: &Contact) -> u32 {
+    if p.foot != NO {
+        if p.drill_x > 0.0 { return 0xFFFFFFFF }
+        return if p.back { 2 } else { 1 }
+    }
+    let a = layer_index(p.start_layer, 32)
+    let b = layer_index(p.end_layer, 32)
+    if a >= 32 || b >= 32 || a == b { return 0 }
+    let lo = a.min(b)
+    let hi = a.max(b)
+    if lo == 0 && hi == 31 { return 0xFFFFFFFF }
+    let first = lo.max(1) + 1
+    let past = hi.min(30) + 2
+    var mask = (((1 as u64) << past as u32) - ((1 as u64) << first as u32)) as u32
+    if lo == 0 { mask |= 1 }
+    if hi == 31 { mask |= 2 }
+    mask
+}
+
+// Retain the imported stack as a baseline for undo. Changing the layer
+// count builds a symmetric FR4 stack. A thickness-only edit scales the
+// existing dielectric while keeping foil and mask gauges.
+pub struct Stack {
+    pub count: u8, pub thickness: f64, pub fixed: bool, pub explicit: bool,
+    pub foils: [f64; 32], pub gaps: [f64; 31], pub mask: f64,
+}
+
+pub fn standard_stack() -> Stack {
+    Stack { count: 2, thickness: 1.6, fixed: false, explicit: false,
+        foils: [0.035; 32], gaps: [0.0; 31], mask: 0.02 }
+}
+
+pub fn copper_thickness(m: &BoardMap, layer: u8) -> f64 {
+    if !enabled(layer, m.layers) { return 0.0 }
+    m.stack.foils[layer_index(layer, 32) as usize]
+}
+
+fn dielectric_budget(m: &BoardMap, count: u8, thickness: f64) -> f64 {
+    var total = thickness - m.stack.mask
+    for i in 0..count as usize { total -= m.stack.foils[layer_index(layer_at(i as u8, count), 32) as usize] }
+    total
+}
+
+pub fn stack_fits(m: &BoardMap, count: u8, thickness: f64) -> bool {
+    count >= 2 && count <= 32 && dielectric_budget(m, count, thickness) >= (count - 1) as f64 * 0.01
+}
+
+pub fn dielectric_thickness(m: &BoardMap, index: u8) -> f64 {
+    if index >= m.layers - 1 { return 0.0 }
+    let space = dielectric_budget(m, m.layers, m.thickness)
+    if m.stack.explicit && m.stack.count == m.layers {
+        let before = dielectric_budget(m, m.layers, m.stack.thickness)
+        if before > 0.0 { return m.stack.gaps[index as usize] * space / before }
+    }
+    space / (m.layers - 1) as f64
+}

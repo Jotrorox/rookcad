@@ -1,0 +1,163 @@
+use circuit as c
+use interchange as ix
+use interchange.preview as pv
+use os.file
+use os.dir
+use os.temp
+use str
+use handoff
+use hierarchy as h
+use os.env
+use footprints as fp
+
+fn sync_destination(root: &[u8], name: &[u8]) -> [u8; ..2048] {
+    var path: [u8; ..2048] = []
+    path.extend(root)
+    path.extend("/")
+    path.extend(name)
+    path
+}
+
+#[test]
+fn sync_mixed_choices_preserve_ids_and_reject_existing_or_stale_destinations() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-mixed-", &mut root).unwrap()
+    let out = sync_destination(&root, "revised.rookpcb")
+    let again = sync_destination(&root, "new.rookpcb")
+    let sch = "examples/exchange/divider.kicad_sch"
+    let pcb = "examples/exchange/divider.kicad_pcb"
+    var p = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.read(&mut s, sch, &mut r) && ix.compare(&mut p, &s, pcb))
+    assert(p.matched == 3 && p.conflicts == 0 && p.changes.len() == 4)
+    var choices: [u8; >..] = []
+    var part = c.NONE
+    for v in &p.changes {
+        if v.kind == ix.VALUE && v.back {
+            choices.push(pv.USE_BOARD)
+            part = v.part
+        } else {
+            assert(v.forward)
+            choices.push(pv.USE_SHEET)
+        }
+    }
+    assert(part < s.parts.len() && ix.placement_for(&p, part) < p.board.placements.len())
+    let old = s.parts[part].value
+    let uuid = p.board.placements[ix.placement_for(&p, part)].uuid
+    assert(!ix.resolve_report(&mut p, &mut s, &choices, pcb, "", &mut r))
+    assert(str.eq(&old, &s.parts[part].value))
+    assert(ix.resolve_report(&mut p, &mut s, &choices, &out, "", &mut r))
+    assert(!str.eq(&old, &s.parts[part].value))
+    assert(!ix.resolve_report(&mut p, &mut s, &choices, &again, "", &mut r) && !file.exists(&again))
+    assert(ix.compare(&mut p, &s, &out) && p.changes.len() == 0 && p.matched == 3)
+    assert(str.eq(&p.board.placements[ix.placement_for(&p, part)].uuid, &uuid))
+    s.parts[part].value = old
+    assert(ix.compare(&mut p, &s, &out) && p.changes.len() >= 1)
+    file.write_all(&out, "Truncated layout").unwrap()
+    assert(!ix.resolve_report(&mut p, &mut s, &[pv.USE_BOARD], "", "", &mut r))
+    assert(str.eq(&old, &s.parts[part].value))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn sync_invalid_links_and_orphans_require_explicit_validated_repairs() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-repair-", &mut root).unwrap()
+    let file_name = sync_destination(&root, "source.kicad_pcb")
+    let out = sync_destination(&root, "repaired.rookpcb")
+    var s = c.empty()
+    s.parts.push(c.make_part(23, c.RES, 1, c.pt(0, 0)))
+    var p = ix.plan()
+    var r = ix.report()
+    let roots = fp.roots()
+    for valid in [false, true] {
+        var data: [u8; >..] = []
+        data.extend("(kicad_pcb(version 20260206)(footprint \"Lib:A\" (layer \"F.Cu\")(at 20 30)(property \"Reference\" \"R1\")")
+        data.extend("(path \"/99999999-1111-2222-3333-444444444444\")(pad \"1\" smd rect)")
+        data.extend(if valid { "(pad \"2\" smd rect))" } else { "(pad \"5\" smd rect))" })
+        data.extend("(footprint \"Lib:Extra\"(layer \"B.Cu\")(at 30 40)(property \"Reference\" \"H1\")(attr through_hole)))")
+        file.write_all(&file_name, &data).unwrap()
+        assert(ix.compare_with(&mut p, &s, &file_name, &roots))
+        assert(p.conflicts == 2 && p.changes.len() == 2 && p.matched == 0)
+        assert(ix.repair_choice(&p.changes[0]) == pv.RECONNECT && ix.repair_choice(&p.changes[1]) == pv.BOARD_ONLY)
+        assert(!ix.forward(&p, &s, &out))
+        assert(!ix.resolve_report(&mut p, &mut s, &[pv.USE_SHEET, pv.BOARD_ONLY], &out, "", &mut r))
+        assert(!ix.resolve_report(&mut p, &mut s, &[pv.DEFER, pv.DEFER], &out, "", &mut r))
+        assert(ix.resolve_report(&mut p, &mut s, &[pv.RECONNECT, pv.BOARD_ONLY], &out, "", &mut r) == valid)
+        assert(file.exists(&out) == valid)
+    }
+    assert(ix.compare_with(&mut p, &s, &out, &roots) && p.matched == 1)
+    assert(str.eq(&p.board.placements[0].symbol, &handoff.symbol_uuid(s.project, &s.parts[0])))
+    assert(p.board.placements[1].board_only && p.board.placements[1].back)
+    assert(c.same(p.board.placements[1].at, c.nm(30000000, 40000000)))
+    for v in &p.changes { assert(v.kind != ix.ORPHAN && v.kind != ix.WRONG_LINK) }
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn sync_create_native_then_revise_and_reopen_without_external_tools() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-local-", &mut root).unwrap()
+    let source = sync_destination(&root, "sheet.rooksch")
+    let out = sync_destination(&root, "layout.rookpcb")
+    let revised = sync_destination(&root, "layout2.rookpcb")
+    var s = c.empty()
+    var part = c.make_part(23, c.RES, 1, c.pt(0, 0))
+    part.footprint.clear()
+    part.footprint.extend("Resistor_SMD:R_0603_1608Metric")
+    s.parts.push(part)
+    var p = ix.plan()
+    assert(ix.create_plan(&mut p, &s, &source) && p.changes.len() == 1 && p.conflicts == 0)
+    assert(ix.forward(&p, &s, &out))
+    assert(ix.compare_document(&mut p, &s, &out, &source) && p.matched == 1 && p.changes.len() == 0)
+    let id = p.board.placements[0].uuid
+    s.parts[0].number = 33
+    assert(ix.compare_document(&mut p, &s, &out, &source) && p.matched == 1 && p.changes.len() > 0)
+    assert(ix.forward(&p, &s, &revised))
+    assert(ix.compare_document(&mut p, &s, &revised, &source) && p.changes.len() == 0)
+    assert(str.eq(&p.board.placements[0].uuid, &id))
+    assert(ix.probe(&p, &s, "R33.1").unwrap().part == 0)
+    assert(ix.probe_selection(&p, &s, &id, "R1", "1").unwrap().part == 0)
+    assert(ix.probe_selection(&p, &s, "", "R1", "1").is_none())
+    assert(ix.probe_selection(&p, &s, "", "R33", "1").unwrap().part == 0)
+    assert(ix.probe_selection(&p, &s, &id, "R33", "4").is_none())
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn sync_repeated_channels_keep_independent_placement_and_instance_overrides() {
+    env.set("ROOKCAD_BUILTINS_ONLY", "1").unwrap()
+    var root: [u8; >..] = []
+    temp.create_dir("rook-sync-channels-", &mut root).unwrap()
+    let source = "examples/hierarchy/blocks.rookpro"
+    let revised = sync_destination(&root, "changed.rookpro")
+    let target = sync_destination(&root, "resolved.rookpro")
+    let pcb = sync_destination(&root, "base.rookpcb")
+    let out = sync_destination(&root, "next.rookpcb")
+    var design = h.empty()
+    var p = ix.plan()
+    var s = c.empty()
+    var r = ix.report()
+    assert(ix.project_plan(&mut p, &mut s, source, "") && ix.forward(&p, &s, &pcb))
+    assert(h.load(&mut design, source))
+    assert(h.set_field(&mut design, 2, "R1", "Value", "4k7") && h.set_field(&mut design, 2, "R1", "DNP", "true"))
+    assert(h.write(&design, &revised))
+    assert(ix.project_plan(&mut p, &mut s, &revised, &pcb) && p.changes.len() == 2)
+    let one = ix.probe(&p, &s, "R101.1").unwrap()
+    let two = ix.probe(&p, &s, "R201.1").unwrap()
+    let origin = h.board_origin(&p.sources, two.part).unwrap()
+    assert(ix.probe_selection(&p, &s, &two.uuid, "R101", "1").unwrap().part == two.part)
+    assert(ix.project_selection(&p, "headers/filter2", origin.uid) == two.part)
+    assert(ix.project_selection(&p, "headers/filter1", origin.uid) == one.part)
+    var choices: [u8; >..] = []
+    for v in &p.changes { choices.push(if v.kind == ix.VALUE { pv.USE_SHEET } else { pv.USE_BOARD }) }
+    assert(ix.resolve_report(&mut p, &mut s, &choices, &out, &target, &mut r))
+    assert(ix.project_plan(&mut p, &mut s, &target, &out) && p.changes.len() == 0)
+    let a = ix.probe(&p, &s, "R101.1").unwrap()
+    let b = ix.probe(&p, &s, "R201.1").unwrap()
+    assert(str.eq(&a.uuid, &one.uuid) && str.eq(&b.uuid, &two.uuid))
+    assert(str.eq(&s.parts[a.part].value, "1k") && str.eq(&s.parts[b.part].value, "4k7") && !s.parts[b.part].dnp)
+    dir.remove_all(&root).unwrap()
+    env.unset("ROOKCAD_BUILTINS_ONLY").unwrap()
+}

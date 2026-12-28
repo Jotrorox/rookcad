@@ -11,7 +11,8 @@ distinct symbols you placed, newest first. Cancelling placement leaves the
 list unchanged. Use Tab in the sidebar search to cycle through **All**,
 **Favorites** and **Recent**. The search applies to the current list.
 
-Click **KiCad…** in the sidebar for the full library browser. Click the
+Click **More…** in the sidebar or press **Shift+A** for the full library
+browser, including the [built-in RookCAD library](libraries.md). Click the
 magnifying glass beside a library result to preview that specific part.
 Clicking the name places single-unit symbols directly. The browser lists
 include only symbols from the loaded libraries. Cmd+D toggles the star
@@ -24,9 +25,9 @@ Searches accept abbreviations of at least three characters in order.
 Try `rstr` for Resistor in the sidebar or `stm405` for STM32F405 in
 the library browser. Literal matches appear first in the library browser.
 
-1. Choose **Browse KiCad symbol libraries**. Type a few words from the library,
-   symbol name, description, keywords or footprint. Try `74xx 7400` or
-   `opamp dual`. Results appear as each library finishes indexing.
+1. Choose **Browse symbol libraries**. Type a few words from the library,
+   symbol name, description, keywords or footprint. Try `RookCAD USB` or
+   `SPI flash`. Results appear as each library finishes indexing.
 2. Select a result with Up and Down. Use Left and Right for the unit and
    Cmd+Left or Cmd+Right for the body style. Check the preview and pin count.
    Click **Footprint** or press Cmd+P to inspect the default package. Scroll
@@ -40,8 +41,9 @@ the library browser. Literal matches appear first in the library browser.
    placed component. Select a pin and step through its alternatives with Left
    and Right. Each alternative has its own name, electrical type and shape.
 
-Use **Load custom symbol library or table** for a local `.kicad_sym` or
-`sym-lib-table`. You can also drop a library onto the schematic. Choose
+Use **Load custom symbol library or table** for a local `.rooksym` file.
+You can also drop a library onto the schematic. The browser accepts
+`.kicad_sym` and `sym-lib-table` files for interchange. Choose
 **Refresh symbol libraries** after editing library files outside RookCAD.
 The browser checks a library's size and modification time when loading the
 selected drawing. A stale preview cannot be opened for editing.
@@ -49,7 +51,10 @@ selected drawing. A stale preview cannot be opened for editing.
 RookCAD looks in `ROOKCAD_SYMBOL_PATH` first. Supply a list of library files,
 directories or tables separated by `:` on Unix or `;` on Windows. The first
 registration of a nickname wins. Directories are scanned one level deep.
-RookCAD then checks `ROOKCAD_SYMBOL_DIR`, KiCad's `KICAD10_SYMBOL_DIR`,
+When a directory contains both `Gates.rooksym` and `Gates.kicad_sym`, the
+browser uses `Gates.rooksym`. Open the other file directly to use that copy.
+RookCAD then checks `ROOKCAD_SYMBOL_DIR`, the built-in `RookCAD` library,
+KiCad's `KICAD10_SYMBOL_DIR`,
 `KICAD9_SYMBOL_DIR`, `KICAD8_SYMBOL_DIR` and `KICAD_SYMBOL_DIR`, followed by
 common installation directories. Enabled KiCad entries in a library table can
 use relative paths, `${KIPRJMOD}` and configured KiCad symbol directory variables.
@@ -57,7 +62,7 @@ use relative paths, `${KIPRJMOD}` and configured KiCad symbol directory variable
 ## Edit a drawing
 
 Choose **Symbol editor** for a new design or to resume a draft after placement.
-**Open KiCad symbol library** loads the complete component, including other
+**Open symbol library** loads the complete component, including other
 units and drawing styles. **Edit selected symbol** starts with a copy of the
 selected component and any other cached units of the same package on the
 sheet. Open the source library when you need unplaced units or alternate
@@ -130,7 +135,7 @@ spreadsheet so it retains leading zeroes. A complete table uses these columns.
 | Column | Meaning |
 | --- | --- |
 | `number` | Physical pad identifier, unique within a unit. A stacked group such as `"[1,2,4-6]"` expands to coincident pads. |
-| `name` | Display name. Use `~` for an unnamed KiCad pin. |
+| `name` | Display name. Use `~` for an unnamed pin. |
 | `type` | `passive`, `input`, `output`, `power_in`, `power_out`, `bidirectional`, `tri_state`, `open_collector`, `open_emitter`, `unspecified`, `free` or `no_connect`. |
 | `side` | L, R, T or B. Omit for alternating left and right. Row order controls spacing at 2.54 mm pitch. |
 | `unit` | One-based unit number. Use zero for a common pin on all units. |
@@ -152,11 +157,17 @@ drawing intact and reports the failing row.
 
 ## Save or use the result
 
-- **Save** writes the complete symbol to a KiCad library. **Save as** can
-  create a new library or add a definition to an existing one. Changing the
+- **Save** writes all units and styles. New libraries default to `.rooksym`.
+  RookCAD identifies the native format by its `(rookcad_symbol_lib (version 1) …)`
+  root and rejects unknown versions. Existing libraries keep their format.
+  **Save as** can create a library or add to an existing one. Changing the
   symbol name keeps the old definition. RookCAD asks before replacing another
   definition with a matching name. If the file changed on disk, reopen it or
   save to a new location.
+- To share the active design on macOS, choose **KiCad → Export Symbol Library…**
+  and select a new `.kicad_sym` file. The editor keeps its current library,
+  unsaved changes and undo history. On any platform, use **Save as** with
+  a `.kicad_sym` filename to switch the editor to that file.
 - **Place copy** starts placing the displayed unit on the sheet and keeps the
   draft available through **Symbol editor**. **Apply** updates the original
   selection if its identity and connections are still compatible. Neither
@@ -166,7 +177,7 @@ drawing intact and reports the failing row.
   them. Closing a dirty draft asks before discarding it.
 
 A library update preserves unrelated entries. A properties-only edit keeps
-the original drawing records. When possible, unchanged KiCad primitives,
+the original drawing records. When possible, unchanged drawing primitives,
 property positioning and pin styling survive an in-place drawing edit. New
 or modified outlines are saved as native rectangles, circles or arcs when
 they can be reconstructed exactly. Other paths are saved as polylines. The
@@ -189,13 +200,13 @@ These examples assume `rookcad` is on the executable search path. The file
 require new destination paths.
 
 ```sh
-rookcad --symbols "dual opamp"
-rookcad --symbols "Gate" ./sym-lib-table
-rookcad --symbol 74xx:7400 2 1
-rookcad --symbol-pins 74xx:7400 pins.csv 2 1
-rookcad --build-symbol gates.csv Gates U Local.kicad_sym
-ROOKCAD_SYMBOL_PATH=./Local.kicad_sym rookcad --place-symbol - gates.rooksch Local:Gates 50.8 25.4 1 1
-ROOKCAD_SYMBOL_PATH=./Local.kicad_sym rookcad --update-symbol gates.rooksch revised.rooksch U1 Local:Gates 1 1
+rookcad --symbols "SPI flash"
+rookcad --symbol RookCAD:STM32F405RGTx
+rookcad --symbol-pins RookCAD:W25Q32JVSS pins.csv
+rookcad --build-symbol gates.csv Gates U Local.rooksym
+rookcad --symbols "Gate" ./Local.rooksym
+ROOKCAD_SYMBOL_PATH=./Local.rooksym rookcad --place-symbol - gates.rooksch Local:Gates 50.8 25.4 1 1
+ROOKCAD_SYMBOL_PATH=./Local.rooksym rookcad --update-symbol gates.rooksch revised.rooksch U1 Local:Gates 1 1
 ```
 
 The optional last two numbers select unit and style, starting at 1.
@@ -203,6 +214,7 @@ Placement coordinates are in millimetres. A dash in place of an input
 schematic starts an empty sheet. Pin coordinates printed by `--symbol`
 are integer nanometres.
 
+For interchange, use a new `.kicad_sym` output filename with `--build-symbol`.
 See KiCad's [symbol library file format](https://dev-docs.kicad.org/en/file-formats/sexpr-symbol-lib/)
 and [S-expression conventions](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/)
-for the native records behind these controls.
+for details of the exchange format.

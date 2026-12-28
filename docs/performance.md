@@ -28,6 +28,14 @@ Its 24,576 pads, 49,136 trace segments, 12,288 body lines, four edges and
 the initial DRC finishes without skipped pairs or local violations and that
 the ratsnest contains the expected seven connections per package.
 
+The offscreen replay times opening this in-memory board, increasing its
+clearance by 0.01 mm and undoing the rule edit. It reports the time spent
+in each input operation, the slowest worker poll, the elapsed time until
+publication and the number of records transferred. This probe waits 1 ms
+between polls. The desktop requests a wakeup within 1 ms while feeding the
+worker and within 8 ms during calculation. The check runs on a worker
+thread. Both rule changes send only the request header.
+
 Each phase warms up for 24 frames, then measures 240 at 2560 × 1440.
 A pan shifts the camera one pixel per frame while moving the pointer.
 The detail view uses 36 pixels/mm. The drag moves the central package and
@@ -38,6 +46,95 @@ CPU encoding includes input, route planning and drawing. Completion adds
 a blocking GPU finish. The 8.33 ms threshold measures the time to process
 one sample. Presentation, OS input dispatch, commits and post-edit checks
 are outside those frame timings.
+
+The optional window replay uses the same four gestures with vsync. Run
+`.gyr/bench-pcb --window` or add `--fastest --fullscreen` for the fastest
+screen on macOS and borderless fullscreen. The output includes drawable
+size, scale, presents per second and gaps over 8.33 and 12.5 ms. Resizing
+the window, closing it or pressing Escape ends the replay. The intervals
+measure successive returns from presentation. Measuring scanout and
+physical input-to-pixel latency requires external capture.
+
+### Latest release replay
+
+The [27 December release replay](measurements/pcb-release-replay.txt)
+used Metal on an Apple M5. It included the background checker and
+footprint courtyard checks. The one-minute load averages at launch
+were 38.86 offscreen and 37.43 with a window. Other builds were active.
+The fastest display reported 144 Hz. Vsync was on at 2560 × 1382, 1×.
+
+| Phase | Presents/s | p95 interval, ms | Worst interval, ms | Over 8.33 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Overview pan | 140.47 | 7.685 | 41.727 | 5 / 240 |
+| Detail pan | 144.02 | 7.395 | 7.765 | 0 / 240 |
+| Detail drag | 144.01 | 7.360 | 8.329 | 0 / 240 |
+| Route preview | 144.02 | 7.442 | 7.772 | 0 / 240 |
+
+955 of 960 presentation intervals met the 8.33 ms budget. Two exceeded
+12.5 ms. Overview panning still needs work for sustained 120 Hz.
+Offscreen, all 960 inputs took 0.320 ms or less. Through CPU encoding,
+16 samples exceeded 8.33 ms. Through blocking GPU completion, 83
+exceeded that limit. The initial board check completed in 89.261 ms.
+Updating clearance took 0.008 ms on the input thread and the result
+arrived in 54.083 ms without retransmitting board geometry.
+
+### Earlier PCB diagnostic under load
+
+The [offscreen release replay](measurements/pcb-async.txt) on 27 December
+2026 used Metal on an Apple M5, macOS arm64. The one-minute load average
+was 73.61 at launch. Other builds and tests were active. The run is a
+diagnostic under contention. Differences in host load prevent a controlled
+comparison with earlier builds.
+
+All 960 pointer events took less than 8.33 ms. The longest took 6.799 ms.
+Of those same samples, 87 ran over budget through CPU encoding and **179
+ran over budget through blocking GPU completion**. The counts are
+cumulative. The UI dropped no quads. This replay missed the sustained
+120 Hz target.
+
+| Phase | Input p95, ms | Completion p50, ms | p95, ms | p99, ms | Max, ms | Over 8.33 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Overview pan | 0.056 | 6.034 | 42.714 | 83.251 | 114.165 | 80 / 240 |
+| Detail pan | 0.245 | 5.428 | 34.360 | 92.327 | 127.380 | 65 / 240 |
+| Detail drag | 0.003 | 3.397 | 14.653 | 27.531 | 47.247 | 23 / 240 |
+| Route preview | 0.007 | 3.844 | 7.658 | 24.532 | 34.665 | 11 / 240 |
+
+The worker completed all three checks with zero local violations and
+the expected airwires. Input times exclude file loading. Elapsed times
+include scheduling, transfer, calculation and publication.
+
+| Operation | Input, ms | Slowest poll, ms | Elapsed, ms | Records sent |
+| --- | ---: | ---: | ---: | ---: |
+| Open generated board | 4.360 | 1.290 | 410.771 | 89,076 |
+| Increase clearance | 0.006 | 0.221 | 577.664 | 0 |
+| Undo | 1.090 | 0.122 | 309.372 | 0 |
+
+### Earlier window presentation under load
+
+The [two window replays](measurements/pcb-window.txt) used the same
+release benchmark with vsync. The default 2560 × 1440 drawable at 2× scale
+ran at 59.50 to 60.01 presents per second. The fastest connected screen
+reported a 144 Hz maximum. With `--window --fastest`, the 2560 × 1382
+drawable at 1× scale produced these results.
+
+| Phase | Presents/s | p95 interval, ms | Over 8.33 ms | Over 12.5 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Overview pan | 139.70 | 8.843 | 26 / 240 | 3 / 240 |
+| Detail pan | 143.77 | 9.093 | 26 / 240 | 2 / 240 |
+| Detail drag | 142.89 | 8.851 | 22 / 240 | 3 / 240 |
+| Route preview | 144.08 | 9.078 | 17 / 240 | 2 / 240 |
+
+Each phase averaged over 120 presents per second on the faster display.
+91 of 960 intervals exceeded 8.33 ms, including 10 above 12.5 ms.
+This run does not establish a steady 120 Hz cadence. The one-minute load
+averages were 250.22 and 197.24 at launch. Repeat both runs on an idle
+system before using them to compare changes.
+
+### Prior PCB measurements
+
+These logs predate the background checker and GPU grid. They are retained
+for comparison. Current offscreen and presentation timings need separate
+runs on a quiet machine.
 
 On 27 December 2026 the [release replay](measurements/pcb.txt) on an
 Apple M5 running macOS arm64 used Metal and the same interactive priority
@@ -74,11 +171,14 @@ stages. The worst frame took 42.32 ms. Other system activity continued
 during these runs. Sustained 120 Hz remains unverified, particularly
 under load. Display presentation requires a separate measurement.
 
-The [PCB renderer](../src/ui/board_gpu.gyr) retains the imported and
-edited strokes, airwires, pads and drills in one immutable GPU buffer.
-Pan, zoom and net highlighting change the camera uniforms. During placement
-the shader shifts the moving footprint and the CPU updates its airwire
-endpoints. When pin numbers become legible the editor draws contacts and
+### Current PCB implementation
+
+The [PCB renderer](../src/ui/board_gpu.gyr) keeps imported and edited
+strokes, pads and drills on the GPU. Airwires use a separate buffer so
+a completed check can refresh the overlay independently. The grid draws
+in a single instanced pass. Pan, zoom and net highlighting change camera
+uniforms. During placement the shader shifts the moving footprint and
+the CPU updates its airwire endpoints. When pin numbers become legible the editor draws contacts and
 labels together in source order. The selected pad gets a separate halo at
 overview zoom. A small board, a board beyond the buffer limit or a failed
 allocation uses immediate drawing with clipping.
@@ -88,13 +188,30 @@ records. It keeps pick order stable, including a tie between coincident
 pads. Single-track previews use the index to reject distant pads and tracks.
 An outline test still includes edges to the right of the route, and route
 commits always validate directly against the latest geometry. Dragged
-geometry bypasses its previous bounds. On commit or history changes the
-editor rebuilds the index alongside DRC. The [DRC sweep](../src/pcb/drc.gyr)
-sorts large boards into strips of 256 shapes and checks overlapping strips
+geometry bypasses its previous bounds. The index updates before the
+next pick, including on undo and redo. Single-footprint moves and copper
+edits update the affected blocks, including the tail of a truncated array.
+
+The desktop [layout checker](../src/pcb/check_worker.gyr) runs the full
+clearance, fill and connectivity passes on a worker for boards with a
+pour or at least 1,024 footprints, pads and strokes combined. It receives
+bounded pages from the committed board. A consecutive history step can
+send just the changed records. A new board, multiple intervening changes,
+an interrupted transfer, a group move or an outline edit starts a fresh
+copy. Drag previews pause the transfer and publication. While new checks
+are pending, the UI hides old issues, airwires and fill runs. The input
+thread discards stale results, including those from a closed board.
+Smaller boards, command-line checks and the fallback if a worker cannot
+start still run synchronously. [Worker tests](../src/pcb/tests/check_worker.gyr)
+compare the immediate picking index and eventual report against a fresh
+analysis after edits, history changes, cancellation and reload.
+
+The [DRC sweep](../src/pcb/drc.gyr) sorts large boards into strips of 256 shapes and checks overlapping strips
 on the perpendicular axis. The [scale tests](../src/pcb/tests/board_scale.gyr)
 compare overlapping pairs with exhaustive checks and exercise one column
 of 6,000 pads. Run `./rookcad --gpu-test` to compare retained and immediate
-pixels through a net highlight, a ratsnest toggle and a track deletion.
+pixels through a net highlight, a ratsnest toggle, a track deletion and
+the removal and return of airwires while the worker checks an edit.
 
 ## Offscreen measurements
 

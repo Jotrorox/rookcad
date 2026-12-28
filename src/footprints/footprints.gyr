@@ -61,10 +61,11 @@ pub fn message(code: u8) -> &[u8] {
 struct Location { start: u16, middle: u16, end: u16 }
 const ROOT_LIMIT: usize = 256
 const ROOT_BYTES: usize = 32768
-pub struct Roots { local: usize, entries: [Location; ..ROOT_LIMIT], text: [u8; ..ROOT_BYTES] }
-pub const EMPTY_ROOTS: Roots = Roots { local: 0, entries: [], text: [] }
+pub struct Roots { local: usize, native_at: usize, entries: [Location; ..ROOT_LIMIT], text: [u8; ..ROOT_BYTES] }
+pub const EMPTY_ROOTS: Roots = Roots { local: 0, native_at: ROOT_LIMIT + 1, entries: [], text: [] }
 pub fn roots() -> Roots { EMPTY_ROOTS }
-pub fn ready(r: &Roots) -> bool { r.entries.len() != 0 }
+pub fn native_roots() -> Roots { Roots { native_at: 0, ..EMPTY_ROOTS } }
+pub fn ready(r: &Roots) -> bool { r.entries.len() != 0 || r.native_at == 0 }
 pub fn root_count(r: &Roots) -> usize { r.entries.len() }
 
 fn directory(r: &Roots, at: usize) -> &[u8] {
@@ -184,6 +185,10 @@ pub fn discover() -> Roots { libraries("", "") }
 // Resolve an explicit project first, then its sheet or board, then the
 // user's library configuration. Duplicate locations are collapsed.
 pub fn libraries(source: &[u8], fallback: &[u8]) -> Roots {
+    var isolated: [u8; 2] = undefined
+    if env.get("ROOKCAD_BUILTINS_ONLY", &mut isolated).unwrap_or(0) == 1 && isolated[0] == b'1' {
+        return native_roots()
+    }
     var r = roots()
     add_document(&mut r, source)
     if source.len() == 0 || !str.eq(path.dirname(source), path.dirname(fallback)) { add_document(&mut r, fallback) }
@@ -206,6 +211,7 @@ pub fn libraries(source: &[u8], fallback: &[u8]) -> Roots {
     env_folder(&mut r, "KICAD9_FOOTPRINT_DIR", "")
     env_folder(&mut r, "KICAD8_FOOTPRINT_DIR", "")
     env_folder(&mut r, "KISYSMOD", "")
+    r.native_at = r.entries.len()
     env_folder(&mut r, "HOME", "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints")
     env_folder(&mut r, "ProgramFiles", "/KiCad/10.0/share/kicad/footprints")
     for i in 0..INSTALLATIONS { let _ = add_root(&mut r, installation(i)) }
@@ -215,23 +221,30 @@ pub fn libraries(source: &[u8], fallback: &[u8]) -> Roots {
 pub type Path = [u8; ..4096]
 
 pub fn locate(out: &mut Path, r: &Roots, id: &[u8]) -> u8 {
-    resolve(out, r, id, r.entries.len())
+    resolve(out, r, id, r.entries.len(), true)
 }
 
 pub fn project_local(r: &Roots, id: &[u8]) -> bool {
     if r.local == 0 { return false }
     var name: Path = []
-    resolve(&mut name, r, id, r.local) == OK
+    resolve(&mut name, r, id, r.local, false) == OK
 }
 
-fn resolve(out: &mut Path, r: &Roots, id: &[u8], end: usize) -> u8 {
+fn resolve(out: &mut Path, r: &Roots, id: &[u8], end: usize, native: bool) -> u8 {
     out.clear()
     if id.len() == 0 { return MISSING_ID }
     if !valid_id(id) { return INVALID_ID }
     if !ready(r) { return NO_LIBRARY }
     let split = str.find(id, b':').unwrap()
     let lib = &id[0..split]
-    for i in 0..end {
+    for i in 0..end + 1 {
+        if native && i == r.native_at && native_index(id).is_some() {
+            out.clear()
+            out.extend(NATIVE_PREFIX)
+            out.extend(id)
+            return OK
+        }
+        if i == end { break }
         let alias = nickname(r, i)
         if alias.len() != 0 && !str.eq(alias, lib) { continue }
         out.clear()

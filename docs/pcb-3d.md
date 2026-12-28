@@ -1,73 +1,95 @@
-# Inspect an assembled PCB
+# Inspect the live assembly
 
-Install KiCad 10 and its 3D model libraries. Put `kicad-cli` on your search
-path or install the standard macOS app. The [Signal link board](../examples/layout/signal-link-routed.kicad_pcb)
-references the stock three-pin vertical header and 0805 resistor STEP files.
+Open a board and press **3** or choose **3D view**. The editor displays
+the current layout, including unsaved edits. Press **Escape** or **3**
+to return to the same 2D board. No external CAD installation, converter,
+browser or save step is required for this view.
 
-Open the PCB in RookCAD and press **3** or choose **3D view**. Save a copy
-first if prompted. Choose a new HTML file. RookCAD prepares the assembly
-in the background and opens it in your default browser. The view captures
-the saved board at export time. Generate a new file to inspect later edits.
+## Move around and adjust placement
 
-The command line writes the same file without opening a browser.
+| Action | Control |
+| --- | --- |
+| Orbit around the assembly | Drag with the left mouse button |
+| Pan | Shift-drag or drag with the middle button |
+| Zoom | Scroll or press **+** and **−** |
+| Fit the assembly | **Home** or **Fit** |
+| Inspect a side | **Top**, **Bottom**, **Edge** or **3D** |
+| Select a part | Click the part or press **Tab**. Shift+Tab goes backwards. |
+| Move the selected part | Arrow keys move one board grid step. Hold Shift to move ten steps. |
+| Rotate or flip | **T**, Shift+T or **M** |
+| Hide board or component geometry | **Board** or **Parts** |
+| Load an enclosure | **E** or **Import enclosure** |
+| Hide or remove an enclosure | **C** toggles visibility. **Clear** removes it. |
+
+Edits use the board's normal routing checks, locks and undo history.
+Press Cmd+Z or Ctrl+Z to undo and add Shift to redo. If a move would
+break an unsupported connection, the status bar explains why it failed.
+The GPU reuses uploaded triangle data as you move the camera.
+
+## Check clearances and an enclosure
+
+The first check uses **0.5 mm**. The **−** and **+** buttons beside
+**Gap** change it by 0.1 mm, as do the **[** and **]** keys. On
+[Signal link](../examples/layout/signal-link.rookpcb), try **1.5 mm**.
+R1 and R2 have a nominal surface gap of **1.34 mm**. Click the result to
+highlight the pair. Set the gap to zero to look for contact or surface
+intersections.
+
+Import a millimetre **STL** or **STEP** enclosure in the board's coordinate
+system. X increases to the right, Y increases down the 2D board and Z
+increases from the rear surface at zero to the front at the board thickness.
+The translucent case appears over the board. The check compares it with
+both the substrate and populated parts. Hiding geometry leaves it in the
+check. Enclosures are session overlays and are excluded from board files
+and standalone exports.
+
+RookCAD uses bounding boxes to skip distant pairs, then tests triangle
+intersections, edge distances and projected vertex distances. It rechecks
+after a placement edit. A partial result is flagged if the native check
+reaches eight million triangle pair tests or 1,024 results. A solid
+entirely contained in another without crossing its surface can be missed.
+This mechanical check excludes electrical limits, courtyards, solder
+joints and fabrication tolerances. Verify critical fits against the
+component maker's dimensions.
+
+## Geometry and materials
+
+- The board uses the current stack thickness, simple polygon outline,
+  copper paths, fill runs, pads, silk lines and surface markings for holes.
+  An unsupported outline falls back to the bounding rectangle. Drill
+  markings do not cut physical bores. The mask, gold finish, metal
+  terminations, resin and ceramic use different colors and highlights.
+- Common chip packages and pin headers have built-in nominal geometry.
+  Other components use fabrication outlines or pad extents and estimated
+  heights. A numeric footprint property named `Height` can set the height
+  in millimetres. Footprints marked do-not-populate are skipped.
+- Linked local `.step`, `.stp` and `.stl` files use the footprint placement,
+  side, offset, scale and rotation. Resolve relative paths and
+  `${KIPRJMOD}/` from the saved board's directory. Standard library
+  placeholders use built-in packages. An unreadable link is flagged and
+  falls back to nominal geometry when no other model is available.
+- STL supports binary and ASCII triangles. The STEP reader handles
+  millimetre Part 21 polygon loops and directed edge loops. It approximates
+  curved edges with chords. Trimmed holes, full assemblies, model material
+  definitions and curved surface reconstruction are unsupported. Export
+  complex enclosures as a triangulated STL in board coordinates for
+  predictable placement. Each imported file is limited to 32 MiB and
+  the combined scene to one million triangles.
+
+## Share an offline copy
+
+The command line can write a standalone HTML file from a saved board.
 
 ```sh
-./rookcad --board-3d examples/layout/signal-link-routed.kicad_pcb Assembly.html
+./rookcad --board-3d examples/layout/four-layer.rookpcb Assembly.html
 ```
 
-Open the file locally with JavaScript and WebGL 2 enabled. The file embeds
-the model geometry, materials, component references and values. It loads
-without a network connection or a local server. Treat it as design data
-when sharing it.
+Choose a new destination. Open the file locally with JavaScript and
+WebGL 2 enabled. It embeds the same triangle geometry and component
+references used by RookCAD. It includes a separate interactive clearance
+check and requires no network connection. Treat it as design data.
 
-## Inspect a component
-
-Drag to orbit, Shift-drag to pan and scroll to zoom at the pointer.
-Use **Top**, **Bottom** or **Edge** to check placement from a fixed angle.
-Select a component in **Assembly** to focus it, then use **Fit board**
-to clear the selection. With the canvas focused, use the arrow keys to
-rotate, **+** and **−** to zoom and **Home** to fit.
-
-Toggle the board body, copper, solder mask, silkscreen and components
-independently. The viewer uses KiCad's STEP transforms, triangulation and
-material colors with directional lighting, metallic reflections and a
-translucent solder mask. For models without surface parameters the viewer
-estimates roughness and metallic appearance from the material color.
-The export uses the board's saved zone fills. Refill zones in KiCad
-before inspecting final copper.
-
-## Check the gap between components
-
-The first check uses **0.50 mm**. Change **Min. gap** and press **Enter**
-or **Check**. On Signal link, try **1.50 mm**. The two resistor bodies
-are about **1.34 mm** apart. Select the result to highlight both parts.
-Enter **0** to look only for contact or intersecting surfaces.
-
-The check uses transformed model triangles in three dimensions. Bounding
-boxes eliminate distant pairs, then the viewer checks face intersections
-and point-to-face and edge-to-edge distances. The closest 100 conflicts
-are listed. Visibility toggles do not exclude components from the check.
-
-- Review coverage in **Assembly**. RookCAD omits do-not-populate footprints
-  and flags missing models, footprints without a visible model and ambiguous
-  references. Only geometry present and matched to a unique reference can
-  be checked. Install missing libraries or fix STEP links and re-export.
-- The check compares surfaces of different components. It does not check
-  courtyards, the PCB body, enclosures, solder joints, electrical clearance,
-  or a solid completely enclosed in another without intersecting surfaces.
-  Tessellation and coordinate rounding affect small gaps. Verify critical
-  fits in a mechanical CAD tool.
-- KiCad resolves project-relative paths and `${KIPRJMOD}` from the saved
-  board's directory. Keep local models accessible if moving a board copy.
-  KiCad can substitute a matching STEP file for a VRML link. A closed
-  board outline is required. The translator has a two-minute deadline
-  and a 128 MiB binary glTF limit. Large assemblies can also exhaust the
-  browser's GPU memory.
-
-## Reproduce the checks
-
-With the stock model libraries installed and Node.js 22 or newer, run
-`node tools/check-assembly.mjs ./rookcad`. The probe exports temporary
-copies, runs the embedded geometry code and verifies alignment, measured
-separation, a rotated collision, opposite-side placement, missing models,
-do-not-populate handling, escaped text and output protection.
+To verify the export with Node.js 22 or newer, run
+`node tools/check-assembly.mjs ./rookcad`. The probe checks placement,
+binary STL, two STEP loop types, the measured gap, a rotated collision,
+opposite-side parts, missing models, safe text and overwrite protection.

@@ -1,0 +1,123 @@
+use os.file
+use storage.documents
+use str
+
+// Replay the serialized 4.6 Gerber and decimal drill commands, including
+// the panel offsets. Never inject project paths, labels or arbitrary file
+// contents into the review page. The embedded streams contain only the
+// fixed plot syntax produced by this exporter and numeric coordinates.
+fn page_head(out: &mut [u8; >..]) {
+    for row in [
+        "<!doctype html>\n",
+        "<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+        "<title>RookCAD · Plot review</title>\n",
+        "<style>\n",
+        "*{box-sizing:border-box}body{margin:0;height:100dvh;background:#10171d;color:#ced7df;font:14px -apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;display:grid;grid-template-rows:auto minmax(0,1fr) auto}\n",
+        "header,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:14px 20px;background:#1a222b;border-bottom:1px solid #36424d}\n",
+        "h1{font-size:15px;letter-spacing:-.3px;margin:0 auto 0 0;color:#fafafa}h1 span{margin-left:11px;color:#99aeba;font-weight:400}\n",
+        "button{border:1px solid #455361;border-radius:6px;color:inherit;background:#25323d;font:inherit;padding:5px 12px;cursor:pointer}button:hover{background:#324557}\n",
+        "main{display:grid;grid-template-columns:196px minmax(0,1fr)}aside{border-right:1px solid #36424d;overflow:auto;padding:15px 11px;background:#151e26}\n",
+        "label{display:flex;align-items:center;gap:10px;padding:8px 4px;cursor:pointer;font:13px ui-monospace,monospace}\n",
+        "input{width:15px;height:15px}canvas{width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}\n",
+        "footer{border:0;border-top:1px solid #36424d;padding-block:10px;font-size:12px;color:#a6bbc9}output{margin-left:auto;font:12px ui-monospace,monospace;color:#c9d8e1}\n",
+        "@media(max-width:600px){main{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}aside{display:flex;gap:12px;padding:0 12px}label{white-space:nowrap}header{gap:7px;padding:10px}button{padding:5px 8px}h1 span{display:none}}\n",
+        "</style>\n",
+        "<header><h1>RookCAD <span>Gerber review</span></h1><button id=\"front\">Front</button><button id=\"back\">Back</button><button id=\"all\">All</button><button id=\"fit\">Fit</button></header>\n",
+        "<main><aside id=\"layers\" aria-label=\"Visible layers\"></aside><canvas aria-label=\"Plotted copper, artwork and drills\"></canvas></main>\n",
+        "<footer>Drag to pan · Wheel to zoom · Masks show openings · All layers viewed from above<output id=\"pointer\"></output></footer>\n",
+    ] { out.extend(row) }
+}
+
+fn page_end(out: &mut [u8; >..]) {
+    for row in [
+        "<script>\n",
+        "'use strict';\n",
+        "const $=s=>document.querySelector(s), canvas=$('canvas'), ctx=canvas.getContext('2d');\n",
+        "const entries=[], tools={}, ext=[Infinity,Infinity,-Infinity,-Infinity];\n",
+        "const palette=['#e59e61','#66b0e8','#5dd5a3','#63b89c','#ae94de','#9e83d5','#eef3f6','#b0c6d6','#6ed2d3','#090e14','#c4d2e0'];\n",
+        "const nodes=[...document.querySelectorAll('script[data-name]')], inner=nodes.findIndex(n=>n.dataset.name==='B.Cu')-1;\n",
+        "for (const [index,node] of nodes.entries()){\n",
+        "  const name=node.dataset.name, colour=index>0&&index<=inner?'hsl('+((index*57+110)%360)+' 60% 66%)':palette[index?index-inner:0]||'#e590bc';\n",
+        "  const check=document.createElement('input'), item=document.createElement('label');\n",
+        "  item.style.color=check.style.accentColor=colour;check.type='checkbox';item.append(check,document.createTextNode(name));$('#layers').append(item);\n",
+        "  const shapes=[];let width=0,pen=[0,0],area=null;\n",
+        "  const point=(x,y)=>[Number(x)/1e6,-Number(y)/1e6];\n",
+        "  for (const s of node.textContent.split('\\n')){\n",
+        "    let m;\n",
+        "    if((m=s.match(/^%ADD(\\d+)C,([.\\d]+)/))||(m=s.match(/^T(\\d+)C([.\\d]+)/)))tools[m[1]]=Number(m[2]);\n",
+        "    else if((m=s.match(/^[DT](\\d+)/)))width=tools[m[1]];\n",
+        "    else if(s==='G36*')area=new Path2D();\n",
+        "    else if(s==='G37*'){area.closePath();shapes.push([0,area]);area=null}\n",
+        "    else if((m=s.match(/^X(-?\\d+)Y(-?\\d+)D0([123])/))){\n",
+        "      const p=point(m[1],m[2]);\n",
+        "      if(name==='Edge.Cuts'){ext[0]=Math.min(ext[0],p[0]);ext[1]=Math.min(ext[1],p[1]);ext[2]=Math.max(ext[2],p[0]);ext[3]=Math.max(ext[3],p[1])}\n",
+        "      if(area){if(m[3]==='2')area.moveTo(...p);else area.lineTo(...p)}\n",
+        "      else if(m[3]==='1')shapes.push([width,pen,p]);else if(m[3]==='3')shapes.push([width,p,p]);\n",
+        "      pen=p;\n",
+        "    }else if((m=s.match(/^X(-?[.\\d]+)Y(-?[.\\d]+)(?:G85X(-?[.\\d]+)Y(-?[.\\d]+))?/))){\n",
+        "      const p=[+m[1],-m[2]];shapes.push([width,p,m[3]?[+m[3],-m[4]]:p]);\n",
+        "    }\n",
+        "  }\n",
+        "  entries.push({name,colour,shapes,check});check.onchange=draw;\n",
+        "}\n",
+        "let scale=1,tx=0,ty=0;\n",
+        "function draw(){\n",
+        "  ctx.resetTransform();ctx.clearRect(0,0,canvas.width,canvas.height);ctx.translate(tx,ty);ctx.scale(scale,scale);ctx.lineCap='round';\n",
+        "  for(const layer of entries){\n",
+        "    if(!layer.check.checked)continue;\n",
+        "    ctx.globalAlpha=/Mask|Paste/.test(layer.name)?.52:layer.name.endsWith('Cu')?.85:1;\n",
+        "    ctx.strokeStyle=ctx.fillStyle=layer.colour;\n",
+        "    for(const [w,a,b] of layer.shapes){\n",
+        "      if(!w){ctx.fill(a);continue}\n",
+        "      ctx.beginPath();if(a===b){ctx.arc(...a,w/2,0,Math.PI*2);ctx.fill()}\n",
+        "      else{ctx.lineWidth=w;ctx.moveTo(...a);ctx.lineTo(...b);ctx.stroke()}\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+        "function fit(){\n",
+        "  const [x,y,u,v]=ext;\n",
+        "  canvas.width=canvas.clientWidth*devicePixelRatio;canvas.height=canvas.clientHeight*devicePixelRatio;\n",
+        "  scale=.89*Math.min(canvas.width/(u-x),canvas.height/(v-y));tx=(canvas.width-(u+x)*scale)/2;ty=(canvas.height-(v+y)*scale)/2;draw()\n",
+        "}\n",
+        "function show(prefix){for(const {name,check} of entries)check.checked=!prefix||name.startsWith(prefix+'Cu')||name.startsWith(prefix+'Silk')||['Edge.Cuts','PTH','NPTH'].includes(name)||name.startsWith('Blind-')||name.startsWith('Buried-');draw()}\n",
+        "$('#fit').onclick=fit;$('#front').onclick=()=>show('F.');$('#back').onclick=()=>show('B.');$('#all').onclick=()=>show('');\n",
+        "canvas.onpointerdown=e=>canvas.setPointerCapture(e.pointerId);\n",
+        "canvas.onpointermove=e=>{if(canvas.hasPointerCapture(e.pointerId)){tx+=e.movementX*devicePixelRatio;ty+=e.movementY*devicePixelRatio;draw()}\n",
+        "  const x=(e.offsetX*devicePixelRatio-tx)/scale,y=(ty-e.offsetY*devicePixelRatio)/scale;\n",
+        "  $('#pointer').value=x.toFixed(3)+' / '+y.toFixed(3)+' mm'};\n",
+        "canvas.onwheel=e=>{e.preventDefault();const x=e.offsetX*devicePixelRatio,y=e.offsetY*devicePixelRatio,factor=Math.exp(Math.max(-.4,Math.min(.4,-e.deltaY*.002)));\n",
+        "  if(scale*factor<.005||scale*factor>1e6)return;tx=x+(tx-x)*factor;ty=y+(ty-y)*factor;scale*=factor;draw()};\n",
+        "new ResizeObserver(fit).observe(canvas);show('F.');fit();\n",
+        "</script></html>\n",
+    ] { out.extend(row) }
+}
+
+fn preview(j: &Job, stage: &[u8]) -> bool {
+    var out: [u8; >..] = []
+    var data: [u8; >..<] = []
+    page_head(&mut out)
+    for i in 0..j.copper + 7 + j.drills.len() {
+        var name: Name = []
+        var label: [u8; ..32] = []
+        if i < j.copper + 7 {
+            let layer = layer_info(j, i)
+            name = layer.name
+            label = layer.label
+        } else {
+            let pair = j.drills[i - j.copper - 7].pair
+            name = drill_name(j, pair)
+            label = drill_label(j, pair)
+        }
+        data.clear()
+        if !documents.read_bytes(&mut data, &joined(stage, &name), MAX_FILE) ||
+            str.find(&data, b'<').is_some() || out.len() + data.len() > MAX_FILE ||
+            !out.try_reserve(data.len() + 256) { return false }
+        out.extend("<script type='text/plain' data-name='")
+        out.extend(&label)
+        out.extend("'>")
+        out.extend(&data)
+        out.extend("</script>\n")
+    }
+    page_end(&mut out)
+    documents.create_new(&joined(stage, "preview.html"), &out)
+}

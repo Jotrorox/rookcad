@@ -59,17 +59,17 @@ fn net_class_id(name: &[u8]) -> ClassId {
 
 type NameIndex = [map.Slot<&[u8], usize>; >..]
 struct RuleClass { values: ClassValues, name: h.Path, priority: u32 }
-struct RuleLink { net: usize, class: usize }
+struct RuleLink { net: usize, class: usize, fallback: bool }
 struct ClassTable {
     rows: [RuleClass; >..], links: [RuleLink; >..], nets: NameIndex, classes: NameIndex,
 }
 
-fn class_link(t: &mut ClassTable, net: usize, name: json.Value) -> bool {
+fn class_link(t: &mut ClassTable, net: usize, name: json.Value, fallback: bool = false) -> bool {
     if net == pv.NO || net == 0 { return true }
     let k = match json.decode<h.Path>(name) { Ok(k) => k, Err(_) => return false }
     if str.eq(&k, "Default") { return true }
     let id = match map.get(&t.classes, &k) { Some(i) => i, None => return false }
-    t.links.len() < RULE_NODES && vec.try_push(&mut t.links, RuleLink { net: net, class: id })
+    t.links.len() < RULE_NODES && vec.try_push(&mut t.links, RuleLink { net: net, class: id, fallback: fallback })
 }
 
 fn class_links(t: &mut ClassTable, d: &Design, settings: json.Value) -> bool {
@@ -92,6 +92,7 @@ fn class_links(t: &mut ClassTable, d: &Design, settings: json.Value) -> bool {
             if !class_link(t, map.get(&t.nets, &signal).unwrap_or(pv.NO), json.get(row, "name")) { return false }
         }
     }
+    let direct_first = json.as_bool(json.get(settings, "rookcad_direct_first")).unwrap_or(false)
     let patterns = json.get(settings, "netclass_patterns")
     if json.exists(patterns) && !json.is_null(patterns) && !json.is_array(patterns) { return false }
     var items = json.iter(patterns)
@@ -113,8 +114,8 @@ fn class_links(t: &mut ClassTable, d: &Design, settings: json.Value) -> bool {
         let re = regex.compile(n = 768, &body)
         for i in 1..d.map.names.len() {
             var matched = str.glob(&glob, &d.map.names[i])
-            if !matched { if let Ok(expr) = re { matched = regex.full_match(&expr, &d.map.names[i]) } }
-            if matched && !class_link(t, i, name) { return false }
+            if !matched && !direct_first { if let Ok(expr) = re { matched = regex.full_match(&expr, &d.map.names[i]) } }
+            if matched && !class_link(t, i, name, direct_first) { return false }
         }
     }
     true
@@ -162,9 +163,10 @@ fn import_rules(d: &mut Design, root: json.Value) -> bool {
     d.rules.via_drill = first_value(standard.drill, d.rules.via_drill)
     if !pv.valid_rules(d.rules) { return false }
     d.project.original = d.rules
-    // A lower priority number wins. Missing fields are inherited from
-    // subsequent matching classes, then Default, one dimension at a time.
+    // Native projects can rank all explicit assignments before wildcards.
+    // Within each group, lower priorities supply missing dimensions first.
     vec.sort(&mut t.links, fn(a: RuleLink, b: RuleLink) -> bool {
+        if a.fallback != b.fallback { return !a.fallback }
         let x = t.rows[a.class].priority
         let y = t.rows[b.class].priority
         x < y || (x == y && a.class < b.class)
@@ -182,6 +184,36 @@ fn import_rules(d: &mut Design, root: json.Value) -> bool {
     true
 }
 
+fn routing_preferences(z: Impedance) -> [u8; ..256] {
+    var buf: [u8; 256] = undefined
+    let n = fmt.write(&mut buf, "{:.9} {:.9} {:.9} {:.9} {:.9}", z.single, z.pair, z.dielectric, z.er, z.copper).unwrap()
+    var prefs: [u8; ..256] = []
+    prefs.extend(&buf[0..n])
+    prefs
+}
+
+fn native_settings(d: &mut Design, path: &[u8]) -> bool {
+    var custom: [u8; >..<] = []
+    var prefs: [u8; ..256] = []
+    d.file_stamp = ix.read_pcb_settings(path, &d.source, &mut d.project.source, &mut custom, &mut prefs)
+    if d.file_stamp == 0 { return false }
+    if prefs.len() > 0 {
+        var fields = str.split(&prefs, 32)
+        var v: [f64; 5] = [0.0; 5]
+        for i in 0..5 { v[i] = str.parse_f64(fields.next().unwrap_or("")).unwrap_or(-1.0) }
+        let z = Impedance { single: v[0], pair: v[1], dielectric: v[2], er: v[3], copper: v[4] }
+        if fields.next().is_some() || !valid_impedance(z) { return false }
+        d.impedance = z
+    }
+    if d.project.source.len() > 0 {
+        var doc = documents.document()
+        if !prepare_nets(d) || !vec.try_append(&mut doc.bytes, &d.project.source) { return false }
+        let root = match documents.parse(&mut doc, RULE_NODES) { Some(v) => v, None => return false }
+        if !import_rules(d, root) { return false }
+    }
+    custom.len() == 0 || read_custom_bytes(d, &custom)
+}
+
 fn load_project(d: &mut Design, board: &[u8]) -> bool {
     d.project.nets.clear()
     d.project.source.clear()
@@ -191,6 +223,10 @@ fn load_project(d: &mut Design, board: &[u8]) -> bool {
     d.project.partial = false
     d.project.invalid = false
     let fallback = d.rules
+    if ix.native_pcb(board) && !native_settings(d, board) {
+        d.project.invalid = true
+        return board_error(d, "Cannot read this board’s design rules or routing settings.")
+    }
     let pro = rule_path(board, ".kicad_pro")
     let dru = rule_path(board, ".kicad_dru")
     if pro.len() != 0 && (file.exists(&pro) || file.is_link(&pro)) {

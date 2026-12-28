@@ -19,15 +19,15 @@ pub fn exchange_title(k: u8) -> &[u8] {
     match k {
         IMPORT_KICAD => "Import KiCad schematic",
         UPDATE_PROJECT => "Update KiCad project in a copy",
-        REVIEW_PCB => "Review KiCad PCB changes and cross-probe",
+        REVIEW_PCB => "Sync schematic and PCB, review changes and cross-probe",
         UPDATE_KICAD => "Update original KiCad schematic in a copy",
         IMPORT_PROJECT => "Import KiCad project",
-        TO_PCB => "Write updated KiCad PCB copy",
+        TO_PCB => "Save updated PCB copy",
         FROM_PCB => "Apply PCB changes to schematic",
         FOCUS_PCB => "Locate component on schematic",
-        CREATE_PCB => "Create KiCad PCB from assigned footprints",
-        PROJECT_PCB => "Create KiCad PCB from project",
-        PROJECT_ECO => "Review project PCB changes and cross-probe",
+        CREATE_PCB => "Create PCB from assigned footprints",
+        PROJECT_PCB => "Create PCB from project",
+        PROJECT_ECO => "Sync project and PCB, review changes and cross-probe",
         _ => "",
     }
 }
@@ -39,17 +39,20 @@ pub struct Exchange {
     pub revision: u64, pub fingerprint: u64, pub project: bool, pub part_count: usize, pub initial_part: usize,
     pub conflicts: usize, pub changes: usize, pub selected: usize,
     pub placements: bool, pub reverse: bool, pub rows: [ReviewRow; >..<],
+    pub resolving: bool, pub decisions: usize, pub pending: BoardSelection,
     pub board: pv.BoardMap, pub pad: usize, pub zoomed: bool, pub detail: bool, change_row: usize,
 }
 pub fn exchange() -> Exchange {
     Exchange { path: [], source: [], creating: false, project: false, part_count: 0, initial_part: c.NONE, revision: 0, fingerprint: 0, conflicts: 0, changes: 0,
         selected: 0, placements: false, reverse: false, rows: [], board: pv.empty(), pad: pv.NO,
+        resolving: false, decisions: 0, pending: board_selection(),
         zoomed: false, detail: false, change_row: 0 }
 }
 pub struct ReviewRow {
     pub key: [u8; ..32], pub field: [u8; ..64], pub pad: [u8; ..32],
     pub schematic: [u8; ..512], pub board: [u8; ..512],
     pub forward: bool, pub back: bool, pub selected: bool, pub part: usize,
+    pub decision: u8, pub repair: u8, pub guidance: &[u8],
 }
 pub const REVIEW_ROWS: usize = 10
 static var filtered: [usize; ..c.PARTS * 2] = []
@@ -78,6 +81,9 @@ pub fn reset_exchange(e: &mut Editor) {
     e.exchange.conflicts = 0
     e.exchange.placements = false
     e.exchange.reverse = false
+    e.exchange.resolving = false
+    e.exchange.decisions = 0
+    e.exchange.pending = board_selection()
 }
 pub fn begin_review(e: &mut Editor, path: &[u8], fingerprint: u64, conflicts: usize, changes: usize) {
     let source = e.exchange.source
@@ -250,6 +256,13 @@ pub fn exchange_toggle(e: &mut Editor, index: usize) {
     if index >= exchange_rows(e) { return }
     e.row = index
     let v = &mut e.exchange.rows[filtered[index]]
+    if e.exchange.resolving {
+        let next = if v.repair != pv.DEFER && v.decision == pv.DEFER { v.repair }
+            else if v.decision == pv.DEFER && v.forward { pv.USE_SHEET }
+            else if v.decision != pv.USE_BOARD && v.back { pv.USE_BOARD } else { pv.DEFER }
+        resolve_row(e, next)
+        return
+    }
     let ok = if e.exchange.reverse { v.back } else { v.forward }
     if !ok { return }
     v.selected = !v.selected
@@ -257,6 +270,11 @@ pub fn exchange_toggle(e: &mut Editor, index: usize) {
 }
 
 pub fn review_all(e: &mut Editor) {
+    if e.exchange.resolving {
+        for i in 0..e.exchange.changes { e.exchange.rows[i].decision = pv.DEFER }
+        e.exchange.decisions = 0
+        return
+    }
     let enable = e.exchange.selected == 0
     e.exchange.selected = 0
     for i in 0..e.exchange.changes {
@@ -268,6 +286,7 @@ pub fn review_all(e: &mut Editor) {
 
 pub fn exchange_direction(e: &mut Editor, reverse: bool) {
     e.exchange.detail = false
+    e.exchange.resolving = false
     if reverse == e.exchange.reverse {
         if e.exchange.placements { exchange_tab(e) }
         return
@@ -276,7 +295,24 @@ pub fn exchange_direction(e: &mut Editor, reverse: bool) {
     e.exchange.placements = false
     e.exchange.selected = 0
     review_all(e)
-    e.row = 0
+    if e.row >= exchange_rows(e) { e.row = 0 }
+}
+
+pub fn exchange_resolve(e: &mut Editor) {
+    if e.exchange.creating { return }
+    if e.exchange.placements { exchange_tab(e) }
+    e.exchange.resolving = true
+    e.exchange.detail = false
+}
+
+pub fn resolve_row(e: &mut Editor, choice: u8) {
+    if !e.exchange.resolving || e.exchange.placements || e.row >= exchange_rows(e) { return }
+    let v = &mut e.exchange.rows[filtered[e.row]]
+    if choice != pv.DEFER && choice != v.repair &&
+        !(choice == pv.USE_BOARD && v.back) && !(choice == pv.USE_SHEET && v.forward) { return }
+    if v.decision != pv.DEFER { e.exchange.decisions -= 1 }
+    v.decision = choice
+    if choice != pv.DEFER { e.exchange.decisions += 1 }
 }
 
 pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
@@ -285,6 +321,7 @@ pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
     match k {
         Key.Escape => { if e.exchange.detail { e.exchange.detail = false } else { e.menu = 0 } }
         Key.F1 => { if !e.exchange.placements && e.row < n { e.exchange.detail = !e.exchange.detail } }
+        Key.F2 => exchange_resolve(e),
         Key.Return | Key.PadEnter => {
             if e.exchange.placements && e.row < n { return FOCUS_PCB }
             exchange_toggle(e, e.row)
@@ -292,8 +329,10 @@ pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
         Key.Tab => exchange_tab(e),
         Key.Up => scroll_menu(e, false),
         Key.Down => scroll_menu(e, true),
-        Key.Left => { if e.exchange.placements { exchange_cycle(e, false) } else { exchange_direction(e, false) } }
-        Key.Right => { if e.exchange.placements { exchange_cycle(e, true) } else { exchange_direction(e, true) } }
+        Key.Left => { if e.exchange.placements { exchange_cycle(e, false) }
+            else if e.exchange.resolving { resolve_row(e, pv.USE_SHEET) } else { exchange_direction(e, false) } }
+        Key.Right => { if e.exchange.placements { exchange_cycle(e, true) }
+            else if e.exchange.resolving { resolve_row(e, pv.USE_BOARD) } else { exchange_direction(e, true) } }
         Key.PageDown => { e.row = (e.row + REVIEW_ROWS).min(last) }
         Key.PageUp => { e.row = e.row.max(REVIEW_ROWS) - REVIEW_ROWS }
         Key.Home => { e.row = 0 }
@@ -311,6 +350,8 @@ pub fn exchange_key(e: &mut Editor, k: Key) -> u8 {
 pub fn review_applied(e: &mut Editor) {
     e.menu = 0
     commit(e, true)
+    let source = e.exchange.source
     reset_exchange(e)
+    e.exchange.source = source
     note(e, "Applied PCB changes to the sheet. Use Undo to revert this review.")
 }

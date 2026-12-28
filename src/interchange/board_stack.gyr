@@ -1,0 +1,223 @@
+use interchange.preview as pv
+use sexpr as sx
+use str
+
+// Use stable KiCad layer names. Numeric layer IDs changed in KiCad 9,
+// and an optional user label can follow the type in either generation.
+fn read_stack(m: &mut pv.BoardMap, t: &sx.Tree) {
+    var count: u8 = 2
+    let layers = sx.child(t, sx.ROOT, "layers")
+    var n = sx.nth(t, layers, 1)
+    while n != sx.NONE {
+        let name = sx.arg(t, n, 1)
+        let layer = pv.layer_id(name)
+        if layer > pv.DELETED {
+            if layer != pv.inner(count - 1) { m.stack.fixed = true
+                m.partial = true }
+            count = count.max(pv.layer_index(layer, 32) + 2)
+        } else if layer == pv.INNER && str.ends_with(name, ".Cu") { m.partial = true
+            m.stack.fixed = true }
+        n = sx.next(t, n)
+    }
+    if count % 2 != 0 { m.partial = true
+        m.stack.fixed = true }
+    let general = sx.child(t, sx.ROOT, "general")
+    let mm = sx.number(t, sx.child(t, general, "thickness"), 1).unwrap_or(1.6)
+    if mm > 0.0 && mm <= 100.0 { m.thickness = mm }
+    m.layers = count
+    m.stack.count = count
+    m.stack.thickness = m.thickness
+    let stack = sx.child(t, sx.child(t, sx.ROOT, "setup"), "stackup")
+    if stack == sx.NONE { return }
+    m.stack.mask = 0.0
+    var foil: usize = 0
+    var gap: usize = 0
+    var total: f64 = 0.0
+    n = sx.child(t, stack, "layer")
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        if !str.eq(sx.head(t, k), "layer") { continue }
+        let name = sx.arg(t, k, 1)
+        let layer = pv.layer_id(name)
+        let field = sx.child(t, k, "thickness")
+        let gauge = sx.number(t, field, 1).unwrap_or(0.0)
+        if !(gauge >= 0.0 && gauge < 100.0) { m.stack.fixed = true
+            continue }
+        if pv.copper(layer) {
+            if foil >= count as usize || layer != pv.layer_at(foil as u8, count) || gauge <= 0.0 { m.stack.fixed = true
+                continue }
+            m.stack.foils[pv.layer_index(layer, 32) as usize] = gauge
+            foil += 1
+        } else if str.starts_with(name, "dielectric ") {
+            if gap + 1 != foil || gap >= 31 || gauge <= 0.0 || sx.nth(t, field, 2) != sx.NONE ||
+                sx.child(t, k, "addsublayer") != sx.NONE { m.stack.fixed = true
+                continue }
+            m.stack.gaps[gap] = gauge
+            gap += 1
+        } else if str.ends_with(name, ".Mask") { m.stack.mask += gauge }
+        else { continue }
+        total += gauge
+    }
+    if foil != count as usize || gap + 1 != foil || (total - m.thickness).abs() > 0.00001 {
+        m.stack.fixed = true
+    }
+    m.stack.explicit = !m.stack.fixed
+}
+
+fn table_entry(out: &mut [u8; >..], layer: u8, modern: bool) {
+    let n = pv.layer_index(layer, 32)
+    let id: u8 = if !modern || n == 0 { n } else if layer == pv.BACK { 2 } else { (n + 1) * 2 }
+    out.extend("\n\t\t(")
+    str.push_i64(out, id as i64)
+    out.push(32)
+    quote(out, pv.layer_name(layer))
+    out.extend(" signal)")
+}
+
+fn patch_layer_table(edits: &mut Patches, t: &sx.Tree, m: &pv.BoardMap, modern: bool) -> bool {
+    if m.layers == m.stack.count { return true }
+    let table = sx.child(t, sx.ROOT, "layers")
+    var buf: [u8; >..] = []
+    if table == sx.NONE {
+        buf.extend("\n\t(layers")
+        for i in 0..m.layers as usize { table_entry(&mut buf, pv.layer_at(i as u8, m.layers), modern) }
+        buf.extend(")")
+        let (_, pos) = sx.span(t, sx.child(t, sx.ROOT, "version"))
+        if pos == 0 { return false }
+        replace(edits, pos, pos, &buf)
+        return true
+    }
+    var n = sx.nth(t, table, 1)
+    var rear = sx.NONE
+    while n != sx.NONE {
+        let layer = pv.layer_id(sx.arg(t, n, 1))
+        if layer == pv.BACK { rear = n }
+        if pv.copper(layer) && !pv.enabled(layer, m.layers) { change(edits, t, n, "") }
+        n = sx.next(t, n)
+    }
+    if rear == sx.NONE { return false }
+    if m.layers > m.stack.count {
+        let newer = str.eq(sx.head(t, rear), "2")
+        for i in m.stack.count as usize - 1..m.layers as usize - 1 {
+            table_entry(&mut buf, pv.inner(i as u8), newer)
+        }
+        let (start, _) = sx.span(t, rear)
+        buf.extend("\n\t\t")
+        replace(edits, start, start, &buf)
+    }
+    !edits.failed
+}
+
+fn stack_foil(buf: &mut [u8; >..], m: &pv.BoardMap, layer: u8) {
+    buf.extend("\n\t\t\t(layer ")
+    quote(buf, pv.layer_name(layer))
+    buf.extend(" (type \"copper\") (thickness ")
+    mm(buf, board_nm(pv.copper_thickness(m, layer)))
+    buf.extend("))")
+}
+
+fn gap_nm(m: &pv.BoardMap, index: usize) -> i64 {
+    // Put the residual nanometres in the last gap, avoiding cumulative
+    // rounding error in the reported overall thickness.
+    if index + 2 < m.layers as usize { return board_nm(pv.dielectric_thickness(m, index as u8)) }
+    var remaining = board_nm(m.thickness) - board_nm(m.stack.mask)
+    for i in 0..m.layers as usize {
+        remaining -= board_nm(pv.copper_thickness(m, pv.layer_at(i as u8, m.layers)))
+        if i < index { remaining -= board_nm(pv.dielectric_thickness(m, i as u8)) }
+    }
+    remaining
+}
+
+fn stack_gap(buf: &mut [u8; >..], m: &pv.BoardMap, index: usize) {
+    buf.extend("\n\t\t\t(layer \"dielectric ")
+    str.push_i64(buf, index as i64 + 1)
+    buf.extend("\" (type ")
+    quote(buf, if m.layers == 2 || index % 2 == 1 { "core" } else { "prepreg" })
+    buf.extend(") (thickness ")
+    mm(buf, gap_nm(m, index))
+    buf.extend(") (material \"FR4\") (epsilon_r 4.5) (loss_tangent 0.02))")
+}
+
+fn physical_stack(edits: &mut Patches, t: &sx.Tree, m: &pv.BoardMap) -> bool {
+    let setup = sx.child(t, sx.ROOT, "setup")
+    let stack = sx.child(t, setup, "stackup")
+    var buf: [u8; >..] = []
+    if stack == sx.NONE {
+        if setup == sx.NONE { buf.extend("\n\t(setup") }
+        buf.extend("\n\t\t(stackup\n\t\t\t(layer \"F.SilkS\" (type \"Top Silk Screen\"))")
+        buf.extend("\n\t\t\t(layer \"F.Paste\" (type \"Top Solder Paste\"))")
+        buf.extend("\n\t\t\t(layer \"F.Mask\" (type \"Top Solder Mask\") (thickness 0.01))")
+        for i in 0..m.layers as usize {
+            stack_foil(&mut buf, m, pv.layer_at(i as u8, m.layers))
+            if i + 1 < m.layers as usize { stack_gap(&mut buf, m, i) }
+        }
+        buf.extend("\n\t\t\t(layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness 0.01))")
+        buf.extend("\n\t\t\t(layer \"B.Paste\" (type \"Bottom Solder Paste\"))")
+        buf.extend("\n\t\t\t(layer \"B.SilkS\" (type \"Bottom Silk Screen\")))")
+        if setup == sx.NONE {
+            buf.push(41)
+            let table = sx.child(t, sx.ROOT, "layers")
+            let (_, pos) = sx.span(t, if table != sx.NONE { table } else { sx.child(t, sx.ROOT, "version") })
+            if pos == 0 { return false }
+            replace(edits, pos, pos, &buf)
+        } else { insert(edits, t, setup, &buf) }
+        return !edits.failed
+    }
+    // Preserve user layer aliases, foil gauges, dielectric materials,
+    // impedance metadata and all finish/mask settings outside the edit.
+    var n = sx.child(t, stack, "layer")
+    var gap: usize = 0
+    while n != sx.NONE {
+        let k = n
+        n = sx.next(t, n)
+        if !str.eq(sx.head(t, k), "layer") { continue }
+        let name = sx.arg(t, k, 1)
+        let layer = pv.layer_id(name)
+        if str.starts_with(name, "dielectric ") {
+            if gap + 1 >= m.layers as usize { change(edits, t, k, "") }
+            else {
+                let nm = gap_nm(m, gap)
+                if nm <= 0 { return false }
+                board_number(edits, t, sx.nth(t, sx.child(t, k, "thickness"), 1), nm)
+                if m.layers != m.stack.count {
+                    set_string(edits, t, sx.nth(t, sx.child(t, k, "type"), 1),
+                        if m.layers == 2 || gap % 2 == 1 { "core" } else { "prepreg" })
+                }
+            }
+            gap += 1
+        } else if pv.copper(layer) && !pv.enabled(layer, m.layers) { change(edits, t, k, "") }
+        else if layer == pv.BACK && m.layers > m.stack.count {
+            for i in m.stack.count as usize - 1..m.layers as usize - 1 {
+                stack_foil(&mut buf, m, pv.inner(i as u8))
+                stack_gap(&mut buf, m, i)
+            }
+            let (start, _) = sx.span(t, k)
+            buf.extend("\n\t\t\t")
+            replace(edits, start, start, &buf)
+        }
+    }
+    !edits.failed
+}
+
+fn patch_stack(edits: &mut Patches, b: &Board, m: &pv.BoardMap) -> bool {
+    if m.layers == m.stack.count && board_nm(m.thickness) == board_nm(m.stack.thickness) { return true }
+    if m.stack.fixed || !pv.stack_fits(m, m.layers, m.thickness) { return false }
+    let t = &b.src.tree
+    let general = sx.child(t, sx.ROOT, "general")
+    let thickness = sx.child(t, general, "thickness")
+    if thickness == sx.NONE {
+        var buf: [u8; >..] = []
+        if general == sx.NONE { buf.extend("\n\t(general") }
+        buf.extend(" (thickness ")
+        mm(&mut buf, board_nm(m.thickness))
+        buf.push(41)
+        if general == sx.NONE {
+            buf.push(41)
+            let (_, pos) = sx.span(t, sx.child(t, sx.ROOT, "version"))
+            if pos == 0 { return false }
+            replace(edits, pos, pos, &buf)
+        } else { insert(edits, t, general, &buf) }
+    } else { board_number(edits, t, sx.nth(t, thickness, 1), board_nm(m.thickness)) }
+    patch_layer_table(edits, t, m, b.version >= 20241229) && physical_stack(edits, t, m)
+}

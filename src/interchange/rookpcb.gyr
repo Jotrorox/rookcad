@@ -1,0 +1,147 @@
+use str
+use fmt
+use os.file
+use collections.vec
+use math.crc32
+use storage.documents
+
+// RookPCB v1. A length directory keeps all four sections byte-preserving,
+// including foreign rule extensions and unrecognised layout primitives.
+// A decimal CRC covers the header, lengths and contents. No path in the
+// document is followed to recover settings.
+const PCB_SIGNATURE: &[u8] = "ROOKPCB 1\n"
+const PCB_SETTINGS_LIMIT: usize = 16777216
+struct Sections { stamp: u64, project: usize, custom: usize, prefs: usize, geometry: usize, end: usize }
+
+pub fn native_pcb(path: &[u8]) -> bool {
+    let n = path.len()
+    n >= 8 && str.eq_ignore_case(&path[n - 8..n], ".rookpcb")
+}
+
+fn pcb_sections(data: &[u8]) -> Option<Sections> {
+    if !str.starts_with(data, PCB_SIGNATURE) || data.len() > MAX_FILE { return None }
+    let line = str.find_from(data, 10, PCB_SIGNATURE.len()).unwrap_or(data.len())
+    if line >= data.len() || line > 80 { return None }
+    var fields = str.split(&data[PCB_SIGNATURE.len()..line], 32)
+    var sizes: [usize; 4] = [0; 4]
+    for i in 0..4 {
+        let n = str.parse_u32(fields.next().unwrap_or("")).unwrap_or(0xffffffff) as usize
+        if n > MAX_FILE { return None }
+        sizes[i] = n
+    }
+    if fields.next().is_some() || sizes[0] > PCB_SETTINGS_LIMIT || sizes[1] > PCB_SETTINGS_LIMIT ||
+        sizes[2] > 256 || sizes[3] == 0 { return None }
+    let a = line + 1
+    let b = a + sizes[0]
+    let c = b + sizes[1]
+    let d = c + sizes[2]
+    let end = d + sizes[3]
+    if end >= data.len() || data[end] != 10 || data.len() - end > 11 { return None }
+    let sum = match str.parse_u32(&data[end + 1..data.len()]) { Some(v) => v, None => return None }
+    if crc32.update(0xffffffff, &data[0..end]) ^ 0xffffffff != sum { return None }
+    Some(Sections { stamp: ((data.len() as u64) << 32) | sum as u64, project: a, custom: b, prefs: c, geometry: d, end: end })
+}
+
+fn load_native_geometry(out: &mut [u8; >..<], path: &[u8]) -> u64 {
+    var input: [u8; >..<] = []
+    if !load_bytes(&mut input, path) { return 0 }
+    let s = match pcb_sections(&input) { Some(v) => v, None => return 0 }
+    out.clear()
+    if !vec.try_append(out, &input[s.geometry..s.end]) { return 0 }
+    s.stamp
+}
+
+// A zero stamp is never valid because the high word contains the file length.
+pub fn pcb_stamp(path: &[u8]) -> u64 {
+    var input: [u8; >..<] = []
+    if !native_pcb(path) || file.is_link(path) || !load_bytes(&mut input, path) { return 0 }
+    match pcb_sections(&input) { Some(s) => s.stamp, None => 0 }
+}
+
+pub fn read_pcb_settings(path: &[u8], geometry: &[u8], project: &mut [u8; >..<], custom: &mut [u8; >..<],
+    prefs: &mut [u8; ..256]) -> u64 {
+    var input: [u8; >..<] = []
+    if !load_bytes(&mut input, path) { return 0 }
+    let s = match pcb_sections(&input) { Some(v) => v, None => return 0 }
+    if geometry.len() > 0 && !str.eq(geometry, &input[s.geometry..s.end]) { return 0 }
+    prefs.clear()
+    prefs.extend(&input[s.prefs..s.geometry])
+    if !vec.try_append(project, &input[s.project..s.custom]) || !vec.try_append(custom, &input[s.custom..s.prefs]) { return 0 }
+    s.stamp
+}
+
+fn write_pcb_document(path: &[u8], data: &[u8], project: &[u8], custom: &[u8], prefs: &[u8]) -> bool {
+    if !native_pcb(path) { return write_new(path, data) }
+    if data.len() == 0 || data.len() > MAX_FILE || project.len() > PCB_SETTINGS_LIMIT ||
+        custom.len() > PCB_SETTINGS_LIMIT || prefs.len() > 256 { return false }
+    var out: [u8; >..] = []
+    var buf: [u8; 80] = undefined
+    let n = fmt.write(&mut buf, "{} {} {} {}\n", project.len(), custom.len(), prefs.len(), data.len()).unwrap()
+    let size = PCB_SIGNATURE.len() + n + project.len() + custom.len() + prefs.len() + data.len()
+    if size + 11 > MAX_FILE || !out.try_reserve(size + 11) { return false }
+    out.extend(PCB_SIGNATURE)
+    out.extend(&buf[0..n])
+    vec.append(&mut out, project)
+    vec.append(&mut out, custom)
+    vec.append(&mut out, prefs)
+    vec.append(&mut out, data)
+    let m = fmt.write(&mut buf, "\n{}", crc32.update(0xffffffff, &out) ^ 0xffffffff).unwrap()
+    out.extend(&buf[0..m])
+    write_new(path, &out)
+}
+
+fn optional_settings(source: &[u8], suffix: &[u8], out: &mut [u8; >..<]) -> bool {
+    var path: [u8; ..2048] = []
+    path.extend(&source[0..source.len() - 10])
+    path.extend(suffix)
+    var bytes: [u8; >..] = []
+    !file.is_link(&path) && (!file.exists(&path) || (file.is_file(&path) &&
+        documents.read_bytes(&mut bytes, &path, PCB_SETTINGS_LIMIT) && vec.try_append(out, &bytes)))
+}
+
+struct PcbSettings { project: [u8; >..<], custom: [u8; >..<], prefs: [u8; ..256] }
+fn pcb_settings() -> PcbSettings { PcbSettings { project: [], custom: [], prefs: [] } }
+
+// Prepare constraints while the selected changes still refer to the
+// forward direction. A mixed review must validate both outputs before
+// publishing either one.
+fn stage_pcb_settings(out: &mut PcbSettings, path: &[u8], p: &Plan, r: &mut Report) -> bool {
+    let source = &p.board.path
+    let native = native_pcb(path)
+    if !native {
+        var rename = false
+        for row in &p.changes {
+            if row.selected && row.forward && row.kind == RENAME_NET { rename = true
+                break }
+        }
+        if !rename { return true }
+    }
+    if native_pcb(source) {
+        if p.board.src.stamp == 0 || read_pcb_settings(source, &p.board.src.data, &mut out.project, &mut out.custom, &mut out.prefs) != p.board.src.stamp {
+            return fail(r, "The board changed or its settings are unreadable.", source)
+        }
+    } else if source.len() <= 2048 && source.len() > 10 && str.eq_ignore_case(&source[source.len() - 10..source.len()], ".kicad_pcb") {
+        if !optional_settings(source, ".kicad_pro", &mut out.project) || !optional_settings(source, ".kicad_dru", &mut out.custom) {
+            return fail(r, "Cannot read the board’s project or custom rules.", source)
+        }
+    }
+    if !rename_rules(p, &mut out.project, &mut out.custom, native) {
+        if !native {
+            return fail(r, "Save the updated layout as .rookpcb to keep its net rules, then export a board copy.", "")
+        }
+        return fail(r, "Cannot safely rename nets with conflicting or unsupported rules. Review the net assignments.", "")
+    }
+    true
+}
+
+fn write_updated_pcb(path: &[u8], data: &[u8], settings: &PcbSettings) -> bool {
+    write_pcb_document(path, data, &settings.project, &settings.custom, &settings.prefs)
+}
+
+pub fn pcb_current(path: &[u8], geometry: &[u8]) -> bool {
+    var current: [u8; >..<] = []
+    if native_pcb(path) {
+        return load_native_geometry(&mut current, path) != 0 && str.eq(&current, geometry)
+    }
+    load_bytes(&mut current, path) && str.eq(&current, geometry)
+}

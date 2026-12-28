@@ -1,0 +1,73 @@
+use circuit as c
+use editor as ed
+use interchange.preview as pv
+use pcb
+use win.Key
+
+fn sync_row(ref: &[u8], repair: u8, forward: bool, back: bool) -> ed.ReviewRow {
+    var row = ed.ReviewRow { key: [], field: [], pad: [], schematic: [], board: [],
+        forward: forward, back: back, selected: forward, decision: pv.DEFER,
+        repair: repair, guidance: "", part: c.NONE }
+    row.key.extend(ref)
+    row
+}
+
+#[test]
+fn sync_review_keeps_each_decision_when_filtering_and_switching_tabs() {
+    var e = ed.init()
+    ed.begin_review(&mut e, "work.rookpcb", 3, 2, 4)
+    assert(ed.review_push(&mut e, sync_row("R1", pv.DEFER, true, true)))
+    assert(ed.review_push(&mut e, sync_row("R2", pv.DEFER, false, true)))
+    assert(ed.review_push(&mut e, sync_row("H1", pv.BOARD_ONLY, false, false)))
+    assert(ed.review_push(&mut e, sync_row("J1", pv.DEFER, false, false)))
+    assert(e.exchange.selected == 1)
+    let _ = ed.exchange_key(&mut e, Key.F2)
+    assert(e.exchange.resolving && e.exchange.decisions == 0)
+    let _ = ed.exchange_key(&mut e, Key.Return)
+    assert(e.exchange.rows[0].decision == pv.USE_SHEET && e.exchange.decisions == 1)
+    let _ = ed.exchange_key(&mut e, Key.Right)
+    assert(e.exchange.rows[0].decision == pv.USE_BOARD && e.exchange.decisions == 1)
+    e.query.extend("R2")
+    let _ = ed.exchange_key(&mut e, Key.Left)
+    assert(e.exchange.decisions == 1)
+    let _ = ed.exchange_key(&mut e, Key.Right)
+    assert(e.exchange.decisions == 2 && e.exchange.rows[1].decision == pv.USE_BOARD)
+    e.query.clear()
+    ed.exchange_toggle(&mut e, 2)
+    ed.exchange_toggle(&mut e, 3)
+    assert(e.exchange.decisions == 3 && e.exchange.rows[2].decision == pv.BOARD_ONLY)
+    ed.exchange_direction(&mut e, true)
+    assert(!e.exchange.resolving && e.exchange.selected == 2)
+    ed.exchange_resolve(&mut e)
+    assert(e.exchange.decisions == 3)
+    ed.review_all(&mut e)
+    assert(e.exchange.decisions == 0 && e.exchange.selected == 2)
+    for row in &e.exchange.rows { assert(row.decision == pv.DEFER) }
+}
+
+#[test]
+fn sync_footprint_and_pad_selection_uses_stable_identity() {
+    var b = ed.board_window()
+    assert(pcb.load(&mut b.layout.design, "examples/layout/differential.kicad_pcb"))
+    ed.board_begin(&mut b)
+    var key = ed.board_identity(&b.layout.design.map, 1, 3)
+    assert(key.pad.len() > 0 && key.uuid.len() != 0)
+    key.reference.clear()
+    key.reference.extend("old designator")
+    assert(ed.select_layout(&mut b, &key))
+    assert(b.layout.selected == 1 && b.layout.pad == 3 && b.layout.net == b.layout.design.map.pads[3].net)
+    key.uuid.clear()
+    assert(!ed.select_layout(&mut b, &key) && b.layout.selected == 1)
+    key.reference = b.layout.design.map.parts[0].source
+    assert(ed.select_layout(&mut b, &key))
+    assert(b.layout.selected == 0 && b.layout.pad == 1)
+    b.layout.design.map.parts[1].source = key.reference
+    assert(!ed.select_layout(&mut b, &key))
+    var e = ed.init()
+    e.sheet.parts.push(c.make_part(23, c.RES, 1, c.pt(0, 0)))
+    let pin = c.pin_at(&e.sheet, &e.sheet.parts[0], 1)
+    assert(ed.select_terminal(&mut e, 0, pin, true))
+    assert(e.selected == 0 && c.same(e.highlight.unwrap(), pin))
+    assert(ed.select_terminal(&mut e, 0, c.pt(0, 0), false))
+    assert(e.highlight.is_none())
+}

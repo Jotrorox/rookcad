@@ -23,7 +23,7 @@ fn symbol_design_may_quit(e: &Editor) -> bool {
 
 fn design_file_dialog(d: &Designer, csv: bool, out: &mut [u8]) -> usize {
     var name: [u8; 256] = undefined
-    let size = fmt.write(&mut name, "{}{}", &d.symbol.name, if csv { ".csv" } else { ".kicad_sym" }).unwrap()
+    let size = fmt.write(&mut name, "{}{}", &d.symbol.name, if csv { ".csv" } else { ".rooksym" }).unwrap()
     win.save_file_dialog(if csv { "Export unit pins" } else { "Save symbol library" }, &name[0..size], out)
 }
 
@@ -37,7 +37,11 @@ fn symbol_save(d: &mut Designer, choose: bool) {
         let n = design_file_dialog(d, false, &mut path)
         if n == 0 { return }
         location.extend(&path[0..n])
-        if !str.ends_with(&location, ".kicad_sym") && location.len() + 10 <= 4096 { location.extend(".kicad_sym") }
+        if !sy.library_path(&location) {
+            if location.len() + 8 > 4096 { ed.design_note(d, "Choose a shorter file name.", true)
+                return }
+            location.extend(".rooksym")
+        }
     } else { location = d.path }
     let same_file = str.eq(&location, &d.path)
     let expected = if same_file { d.expected } else { sy.destination(&location) }
@@ -58,7 +62,34 @@ fn symbol_save(d: &mut Designer, choose: bool) {
         ed.design_note(d, &warning, true)
         return
     }
-    ed.design_note(d, "Saved and verified the KiCad symbol library.", false)
+    ed.design_note(d, "Saved and verified the symbol library.", false)
+}
+
+// Exporting a copy does not change the document path or the saved undo
+// position. Explicit Save As can still add a symbol to an existing library.
+fn symbol_export_kicad(e: &mut Editor) {
+    let d = &mut e.designer
+    if !d.active || d.browsing || !ed.design_commit(d) { return }
+    var name: [u8; 256] = undefined
+    let size = fmt.write(&mut name, "{}.kicad_sym", &d.symbol.name).unwrap()
+    var path: [u8; 4096] = undefined
+    let n = win.save_file_dialog("Export KiCad Symbol Library", &name[0..size], &mut path)
+    if n == 0 { return }
+    var dest: [u8; ..4096] = []
+    dest.extend(&path[0..n])
+    if !sy.exchange_library(&dest) {
+        if n > 4086 || sy.native_library(&dest) { ed.design_note(d, "Choose a new .kicad_sym file.", true)
+            return }
+        dest.extend(".kicad_sym")
+    }
+    if !sy.current(&dest, sy.NEW_FILE) { ed.design_note(d, "Choose a new file to export the symbol.", true)
+        return }
+    if !ed.design_export_library(d, &dest) {
+        let issue = ed.design_save_issue(d)
+        ed.design_note(d, &issue, true)
+        return
+    }
+    ed.design_note(d, "Exported a verified KiCad library copy.", false)
 }
 
 fn symbol_export_pins(d: &mut Designer) {
@@ -132,7 +163,7 @@ fn design_transfer(e: &mut Editor, apply: bool) {
 }
 
 fn symbol_design_drop(e: &mut Editor, path: &[u8]) -> bool {
-    let library = str.ends_with(path, ".kicad_sym")
+    let library = sy.library_path(path)
     if !library && !str.ends_with(path, ".csv") && !str.ends_with(path, ".tsv") { return false }
     if !e.designer.active { ed.cancel(e) }
     if !ed.design_commit(&mut e.designer) || !symbol_discard(&e.designer) { return true }
@@ -144,7 +175,7 @@ fn symbol_design_drop(e: &mut Editor, path: &[u8]) -> bool {
     true
 }
 
-fn symbol_design_command(e: &mut Editor, code: u8) {
+fn symbol_design_command(e: &mut Editor, code: u8, interchange: bool = false) {
     if !e.designer.active {
         if e.blocked || e.verifying { return }
         ed.finish_field(e)
@@ -191,7 +222,8 @@ fn symbol_design_command(e: &mut Editor, code: u8) {
     else if code == ed.SYMBOL_PASTE_CSV || code == ed.SD_PASTE { ok = symbol_clipboard(d, code == ed.SYMBOL_PASTE_CSV) }
     else {
         var path: [u8; 4096] = undefined
-        let n = if code == ed.SYMBOL_OPEN { win.open_file_dialog_in("Open symbol library", "", "kicad_sym", &mut path) }
+        let n = if code == ed.SYMBOL_OPEN && interchange { win.open_file_dialog_in("Open KiCad Symbol Library", "", "kicad_sym", &mut path) }
+            else if code == ed.SYMBOL_OPEN { win.open_file_dialog("Open Symbol Library", &mut path) }
             else { win.open_file_dialog("Import CSV or TSV pin table", &mut path) }
         if n == 0 { return }
         if code == ed.SYMBOL_OPEN {
@@ -441,7 +473,7 @@ fn symbol_design_event(e: &mut Editor, w: &win.Window, event: Event) -> bool {
         Event.DropFile(handle) => {
             var path: [u8; win.DROP_PATH_MAX] = undefined
             let n = win.drop_path(w, handle, &mut path)
-            if !symbol_design_drop(e, &path[0..n]) { ed.design_note(&mut e.designer, "Drop a .kicad_sym, CSV or TSV file here.", true) }
+            if !symbol_design_drop(e, &path[0..n]) { ed.design_note(&mut e.designer, "Drop a symbol library, CSV or TSV file here.", true) }
         }
         Event.Scroll { dx, dy, precise } => design_scroll(e, dx, dy, precise),
         Event.MouseMove { x, y } => design_mouse(e, x, y),

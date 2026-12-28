@@ -1,0 +1,113 @@
+use pcb
+use interchange.preview as pv
+use os.file
+use os.dir
+use os.temp
+use os.path
+use str
+
+fn pcb_recovery_deadline(r: &mut pcb.Recovery, d: &mut pcb.Design, now: u64) -> u64 {
+    var deadline: u64 = 0
+    assert(!pcb.recovery_tick(r, d, true, now, &mut deadline))
+    deadline
+}
+
+#[test]
+fn pcb_recovery_debounces_revisions_and_restores_untitled_native_layout() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-pcb-recover-", &mut folder).unwrap()
+    var d = pcb.design()
+    var r = pcb.recovery()
+    let lock = pcb.recovery_slot(&mut r, &folder, 0, false)
+    let name = r.name
+    assert(name.len() > 0 && !file.exists(&name))
+    let source = "examples/layout/signal-link.kicad_pcb"
+    assert(pcb.load(&mut d, source))
+    assert(pcb_recovery_deadline(&mut r, &mut d, 1) == 0)
+    var z = d.impedance
+    z.pair = 93.0
+    assert(pcb.set_impedance(&mut d, z))
+    assert(pcb_recovery_deadline(&mut r, &mut d, 2) == 2000002)
+    let net = d.map.pads[0].net
+    var rules = d.rules
+    rules.edge = 0.6
+    assert(pcb.set_net_rules(&mut d, net, rules))
+    assert(pcb_recovery_deadline(&mut r, &mut d, 1000002) == 3000002)
+    assert(pcb_recovery_deadline(&mut r, &mut d, 3000001) == 3000002 && !file.exists(&name))
+    assert(pcb_recovery_deadline(&mut r, &mut d, 3000002) == 0 && file.is_file(&name))
+    assert(d.dirty && str.eq(&d.path, source))
+    assert(pcb.move_foot(&mut d, 2, pv.xy(112.5, 75.5)))
+    let due = pcb_recovery_deadline(&mut r, &mut d, 4000000)
+    assert(due == 6000000 && pcb_recovery_deadline(&mut r, &mut d, due) == 0)
+    pcb.release_recovery(&mut r, lock)
+    assert(file.is_file(&name))
+    // Declining once must leave the interrupted session for later.
+    let later = pcb.recovery_slot(&mut r, &folder, 0, true)
+    assert(r.name.len() > 0)
+    pcb.clean_recovery(&mut r)
+    pcb.release_recovery(&mut r, later)
+    assert(file.is_file(&name))
+    let restored = pcb.recovery_slot(&mut r, &folder, 0, true)
+    var fresh = pcb.design()
+    assert(!pcb.restore_recovery(&mut r, &mut d))
+    assert(pcb.restore_recovery(&mut r, &mut fresh))
+    assert(fresh.dirty && fresh.path.len() == 0 && fresh.map.parts[2].at.x == 112.5)
+    assert(fresh.impedance.pair == 93.0 && pcb.net_rules(&fresh, net).edge == 0.6)
+    assert(pcb_recovery_deadline(&mut r, &mut fresh, due + 1) == 0)
+    assert(pcb.clear_net_rules(&mut fresh, net))
+    assert(pcb.undo(&mut fresh, false) && fresh.dirty && file.exists(&name))
+    assert(!pcb.save(&mut fresh, &name) && fresh.dirty)
+    var copy: [u8; >..] = []
+    path.join(&mut copy, &folder, "saved.rookpcb")
+    assert(pcb.save(&mut fresh, &copy) && !fresh.dirty)
+    assert(pcb_recovery_deadline(&mut r, &mut fresh, due + 2) == 0 && !file.exists(&name))
+    pcb.release_recovery(&mut r, restored)
+    assert(file.is_file(&copy) && pcb.load(&mut d, source) && d.map.parts[2].at.x == 112.0)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn pcb_recovery_refuses_collisions_and_leaves_broken_or_replaced_snapshots_alone() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-pcb-lock-", &mut folder).unwrap()
+    var d = pcb.design()
+    var r = pcb.recovery()
+    var other = pcb.recovery()
+    let lock = pcb.recovery_slot(&mut r, &folder, 0, false)
+    let name = r.name
+    let blocked = pcb.recovery_slot(&mut other, &folder, 0, false)
+    assert(other.name.len() == 0)
+    pcb.release_recovery(&mut other, blocked)
+    let parallel = pcb.recovery_slot(&mut other, &folder, 1, false)
+    assert(other.name.len() > 0 && !str.eq(&other.name, &name))
+    pcb.release_recovery(&mut other, parallel)
+    let foreign = "This is someone else's data."
+    file.write_all(&name, foreign).unwrap()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    assert(pcb.move_foot(&mut d, 2, pv.xy(112.5, 75.5)))
+    let due = pcb_recovery_deadline(&mut r, &mut d, 10)
+    var retry: u64 = 0
+    assert(pcb.recovery_tick(&mut r, &mut d, true, due, &mut retry) && retry > due)
+    assert(d.dirty && d.error.len() == 0)
+    pcb.clean_recovery(&mut r)
+    pcb.release_recovery(&mut r, lock)
+    let corrupt = pcb.recovery_slot(&mut r, &folder, 0, true)
+    var blank = pcb.design()
+    assert(!pcb.restore_recovery(&mut r, &mut blank))
+    pcb.clean_recovery(&mut r)
+    pcb.release_recovery(&mut r, corrupt)
+    var bytes: [u8; >..<] = []
+    let _ = file.read_to(&name, &mut bytes).unwrap()
+    assert(str.eq(&bytes, foreign))
+    let mine = pcb.recovery_slot(&mut r, &folder, 1, false)
+    let second = r.name
+    let again = pcb_recovery_deadline(&mut r, &mut d, 100)
+    assert(pcb_recovery_deadline(&mut r, &mut d, again) == 0 && file.exists(&second))
+    file.write_all(&second, foreign).unwrap()
+    pcb.clean_recovery(&mut r)
+    pcb.release_recovery(&mut r, mine)
+    bytes.clear()
+    let _ = file.read_to(&second, &mut bytes).unwrap()
+    assert(str.eq(&bytes, foreign))
+    dir.remove_all(&folder).unwrap()
+}

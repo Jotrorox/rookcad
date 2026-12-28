@@ -64,11 +64,11 @@ No applicable changes means success with no output file.
 
 ## Use the editor
 
-1. Drag a `.kicad_sch` onto the editor or choose **Commands → Import KiCad
-   schematic**. Review import warnings, then save an editable `.rooksch`
+1. Drag a `.kicad_sch` onto the editor or choose **KiCad → Import
+   Schematic…** on macOS. Review import warnings, then save an editable `.rooksch`
    document. A single-sheet import opens untitled.
 2. Select a symbol if you want to start there. Drag a `.kicad_pcb` onto the
-   sheet or choose **Review KiCad PCB changes and cross-probe**. Choose
+   sheet or choose **PCB → Review and Sync Changes…** on macOS. Choose
    **Update PCB** or **Update schematic**. The target column is green.
 3. Type to filter. Use Up, Down, Page Up, Page Down, Home and End to navigate.
    Click a row or press Enter to toggle it. A dash means the change is
@@ -126,7 +126,7 @@ setting, simulation exclusion or assigned component class.
 
 ## Start a board
 
-Choose **File → Create PCB layout…** to review the current sheet or
+Choose **PCB → Create Layout…** on macOS to review the current sheet or
 project. Save the draft to open it in the [PCB editor](pcb.md). For a
 standalone sheet you can also run the following command.
 

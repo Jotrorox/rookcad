@@ -1,0 +1,92 @@
+// macOS integration check. Exercise Gyr's AppKit bridge and the actual
+// application menu without running any document or file-dialog commands.
+use editor as ed
+use presentation
+use win
+use gpu.objc
+use gpu.objc.{msg, msg1, sel, class}
+use fmt
+
+fn submenu(bar: usize, title: &[u8]) -> usize {
+    let name = objc.nsstring(title)
+    let top = msg1(bar, sel("itemWithTitle:\0"), name)
+    objc.release(name)
+    assert(top != 0)
+    msg(top, sel("submenu\0"))
+}
+
+fn enabled(sub: usize, id: u32) -> bool {
+    let item = msg1(sub, sel("itemWithTag:\0"), id as usize)
+    assert(item != 0)
+    objc.yes(objc.msg_bool(item, sel("isEnabled\0")))
+}
+
+fn activate(w: &mut win.Window, sub: usize, id: u32) {
+    let i = msg1(sub, sel("indexOfItemWithTag:\0"), id as usize)
+    assert(i < msg(sub, sel("numberOfItems\0")))
+    let _ = msg1(sub, sel("performActionForItemAtIndex:\0"), i)
+    while let Some(ev) = win.poll(w) {
+        if let win.Event.Menu(n) = ev { assert(n == id)
+            return }
+    }
+    assert(false)
+}
+
+fn main() -> u8 {
+    var w = match win.open("RookCAD Menu Check", 320, 168) { Ok(v) => v, Err(_) => return 2 }
+    ed.desktop_menus()
+    let pool = objc.pool()
+    let app = msg(class("NSApplication\0"), sel("sharedApplication\0"))
+    let bar = msg(app, sel("mainMenu\0"))
+    let windows = msg(app, sel("windows\0"))
+    var window: usize = 0
+    for i in 0..msg(windows, sel("count\0")) {
+        let candidate = msg1(windows, sel("objectAtIndex:\0"), i)
+        if msg(msg(candidate, sel("contentView\0")), sel("layer\0")) == win.metal_layer(&w) { window = candidate }
+    }
+    assert(window != 0)
+    presentation.document_state(&w, "/tmp/RookCAD Menu Check.rooksch", true)
+    assert(objc.yes(objc.msg_bool(window, sel("isDocumentEdited\0"))))
+    assert(msg(window, sel("representedURL\0")) != 0)
+    presentation.document_state(&w, "", false)
+    assert(!objc.yes(objc.msg_bool(window, sel("isDocumentEdited\0"))))
+    assert(msg(window, sel("representedURL\0")) == 0)
+    let file = submenu(bar, "File\0")
+    let edit = submenu(bar, "Edit\0")
+    let pcb = submenu(bar, "PCB\0")
+    let layers = submenu(bar, "Layers\0")
+    let view = submenu(bar, "View\0")
+    let exchange = submenu(bar, "KiCad\0")
+    let fab = submenu(bar, "Manufacture\0")
+    assert(msg1(file, sel("itemWithTag:\0"), ed.IMPORT_KICAD as usize) == 0)
+    for mode in [ed.MENU_SHEET, ed.MENU_LAYOUT, ed.MENU_MODEL, ed.MENU_FIELDS,
+        ed.MENU_DESIGNER, ed.MENU_REVIEW, ed.MENU_DIALOG] {
+        var items: [bool; 640] = [false; 640]
+        for i in 0..640 { items[i] = ed.menu_available(i as u32, mode) }
+        presentation.menu_state(&items)
+        assert(enabled(exchange, ed.IMPORT_KICAD as u32) == (mode == ed.MENU_SHEET))
+        assert(enabled(exchange, ed.MENU_EXPORT_BOARD) == (mode == ed.MENU_LAYOUT))
+        assert(enabled(fab, ed.MENU_PANEL) == (mode == ed.MENU_LAYOUT))
+        assert(enabled(view, ed.MENU_ENCLOSURE) == (mode == ed.MENU_MODEL))
+        assert(enabled(exchange, ed.MENU_EXPORT_LIBRARY) == (mode == ed.MENU_DESIGNER))
+        assert(enabled(file, ed.OPEN_BOARD as u32) == (mode == ed.MENU_SHEET || mode == ed.MENU_REVIEW))
+        assert(enabled(file, ed.MENU_CLOSE))
+        let can_undo = mode != ed.MENU_REVIEW && mode != ed.MENU_DIALOG
+        assert(enabled(edit, ed.BACK as u32) == can_undo)
+        if mode == ed.MENU_SHEET {
+            activate(&mut w, file, ed.OPEN as u32)
+            activate(&mut w, exchange, ed.IMPORT_PROJECT as u32)
+        }
+        if mode == ed.MENU_LAYOUT {
+            activate(&mut w, layers, ed.MENU_LAYERS + 4)
+            activate(&mut w, pcb, ed.MENU_BOARD + ed.BOARD_RULES as u32)
+        }
+        if mode == ed.MENU_DESIGNER { activate(&mut w, exchange, ed.MENU_EXPORT_LIBRARY) }
+        if can_undo { activate(&mut w, edit, ed.BACK as u32) }
+        else { activate(&mut w, file, ed.MENU_CLOSE) }
+    }
+    objc.drain(pool)
+    win.close(w)
+    fmt.println("Verified AppKit menus, focus state and native window command delivery.")
+    0
+}

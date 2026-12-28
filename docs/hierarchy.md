@@ -41,16 +41,16 @@ design=examples/hierarchy/filters.rookpro
 ./rookcad --project-probe "$design" R201.1
 ./rookcad --project-netlist "$design" filter-netlist.json
 ./rookcad --project-report "$design" filter-review.json
-./rookcad --project-schematic "$design" filter-review
-./rookcad --project-bundle "$design" filter-board
+./rookcad --create-pcb "$design" filter.rookpcb
+./rookcad --eco "$design" filter.rookpcb
 ```
 
 This example has three sheet instances, eight physical components, five
-nets, sixteen pins and four connections between sheets. Inspect
-`filter-board/RookCAD.kicad_pro` in KiCad. The root drawing contains
-hierarchical sheet symbols with input and output pins for each filter.
-The bundle includes the local symbol library, symbol table, BOM and
-`RookCAD.net.json` with expanded port connections and constraints.
+nets, sixteen pins and four connections between sheets. Open
+`filter.rookpcb` to place the components and route the connections.
+The [synchronization guide](pcb-sync.md) explains how to review changes
+after editing a shared sheet. Use **KiCad → Export Hierarchical Project…**
+on macOS when you need an interchange copy.
 
 The [canvas example](../examples/hierarchy/blocks.rookpro) adds an
 `@IO` bus and two linked sheet blocks to the same circuit. Open it and

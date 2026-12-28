@@ -1,6 +1,7 @@
 use archive
 use board_output as jobs
-use kicad
+use pcb
+use fabrication
 use os.dir
 use os.file
 use os.temp
@@ -43,21 +44,20 @@ fn fabrication_keeps_source_and_rules_private_and_never_replaces_files() {
     dir.create(&dest).unwrap()
     assert(jobs.fabricate(&board, &dest).len() != 0)
     assert(jobs.fabricate(&board, &board).len() != 0)
-    assert(kicad.snapshot(&board, &dest))
-    assert(!kicad.snapshot(&board, &dest))
+    let invalid = fab_path(&root, "invalid")
+    assert(jobs.fabricate(&board, &invalid).len() != 0 && !file.exists(&invalid))
     for ext in ["input.kicad_pcb", "input.kicad_pro", "input.kicad_dru"] {
-        var before: [u8; >..] = []
+        assert(!file.exists(&fab_path(&dest, ext)))
         var after: [u8; >..] = []
-        let _ = file.read_to(&fab_path(&root, ext), &mut before).unwrap()
-        let _ = file.read_to(&fab_path(&dest, ext), &mut after).unwrap()
-        assert(str.eq(&before, &after))
+        let _ = file.read_to(&fab_path(&root, ext), &mut after).unwrap()
+        let expected = if str.ends_with(ext, "pcb") { "board" } else if str.ends_with(ext, "pro") { "project" } else { "rules" }
+        assert(str.eq(&after, expected))
     }
     dir.remove_all(&root).unwrap()
 }
 
 #[test]
 fn fabrication_zip_matches_all_layers_drills_and_populated_components() {
-    if kicad.executable().len() == 0 { return }
     var root: [u8; >..] = []
     temp.create_dir("rook-fab-check-", &mut root).unwrap()
     let board = fab_path(&root, "4L board.kicad_pcb")
@@ -101,11 +101,138 @@ fn fabrication_zip_matches_all_layers_drills_and_populated_components() {
 
 #[test]
 fn fabrication_refuses_unrouted_boards_without_a_partial_release() {
-    if kicad.executable().len() == 0 { return }
     var root: [u8; >..] = []
     temp.create_dir("rook-fab-open-", &mut root).unwrap()
     let dest = fab_path(&root, "blocked")
     let problem = jobs.fabricate("examples/layout/signal-link.kicad_pcb", &dest)
     assert(str.contains(&problem, "unrouted") && !file.exists(&dest))
+    dir.remove_all(&root).unwrap()
+}
+
+fn fab_read(folder: &[u8], name: &[u8]) -> [u8; >..] {
+    var data: [u8; >..] = []
+    let _ = file.read_to(&fab_path(folder, name), &mut data).unwrap()
+    data
+}
+
+#[test]
+fn fabrication_repeats_native_board_with_matching_placement_drills_and_preview() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-panel-", &mut root).unwrap()
+    let board = fab_path(&root, "signal.rookpcb")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb") && pcb.save(&mut d, &board))
+    let dest = fab_path(&root, "panel")
+    var opt = fabrication.defaults()
+    opt.preset = fabrication.PROTOTYPE
+    opt.cols = 2
+    opt.rows = 2
+    let error = jobs.fabricate_options(&board, &dest, opt)
+    if error.len() != 0 { fmt.println("Prototype error {}", &error) }
+    assert(error.len() == 0)
+    let placement = fab_read(&dest, "placement.csv")
+    assert(str.contains(&placement, "\"J1_4\",\"IN\",\"Header_1x03\",129.000000,-93.000000,0.000000,top"))
+    let holes = fab_read(&dest, "signal-PTH.drl")
+    assert(str.contains(&holes, "X133.0Y-93.0"))
+    let front = fab_read(&dest, "signal-F_Cu.gbr")
+    assert(str.contains(&front, "X133000000Y-93000000D03*"))
+    let preview = fab_read(&dest, "preview.html")
+    assert(str.contains(&preview, &front) && str.contains(&preview, &holes))
+    let assembly = fab_read(&dest, "assembly.svg")
+    assert(str.contains(&assembly, "J1_4"))
+    let report = fab_read(&dest, "drc.json")
+    assert(str.contains(&report, "\"preset\":\"prototype\"") && str.contains(&report, "\"boards\":4"))
+    opt.gap = 0.0
+    assert(!fabrication.valid_options(opt))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn fabrication_refuses_unchecked_production_artwork() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-art-", &mut root).unwrap()
+    let board = fab_path(&root, "unsupported.kicad_pcb")
+    let dest = fab_path(&root, "rejected")
+    let original = fab_read("examples/layout", "signal-link-routed.kicad_pcb")
+    let end = str.rfind(&original, b')').unwrap()
+    var input: [u8; >..] = []
+    input.extend(&original[0..end])
+    input.extend("(gr_text \"Unchecked copper\" (at 108 76) (layer \"F.Cu\")))")
+    file.write_all(&board, &input).unwrap()
+    assert(jobs.fabricate(&board, &dest).len() != 0 && !file.exists(&dest))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn fabrication_splits_blind_and_buried_drills_and_respects_copper_spans() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-depth-", &mut root).unwrap()
+    let dest = fab_path(&root, "depths")
+    let problem = jobs.fabricate("examples/layout/four-layer.rookpcb", &dest)
+    if problem.len() > 0 { fmt.println("Drill error {}", &problem) }
+    assert(problem.len() == 0)
+    let blind = fab_read(&dest, "four-layer-Blind-L1-L2.drl")
+    let buried = fab_read(&dest, "four-layer-Buried-L2-L3.drl")
+    let through = fab_read(&dest, "four-layer-PTH.drl")
+    assert(str.contains(&blind, "Plated,1,2,Blind") && str.contains(&blind, "X105.0Y-76.0"))
+    assert(str.contains(&buried, "Plated,2,3,Buried") && str.contains(&buried, "X107.0Y-76.0"))
+    assert(str.contains(&through, "X109.0Y-76.0") && !str.contains(&through, "X107.0"))
+    let front = fab_read(&dest, "four-layer-F_Cu.gbr")
+    let inner = fab_read(&dest, "four-layer-In1_Cu.gbr")
+    let back = fab_read(&dest, "four-layer-B_Cu.gbr")
+    assert(str.contains(&front, "X105000000Y-76000000D03") && !str.contains(&front, "X107000000Y-76000000D03"))
+    assert(str.contains(&inner, "X105000000Y-76000000D03") && str.contains(&inner, "X107000000Y-76000000D03"))
+    assert(!str.contains(&back, "X105000000Y-76000000D03") && !str.contains(&back, "X107000000Y-76000000D03"))
+    let preview = fab_read(&dest, "preview.html")
+    assert(str.contains(&preview, &blind) && str.contains(&preview, &buried))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn fabrication_plots_rotated_nonplated_slot_without_extra_copper_or_placement() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-slot-", &mut root).unwrap()
+    let board = fab_path(&root, "slot.kicad_pcb")
+    let dest = fab_path(&root, "slotted")
+    let original = fab_read("examples/layout", "signal-link-routed.kicad_pcb")
+    let end = str.rfind(&original, b')').unwrap()
+    var input: [u8; >..] = []
+    input.extend(&original[0..end])
+    input.extend("(footprint \"Example:Slot\" (layer \"F.Cu\") (at 116 83)")
+    input.extend(" (property \"Reference\" \"H1\") (attr exclude_from_pos_files)")
+    input.extend(" (pad \"\" np_thru_hole oval (at 0 0 90) (size 2 1) (drill oval 2 1) (layers \"*.Cu\" \"*.Mask\"))))")
+    file.write_all(&board, &input).unwrap()
+    var opt = fabrication.defaults()
+    opt.preset = fabrication.ASSEMBLY
+    assert(jobs.fabricate_options(&board, &dest, opt).len() == 0)
+    let drill = fab_read(&dest, "slot-NPTH.drl")
+    assert(str.contains(&drill, "T1C1.000000") && str.contains(&drill, "X116.0Y-83.5G85X116.0Y-82.5"))
+    let mask = fab_read(&dest, "slot-F_Mask.gbr")
+    let copper = fab_read(&dest, "slot-F_Cu.gbr")
+    assert(str.contains(&mask, "X116000000Y-83500000") && !str.contains(&copper, "X116000000Y-83500000"))
+    let placement = fab_read(&dest, "placement.csv")
+    assert(!str.contains(&placement, "\"H1\""))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn fabrication_rejects_an_invalid_via_or_native_design_violation() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-fab-checks-", &mut root).unwrap()
+    let board = fab_path(&root, "bad.kicad_pcb")
+    let dest = fab_path(&root, "forbidden")
+    let original = fab_read("examples/layout", "signal-link-routed.kicad_pcb")
+    for invalid in [true, false] {
+        let find = if invalid { "(size 0.8)" } else { "(width 0.25)" }
+        let start = str.find_str(&original, find).unwrap()
+        var input: [u8; >..] = []
+        input.extend(&original[0..start])
+        input.extend(if invalid { "(size invalid)" } else { "(width 0.1)" })
+        input.extend(&original[start + find.len()..original.len()])
+        file.write_all(&board, &input).unwrap()
+        let problem = jobs.fabricate(&board, &dest)
+        assert(!file.exists(&dest))
+        assert(str.contains(&problem, if invalid { "via" } else { "narrower" }))
+    }
     dir.remove_all(&root).unwrap()
 }
