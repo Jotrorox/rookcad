@@ -44,11 +44,44 @@ The review should match 35 placements with no changes or conflicts.
 Open `f405-fab/preview.html` to inspect the plots and drills, or use
 **Manufacture → Export Assembly…** on macOS to open the review window.
 
-The release folders contain a
-PDF, an SVG, a parts list, a pin list, a JSON netlist and a release manifest.
-[Assembly settings](assembly.json) provide a 35-part base design, a 33-part
-**No indicator** variant and a 30-part **No external flash** variant.
-Unpopulated parts remain on the schematic and are omitted from these BOMs.
+The release folders contain a PDF, an SVG, a parts list, a pin list, a
+JSON netlist and a release manifest. [Assembly settings](assembly.json)
+provide a 35-part base design, a 33-part **No indicator** variant and
+a 30-part **No external flash** variant. Unpopulated parts remain on
+the schematic and are omitted from these BOMs.
+
+## Check the KiCad board
+
+Export to a new folder, keeping the local [footprint libraries](../../docs/libraries.md#kicad-board-libraries)
+with the board. The 35 placements use ten distinct packages.
+
+```sh
+mkdir f405-exchange
+./rookcad --save-board examples/controller/f405.rookpcb f405-exchange/f405.kicad_pcb
+kicad-cli pcb drc --refill-zones --exit-code-violations -o f405-exchange/check.rpt f405-exchange/f405.kicad_pcb
+```
+
+The report should show zero violations, warnings and unconnected pads.
+This procedure keeps all warning and error checks enabled.
+
+## Mechanical assembly
+
+Run `./rookcad --board-models examples/controller/f405.rookpcb` to see
+the [model sources and placements](../../docs/pcb-3d.md#resolve-detailed-component-models).
+The connector J1 needs `Connector_USB.3dshapes/USB_C_Receptacle_HRO_TYPE-C-31-M-12.step`.
+Some KiCad installations include this model with the royalblue54L_feather
+demo instead of the standard model collection. With that demo installed
+on macOS, use
+
+```sh
+ROOKCAD_3DMODEL_DIR="/Library/Application Support/kicad/demos/royalblue54L_feather/lib/3dmodels" \
+  ./rookcad --board-step examples/controller/f405.rookpcb F405-Assembly.step --strict
+```
+
+You can also put the model under `3dmodels/Connector_USB.3dshapes/`
+beside the board. The required-model export checks all 35 references
+and stops if a model is unavailable or unsupported. Verify each model
+and placement against the parts you intend to use.
 
 ## Start a new layout
 

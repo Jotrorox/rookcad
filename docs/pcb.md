@@ -34,6 +34,12 @@ To build a similar board, reopen the original [Signal link](../examples/layout/s
 
 Use the [four-layer exercise](pcb-layers.md) to explore blind and buried vias, inner tracks and board thickness.
 
+Open [advanced Signal link](../examples/layout/advanced.rookpcb) to see a
+thermal connection and priority-clipped ground mesh on the same board.
+Zoom in on J1 for the [pad stack](pad-stacks.md) and on R1 for a custom
+polygon pad. The pink five-sided area limits front copper and placement.
+The round bores and the slot near the bottom edge go through the board.
+
 ## Edit existing copper
 
 The [editing guide](pcb-editing.md) covers group selection, stretching tracks and shared corners, rounding bends, cleaning up a net and recovering an interrupted session.
@@ -67,6 +73,10 @@ geometry and branches that cannot be preserved may prevent an edit.
 | Change layer while routing | B at the pointer, or choose Via and click the desired location. Keep routing or press Enter to finish at the new via. |
 | Place a standalone through via | B, choose a net, then click on free board space |
 | Draw a copper pour or replace the outline | P or O, then click corners. Enter, double-click or click the first corner to close. |
+| Edit [zone settings](pcb-zones.md) or draw a copper cutout | Select a pour border with V, then use Shift+P. Choose Add cutout to draw a hole. |
+| Edit [keepouts](pcb-keepouts.md) | H, then click corners or select a border. Keys 1–5 switch restrictions and Tab changes layer scope. |
+| Draw a circle, arc, cutout or slot | O, then Tab to change [profile tools](pcb-profiles.md). A adds an arc during a contour. |
+| Draw [graphics, text, dimensions and logos](pcb-graphics.md) | A from Select opens the graphics tools. |
 | Choose a via or pour net | Click a connected pad or via before the first corner, or use Tab and Shift+Tab |
 | Move a corner or remove a pour | V, then drag a corner or select the pour border and press Delete |
 | Edit board or per-net rules | R opens the panel. Page Up and Page Down switch scope. Enter applies and Escape cancels. |
@@ -83,6 +93,8 @@ geometry and branches that cannot be preserved may prevent an edit.
 | Find the selected pad or footprint in the schematic | Cmd+Shift+F or Ctrl+Shift+F |
 | Review schematic and layout changes | Cmd+Shift+R or Ctrl+Shift+R |
 | Inspect STEP models and component gaps | 3 or **3D view** |
+| Export a mechanical STEP assembly | Shift+E or **Manufacture → Export STEP Assembly…** |
+| Require detailed models for every populated part | Shift+Option+E on macOS, Shift+Alt+E elsewhere |
 | Export manufacturing files | E or **Fabricate** |
 
 Each completed route, including its vias, is one undo step. Finish or cancel the current route or polygon before saving.
@@ -105,9 +117,9 @@ Use **KiCad → Open Board…** to read an existing `.kicad_pcb` with its neighb
 
 The ratsnest connects pads that still need copper. Routing follows horizontal, vertical and 45° segments on the active copper layer. The checker starts with 0.20 mm copper and edge clearances and a 0.10 mm minimum track width. Applying new limits rechecks existing copper. Via diameter and drill default to 0.60 and 0.30 mm and affect new holes only.
 
-Outlines and pours support one simple polygon of 3 to 128 corners each. Crossing edges and overlapping pours on different nets on the same layer are rejected. Locked or grouped outlines, curves, cutouts and zones with unsupported settings stay read-only.
+[Copper zones](pcb-zones.md) support 3–128 corners, polygon cutouts, solid and hatched fills, thermal reliefs and priority clipping. Give overlapping nets on the same layer different priorities. Unsupported, locked and grouped zones stay read-only.
 
-RookCAD previews solid, direct-connect pours with overlapping 0.20 mm copper runs. The preview clips to board edges and other copper, drops isolated regions and updates connectivity. Narrow gaps can differ between fill engines. Complex geometry, unsupported zones, a missing outline or a fill exceeding 32,768 runs can result in a partial check. Large boards display **Checking layout…** during background analysis.
+The preview clips copper to board edges, keepouts and other copper, drops isolated regions and updates connectivity. The Gerber exporter uses these same copper strokes. Narrow gaps can differ between fill engines. Complex geometry, unsupported zones, a missing outline or a fill exceeding 32,768 runs can result in a partial check. Large boards display **Checking layout…** during background analysis.
 
 Run `./rookcad --board-check Layout.rookpcb` for a synchronous check. Exit status 0 means no detected issues or missing connections, 1 indicates an incomplete check, violations or remaining airwires, and 2 indicates an unreadable board or invalid arguments.
 

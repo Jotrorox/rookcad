@@ -1,0 +1,111 @@
+use pcb
+use interchange.preview as pv
+use interchange.preview.xy
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn keepout_routes_respect_layer_span_width_and_concavity() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    assert(pcb.set_stack(&mut d, 4, 1.6))
+    let net = d.map.pads[0].net
+    let l: pv.Polygon = [xy(105.0, 73.0), xy(109.0, 73.0), xy(109.0, 74.0),
+        xy(106.0, 74.0), xy(106.0, 77.0), xy(105.0, 77.0)]
+    assert(!pcb.set_keepout(&mut d, pv.NO, l, 0, pv.NO_TRACKS))
+    assert(!pcb.set_keepout(&mut d, pv.NO, l, 1, 0))
+    assert(!pcb.set_keepout(&mut d, pv.NO, [l[0], l[2], l[1], l[5]], 1, pv.NO_TRACKS))
+    assert(pcb.set_keepout(&mut d, pv.NO, l, 1, pv.NO_TRACKS))
+    assert(pcb.plan(&d, 0, 6, pv.FRONT, 0.25, false).reason.len() > 0)
+    var line = pv.Line { a: xy(104.5, 76.0), b: xy(109.0, 76.0), net: net, width: 0.25, kind: pv.FRONT }
+    assert(!pcb.add_tracks(&mut d, &[line]))
+    line.kind = pv.BACK
+    assert(pcb.track_check(&d, &[line]).len() == 0)
+    line.kind = pv.FRONT
+    line.a = xy(106.1, 76.0)
+    assert(pcb.track_check(&d, &[line]).len() != 0)
+    line.a = xy(106.2, 76.0)
+    assert(pcb.track_check(&d, &[line]).len() == 0)
+    let at = xy(105.5, 76.0)
+    let via = pcb.via(&d, at, net)
+    assert(pcb.span_check(&d, &via, &[]).len() == 0)
+    assert(pcb.set_keepout(&mut d, 0, l, pv.layer_mask(pv.inner(2)), pv.NO_VIAS))
+    assert(!pcb.set_stack(&mut d, 2, 1.6))
+    assert(pcb.span_check(&d, &via, &[]).len() > 0)
+    let blind = pcb.span_via(&d, at, net, pv.FRONT, pv.inner(1))
+    assert(pcb.span_check(&d, &blind, &[]).len() == 0)
+    assert(pcb.add_route(&mut d, &[], &[blind]))
+}
+
+#[test]
+fn keepout_placement_checks_body_pads_and_existing_copper() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let inside = pour_box(107.9, 75.9, 108.1, 76.1)
+    assert(pcb.set_keepout(&mut d, pv.NO, inside, 1, pv.NO_FOOTPRINTS))
+    assert(!pcb.move_foot(&mut d, 2, xy(108.0, 76.0)))
+    assert(d.map.parts[2].at.x == 112.0)
+    assert(pcb.flip_foot(&mut d, 2) && pcb.move_foot(&mut d, 2, xy(108.0, 76.0)))
+    assert(!pcb.flip_foot(&mut d, 2) && d.map.parts[2].back)
+    assert(pcb.set_keepout(&mut d, 0, inside, 2, pv.NO_FOOTPRINTS))
+    assert(pcb.set_keepout(&mut d, pv.NO, pour_box(102.0, 75.5, 103.5, 76.0), 2, pv.NO_PADS))
+    assert(pcb.set_keepout(&mut d, pv.NO, pour_box(114.0, 78.6, 116.0, 79.0), 1, pv.NO_TRACKS))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 3)
+    assert(str.eq(r.issues[0].reason, "Footprint enters keepout"))
+    assert(str.eq(r.issues[1].reason, "Pad enters keepout"))
+    assert(str.eq(r.issues[2].reason, "Track enters keepout"))
+}
+
+#[test]
+fn keepout_roundtrip_preserves_deletion_bindings_and_history() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-keepout-", &mut folder).unwrap()
+    let native = native_path(&folder, "sample.rookpcb")
+    let exchange = native_path(&folder, "sample.kicad_pcb")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let a = pour_box(106.0, 74.0, 109.0, 77.0)
+    let b = pour_box(107.0, 75.0, 110.0, 78.0)
+    assert(pcb.set_keepout(&mut d, pv.NO, a, pv.ALL_COPPER, pv.NO_POURS))
+    assert(pcb.set_keepout(&mut d, pv.NO, b, 2, pv.NO_VIAS))
+    assert(pcb.save(&mut d, &native) && pcb.load(&mut d, &native))
+    assert(d.map.keepouts.len() == 2 && !d.map.partial && d.map.keepouts[0].layers == pv.ALL_COPPER)
+    assert(pcb.remove_keepout(&mut d, 0) && pcb.undo(&mut d, false) && !d.dirty)
+    assert(d.map.keepouts[0].flags == pv.NO_POURS && pcb.undo(&mut d, true))
+    assert(pcb.set_keepout(&mut d, 0, a, 1, pv.NO_POURS | pv.NO_VIAS))
+    let path = pcb.plan(&d, 0, 6, pv.FRONT, 0.25, false)
+    assert(pcb.add_tracks(&mut d, &path.lines))
+    assert(pcb.save_copy(&mut d, &exchange) && pcb.load(&mut d, &exchange))
+    assert(d.map.keepouts.len() == 1 && !d.map.partial)
+    let z = &d.map.keepouts[0]
+    assert(z.layers == 1 && z.flags == 10 && z.points[0].x == a[0].x)
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn keepout_clips_overlapping_exclusions_in_live_worker() {
+    var d = pcb.design()
+    var w = pcb.check_worker()
+    var r = pcb.analysis()
+    w.enabled = true
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[0].net
+    assert(pcb.set_zone(&mut d, pv.NO, pv.zone(net, pv.FRONT, pour_box(99.0, 70.0, 125.0, 87.0))))
+    assert(pcb.set_keepout(&mut d, pv.NO, pour_box(105.0, 71.0, 108.0, 86.0), 2, pv.NO_POURS))
+    recheck_board(&mut w, &d, &mut r)
+    assert(pour_at(&r, net, 106.5, 76.0))
+    assert(pcb.set_keepout(&mut d, 0, pour_box(105.0, 71.0, 108.0, 86.0), 1, pv.NO_POURS))
+    assert(pcb.set_keepout(&mut d, pv.NO, pour_box(106.0, 72.0, 107.0, 85.0), 1, pv.NO_POURS))
+    recheck_board(&mut w, &d, &mut r)
+    assert(!r.partial && !pour_at(&r, net, 106.5, 76.0) && r.air.len() == 3)
+    assert(pcb.undo(&mut d, false))
+    recheck_board(&mut w, &d, &mut r)
+    assert(w.transferred == 1 && !pour_at(&r, net, 106.5, 76.0))
+    assert(pcb.remove_keepout(&mut d, 0))
+    recheck_board(&mut w, &d, &mut r)
+    assert(pour_at(&r, net, 106.5, 76.0) && r.air.len() == 2)
+    pcb.stop_checks(&mut w)
+}

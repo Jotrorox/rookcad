@@ -1,0 +1,212 @@
+use interchange.preview as pv
+use collections.vec
+use pcb
+
+// SVG elements are painted over one another. Within a single element the
+// winding rule applies to all of its contours together. Resolve that fill
+// into non-overlapping trapezoids so no "white" ink is needed to cut holes.
+pub const LOGO_EDGE_LIMIT: usize = SVG_EDGE_LIMIT
+const LEVEL_EPS: f64 = 0.000000000001
+const EDGE_EPS: f64 = 0.00000000001
+struct Crossing { x: f64, edge: usize }
+struct EdgeRun { last: usize, right: usize }
+
+fn edge_x(edge: &SvgEdge, y: f64) -> f64 {
+    let a = edge.a
+    let b = edge.b
+    if y == a.y { return a.x }
+    if y == b.y { return b.x }
+    a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y))
+}
+
+// Between consecutive endpoints only active edges can cross. At the
+// midpoint sort those edges by x. If their order differs at either
+// boundary, some adjacent pair in this order must invert there. Subdivide
+// at its exact intersection, then check each half again before filling.
+// This avoids testing every pair in a dense drawing of separate paths.
+fn logo_crossing(edges: &[SvgEdge], active: &[Crossing], top: f64, bottom: f64) -> f64 {
+    var split = bottom
+    let mid = (top + bottom) * 0.5
+    for i in 1..active.len() {
+        let a = &edges[active[i - 1].edge]
+        let b = &edges[active[i].edge]
+        let u = edge_x(a, top) - edge_x(b, top)
+        let v = edge_x(a, bottom) - edge_x(b, bottom)
+        if (u > EDGE_EPS && v < 0.0) || (v > EDGE_EPS && u < 0.0) {
+            let at = top + (bottom - top) * (u / (u - v))
+            if at > top + LEVEL_EPS && at < bottom - LEVEL_EPS && (at - mid).abs() < (split - mid).abs() {
+                split = at
+            }
+        }
+    }
+    split
+}
+
+fn logo_tile(a: &SvgEdge, b: &SvgEdge, top: f64, bottom: f64) -> pv.LogoFace {
+    let u = edge_x(a, top)
+    let v = edge_x(b, top)
+    let x = edge_x(a, bottom)
+    let y = edge_x(b, bottom)
+    var face: pv.LogoFace = [pv.xy(u, top)]
+    if v > u + EDGE_EPS { face.push(pv.xy(v, top)).unwrap() }
+    face.push(pv.xy(y, bottom)).unwrap()
+    if y > x + EDGE_EPS { face.push(pv.xy(x, bottom)).unwrap() }
+    face
+}
+
+fn logo_visible(n: i32, even: bool) -> bool { if even { n % 2 != 0 } else { n != 0 } }
+
+fn logo_row(edges: &[SvgEdge], crossings: &[Crossing], wind: &mut [i32], runs: &mut [EdgeRun],
+    tiles: &mut [pv.LogoFace; >..<], top: f64, bottom: f64) -> bool {
+    var n: usize = 0
+    var left: usize = 0
+    var index: usize = 0
+    while index < crossings.len() {
+        let start = crossings[index]
+        let was = n > 0
+        // Coincident edges form one event. Processing separately
+        // would introduce artificial cuts where shapes share sides.
+        while index < crossings.len() && crossings[index].x <= start.x + EDGE_EPS {
+            let edge = &edges[crossings[index].edge]
+            let i = edge.shape
+            if logo_visible(wind[i], edge.even) {
+                if n == 0 { return false }
+                n -= 1
+            }
+            if edge.a.y > edge.b.y { wind[i] += 1 } else { wind[i] -= 1 }
+            if logo_visible(wind[i], edge.even) { n += 1 }
+            index += 1
+        }
+        if !was && n > 0 { left = start.edge }
+        if was && n == 0 {
+            // A vertex on one island need not split every other island.
+            // Extend a tile while both boundary edges remain the same.
+            let run = runs[left]
+            if run.last != 0 && run.right == start.edge {
+                let k = run.last - 1
+                let prev = &tiles[k]
+                if prev[prev.len() - 1].y == top {
+                    tiles[k] = logo_tile(&edges[left], &edges[start.edge], prev[0].y, bottom)
+                    continue
+                }
+            }
+            let tile = logo_tile(&edges[left], &edges[start.edge], top, bottom)
+            if tile.len() < 3 { continue }
+            if tiles.len() >= pv.LOGO_FACE_LIMIT || !tiles.try_reserve(1) { return false }
+            tiles.push(tile)
+            runs[left] = EdgeRun { last: tiles.len(), right: start.edge }
+        }
+    }
+    n == 0
+}
+
+fn logo_slabs(edges: &[SvgEdge], tiles: &mut [pv.LogoFace; >..<]) -> bool {
+    var levels: [f64; >..] = []
+    var starts: [usize; >..] = []
+    var runs: [EdgeRun; >..] = []
+    var wind: [i32; >..] = []
+    var active: [Crossing; >..<] = []
+    var pending: [f64; >..<] = []
+    let n = edges.len()
+    if n < 3 || n > LOGO_EDGE_LIMIT || !levels.try_reserve(n * 2) || !starts.try_reserve(n) ||
+        !runs.try_reserve(n) || !active.try_reserve(n) { return false }
+    var shapes: usize = 0
+    for i in 0..n {
+        let e = &edges[i]
+        if e.shape >= LOGO_EDGE_LIMIT || !(e.a.x >= 0.0 && e.a.x <= 1.0 && e.b.x >= 0.0 && e.b.x <= 1.0 &&
+            e.a.y >= 0.0 && e.a.y <= 1.0 && e.b.y >= 0.0 && e.b.y <= 1.0) { return false }
+        shapes = shapes.max(e.shape + 1)
+        runs.push(EdgeRun { last: 0, right: 0 })
+        if e.a.y == e.b.y { continue }
+        starts.push(i)
+        levels.push(e.a.y)
+        levels.push(e.b.y)
+    }
+    if levels.len() == 0 || !wind.try_reserve(shapes) { return false }
+    for _i in 0..shapes { wind.push(0) }
+    vec.sort(&mut levels, fn(a: f64, b: f64) -> bool { a < b })
+    vec.sort(&mut starts, fn(a: usize, b: usize) -> bool {
+        edges[a].a.y.min(edges[a].b.y) < edges[b].a.y.min(edges[b].b.y)
+    })
+    var top = levels[0]
+    var next: usize = 0
+    // Bound adversarial intersections by actual active edge visits.
+    var budget: usize = 32000000
+    for bottom in &levels {
+        if bottom <= top + LEVEL_EPS { continue }
+        vec.retain(&mut active, fn(c: Crossing) -> bool {
+            edges[c.edge].a.y.max(edges[c.edge].b.y) > top + LEVEL_EPS
+        })
+        while next < starts.len() {
+            let id = starts[next]
+            let e = &edges[id]
+            if e.a.y.min(e.b.y) > top + LEVEL_EPS { break }
+            next += 1
+            if e.a.y.max(e.b.y) > top + LEVEL_EPS { active.push(Crossing { edge: id, x: 0.0 }) }
+        }
+        if active.len() == 0 { top = bottom
+            continue }
+        if !vec.try_push(&mut pending, bottom) { return false }
+        while pending.len() > 0 {
+            if budget < active.len() { return false }
+            budget -= active.len()
+            let end = pending[pending.len() - 1]
+            let y = (top + end) * 0.5
+            for i in 0..active.len() { active[i].x = edge_x(&edges[active[i].edge], y) }
+            vec.sort(&mut active, fn(a: Crossing, b: Crossing) -> bool { a.x < b.x })
+            let split = logo_crossing(edges, &active, top, end)
+            if split < end {
+                if pending.len() >= LOGO_EDGE_LIMIT || !vec.try_push(&mut pending, split) { return false }
+                continue
+            }
+            if !logo_row(edges, &active, &mut wind, &mut runs, tiles, top, end) { return false }
+            top = end
+            let _ = pending.pop()
+        }
+    }
+    tiles.len() > 0
+}
+
+fn logo_sweep(edges: &[SvgEdge], tiles: &mut [pv.LogoFace; >..<]) -> bool {
+    tiles.clear()
+    if logo_slabs(edges, tiles) { return true }
+    tiles.clear()
+    false
+}
+
+// Small simple paths keep their individual vertex handles.
+fn simple_logo(edges: &[SvgEdge]) -> pv.Polygon {
+    if edges.len() > 128 || edges.len() < 3 { return [] }
+    var path: pv.Polygon = []
+    for i in 0..edges.len() {
+        if edges[i].shape != edges[0].shape ||
+            !board_near(edges[i].b, edges[(i + 1) % edges.len()].a, 0.00000000001) { return [] }
+        path.push(edges[i].a).unwrap()
+    }
+    if pcb.polygon_check(&path).len() == 0 { path } else { [] }
+}
+
+// Apply the viewport-independent fit once. Keeping the mark in the unit
+// square makes mirroring and interactive resizing independent of zoom.
+pub fn native_logo_fill(data: &[u8], faces: &mut [pv.LogoFace; >..<]) -> Option<pv.Polygon> {
+    faces.clear()
+    var edges: [SvgEdge; >..<] = []
+    if !svg_edges(data, &mut edges) || edges.len() < 3 || edges.len() > LOGO_EDGE_LIMIT { return None }
+    var box = pv.box_at(edges[0].a)
+    for e in &edges {
+        pv.include(&mut box, e.a, 0.0)
+        pv.include(&mut box, e.b, 0.0)
+    }
+    let dx = box.u - box.x
+    let dy = box.v - box.y
+    if !(dx > 0.0 && dy > 0.0 && dx < 1000000000000000.0 && dy < 1000000000000000.0) { return None }
+    for i in 0..edges.len() {
+        let e = &mut edges[i]
+        e.a = pv.xy((e.a.x - box.x) / dx, (e.a.y - box.y) / dy)
+        e.b = pv.xy((e.b.x - box.x) / dx, (e.b.y - box.y) / dy)
+    }
+    let path = simple_logo(&edges)
+    if path.len() > 0 { return Some(path) }
+    if !logo_sweep(&edges, faces) { return None }
+    Some([])
+}

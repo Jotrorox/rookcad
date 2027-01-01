@@ -98,12 +98,16 @@ def check(root, kicad, gyr):
     if filled.read_bytes() != before:
         raise ValueError("Removing the zone changed the input board")
     check_drc(kicad, removed, poured=False)
+    rotated = root / "rotated.kicad_pcb"
+    run(driver, "rotated", SAMPLE.with_name("rotated-zones.rookpcb"), rotated)
+    check_drc(kicad, rotated, poured=True)
+    run(driver, "rotated", rotated, root / "rotated-copy.rookpcb")
     print("Both readers verified the layer change and pour. Only B_IN opened after zone removal.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gyr", type=Path, default=ROOT / ".gyr/compiler/build/gyr")
+    parser.add_argument("--gyr", type=Path, default=ROOT / "tools/gyr")
     parser.add_argument("--kicad-cli", default="kicad-cli")
     parser.add_argument("--keep", type=Path, help="Create a new directory and keep the boards and reports")
     args = parser.parse_args()

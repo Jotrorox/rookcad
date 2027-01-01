@@ -3,7 +3,6 @@ use interchange.preview as pv
 use collections.map
 use sexpr as sx
 use str
-use handoff
 
 // KiCad net classes belong to a separate project. Keep the five local
 // settings together in a board property, in millimetres. KiCad may drop
@@ -46,15 +45,16 @@ fn save_rules(edits: &mut Patches, t: &sx.Tree, rules: pv.Rules) -> bool {
     !edits.failed
 }
 
-// Only edit the single-layer solid zones created here. A cutout, keepout,
-// priority, thermal or other extension must stay intact in the source.
+// Recognize the editable set of RookCAD pours. Preserve unsupported
+// geometry and settings unchanged in the original document.
 struct LayoutFeatures {
+    keepouts: [pv.Exclusion; >..],
     rules: pv.Rules, editable: bool, partial: bool, edges: [usize; >..],
     zones: [pv.Zone; >..], nodes: [usize; >..],
 }
 
 fn empty_features() -> LayoutFeatures {
-    LayoutFeatures { rules: pv.default_rules(), editable: true, partial: false, edges: [], zones: [], nodes: [] }
+    LayoutFeatures { keepouts: [], rules: pv.default_rules(), editable: true, partial: false, edges: [], zones: [], nodes: [] }
 }
 
 fn vertex_nm(t: &sx.Tree, node: usize) -> Option<c.Point> {
@@ -62,59 +62,83 @@ fn vertex_nm(t: &sx.Tree, node: usize) -> Option<c.Point> {
     if c.inside(p) { Some(p) } else { None }
 }
 
-fn straight_outline(t: &sx.Tree, k: usize) -> bool {
-    let kind = sx.head(t, k)
-    if str.eq(kind, "gr_line") || str.eq(kind, "gr_rect") {
-        return vertex_nm(t, sx.child(t, k, "start")).is_some() && vertex_nm(t, sx.child(t, k, "end")).is_some()
-    }
-    if !str.eq(kind, "gr_poly") { return false }
-    // The preview ignores curved vertices. Do not silently drop them if
-    // the remaining straight segments happen to form a closed contour.
-    let pts = sx.child(t, k, "pts")
-    var i = sx.nth(t, pts, 1)
-    var count: usize = 0
-    while i != sx.NONE {
-        if !str.eq(sx.head(t, i), "xy") || vertex_nm(t, i).is_none() { return false }
-        count += 1
-        i = sx.next(t, i)
-    }
-    count >= 3 && count <= 128
+fn pour_dimension(t: &sx.Tree, fill: usize, key: &[u8], fallback: f64) -> f64 {
+    let v = sx.child(t, fill, key)
+    if v == sx.NONE { return fallback }
+    sx.nm(t, v, 1).unwrap_or(0) as f64 / 1000000.0
+}
+
+// KiCad defines pad relief angles per pad and has no per-zone spoke
+// count. Keep the two independent zone settings in the editable name,
+// which survives a KiCad refill and does not change unrelated padstacks.
+fn pour_name(settings: &mut pv.ZoneStyle, name: &[u8]) -> bool {
+    if str.eq(name, POUR_NAME) { return true }
+    let prefix = "RookCAD.Pour/thermal/"
+    if !str.starts_with(name, prefix) { return false }
+    var parts = str.split(&name[prefix.len()..name.len()], b'/')
+    let count = str.parse_u64(parts.next().unwrap_or("")).unwrap_or(0)
+    if count < 2 || count > 8 { return false }
+    settings.spokes = count as u8
+    let angle = match sx.millimetres(parts.next().unwrap_or("")) { Some(a) => a, None => return false }
+    settings.spoke_angle = angle as f64 / 1000000.0
+    parts.next().is_none()
 }
 
 fn pour_polygon(t: &sx.Tree, node: usize, net: usize) -> Option<pv.Zone> {
-    let layer = attribute(t, node, "layer")
-    let kind = pv.layer_id(layer)
+    let kind = pv.layer_id(attribute(t, node, "layer"))
     let connect = sx.child(t, node, "connect_pads")
     let fill = sx.child(t, node, "fill")
-    if net == 0 || !str.eq(attribute(t, node, "name"), POUR_NAME) ||
-        !pv.copper(kind) || !str.eq(sx.arg(t, connect, 1), "yes") ||
+    if net == 0 ||
+        !pv.copper(kind) || connect == sx.NONE ||
         sx.nm(t, sx.child(t, node, "min_thickness"), 1).unwrap_or(0) != 200000 ||
-        !str.eq(sx.arg(t, fill, 1), "yes") || sx.child(t, fill, "mode") != sx.NONE ||
-        sx.child(t, fill, "smoothing") != sx.NONE ||
+        !str.eq(sx.arg(t, fill, 1), "yes") || sx.child(t, fill, "smoothing") != sx.NONE ||
         sx.number(t, sx.child(t, fill, "island_removal_mode"), 1).unwrap_or(0.0) != 0.0 { return None }
-    var polygon = sx.NONE
+    var z = pv.zone(net, kind, [])
+    let settings = &mut z.style
+    if !pour_name(settings, attribute(t, node, "name")) { return None }
+    let priority = sx.child(t, node, "priority")
+    if priority != sx.NONE {
+        settings.priority = str.parse_u64(sx.arg(t, priority, 1)).unwrap_or(10000) as usize
+    }
+    let pads = sx.arg(t, connect, 1)
+    if str.eq(pads, "no") { settings.connect = pv.ZONE_NONE }
+    else if str.eq(pads, "thru_hole_only") { settings.connect = pv.ZONE_THT }
+    else if sx.list(t, sx.nth(t, connect, 1)) { settings.connect = pv.ZONE_THERMAL }
+    else if !str.eq(pads, "yes") { return None }
+    settings.gap = pour_dimension(t, fill, "thermal_gap", settings.gap)
+    settings.spoke = pour_dimension(t, fill, "thermal_bridge_width", settings.spoke)
+    let mode = attribute(t, fill, "mode")
+    if mode.len() > 0 && !str.eq(mode, "hatch") && !str.eq(mode, "polygon") { return None }
+    settings.hatch = str.eq(mode, "hatch")
+    let angle = sx.child(t, fill, "hatch_orientation")
+    if angle != sx.NONE { settings.hatch_angle = sx.nm(t, angle, 1).unwrap_or(361000000) as f64 / 1000000.0 }
+    if sx.number(t, sx.child(t, fill, "hatch_smoothing_level"), 1).unwrap_or(0.0) != 0.0 { return None }
+    settings.hatch_width = pour_dimension(t, fill, "hatch_thickness", settings.hatch_width)
+    settings.hatch_gap = pour_dimension(t, fill, "hatch_gap", settings.hatch_gap)
+    if pv.zone_settings_error(z.style).len() != 0 { return None }
     var i = sx.nth(t, node, 1)
     while i != sx.NONE {
         let key = sx.head(t, i)
         if str.eq(key, "polygon") {
-            if polygon != sx.NONE { return None }
-            polygon = i
+            var points: pv.Polygon = []
+            var k = sx.nth(t, sx.child(t, i, "pts"), 1)
+            while k != sx.NONE {
+                let p = match vertex_nm(t, k) { Some(v) => v, None => return None }
+                if !str.eq(sx.head(t, k), "xy") ||
+                    points.push(pv.xy(p.x as f64 / 1000000.0, p.y as f64 / 1000000.0)).is_none() { return None }
+                k = sx.next(t, k)
+            }
+            if points.len() < 3 { return None }
+            if z.points.len() == 0 { z.points = points }
+            else if !pv.add_cutout(&mut z, &points) { return None }
         } else if !str.eq(key, "net") && !str.eq(key, "net_name") && !str.eq(key, "layer") &&
-            !str.eq(key, "uuid") && !str.eq(key, "tstamp") && !str.eq(key, "name") &&
+            !str.eq(key, "uuid") && !str.eq(key, "tstamp") && !str.eq(key, "name") && !str.eq(key, "priority") &&
             !str.eq(key, "hatch") && !str.eq(key, "connect_pads") && !str.eq(key, "min_thickness") &&
             !str.eq(key, "fill") && !str.eq(key, "filled_polygon") && !str.eq(key, "filled_areas_thickness") { return None }
         i = sx.next(t, i)
     }
-    var points: pv.Polygon = []
-    i = sx.nth(t, sx.child(t, polygon, "pts"), 1)
-    while i != sx.NONE {
-        let p = match vertex_nm(t, i) { Some(v) => v, None => return None }
-        if !str.eq(sx.head(t, i), "xy") ||
-            points.push(pv.xy(p.x as f64 / 1000000.0, p.y as f64 / 1000000.0)).is_none() { return None }
-        i = sx.next(t, i)
-    }
-    if points.len() < 3 { return None }
-    Some(pv.Zone { net: net, layer: kind, points: points })
+    if z.points.len() < 3 { return None }
+    Some(z)
 }
 
 // Editing a member in isolation can orphan a group reference. Protect
@@ -160,13 +184,20 @@ fn layout_features(f: &mut LayoutFeatures, b: &Board) -> bool {
         if !zone && !str.eq(attribute(t, k, "layer"), "Edge.Cuts") { continue }
         let fixed = yes_or_token(t, k, "locked") || map.get(&members, uuid_key(item_id(t, k))).is_some()
         if !zone {
-            if !straight_outline(t, k) {
+            if !str.starts_with(tag, "gr_") {
                 f.editable = false
                 f.partial = true
             }
             if fixed { f.editable = false }
             if !f.edges.try_reserve(1) { return false }
             f.edges.push(k)
+            continue
+        }
+        if sx.child(t, k, "keepout") != sx.NONE {
+            if let Some(area) = read_keepout(t, k, fixed) {
+                if f.keepouts.len() >= 4096 || !f.keepouts.try_reserve(1) { return false }
+                f.keepouts.push(area)
+            } else { f.partial = true }
             continue
         }
         while link < b.uses.len() && b.uses[link].owner < k { link += 1 }
@@ -239,22 +270,16 @@ fn via_bytes(out: &mut [u8; >..], b: &Board, p: &pv.Contact, uid: &[u8]) -> bool
     true
 }
 
-fn outline_bytes(out: &mut [u8; >..], b: &Board, m: &pv.BoardMap, seed: u64) -> bool {
-    var count: usize = 0
-    for line in &m.lines {
-        if line.kind != pv.EDGE { continue }
-        count += 1
-        if !out.try_reserve(260) || c.same(board_point(line.a), board_point(line.b)) { return false }
-        out.extend("\n\t(gr_line (start ")
-        if !pcb_xy(out, line.a) { return false }
-        out.extend(") (end ")
-        if !pcb_xy(out, line.b) { return false }
-        if b.version >= 20221018 { out.extend(") (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\")") }
-        else { out.extend(") (layer \"Edge.Cuts\") (width 0.1)") }
-        pcb_id(out, b, &handoff.object_uuid(seed, count as u64, 202))
+fn pour_contour(out: &mut [u8; >..], pts: &[pv.XY]) -> bool {
+    if pts.len() < 3 || !out.try_reserve(64 + pts.len() * 48) { return false }
+    out.extend("\n\t\t(polygon (pts")
+    for q in pts {
+        out.extend(" (xy ")
+        if !pcb_xy(out, q) { return false }
         out.push(41)
     }
-    count == m.edges && (count == 0 || (count >= 3 && count <= 128))
+    out.extend("))")
+    true
 }
 
 fn pour_bytes(out: &mut [u8; >..], b: &Board, z: &pv.Zone, clearance: f64, uid: &[u8]) -> bool {
@@ -272,16 +297,50 @@ fn pour_bytes(out: &mut [u8; >..], b: &Board, z: &pv.Zone, clearance: f64, uid: 
     out.push(41)
     pcb_id(out, b, uid)
     out.extend(" (name ")
-    quote(out, POUR_NAME)
-    out.extend(") (hatch edge 0.5)\n\t\t(connect_pads yes (clearance ")
-    mm(out, board_nm(clearance))
-    out.extend(")) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 0))")
-    out.extend("\n\t\t(polygon (pts")
-    for q in &z.points {
-        out.extend(" (xy ")
-        if !pcb_xy(out, q) { return false }
+    let style = z.style
+    if pv.zone_settings_error(style).len() != 0 { return false }
+    out.push(b'"')
+    out.extend(POUR_NAME)
+    if style.spokes != 4 || style.spoke_angle != 0.0 {
+        out.extend("/thermal/")
+        str.push_i64(out, style.spokes as i64)
+        out.push(b'/')
+        mm(out, board_nm(style.spoke_angle))
+    }
+    out.push(b'"')
+    out.extend(") (hatch edge 0.5)")
+    if style.priority > 0 {
+        out.extend(" (priority ")
+        str.push_i64(out, style.priority as i64)
         out.push(41)
     }
-    out.extend(")))")
+    out.extend("\n\t\t(connect_pads ")
+    if style.connect == pv.ZONE_SOLID { out.extend("yes ") }
+    else if style.connect == pv.ZONE_NONE { out.extend("no ") }
+    else if style.connect == pv.ZONE_THT { out.extend("thru_hole_only ") }
+    out.extend("(clearance ")
+    mm(out, board_nm(clearance))
+    out.extend(")) (min_thickness 0.2) (fill yes")
+    if style.hatch { out.extend(" (mode hatch)") }
+    out.extend(" (thermal_gap ")
+    mm(out, board_nm(style.gap))
+    out.extend(") (thermal_bridge_width ")
+    mm(out, board_nm(style.spoke))
+    out.extend(") (island_removal_mode 0)")
+    if style.hatch || style.hatch_angle != 0.0 || style.hatch_width != 0.3 || style.hatch_gap != 0.7 {
+        out.extend(" (hatch_thickness ")
+        mm(out, board_nm(style.hatch_width))
+        out.extend(") (hatch_gap ")
+        mm(out, board_nm(style.hatch_gap))
+        out.extend(") (hatch_orientation ")
+        mm(out, board_nm(style.hatch_angle))
+        out.push(41)
+    }
+    out.push(41)
+    if !pour_contour(out, &z.points) { return false }
+    for i in 0..z.ends.len() {
+        if !pour_contour(out, pv.zone_cutout(z, i)) { return false }
+    }
+    out.push(41)
     true
 }

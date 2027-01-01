@@ -1,0 +1,130 @@
+use assembly as a
+use os.dir
+use os.env
+use os.file
+use os.path
+use os.temp
+use pcb
+use str
+
+fn model_path(folder: &[u8], name: &[u8]) -> [u8; ..4096] {
+    var p: [u8; ..4096] = []
+    p.extend(folder)
+    p.extend("/")
+    p.extend(name)
+    p
+}
+
+fn write_fixture(src: &[u8], model: &[u8]) {
+    var text: [u8; >..] = []
+    text.extend("(kicad_pcb (version 20260206) (generator rookcad) (general (thickness 1.6))")
+    text.extend("(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))")
+    text.extend("(footprint \"Local:Thing\" (layer \"F.Cu\") (at 4 2) (property \"Reference\" \"U1\")")
+    text.extend(model)
+    text.extend(")(footprint \"Skip:Test\" (layer \"B.Cu\") (at 0 0) (property \"Reference\" \"J1\") (attr dnp)")
+    text.extend("(model \"must-not-be-read.step\")) (gr_circle (center 0 0) (end 10 0) (layer \"Edge.Cuts\")))")
+    file.write_all(src, &text).unwrap()
+}
+
+fn write_tetrahedron(path_name: &[u8]) {
+    var data: [u8; >..] = []
+    data.extend("solid part\n")
+    for tri in ["012", "031", "023", "132"] {
+        data.extend("facet normal 0 0 0\nouter loop\n")
+        for i in tri {
+            data.extend("vertex ")
+            let point = match i { b'0' => "0 0 0", b'1' => "1 0 0", b'2' => "0 1 0", _ => "0 0 1" }
+            data.extend(point)
+            data.extend("\n")
+        }
+        data.extend("endloop\nendfacet\n")
+    }
+    data.extend("endsolid part\n")
+    file.write_all(path_name, &data).unwrap()
+}
+
+#[test]
+fn model_library_resolution_respects_explicit_links_transforms_and_dnp() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-models-", &mut folder).unwrap()
+    let src = model_path(&folder, "sample.kicad_pcb")
+    let target = model_path(&folder, "assembly.step")
+    let local_library = model_path(&folder, "Local.pretty")
+    dir.create(&local_library).unwrap()
+    write_tetrahedron(&model_path(&local_library, "body.stl"))
+    file.write_all(&model_path(&local_library, "Thing.kicad_mod"),
+        "(footprint \"Thing\" (model \"body.stl\" (offset (xyz 1 2 3)) (scale (xyz 2 1 1))))").unwrap()
+    write_fixture(&src, "")
+    var report: [u8; >..] = []
+    assert(a.model_report(&mut report, &src))
+    assert(str.contains(&report, "body.stl") && str.contains(&report, "\"inferred\":true"))
+    assert(str.contains(&report, "\"resolved\":true") && !str.contains(&report, "must-not-be-read"))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &src))
+    var scene = a.scene()
+    a.build(&mut scene, &d, &[])
+    assert(scene.parts.len() == 1 && scene.parts[0].source == a.IMPORTED)
+    let b = scene.parts[0].bounds
+    assert(b.lo.x == 5.0 && b.hi.x == 7.0 && b.lo.y == -1.0 && b.hi.y == 0.0 && (b.lo.z - 4.6).abs() < 0.00001)
+    let ok = a.write_step(&src, &target, 0, true)
+    assert(ok.problem.len() == 0 && str.contains(&ok.note, "1 linked"))
+    file.remove(&target).unwrap()
+    // An explicitly missing or hidden model must not be silently replaced
+    // by the installed footprint's model, even though its name matches.
+    for model in ["(model \"unknown.step\")", "(model \"bad.stl\" (hide yes))",
+        "(model \"${HOME}/body.stl\")", "(model \"Local.pretty/body.stl\" (scale (xyz 1 0 1)))"] {
+        write_fixture(&src, model)
+        let fail = a.write_step(&src, &target, 0, true)
+        assert(str.contains(&fail.problem, "U1") && !file.exists(&target))
+    }
+    let fallback = a.write_step(&src, &target)
+    assert(fallback.problem.len() == 0 && str.contains(&fallback.note, "1 missing link"))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn model_directory_snapshot_handles_older_placeholders_and_rejects_open_mesh() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-model-var-", &mut folder).unwrap()
+    let src = model_path(&folder, "sample.kicad_pcb")
+    let target = model_path(&folder, "assembly.step")
+    let directory = model_path(&folder, "Local.3dshapes")
+    dir.create(&directory).unwrap()
+    let stl = model_path(&directory, "Thing.stl")
+    write_tetrahedron(&stl)
+    write_fixture(&src, "(model \"${KISYS3DMOD}/Local.3dshapes/Thing.stl\")")
+    var old: [u8; 4096] = undefined
+    let previous = env.get("KISYS3DMOD", &mut old)
+    env.set("KISYS3DMOD", &folder).unwrap()
+    let roots = a.model_roots(&src)
+    if let Some(size) = previous { env.set("KISYS3DMOD", &old[0..size]).unwrap() }
+    else { env.unset("KISYS3DMOD").unwrap() }
+    let ok = a.write_step_with(&src, &target, 0, true, &roots)
+    assert(ok.problem.len() == 0 && str.contains(&ok.note, "1 linked"))
+    file.remove(&target).unwrap()
+    file.write_all(&stl, "solid part\nvertex 0 0 0\nvertex 0 1 0\nvertex 0 0 1\nendsolid part\n").unwrap()
+    let fail = a.write_step_with(&src, &target, 0, true, &roots)
+    assert(str.contains(&fail.problem, "open") && !file.exists(&target))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn project_model_folder_and_legacy_sibling_resolve_without_installations() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-project-model-", &mut folder).unwrap()
+    let src = model_path(&folder, "sample.kicad_pcb")
+    let models = model_path(&folder, "3dmodels/Local.3dshapes")
+    dir.create_all(&models).unwrap()
+    file.write_all(&model_path(&models, "Thing.STEP"), "test").unwrap()
+    for model in ["", "(model \"${KICAD10_3DMODEL_DIR}/Local.3dshapes/Thing.wrl\")",
+        "(model \"${KIPRJMOD}/3dmodels/Local.3dshapes/Thing.step\")"] {
+        write_fixture(&src, model)
+        var report: [u8; >..] = []
+        assert(a.model_report(&mut report, &src))
+        assert(str.contains(&report, "3dmodels/Local.3dshapes/Thing") && str.contains(&report, "\"resolved\":true"))
+    }
+    write_fixture(&src, "(model \"${KICAD10_3DMODEL_DIR}/../3dmodels/Local.3dshapes/Thing.step\")")
+    var report: [u8; >..] = []
+    assert(a.model_report(&mut report, &src) && str.contains(&report, "\"resolved\":false"))
+    dir.remove_all(&folder).unwrap()
+}

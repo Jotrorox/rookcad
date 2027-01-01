@@ -13,7 +13,7 @@ struct Land { plated: bool, mask: u8, paste: u8, margin: f64, shrink: f64, ratio
 struct Graphic { node: usize, foot: usize, back: bool }
 struct Job {
     d: &pcb.Design, analysis: &pcb.Analysis, tree: &sx.Tree, stem: &[u8],
-    opt: Options, copies: usize, box: pv.Bounds, outline: pv.Polygon,
+    opt: Options, copies: usize, box: pv.Bounds,
     copper: usize, thickness: f64, parts: [Part; >..], holes: [Land; >..], silk: [Graphic; >..],
     hits: [Hit; >..], drills: [DrillFile; >..],
     mask: f64, paste: f64, ratio: f64,
@@ -74,18 +74,25 @@ fn land(j: &mut Job, owner: usize, id: usize) -> bool {
     let npth = str.eq(kind, "np_thru_hole")
     let smd = str.eq(kind, "smd")
     if !npth && !smd && !str.eq(kind, "thru_hole") { return false }
-    if !str.eq(shape, "circle") && !str.eq(shape, "roundrect") && !str.eq(shape, "rect") &&
+    let custom = str.eq(shape, "custom")
+    if !custom && !str.eq(shape, "circle") && !str.eq(shape, "roundrect") && !str.eq(shape, "rect") &&
         !str.eq(shape, "oval") { return false }
+    if custom && (npth || p.land.count == 0) { return false }
+    if (sx.child(t, id, "padstack") != sx.NONE) != (p.land.overrides != 0) { return false }
+    for k in p.land.first..p.land.first + p.land.count {
+        let item = &j.d.map.lands[k]
+        if item.points.len() == 0 && (item.width <= p.drill_x || item.height <= p.drill_y) { return false }
+    }
     let size = sx.child(t, id, "size")
     let at = sx.child(t, id, "at")
     if p.foot != j.parts.len() || sx.nm(t, at, 1).is_none() || sx.nm(t, at, 2).is_none() ||
         sx.number(t, size, 1).unwrap_or(0.0) != p.width || sx.number(t, size, 2).unwrap_or(0.0) != p.height ||
         !valid_angle(t, at) ||
         (str.eq(shape, "circle") && p.width != p.height) || (npth && p.net != 0) { return false }
-    if !valid_drill(t, id, p, smd) || sx.child(t, id, "padstack") != sx.NONE ||
+    if !valid_drill(t, id, p, smd) ||
         sx.child(t, id, "chamfer") != sx.NONE || str.eq(field(t, id, "remove_unused_layers"), "yes") ||
         dimension(t, id, "clearance", 0.0) != 0.0 || sx.child(t, id, "zone_connect") != sx.NONE ||
-        sx.child(t, id, "primitives") != sx.NONE { return false }
+        (sx.child(t, id, "primitives") != sx.NONE) != custom { return false }
     if str.eq(shape, "roundrect") {
         let r = dimension(t, id, "roundrect_rratio", 0.25)
         if r < 0.0 || r > 0.5 { return false }
@@ -109,6 +116,9 @@ fn land(j: &mut Job, owner: usize, id: usize) -> bool {
     let shrink = dimension(t, id, "solder_paste_margin", dimension(t, owner, "solder_paste_margin", j.paste))
     let ratio = dimension(t, id, "solder_paste_margin_ratio", dimension(t, owner, "solder_paste_ratio", j.ratio))
     if margin.abs() > 2.0 || shrink.abs() > 2.0 || ratio.abs() > 0.5 { return false }
+    // Expanding a union is the union of the expanded pieces. Erosion
+    // needs polygon offsetting, or seams would appear at the diagonals.
+    if custom && ((mask != 0 && margin < 0.0) || (paste != 0 && (shrink < 0.0 || ratio != 0.0))) { return false }
     j.holes.push(Land { plated: !npth, mask: mask, paste: paste, margin: margin, shrink: shrink, ratio: ratio })
     true
 }
@@ -118,7 +128,8 @@ fn graphic(j: &mut Job, id: usize, foot: usize) -> bool {
     let key = sx.head(t, id)
     let layer = field(t, id, "layer")
     if str.eq(layer, "Edge.Cuts") {
-        return foot == pv.NO && (str.eq(key, "gr_rect") || str.eq(key, "gr_line") || str.eq(key, "gr_poly"))
+        return foot == pv.NO && (str.eq(key, "gr_rect") || str.eq(key, "gr_line") || str.eq(key, "gr_poly") ||
+            str.eq(key, "gr_arc") || str.eq(key, "gr_circle"))
     }
     if str.ends_with(layer, ".Cu") || str.ends_with(layer, ".Mask") || str.ends_with(layer, ".Paste") { return false }
     if !str.ends_with(layer, ".SilkS") && !str.ends_with(layer, ".Silkscreen") { return true }
@@ -206,7 +217,7 @@ fn prepare(j: &mut Job) -> Message {
         j.box.x < -9900.0 || j.box.y < -9900.0 || j.box.u + end.x > 9900.0 || j.box.v + end.y > 9900.0 {
         return "Invalid stackup or panel exceeds the Gerber 4.6 coordinate range."
     }
-    if (m.lines.len() + m.pads.len() + j.analysis.fill.len()) * j.copies > 2000000 {
+    if (m.lines.len() + m.pads.len() + m.lands.len() + j.analysis.fill.len()) * j.copies > 2000000 {
         return "Panel is too large. Reduce the number of copies."
     }
     for line in &m.lines {

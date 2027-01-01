@@ -1,0 +1,71 @@
+// Optional numerical comparison against a KiCad 10 footprint library.
+// Body, silk and courtyard drawings are intentionally simplified.
+use fmt
+use footprints as fp
+use os.env
+use str
+
+fn near(x: f64, y: f64) -> bool { (x - y).abs() <= 0.00001 }
+
+fn same_pad(a: &fp.Pad, b: &fp.Pad) -> bool {
+    if !str.eq(&a.number, &b.number) || a.kind != b.kind || a.shape != b.shape ||
+        a.electrical != b.electrical || a.back != b.back ||
+        !near(a.x, b.x) || !near(a.y, b.y) || !near(a.radius, b.radius) { return false }
+    let turns = (a.angle - b.angle) / 90.0
+    if !near(turns, turns.round()) { return false }
+    if turns.abs().round() as usize % 2 == 1 {
+        return near(a.width, b.height) && near(a.height, b.width) &&
+            near(a.drill_x, b.drill_y) && near(a.drill_y, b.drill_x)
+    }
+    near(a.width, b.width) && near(a.height, b.height) &&
+        near(a.drill_x, b.drill_x) && near(a.drill_y, b.drill_y)
+}
+
+fn compare(native: &fp.Model, reference: &fp.Model) -> bool {
+    if native.pads.len() != reference.pads.len() { return false }
+    // Shared numbers and unnumbered holes must each match once.
+    var used: [bool; >..] = []
+    for _i in 0..reference.pads.len() { used.push(false) }
+    for pad in &native.pads {
+        var found = false
+        for i in 0..reference.pads.len() {
+            if used[i] || !same_pad(&pad, &reference.pads[i]) { continue }
+            used[i] = true
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    true
+}
+
+fn main() -> u8 {
+    var path: [u8; 4096] = undefined
+    let size = env.arg(1, &mut path).unwrap_or(0)
+    var library = fp.roots()
+    if size == 0 || !fp.add_root(&mut library, &path[0..size]) {
+        fmt.println("Supply the KiCad 10 directory containing .pretty libraries.")
+        return 2
+    }
+    let roots = fp.native_roots()
+    var c = fp.catalog()
+    if !fp.scan(&mut c, &roots) { return 2 }
+    var module = fp.model()
+    var reference = fp.model()
+    var pads: usize = 0
+    var failures: usize = 0
+    for i in 0..fp.count(&c) {
+        let id = fp.choice(&c, i)
+        if fp.load(&mut module, &roots, id) != fp.OK || fp.load(&mut reference, &library, id) != fp.OK {
+            fmt.println("Cannot read {}", id)
+        } else if !compare(&module, &reference) {
+            fmt.println("Pad mismatch in {}", id)
+        } else {
+            pads += module.pads.len()
+            continue
+        }
+        failures += 1
+    }
+    fmt.println("{} matched footprints, {} physical pads, {} failures", fp.count(&c) - failures, pads, failures)
+    if failures == 0 { 0 } else { 1 }
+}

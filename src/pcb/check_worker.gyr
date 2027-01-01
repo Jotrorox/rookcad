@@ -22,7 +22,7 @@ pub struct CheckWorker {
     worker: Option<thread.Thread>,
     busy: bool, sealed: bool, mirror: bool,
     epoch: u64, revision: u64, mirrored: u64,
-    sections: [CheckSection; ..8], section: usize, pub transferred: usize,
+    sections: [CheckSection; ..16], section: usize, pub transferred: usize,
 }
 
 pub fn check_worker() -> CheckWorker {
@@ -35,12 +35,16 @@ pub fn check_worker() -> CheckWorker {
 // editor history, source files, paths or KiCad patch metadata. The worker
 // keeps its last complete copy and can update individual ranges in place.
 struct CheckStart {
+    keepouts: usize,
+    drilling: Drilling, electrical: Electrical,
     stack: pv.Stack, impedance: Impedance,
     reset: bool, layers: u8, thickness: f64, bounds: pv.Bounds, edges: usize, partial: bool, rules: pv.Rules,
-    pads: usize, lines: usize, feet: usize, tracks: usize, zones: usize, nets: usize,
+    pads: usize, lands: usize, lines: usize, feet: usize, tracks: usize, zones: usize, nets: usize,
     defaults: ClassValues, original: pv.Rules, incomplete: bool,
 }
 
+const CHECK_LANDS: u8 = 12
+const CHECK_KEEPOUTS: u8 = 10
 const CHECK_PADS: u8 = 0
 const CHECK_FEET: u8 = 1
 const CHECK_LINES: u8 = 2
@@ -52,16 +56,18 @@ const CHECK_PATCHES: u8 = 6
 struct CheckSection { kind: u8, first: usize, end: usize }
 struct CheckPatch { id: usize, line: pv.Line }
 enum CheckPage {
+    Keepouts { first: usize, data: [pv.Exclusion; ..8] },
+    Lands { first: usize, data: [pv.Land; ..192] },
     Pads { first: usize, data: [pv.Contact; ..128] },
     Feet { first: usize, data: [pv.Foot; ..32] },
     Lines { first: usize, data: [pv.Line; ..384], added: bool },
-    Zones { first: usize, data: [pv.Zone; ..8] },
+    Zones { first: usize, data: [pv.Zone; ..4] },
     Nets { first: usize, data: [NetLimits; ..128] },
     Patches([CheckPatch; ..256]),
     Finish, Cancel,
 }
 
-struct CheckMarker { at: pv.XY, net: usize, code: u8 }
+struct CheckMarker { at: pv.XY, net: usize, code: u8, actual: f64, limit: f64 }
 struct CheckDone { ready: bool, partial: bool, air: usize }
 const CANCELED_CHECK: CheckDone = CheckDone { ready: false, partial: true, air: 0 }
 
@@ -83,9 +89,12 @@ fn check_delta(w: &mut CheckWorker, d: &Design) -> bool {
     if !w.mirror || w.mirrored + 1 != d.check_epoch || d.previous_step >= d.history.len() { return false }
     match d.history[d.previous_step] {
         Step.Outline(_) => return false,
+        Step.Graphic(_) => {}
+        Step.Keepout(_) => add_section(w, CHECK_KEEPOUTS, 0, d.map.keepouts.len()),
         Step.Pour(_) => add_section(w, CHECK_ZONES, 0, d.zones.len()),
         Step.Rules { .. } | Step.Stack { .. } | Step.ImpedanceChange { .. } => {}
-        Step.NetRules { .. } => add_section(w, CHECK_NETS, 0, d.project.nets.len()),
+        Step.DrillingRules { .. } => {}
+        Step.NetRules { .. } | Step.ElectricalRules { .. } => add_section(w, CHECK_NETS, 0, d.project.nets.len()),
         Step.Route { first, holes, start, end, motion, .. } => {
             match motion {
                 Motion.Batch { .. } => return false,
@@ -106,11 +115,13 @@ fn start_check(w: &mut CheckWorker, d: &Design, r: &Analysis) {
     w.sections.clear()
     let reset = !check_delta(w, d)
     if reset {
+        add_section(w, CHECK_LANDS, 0, d.map.lands.len())
         add_section(w, CHECK_PADS, 0, d.map.pads.len())
         add_section(w, CHECK_FEET, 0, d.map.parts.len())
         add_section(w, CHECK_LINES, 0, d.map.lines.len())
         add_section(w, CHECK_TRACKS, 0, d.tracks.len())
         add_section(w, CHECK_ZONES, 0, d.zones.len())
+        add_section(w, CHECK_KEEPOUTS, 0, d.map.keepouts.len())
         add_section(w, CHECK_NETS, 0, d.project.nets.len())
     }
     w.transferred = 0
@@ -120,9 +131,10 @@ fn start_check(w: &mut CheckWorker, d: &Design, r: &Analysis) {
     w.sent_stamp = w.stamp
     w.epoch = d.check_epoch
     w.revision = r.revision
-    thread.qput(Some(CheckStart { reset: reset, stack: d.map.stack, impedance: d.impedance,
+    thread.qput(Some(CheckStart { keepouts: d.map.keepouts.len(), reset: reset, stack: d.map.stack, impedance: d.impedance,
+        drilling: d.drilling, electrical: d.electrical,
         layers: d.map.layers, thickness: d.map.thickness, bounds: d.map.bounds, edges: d.map.edges, partial: d.map.partial,
-        rules: d.rules, pads: d.map.pads.len(), lines: d.map.lines.len(), feet: d.map.parts.len(),
+        rules: d.rules, pads: d.map.pads.len(), lands: d.map.lands.len(), lines: d.map.lines.len(), feet: d.map.parts.len(),
         tracks: d.tracks.len(), zones: d.zones.len(), nets: d.project.nets.len(),
         defaults: d.project.defaults, original: d.project.original, incomplete: d.project.partial }))
 }
@@ -130,6 +142,12 @@ fn start_check(w: &mut CheckWorker, d: &Design, r: &Analysis) {
 fn offer_section(s: CheckSection, d: &Design) -> usize {
     let first = s.first
     match s.kind {
+        CHECK_LANDS => {
+            var data: [pv.Land; ..192] = []
+            let end = (first + 192).min(s.end)
+            for i in first..end { data.push(d.map.lands[i]).unwrap() }
+            if thread.qoffer(CheckPage.Lands { first: first, data: data }) { return end }
+        }
         CHECK_PADS => {
             var data: [pv.Contact; ..128] = []
             let end = (first + 128).min(s.end)
@@ -150,10 +168,16 @@ fn offer_section(s: CheckSection, d: &Design) -> usize {
             if thread.qoffer(CheckPage.Lines { first: first, data: data, added: added }) { return end }
         }
         CHECK_ZONES => {
-            var data: [pv.Zone; ..8] = []
-            let end = (first + 8).min(s.end)
+            var data: [pv.Zone; ..4] = []
+            let end = (first + 4).min(s.end)
             for i in first..end { data.push(d.zones[i]).unwrap() }
             if thread.qoffer(CheckPage.Zones { first: first, data: data }) { return end }
+        }
+        CHECK_KEEPOUTS => {
+            var data: [pv.Exclusion; ..8] = []
+            let end = (first + 8).min(s.end)
+            for i in first..end { data.push(d.map.keepouts[i]).unwrap() }
+            if thread.qoffer(CheckPage.Keepouts { first: first, data: data }) { return end }
         }
         CHECK_NETS => {
             var data: [NetLimits; ..128] = []
@@ -207,27 +231,35 @@ fn read_check(d: &mut Design, task: CheckStart) -> bool {
     d.map.edges = task.edges
     d.map.partial = task.partial
     d.rules = task.rules
+    d.drilling = task.drilling
+    d.electrical = task.electrical
     d.project.partial = task.incomplete
     d.project.defaults = task.defaults
     d.project.original = task.original
     if task.reset {
+        d.map.lands.clear()
         d.map.pads.clear()
         d.map.lines.clear()
         d.map.parts.clear()
         d.tracks.clear()
+        d.map.keepouts.clear()
         d.zones.clear()
         d.project.nets.clear()
     }
+    vec.truncate(&mut d.map.lands, task.lands)
     vec.truncate(&mut d.map.pads, task.pads)
     vec.truncate(&mut d.map.lines, task.lines)
     vec.truncate(&mut d.map.parts, task.feet)
     vec.truncate(&mut d.tracks, task.tracks)
+    vec.truncate(&mut d.map.keepouts, task.keepouts)
     vec.truncate(&mut d.zones, task.zones)
     vec.truncate(&mut d.project.nets, task.nets)
-    if !d.map.pads.try_reserve(task.pads - d.map.pads.len()) ||
+    if !d.map.lands.try_reserve(task.lands - d.map.lands.len()) ||
+        !d.map.pads.try_reserve(task.pads - d.map.pads.len()) ||
         !d.map.lines.try_reserve(task.lines - d.map.lines.len()) ||
         !d.map.parts.try_reserve(task.feet - d.map.parts.len()) ||
         !d.tracks.try_reserve(task.tracks - d.tracks.len()) ||
+        !d.map.keepouts.try_reserve(task.keepouts - d.map.keepouts.len()) ||
         !d.zones.try_reserve(task.zones - d.zones.len()) ||
         !d.project.nets.try_reserve(task.nets - d.project.nets.len()) {
         // Drain this transfer before requesting a synchronous fallback.
@@ -242,6 +274,7 @@ fn read_check(d: &mut Design, task: CheckStart) -> bool {
         match thread.qget<CheckPage>() {
             CheckPage.Cancel => return false,
             CheckPage.Finish => return true,
+            CheckPage.Lands { first, data } => patch_check(&mut d.map.lands, first, &data),
             CheckPage.Pads { first, data } => patch_check(&mut d.map.pads, first, &data),
             CheckPage.Feet { first, data } => patch_check(&mut d.map.parts, first, &data),
             CheckPage.Lines { first, data, added } => {
@@ -249,6 +282,7 @@ fn read_check(d: &mut Design, task: CheckStart) -> bool {
                 else { patch_check(&mut d.map.lines, first, &data) }
             }
             CheckPage.Nets { first, data } => patch_check(&mut d.project.nets, first, &data),
+            CheckPage.Keepouts { first, data } => patch_check(&mut d.map.keepouts, first, &data),
             CheckPage.Zones { first, data } => patch_check(&mut d.zones, first, &data),
             CheckPage.Patches(rows) => { for row in &rows { set_track(d, row.id, row.line) } }
         }
@@ -279,7 +313,8 @@ fn check_board_worker() {
         mem.try_extend(&mut lines, &r.air).unwrap()
         mem.try_extend(&mut lines, &r.fill).unwrap()
         for v in &r.issues {
-            mem.try_push(&mut issues, CheckMarker { at: v.at, net: v.net, code: v.code }).unwrap()
+            mem.try_push(&mut issues, CheckMarker { at: v.at, net: v.net, code: v.code,
+                actual: v.actual, limit: v.limit }).unwrap()
         }
         // Each transfer has a dedicated typed queue. Seeing the final
         // signal guarantees that reading both mappings cannot block.
@@ -304,7 +339,7 @@ fn accept_check(w: &mut CheckWorker, r: &mut Analysis, done: CheckDone, current:
             for i in 0..done.air { r.air.push(values[i]) }
             for i in done.air..values.len() { r.fill.push(values[i]) }
             r.partial = done.partial
-            for v in mem.values(&issues) { report_issue(r, v.at, v.net, v.code) }
+            for v in mem.values(&issues) { report_issue(r, v.at, v.net, v.code, v.actual, v.limit) }
         }
     }
     let _ = mem.release(lines)

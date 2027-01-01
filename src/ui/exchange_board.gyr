@@ -108,7 +108,7 @@ fn board_lines(d: &mut Draw, lines: &[pv.Line], boxes: &[pv.Bounds], v: pv.Windo
             if s.kind == pv.DELETED { continue }
             let (a, b) = pv.screen(v, s.a)
             let (u, t) = pv.screen(v, s.b)
-            let w = (s.width as f32 * v.zoom).max(if s.kind == pv.EDGE { 1.5 } else { minimum })
+            let w = (pv.stroke_width(lines[i]) as f32 * v.zoom).max(if s.kind == pv.EDGE { 1.5 } else { minimum })
             if a.max(u) + w < x || b.max(t) + w < y || a.min(u) - w > x + viewport_w || b.min(t) - w > y + viewport_h { continue }
             if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
             let ink = if s.net != 0 && s.net == net { MINT } else { board_ink(s.kind) }
@@ -126,9 +126,28 @@ fn board_contact(d: &mut Draw, x: f32, y: f32, w: f32, h: f32, radius: f32, angl
         radius * a, x * a, y * a, angle, tint(color))
 }
 
+fn board_pad_extras(d: &mut Draw, m: &pv.BoardMap, p: &pv.Contact, layer: u8, v: pv.Window, ink: u32) {
+    let a = d.scale
+    for k in p.land.first..p.land.first + p.land.count {
+        let item = &m.lands[k]
+        if item.points.len() == 0 || (p.land.overrides != 0 && (pv.extra_layers(m, p, item) & pv.layer_mask(layer)) == 0) { continue }
+        let pts = pv.land_points(p, item)
+        let (x, y) = pv.screen(v, pts[0])
+        let (u, t) = pv.screen(v, pts[1])
+        if pts.len() == 3 {
+            let (r, s) = pv.screen(v, pts[2])
+            gfx.triangle(d.r, x * a, y * a, u * a, t * a, r * a, s * a, tint(ink))
+        } else {
+            let w = (item.radius as f32 * v.zoom * 2.0).max(1.0)
+            if x == u && y == t { board_contact(d, x, y, w, w, w * 0.5, 0.0, ink) }
+            else { copper_line(d, x, y, u, t, w, ink) }
+        }
+    }
+}
+
 fn board_pads(d: &mut Draw, m: &pv.BoardMap, boxes: &[pv.Bounds], v: pv.Window,
     x: f32, y: f32, net: usize, active: usize, viewport_w: f32 = MAP_W, viewport_h: f32 = MAP_H,
-    moving: usize = pv.NO, moving_end: usize = pv.NO, active_only: bool = false) -> bool {
+    moving: usize = pv.NO, moving_end: usize = pv.NO, active_only: bool = false, layer: u8 = pv.FRONT) -> bool {
     let area = board_area(v, x, y, viewport_w, viewport_h)
     var cursor: usize = 0
     while cursor < m.pads.len() {
@@ -136,11 +155,11 @@ fn board_pads(d: &mut Draw, m: &pv.BoardMap, boxes: &[pv.Bounds], v: pv.Window,
             else { pv.next_block(boxes, m.pads.len(), cursor, area, moving, moving_end) }
         cursor = if active_only { m.pads.len() } else { end }
         for i in start..end {
-            let p = &m.pads[i]
+            let p = pv.layer_contact(m, &m.pads[i], layer)
             let (u, t) = pv.screen(v, p.at)
             let w = (p.width as f32 * v.zoom).max(1.0)
             let h = (p.height as f32 * v.zoom).max(1.0)
-            let reach = w.max(h)
+            let reach = w.max(h).max(p.land.extent as f32 * v.zoom)
             if u + reach < x || u - reach > x + viewport_w || t + reach < y || t - reach > y + viewport_h { continue }
             if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return false }
             let angle = -p.angle as f32
@@ -152,6 +171,7 @@ fn board_pads(d: &mut Draw, m: &pv.BoardMap, boxes: &[pv.Bounds], v: pv.Window,
                 board_contact(d, u, t, w + 4.0, h + 4.0, radius + 2.0, angle, MAP_PAPER)
             }
             board_contact(d, u, t, w, h, radius, angle, ink)
+            if p.land.count != 0 { board_pad_extras(d, m, &p, layer, v, ink) }
             var span = w.min(h)
             if p.drill_x > 0.0 {
                 let a = p.drill_x as f32 * v.zoom
@@ -205,7 +225,7 @@ fn board_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, foot: usize, pad: usi
     let u = x + MAP_X
     let t = y + MAP_Y
     rect(d, u, t, MAP_W, MAP_H, 7.0, MAP_PAPER)
-    if m.parts.len() == 0 && m.lines.len() == 0 {
+    if m.parts.len() == 0 && m.lines.len() == 0 && m.graphics.len() == 0 {
         text(d, u + 18.0, t + MAP_H * 0.5, 14.0, if e.exchange.creating { "Resolve footprint conflicts to preview this board" }
             else if m.partial { "Board preview unavailable" } else { "No board geometry" }, MUTED)
         return
@@ -215,6 +235,8 @@ fn board_preview(d: &mut Draw, e: &Editor, x: f32, y: f32, foot: usize, pad: usi
     let net: usize = if pad == pv.NO { 0 } else { m.pads[pad].net }
     var partial = m.partial
     if !board_lines(d, &m.lines, &[], v, u, t, net) { partial = true }
+    var strokes: [pv.Line; >..<] = []
+    for g in &m.graphics { board_art_paint(d, &g, v, art_ink(g.layer), false, &mut strokes) }
     if !board_pads(d, m, &[], v, u, t, net, pad) { partial = true }
     for i in 0..m.parts.len() {
         if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { partial = true

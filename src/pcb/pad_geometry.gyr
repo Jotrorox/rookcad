@@ -1,0 +1,66 @@
+use interchange.preview as pv
+
+// Each shape is convex. A physical pad owns its anchor and any extra
+// triangles, strokes and layer overrides. This same partition feeds DRC,
+// the route planner and the copper pour sweep.
+fn pad_piece(m: &pv.BoardMap, p: &pv.Contact, index: usize) -> Shape {
+    if index == 0 {
+        var s = pad_shape(p)
+        s.layers = pv.base_layers(m, p)
+        return s
+    }
+    let item = &m.lands[p.land.first + index - 1]
+    let mask = pv.extra_layers(m, p, item)
+    if item.points.len() == 0 {
+        var s = pad_shape(&pv.override_contact(p, item))
+        s.layers = mask
+        return s
+    }
+    let pts = pv.land_points(p, item)
+    var box = pv.box_at(pts[0])
+    for q in &pts { pv.include(&mut box, q, item.radius) }
+    Shape { vertices: pts, bounds: box, radius: item.radius, layers: mask, net: p.net,
+        foot: p.foot, pad: true, body: false, courtyard: false }
+}
+
+fn land_bounds(m: &pv.BoardMap, p: &pv.Contact, layer: u8) -> pv.Bounds {
+    var box = pv.box_at(p.at)
+    for i in 0..pv.copper_parts(p) {
+        let s = pad_piece(m, p, i)
+        if (s.layers & pv.layer_mask(layer)) == 0 { continue }
+        pv.include(&mut box, pv.xy(s.bounds.x, s.bounds.y), 0.0)
+        pv.include(&mut box, pv.xy(s.bounds.u, s.bounds.v), 0.0)
+    }
+    box
+}
+
+fn pad_touches(m: &pv.BoardMap, p: &pv.Contact, s: &Shape) -> bool {
+    if (pv.contact_mask(p) & s.layers) == 0 || !close_boxes(s.bounds, pv.box_at(p.at), pv.pad_reach(p) + TOL) { return false }
+    for i in 0..pv.copper_parts(p) {
+        let piece = pad_piece(m, p, i)
+        if (piece.layers & s.layers) != 0 && touches(s, &piece) { return true }
+    }
+    false
+}
+
+fn pads_meet(m: &pv.BoardMap, p: &pv.Contact, q: &pv.Contact) -> bool {
+    if !close_boxes(pv.box_at(p.at), pv.box_at(q.at), pv.pad_reach(p) + pv.pad_reach(q) + TOL) { return false }
+    for i in 0..pv.copper_parts(p) {
+        if pad_touches(m, q, &pad_piece(m, p, i)) { return true }
+    }
+    false
+}
+
+// The first DRC nodes correspond to map.pads, followed by map.lands.
+// Even a concave land still owns just one physical drill and net pin.
+fn shape_pad(m: &pv.BoardMap, index: usize) -> usize {
+    if index < m.pads.len() { return index }
+    let i = index - m.pads.len()
+    if i < m.lands.len() { m.lands[i].pad } else { pv.NO }
+}
+
+fn same_land(m: &pv.BoardMap, x: usize, y: usize) -> bool {
+    if m.lands.len() == 0 { return false }
+    let owner = shape_pad(m, x)
+    owner != pv.NO && owner == shape_pad(m, y)
+}

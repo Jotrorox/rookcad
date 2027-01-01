@@ -1,0 +1,111 @@
+use pcb
+use interchange as ix
+use interchange.preview as pv
+use os.temp
+use os.dir
+use os.file
+use str
+
+const PAD_BOARD = "examples/layout/pad-stacks.kicad_pcb"
+
+#[test]
+fn polygon_lands_keep_concavity_in_routes_pours_picking_and_worker_checks() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, PAD_BOARD))
+    assert(!d.map.partial && d.map.lands.len() == 9 && d.map.pads.len() == 3)
+    assert(pv.copper_parts(&d.map.pads[0]) == 5 && pcb.attached(&d, 0))
+    pcb.analyze(&d, &mut r)
+    // The existing track touches the far arm of the L, never the anchor.
+    assert(r.air.len() == 0 && r.issues.len() == 0 && !r.partial)
+    let view = pv.Window { left: 0.0, top: 0.0, zoom: 100.0 }
+    let (_, hit) = pv.pick_near(&d.map, view, 1200.0, 1100.0, &r.blocks.pads, &r.blocks.feet)
+    let (_, miss) = pv.pick_near(&d.map, view, 1200.0, 1000.0, &r.blocks.pads, &r.blocks.feet)
+    assert(hit == 0 && miss == pv.NO)
+    let net = d.map.pads[2].net
+    let clear = conductor_line(pv.xy(11.0, 10.0), pv.xy(12.0, 10.0), pv.FRONT, net)
+    let short = conductor_line(pv.xy(11.0, 11.0), pv.xy(12.0, 11.0), pv.FRONT, net)
+    assert(pcb.track_check(&d, &[clear]).len() == 0)
+    assert(pcb.track_check(&d, &[short]).len() > 0)
+    assert(pcb.via_check(&d, pv.xy(11.5, 11.0), net).len() > 0)
+    let z = pv.zone(net, pv.FRONT, pour_box(6.0, 6.0, 21.0, 18.0))
+    assert(pcb.set_zone(&mut d, pv.NO, z))
+    var worker = pcb.check_worker()
+    worker.enabled = true
+    recheck_board(&mut worker, &d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && pour_at(&r, net, 11.5, 10.0) && !pour_at(&r, net, 11.5, 11.0))
+    assert(pcb.remove_track(&mut d, 0))
+    recheck_board(&mut worker, &d, &mut r)
+    assert(r.air.len() == 1 && !pcb.attached(&d, 0))
+    assert(pcb.rotate_foot(&mut d, 0, true))
+    recheck_board(&mut worker, &d, &mut r)
+    assert(!pour_at(&r, net, 9.0, 12.0) && pour_at(&r, net, 11.5, 11.0))
+    pcb.stop_checks(&mut worker)
+}
+
+#[test]
+fn plated_stacks_use_physical_layer_order_across_flips_and_native_round_trips() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, PAD_BOARD))
+    let net = d.map.pads[2].net
+    let inside = conductor_line(pv.xy(18.2, 10.8), pv.xy(18.2, 11.2), pv.inner(1), net)
+    let outside = conductor_line(inside.a, inside.b, pv.inner(2), net)
+    assert(pcb.track_check(&d, &[inside]).len() == 0)
+    assert(pcb.track_check(&d, &[outside]).len() > 0)
+    d.tracks.push(outside)
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 1 && str.eq(r.issues[0].reason, "Short between different nets"))
+    d.tracks.clear()
+    assert(!pcb.set_stack(&mut d, 2, 1.6))
+    assert(pcb.remove_track(&mut d, 0))
+    assert(pcb.flip_foot(&mut d, 0) && pcb.flip_foot(&mut d, 1))
+    assert(pcb.track_check(&d, &[inside]).len() > 0 && pcb.track_check(&d, &[outside]).len() == 0)
+    assert(pcb.undo(&mut d, false) && pcb.track_check(&d, &[inside]).len() == 0)
+    assert(pcb.undo(&mut d, true))
+    var root: [u8; >..] = []
+    temp.create_dir("rook-pad-stack-", &mut root).unwrap()
+    let path = stack_path(&root, "flipped.rookpcb")
+    assert(pcb.save_copy(&mut d, &path))
+    assert(pcb.load(&mut d, &path) && !d.map.partial)
+    let p = &d.map.pads[1]
+    assert(pv.layer_contact(&d.map, p, pv.FRONT).radius == 0.5)
+    assert(pv.layer_contact(&d.map, p, pv.BACK).width == 1.6)
+    assert(pv.layer_contact(&d.map, p, pv.inner(1)).width == 2.8)
+    assert(pv.layer_contact(&d.map, p, pv.inner(2)).width == 1.2)
+    assert(pv.layer_contact(&d.map, &d.map.pads[2], pv.inner(1)).width == 1.4)
+    let view = pv.Window { left: 0.0, top: 0.0, zoom: 100.0 }
+    let (_, hit) = pv.pick(&d.map, view, 1200.0, 900.0)
+    assert(hit == 0 && d.map.pads[0].back)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn polygon_lands_reject_invalid_geometry_and_detect_disconnected_copper() {
+    var triangles: [[pv.XY; 3]; ..126] = []
+    assert(!ix.triangulate_pad(&[pv.xy(0.0, 0.0), pv.xy(1.0, 1.0), pv.xy(0.0, 1.0), pv.xy(1.0, 0.0)], &mut triangles))
+    assert(triangles.len() == 0)
+    assert(ix.triangulate_pad(&[pv.xy(0.0, 0.0), pv.xy(0.0, 1.0), pv.xy(1.0, 1.0), pv.xy(1.0, 0.0)], &mut triangles))
+    assert(triangles.len() == 2)
+    var d = pcb.design()
+    var r = pcb.analysis()
+    assert(pcb.load(&mut d, PAD_BOARD))
+    // Detach every triangle from the anchor. The track still contacts the
+    // far arm, but it no longer completes the connection.
+    for i in 0..4 {
+        for j in 0..3 { d.map.lands[i].points[j].x += 1.0 }
+    }
+    pcb.analyze(&d, &mut r)
+    assert(r.air.len() == 1 && r.issues.len() == 1 && str.contains(r.issues[0].reason, "disconnected"))
+    var root: [u8; >..] = []
+    temp.create_dir("rook-invalid-pad-", &mut root).unwrap()
+    let path = stack_path(&root, "invalid.kicad_pcb")
+    var bytes: [u8; >..] = []
+    let _ = file.read_to(PAD_BOARD, &mut bytes).unwrap()
+    let i = str.find_str(&bytes, "(xy 3 0.5)").unwrap()
+    bytes[i + 4] = b'0'
+    bytes[i + 6] = b'2'
+    file.write_all(&path, &bytes).unwrap()
+    assert(pcb.load(&mut d, &path) && d.map.partial && d.map.pads[0].land.count == 0)
+    dir.remove_all(&root).unwrap()
+}

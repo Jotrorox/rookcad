@@ -91,31 +91,30 @@ pub fn zone_check(d: &Design, z: &pv.Zone, skip: usize) -> &[u8] {
     if skip == pv.NO && d.zones.len() >= 4096 { return "The board already has 4096 copper pours." }
     if !pv.enabled(z.layer, d.map.layers) { return "Choose an enabled copper layer." }
     if z.net == 0 || z.net >= d.map.names.len() { return "Choose a net for the copper pour." }
-    let reason = polygon_check(&z.points)
+    let reason = zone_geometry(z)
     if reason.len() != 0 { return reason }
     for i in 0..d.zones.len() {
         if i == skip { continue }
         let other = &d.zones[i]
-        if z.layer == other.layer && z.net != other.net && polygons_overlap(&z.points, &other.points) {
-            return "This pour overlaps another net on this layer."
+        if z.layer == other.layer && z.net != other.net && z.style.priority == other.style.priority && zones_overlap(z, other) {
+            return "Overlapping nets need different priorities. Use Shift+P."
         }
     }
     ""
 }
 
-fn outline_lines(points: &[pv.XY]) -> [pv.Line; ..128] {
-    var lines: [pv.Line; ..128] = []
-    if points.len() < 3 || points.len() > 128 { return lines }
-    for i in 0..points.len() {
-        lines.push(pv.Line { a: on_nm(points[i]), b: on_nm(points[(i + 1) % points.len()]),
-            width: 0.1, kind: pv.EDGE, net: 0 }).unwrap()
-    }
-    lines
-}
-
-// KiCad may store straight segments in either direction and in arbitrary
-// order. Accept one closed, simple loop only. A second loop may be a cutout.
+// Corner dragging applies only to a straight-sided perimeter. Never
+// expose sampled arc vertices as editable corners. Keep the unordered
+// line fallback for in-memory boards without an authored profile.
 pub fn outline_points(m: &pv.BoardMap) -> pv.Polygon {
+    if m.profile.len() > 0 {
+        var outer: pv.Polygon = []
+        for i in 0..pv.cut_end(&m.profile, 0) {
+            let item = m.profile[i]
+            if item.kind != pv.CUT_LINE || outer.push(item.a).is_none() { return [] }
+        }
+        return outer
+    }
     var edges: [c.Wire; ..128] = []
     for t in &m.lines {
         if t.kind != pv.EDGE { continue }

@@ -10,6 +10,7 @@ struct ClassValues {
 const NO_CLASS: ClassValues = ClassValues { clearance: 0.0, width: 0.0, via_size: 0.0, drill: 0.0, pair: 0.0, gap: 0.0 }
 
 struct NetLimits {
+    electrical: Option<Electrical>,
     mate: usize, class: ClassValues, custom: Option<pv.Rules>, original: bool, has_line: bool,
 }
 
@@ -69,14 +70,18 @@ pub fn pair_clearance(d: &Design, a: usize, b: usize) -> f64 {
     net_rules(d, a).clearance.max(net_rules(d, b).clearance)
 }
 
+pub fn maximum_width(d: &Design, net: usize) -> f64 {
+    first_value(electrical_rules(d, net).width, 30.0)
+}
+
 pub fn track_width(d: &Design, net: usize, fallback: f64) -> f64 {
     let w = first_value(assigned(d, net).width, d.project.defaults.width)
-    first_value(w, fallback).max(net_rules(d, net).min_width)
+    first_value(w, fallback).min(maximum_width(d, net)).max(net_rules(d, net).min_width)
 }
 
 pub fn pair_width(d: &Design, net: usize, fallback: f64) -> f64 {
     let w = first_value(assigned(d, net).pair, d.project.defaults.pair)
-    first_value(w, fallback).max(net_rules(d, net).min_width)
+    first_value(w, fallback).min(maximum_width(d, net)).max(net_rules(d, net).min_width)
 }
 
 pub fn pair_gap(d: &Design, net: usize, fallback: f64) -> f64 {
@@ -98,7 +103,8 @@ fn prepare_nets(d: &mut Design) -> bool {
     if d.project.nets.len() >= d.map.names.len() { return true }
     if !d.project.nets.try_reserve(d.map.names.len() - d.project.nets.len()) { return false }
     while d.project.nets.len() < d.map.names.len() {
-        d.project.nets.push(NetLimits { mate: pv.NO, class: NO_CLASS, custom: None, original: false, has_line: false })
+        d.project.nets.push(NetLimits { mate: pv.NO, class: NO_CLASS, custom: None,
+            electrical: None, original: false, has_line: false })
     }
     true
 }
@@ -112,6 +118,9 @@ fn change_net_rules(d: &mut Design, net: usize, after: Option<pv.Rules>) -> bool
     if after.is_none() && before.is_none() { return true }
     if let Some(r) = after {
         if !pv.valid_rules(r) { return board_error(d, pv.rules_error(r)) }
+        if width_conflict(r.min_width, electrical_rules(d, net).width) {
+            return board_error(d, "Minimum width exceeds the electrical limit.")
+        }
         if r.clearance < d.rules.clearance || r.edge < d.rules.edge || r.min_width < d.rules.min_width {
             return board_error(d, "Net minimums cannot be below project minimums.")
         }

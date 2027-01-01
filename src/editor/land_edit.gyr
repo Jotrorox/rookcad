@@ -1,0 +1,314 @@
+use footprints as fp
+use interchange.preview as pv
+use pcb
+use sexpr as sx
+use fmt
+use str
+use math.scalar64 as math
+
+fn land_number(d: &LandEditor) -> fp.Number {
+    // At most 4,096 live pads. Alphanumeric IDs and intentionally repeated
+    // contacts do not advance the consecutive decimal sequence.
+    var used: [bool; 4098] = [false; 4098]
+    for v in &d.items {
+        if !land_pad(&v) || !v.pad.electrical { continue }
+        var n: usize = 0
+        for ch in &v.pad.number {
+            if ch < 48 || ch > 57 { n = 0
+                break }
+            n = n * 10 + (ch - 48) as usize
+            if n >= used.len() { break }
+        }
+        if n < used.len() { used[n] = true }
+    }
+    var n: usize = 1
+    while n < used.len() && used[n] { n += 1 }
+    var pin: fp.Number = []
+    let label = fmt.text(n = 12, "{}", n)
+    pin.extend(fmt.bytes(&label))
+    pin
+}
+
+fn land_shift(v: &mut LandItem, dx: f64, dy: f64) {
+    v.pad.x += dx
+    v.pad.y += dy
+    if !land_pad(v) { v.end = pv.xy(v.end.x + dx, v.end.y + dy) }
+}
+
+pub fn land_move(d: &mut LandEditor, dx: f64, dy: f64, copy: bool = false) -> bool {
+    if !land_selected(d) || (!copy && dx == 0.0 && dy == 0.0) { return false }
+    var v = d.items[d.selected]
+    land_shift(&mut v, dx, dy)
+    if copy && land_pad(&v) && v.pad.electrical { v.pad.number = land_number(d) }
+    land_write(d, if copy { pv.NO } else { d.selected }, v)
+}
+
+pub fn land_preview(d: &LandEditor, q: pv.XY) -> LandItem {
+    if d.drag && land_selected(d) {
+        var item = d.items[d.selected]
+        land_shift(&mut item, q.x - d.grab.x, q.y - d.grab.y)
+        return item
+    }
+    var v = land_blank(d.tool)
+    if land_selected(d) && d.items[d.selected].kind == d.tool { v = d.items[d.selected] }
+    if land_pad(&v) {
+        if v.pad.electrical { v.pad.number = land_number(d) }
+        v.pad.x = q.x
+        v.pad.y = q.y
+    } else if d.points.len() > 0 {
+        v.pad.x = d.points[0].x
+        v.pad.y = d.points[0].y
+        v.end = q
+        v.layer = d.layer
+        if !land_selected(d) { v.pad.width = if d.layer == fp.COURTYARD { 0.05 } else { 0.12 } }
+    }
+    v
+}
+
+fn land_hit(d: &LandEditor, q: pv.XY) -> usize {
+    for j in 0..d.items.len() {
+        let i = d.items.len() - j - 1
+        let v = &d.items[i]
+        if v.kind == 0 { continue }
+        let p = &v.pad
+        if land_pad(v) {
+            let face = land_visible_pad(v, d.face)
+            if fp.pad_anchor_contains(&face, q.x, q.y) ||
+                (face.shape == fp.CUSTOM && pcb.polygon_contains(&v.polygon, land_local(p, q))) { return i }
+        } else {
+            let r = 5.0 / d.zoom + p.width * 0.5
+            let a = pv.xy(p.x, p.y)
+            if v.kind == LD_CIRCLE {
+                let radius = math.hypot_f64(v.end.x - p.x, v.end.y - p.y)
+                if (math.hypot_f64(q.x - p.x, q.y - p.y) - radius).abs() <= r { return i }
+            } else if v.kind == LD_LINE {
+                if board_boundary_hit(&[a, v.end], q, r) { return i }
+            } else if board_boundary_hit(&[a, pv.xy(v.end.x, a.y), v.end, pv.xy(a.x, v.end.y)], q, r) { return i }
+        }
+    }
+    pv.NO
+}
+
+pub fn land_polygon_finish(d: &mut LandEditor) -> bool {
+    if !land_selected(d) || d.tool != LD_POLY { return false }
+    var v = d.items[d.selected]
+    v.polygon.clear()
+    for q in &d.points { v.polygon.push(land_local(&v.pad, q)).unwrap() }
+    v.pad.shape = fp.CUSTOM
+    v.pad.radius = 0.0
+    if !land_write(d, d.selected, v) { return false }
+    land_tool(d, LD_SELECT)
+    true
+}
+
+pub fn land_press(d: &mut LandEditor, q: pv.XY, raw: pv.XY, clicks: u8) {
+    d.message.clear()
+    if d.tool == LD_SELECT {
+        d.selected = land_hit(d, raw)
+        d.drag = land_selected(d)
+        if !d.drag || d.items[d.selected].kind != LD_THROUGH { d.face = 0 }
+        d.grab = q
+    } else if d.tool == LD_POLY {
+        let n = d.points.len()
+        if n >= 3 && board_near(q, d.points[0], 0.0000005) { let _ = land_polygon_finish(d)
+            return }
+        if n == 0 || !board_near(q, d.points[n - 1], 0.0000005) {
+            if d.points.push(q).is_none() { let _ = land_note(d, "Press Enter to finish at 128 corners.")
+                return }
+        }
+        if clicks > 1 { let _ = land_polygon_finish(d) }
+    } else if d.tool >= LD_LINE && d.points.len() == 0 {
+        d.points.push(q).unwrap()
+    } else {
+        let item = land_preview(d, q)
+        if land_write(d, pv.NO, item) { d.points.clear()
+            d.face = 0 }
+    }
+}
+
+pub fn land_release(d: &mut LandEditor, q: pv.XY, inside: bool) {
+    if d.drag && inside { let _ = land_move(d, q.x - d.grab.x, q.y - d.grab.y) }
+    d.drag = false
+}
+
+fn land_set_face(v: &mut LandItem, layer: u8, f: LandFace) {
+    if layer == 1 { v.inner = f }
+    else if layer == 2 { v.back = f }
+    else {
+        v.pad.width = f.w
+        v.pad.height = f.h
+        v.pad.shape = f.shape
+        v.pad.radius = land_radius(f.shape, f.w, f.h, v.ratio)
+        if f.shape != fp.CUSTOM { v.polygon.clear() }
+    }
+}
+
+pub fn land_action(d: &mut LandEditor, code: u8) {
+    if code == LD_POLY {
+        if !land_selected(d) || !d.items[d.selected].pad.electrical || !land_pad(&d.items[d.selected]) {
+            let _ = land_note(d, "Select a surface or plated pad first.")
+            return
+        }
+        land_tool(d, LD_POLY)
+        return
+    }
+    if code >= LD_SELECT && code <= LD_CIRCLE { land_tool(d, code)
+        return }
+    if code == LD_GRID { d.grid = (d.grid + 1) % LD_GRIDS.len()
+        return }
+    if code == LD_UNDO || code == LD_REDO { land_undo(d, code == LD_REDO)
+        return }
+    if code == LD_LAYER && (!land_selected(d) || !land_pad(&d.items[d.selected])) {
+        if land_selected(d) { d.layer = d.items[d.selected].layer }
+        d.layer = d.layer % 3 + 1
+        if !land_selected(d) { return }
+    }
+    if !land_selected(d) { return }
+    var v = d.items[d.selected]
+    match code {
+        LD_DELETE => {
+            land_tool(d, LD_SELECT)
+            v.kind = 0
+        }
+        LD_DUPLICATE => {
+            land_tool(d, LD_SELECT)
+            let g = LD_GRIDS[d.grid]
+            let _ = land_move(d, g, g, true)
+            return
+        }
+        LD_ROTATE => {
+            if land_pad(&v) {
+                v.pad.angle += 90.0
+                if v.pad.angle >= 360.0 { v.pad.angle -= 360.0 }
+            } else {
+                v.end = pv.xy(v.pad.x + v.end.y - v.pad.y, v.pad.y - v.end.x + v.pad.x)
+            }
+        }
+        LD_LAYER => {
+            if v.kind == LD_SMD { v.pad.back = !v.pad.back }
+            else if !land_pad(&v) { v.layer = d.layer }
+            else { return }
+        }
+        LD_MASK | LD_PASTE => {
+            if v.kind != LD_SMD { return }
+            if code == LD_MASK { v.mask = !v.mask } else { v.paste = !v.paste }
+        }
+        LD_SHAPE => {
+            if !land_pad(&v) || v.kind == LD_HOLE { return }
+            var face = land_face(&v, d.face)
+            face.shape = if face.shape >= fp.ROUNDRECT { fp.RECT } else { face.shape + 1 }
+            if face.shape == fp.CIRCLE { face.w = face.w.max(face.h)
+                face.h = face.w }
+            land_set_face(&mut v, d.face, face)
+        }
+        LD_STACK => {
+            if v.kind == LD_THROUGH { d.face = (d.face + 1) % 3 }
+            return
+        }
+        LD_RESET => {
+            if d.face == 0 || v.kind != LD_THROUGH { return }
+            land_set_face(&mut v, d.face, INHERIT_FACE)
+        }
+        _ => return,
+    }
+    let _ = land_write(d, d.selected, v)
+}
+
+pub fn land_value(d: &LandEditor, field: u8) -> fp.MappedName {
+    if field == LD_NAME { return d.name }
+    var out: fp.MappedName = []
+    if !land_selected(d) { return out }
+    let v = &d.items[d.selected]
+    let p = &v.pad
+    if field == LD_NUMBER { out.extend(&p.number)
+        return out }
+    let face = land_face(v, d.face)
+    let value = match field {
+        LD_X => p.x, LD_Y => p.y, LD_W => face.w, LD_H => face.h, LD_ANGLE => p.angle,
+        LD_DRILL_X => p.drill_x, LD_DRILL_Y => p.drill_y, LD_STROKE => p.width,
+        LD_END_X => v.end.x, LD_END_Y => v.end.y, LD_RATIO => v.ratio, _ => 0.0,
+    }
+    var buf: [u8; 32] = undefined
+    var n = fmt.write(&mut buf, "{:.6}", value).unwrap_or(0)
+    while n > 0 && buf[n - 1] == b'0' { n -= 1 }
+    if n > 0 && buf[n - 1] == b'.' { n -= 1 }
+    out.extend(&buf[0..n])
+    out
+}
+
+pub fn land_field(d: &mut LandEditor, code: u8) {
+    d.message.clear()
+    d.field = code
+    d.text = land_value(d, code)
+    d.marked = true
+}
+
+pub fn land_text(d: &mut LandEditor, bytes: &[u8]) {
+    if d.field == 0 || bytes.len() == 0 { return }
+    for ch in bytes { if ch < 33 || ch > 126 { return } }
+    let n: usize = if d.marked { 0 } else { d.text.len() }
+    if n + bytes.len() > 128 { let _ = land_note(d, "Use at most 128 characters.")
+        return }
+    if d.marked { d.text.clear() }
+    d.text.extend(bytes)
+    d.marked = false
+    d.message.clear()
+}
+
+pub fn land_rename(d: &mut LandEditor, name: &[u8]) -> bool {
+    if !fp.valid_mapped_name(name) { return land_note(d, fp.message(fp.INVALID_NAME)) }
+    if str.eq(name, &d.name) { return true }
+    var updated: fp.MappedName = []
+    updated.extend(name)
+    land_record(d, LandChange.Rename { before: d.name, after: updated })
+}
+
+pub fn land_commit(d: &mut LandEditor) -> bool {
+    let code = d.field
+    if code == 0 { return true }
+    if str.eq(&d.text, &land_value(d, code)) { d.field = 0
+        return true }
+    if code == LD_NAME {
+        let name = d.text
+        if !land_rename(d, &name) { return false }
+    } else {
+        if !land_selected(d) { return false }
+        var v = d.items[d.selected]
+        if code == LD_NUMBER {
+            if !land_valid_number(&d.text) { return land_note(d, "Use 1 to 64 printable characters without quotes or backslashes.") }
+            v.pad.number.clear()
+            v.pad.number.extend(&d.text)
+        } else {
+            let nm = match sx.millimetres(&d.text) { Some(n) => n, None => return land_note(d, "Enter a decimal number with up to six places.") }
+            let x = nm as f64 / 1000000.0
+            match code {
+                LD_X => { v.pad.x = x }
+                LD_Y => { v.pad.y = x }
+                LD_END_X => { v.end.x = x }
+                LD_END_Y => { v.end.y = x }
+                LD_STROKE => { v.pad.width = x }
+                LD_ANGLE => { v.pad.angle = x }
+                LD_RATIO => { v.ratio = x
+                    v.pad.radius = v.pad.width.min(v.pad.height) * x }
+                LD_DRILL_X | LD_DRILL_Y => {
+                    if code == LD_DRILL_X { v.pad.drill_x = x } else { v.pad.drill_y = x }
+                    if v.kind == LD_HOLE {
+                        let shape = if v.pad.drill_x == v.pad.drill_y { fp.CIRCLE } else { fp.OVAL }
+                        land_set_face(&mut v, 0, LandFace { w: v.pad.drill_x, h: v.pad.drill_y, shape: shape })
+                    }
+                }
+                LD_W | LD_H => {
+                    var face = land_face(&v, d.face)
+                    if d.face > 0 && face.shape == fp.CUSTOM { face.shape = fp.RECT }
+                    if code == LD_W || face.shape == fp.CIRCLE { face.w = x }
+                    if code == LD_H || face.shape == fp.CIRCLE { face.h = x }
+                    land_set_face(&mut v, d.face, face)
+                }
+                _ => return false,
+            }
+        }
+        if !land_write(d, d.selected, v) { return false }
+    }
+    d.field = 0
+    true
+}

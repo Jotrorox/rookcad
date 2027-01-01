@@ -1,0 +1,289 @@
+use collections.vec
+use interchange.preview as pv
+use sexpr as sx
+use handoff
+use str
+use collections.map
+
+fn graphic_vertex(t: &sx.Tree, node: usize, pts: &mut pv.Polygon) -> bool {
+    let v = match vertex_nm(t, node) { Some(p) => p, None => return false }
+    pts.push(pv.xy(v.x as f64 / 1000000.0, v.y as f64 / 1000000.0)).is_some()
+}
+
+fn graphic_style(t: &sx.Tree, node: usize, g: &mut pv.BoardGraphic) -> bool {
+    let effects = sx.child(t, node, "effects")
+    let font = sx.child(t, effects, "font")
+    let size = sx.child(t, font, "size")
+    let align = sx.child(t, effects, "justify")
+    if align != sx.NONE && (!str.eq(sx.arg(t, align, 1), "mirror") || sx.nth(t, align, 2) != sx.NONE) { return false }
+    if sx.child(t, font, "face") != sx.NONE || yes_or_token(t, font, "bold") || yes_or_token(t, font, "italic") ||
+        yes_or_token(t, node, "hide") || yes_or_token(t, effects, "hide") { return false }
+    g.mirror = align != sx.NONE
+    g.size = sx.number(t, size, 1).unwrap_or(1.0)
+    g.pitch = sx.number(t, size, 2).unwrap_or(g.size)
+    g.width = sx.number(t, sx.child(t, font, "thickness"), 1).unwrap_or(g.size / 7.0)
+    true
+}
+
+// Only promote supported board-level objects to editable graphics. Preserve
+// unknown shapes and text effects in the original document unchanged.
+fn read_graphic(t: &sx.Tree, k: usize, members: &GroupMembers) -> Option<pv.BoardGraphic> {
+    let name = attribute(t, k, "layer")
+    let layer = if str.eq(name, "F.SilkS") || str.eq(name, "F.Silkscreen") { pv.FRONT }
+        else if str.eq(name, "B.SilkS") || str.eq(name, "B.Silkscreen") { pv.BACK }
+        else if str.eq(name, "Dwgs.User") || str.eq(name, "User.Drawings") { pv.BODY }
+        else { return None }
+    let tag = sx.head(t, k)
+    let kind = if str.eq(tag, "gr_line") { pv.ART_LINE } else if str.eq(tag, "gr_rect") { pv.ART_RECT }
+        else if str.eq(tag, "gr_circle") { pv.ART_CIRCLE } else if str.eq(tag, "gr_poly") { pv.ART_POLY }
+        else if str.eq(tag, "gr_arc") { pv.ART_ARC } else if str.eq(tag, "gr_text") { pv.ART_TEXT } else if str.eq(tag, "dimension") { pv.ART_DIM } else { return None }
+    var g = pv.board_graphic(kind, layer)
+    g.node = k
+    g.fixed = yes_or_token(t, k, "locked") || map.get(members, uuid_key(item_id(t, k))).is_some()
+    if kind == pv.ART_TEXT {
+        let value = sx.arg(t, k, 1)
+        let at = sx.child(t, k, "at")
+        if value.len() > 96 || !graphic_vertex(t, at, &mut g.points) || !graphic_style(t, k, &mut g) { return None }
+        g.text.extend(value)
+        g.angle = sx.number(t, at, 3).unwrap_or(0.0)
+    } else {
+        let stroke = sx.child(t, k, "stroke")
+        let style = attribute(t, stroke, "type")
+        if style.len() > 0 && !str.eq(style, "solid") && !str.eq(style, "default") { return None }
+        g.width = sx.number(t, sx.child(t, if stroke == sx.NONE { k } else { stroke }, "width"), 1).unwrap_or(0.0)
+        let fill = attribute(t, k, "fill")
+        g.solid = str.eq(fill, "yes") || str.eq(fill, "solid")
+        if fill.len() > 0 && !g.solid && !str.eq(fill, "no") && !str.eq(fill, "none") { return None }
+        if kind == pv.ART_DIM || kind == pv.ART_POLY {
+            var n = sx.nth(t, sx.child(t, k, "pts"), 1)
+            while n != sx.NONE {
+                if !str.eq(sx.head(t, n), "xy") || !graphic_vertex(t, n, &mut g.points) { return None }
+                n = sx.next(t, n)
+            }
+            if kind == pv.ART_DIM {
+                let format = sx.child(t, k, "format")
+                if !str.eq(attribute(t, k, "type"), "aligned") || attribute(t, format, "prefix").len() != 0 ||
+                    attribute(t, format, "suffix").len() != 0 || sx.child(t, format, "override_value") != sx.NONE ||
+                    !str.eq(attribute(t, format, "units"), "2") || !str.eq(attribute(t, format, "precision"), "2") ||
+                    !graphic_style(t, sx.child(t, k, "gr_text"), &mut g) { return None }
+                g.offset = sx.number(t, sx.child(t, k, "height"), 1).unwrap_or(0.0)
+            }
+        } else {
+            let start = if kind == pv.ART_CIRCLE { "center" } else { "start" }
+            if !graphic_vertex(t, sx.child(t, k, start), &mut g.points) ||
+                (kind == pv.ART_ARC && !graphic_vertex(t, sx.child(t, k, "mid"), &mut g.points)) ||
+                !graphic_vertex(t, sx.child(t, k, "end"), &mut g.points) { return None }
+        }
+    }
+    if pv.graphic_valid(&g) { Some(g) } else { None }
+}
+
+fn graphic_header(out: &mut [u8; >..], b: &Board, g: &pv.BoardGraphic, uid: &[u8]) {
+    out.extend(" (layer ")
+    quote(out, pv.graphic_layer(g.layer))
+    out.push(41)
+    pcb_id(out, b, uid)
+}
+
+fn graphic_text(out: &mut [u8; >..], b: &Board, g: &pv.BoardGraphic, uid: &[u8]) -> bool {
+    out.extend("(gr_text ")
+    quote(out, &g.text)
+    out.extend(" (at ")
+    if !pcb_xy(out, g.points[0]) { return false }
+    out.push(32)
+    mm(out, board_nm(g.angle))
+    out.push(41)
+    graphic_header(out, b, g, uid)
+    out.extend(" (effects (font (size ")
+    mm(out, board_nm(g.size))
+    out.push(32)
+    mm(out, board_nm(g.pitch))
+    out.extend(") (thickness ")
+    mm(out, board_nm(g.width))
+    out.extend("))")
+    if g.mirror { out.extend(" (justify mirror)") }
+    out.extend("))")
+    true
+}
+
+fn graphic_bytes(out: &mut [u8; >..], b: &Board, g: &pv.BoardGraphic, uid: &[u8]) -> bool {
+    if !pv.graphic_valid(g) || !out.try_reserve(1024 + g.points.len() * 48) { return false }
+    if g.kind == pv.ART_TEXT { return graphic_text(out, b, g, uid) }
+    if g.kind == pv.ART_DIM {
+        out.extend("(dimension (type aligned)")
+        graphic_header(out, b, g, uid)
+    } else if g.kind == pv.ART_POLY { out.extend("(gr_poly") }
+    if g.kind == pv.ART_POLY || g.kind == pv.ART_DIM {
+        out.extend(" (pts")
+        for p in &g.points {
+            out.extend(" (xy ")
+            if !pcb_xy(out, p) { return false }
+            out.push(41)
+        }
+        out.push(41)
+        if g.kind == pv.ART_DIM {
+            out.extend(" (height ")
+            mm(out, board_nm(g.offset))
+            out.extend(") (format (units 2) (units_format 1) (precision 2)) (style (thickness ")
+            mm(out, board_nm(g.width))
+            out.extend(") (arrow_length ")
+            mm(out, board_nm((g.size * 1.27).min(pv.graphic_length(g.points[0], g.points[1]) * 0.3)))
+            out.extend(") (text_position_mode 0) (extension_height 0) (extension_offset 0) (keep_text_aligned yes)) ")
+            if !graphic_text(out, b, &pv.dimension_label(g), uid) { return false }
+            out.push(41)
+            return true
+        }
+    } else {
+        out.extend(if g.kind == pv.ART_LINE { "(gr_line (start " } else if g.kind == pv.ART_RECT { "(gr_rect (start " }
+            else if g.kind == pv.ART_ARC { "(gr_arc (start " } else { "(gr_circle (center " })
+        if !pcb_xy(out, g.points[0]) { return false }
+        if g.kind == pv.ART_ARC {
+            out.extend(") (mid ")
+            if !pcb_xy(out, g.points[1]) { return false }
+        }
+        out.extend(") (end ")
+        if !pcb_xy(out, g.points[g.points.len() - 1]) { return false }
+        out.push(41)
+    }
+    if b.version >= 20221018 { out.extend(" (stroke (width ") } else { out.extend(" (width ") }
+    mm(out, board_nm(g.width))
+    out.extend(if b.version >= 20221018 { ") (type solid))" } else { ")" })
+    if g.kind != pv.ART_LINE && g.kind != pv.ART_ARC { out.extend(if g.solid { " (fill yes)" } else { " (fill no)" }) }
+    graphic_header(out, b, g, uid)
+    out.push(41)
+    true
+}
+
+fn patch_graphics(edits: &mut Patches, data: &mut [u8; >..], b: &Board, m: &pv.BoardMap, seed: u64) -> bool {
+    let t = &b.src.tree
+    var needed: u8 = 0
+    for i in 0..m.graphics.len() {
+        let g = &m.graphics[i]
+        if !g.changed { continue }
+        if g.fixed { return false }
+        if g.removed {
+            if g.logo == i && g.owner != pv.NO { change(edits, t, g.owner, "") }
+            if g.node != pv.NO { change(edits, t, g.node, "") }
+            continue
+        }
+        needed |= if g.layer == pv.BODY { 4 } else { g.layer }
+        let fallback = handoff.object_uuid(seed, i as u64 + 1, 217)
+        if g.node == pv.NO {
+            data.extend("\n\t")
+            if !graphic_bytes(data, b, g, &fallback) { return false }
+        } else {
+            let uid = item_id(t, g.node)
+            var out: [u8; >..] = []
+            if !graphic_bytes(&mut out, b, g, if uuid_ok(uid) { uid } else { &fallback }) { return false }
+            change(edits, t, g.node, &out)
+        }
+    }
+    for i in 0..m.graphics.len() {
+        let face = &m.graphics[i]
+        if face.logo == i && face.owner == pv.NO && !face.removed &&
+            !write_logo_group(data, b, m, i, seed) { return false }
+    }
+    // A compact board may omit unused user layers from its layer table.
+    let table = sx.child(t, sx.ROOT, "layers")
+    if table != sx.NONE && needed != 0 {
+        let modern = b.version >= 20241229
+        var entries: [u8; >..] = []
+        for layer in [pv.FRONT, pv.BACK, pv.BODY] {
+            let mask: u8 = if layer == pv.BODY { 4 } else { layer }
+            if (needed & mask) == 0 { continue }
+            let name = pv.graphic_layer(layer)
+            var k = sx.nth(t, table, 1)
+            while k != sx.NONE && !str.eq(sx.arg(t, k, 1), name) { k = sx.next(t, k) }
+            if k != sx.NONE { continue }
+            if layer == pv.BODY { entries.extend(if modern { " (17 \"Dwgs.User\" user)" } else { " (40 \"Dwgs.User\" user)" }) }
+            else if layer == pv.FRONT { entries.extend(if modern { " (5 \"F.SilkS\" user)" } else { " (37 \"F.SilkS\" user)" }) }
+            else { entries.extend(if modern { " (7 \"B.SilkS\" user)" } else { " (36 \"B.SilkS\" user)" }) }
+        }
+        if entries.len() > 0 { insert(edits, t, table, &entries) }
+    }
+    !edits.failed
+}
+
+// Promote only complete, unambiguous groups created by the logo tool.
+// Keep ordinary KiCad groups, nested groups and individually locked
+// objects protected. A KiCad save can reorder both faces and members.
+fn restore_logos(m: &mut pv.BoardMap, t: &sx.Tree, members: &GroupMembers) {
+    if members.len() == 0 { return }
+    var ids: [map.Slot<[u8; 36], usize>; >..] = []
+    var owners: [map.Slot<[u8; 36], usize>; >..] = []
+    for i in 0..m.graphics.len() {
+        let g = &m.graphics[i]
+        if g.kind != pv.ART_POLY || !g.solid || g.width != 0.0 || g.points.len() > 4 || yes_or_token(t, g.node, "locked") { continue }
+        let uid = item_id(t, g.node)
+        if !uuid_ok(uid) { continue }
+        let key = uuid_key(uid)
+        if map.insert(&mut ids, key, i).is_some() { let _ = map.insert(&mut ids, key, pv.NO) }
+    }
+    if ids.len() == 0 { return }
+    let start = sx.child(t, sx.ROOT, "group")
+    var node = start
+    while node != sx.NONE {
+        if str.eq(sx.head(t, node), "group") {
+            var id = sx.nth(t, sx.child(t, node, "members"), 1)
+            while id != sx.NONE {
+                let key = uuid_key(sx.text(t, id))
+                if map.insert(&mut owners, key, node).is_some() { let _ = map.insert(&mut owners, key, pv.NO) }
+                id = sx.next(t, id)
+            }
+        }
+        node = sx.next(t, node)
+    }
+    node = start
+    var items: [usize; >..<] = []
+    while node != sx.NONE {
+        let k = node
+        node = sx.next(t, node)
+        if !str.eq(sx.head(t, k), "group") || !str.eq(sx.arg(t, k, 1), "RookCAD Logo") ||
+            yes_or_token(t, k, "locked") || map.get(members, uuid_key(item_id(t, k))).is_some() { continue }
+        items.clear()
+        var id = sx.nth(t, sx.child(t, k, "members"), 1)
+        var first = pv.NO
+        while id != sx.NONE {
+            let uid = sx.text(t, id)
+            let key = uuid_key(uid)
+            let i = map.get(&ids, key).unwrap_or(pv.NO)
+            if !uuid_ok(uid) || i == pv.NO || map.get(&owners, key).unwrap_or(pv.NO) != k ||
+                (first != pv.NO && m.graphics[i].layer != m.graphics[first].layer) || items.len() >= pv.LOGO_FACE_LIMIT { break }
+            first = first.min(i)
+            items.push(i)
+            id = sx.next(t, id)
+        }
+        if id != sx.NONE { continue }
+        // Preserve board order even if the group lists its members in a
+        // different order. Rendering can then visit every face just once.
+        vec.sort(&mut items, fn(a: usize, b: usize) -> bool { a < b })
+        for j in 0..items.len() {
+            let g = &mut m.graphics[items[j]]
+            g.logo = first
+            g.owner = k
+            g.next_face = if j + 1 < items.len() { items[j + 1] } else { pv.NO }
+            g.fixed = false
+        }
+    }
+}
+
+fn write_logo_group(out: &mut [u8; >..], b: &Board, m: &pv.BoardMap, first: usize, seed: u64) -> bool {
+    var end = first
+    while end < m.graphics.len() && m.graphics[end].logo == first { end += 1 }
+    if !out.try_reserve(96 + (end - first) * 40) { return false }
+    out.extend("\n\t(group \"RookCAD Logo\"")
+    let uid = handoff.object_uuid(seed, first as u64 + 1, 218)
+    if b.version >= 20240101 { pcb_id(out, b, &uid) }
+    else {
+        out.extend(" (id ")
+        out.extend(&uid)
+        out.push(41)
+    }
+    out.extend(" (members")
+    for j in first..end {
+        out.push(32)
+        quote(out, &handoff.object_uuid(seed, j as u64 + 1, 217))
+    }
+    out.extend("))")
+    true
+}

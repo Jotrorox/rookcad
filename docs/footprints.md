@@ -2,6 +2,8 @@
 
 The [built-in parts](libraries.md) cover the included examples. You can
 also add project-specific packages and optional external libraries.
+Use the [footprint editor](footprint-editor.md) to draw a new package or
+choose **Edit copy** in the browser to start from supported geometry.
 
 Select a component and click **Browse…** beside **Footprint** in the inspector.
 For several components, select them together and choose **Browse and assign
@@ -177,9 +179,10 @@ skipped.
 
 A match establishes numbering only. Check polarity, package dimensions,
 pitch, manufacturer pin functions and the datasheet before layout. The
-2D preview approximates graphics and custom pads. It omits text, 3D models,
-zones and manufacturing-specific clearances. Use a PCB editor for fabrication
-review. RookCAD stores footprint IDs in the schematic. Share any custom
+2D browser preview shows the default pad face and approximates curved
+graphics. It omits text, 3D models, zones and manufacturing-specific
+clearances. Inspect [custom pads and layer-specific pad stacks](pad-stacks.md)
+on each active copper layer before fabrication. RookCAD stores footprint IDs in the schematic. Share any custom
 libraries with everyone editing the project.
 
 KiCad documents the [footprint file format](https://dev-docs.kicad.org/en/file-formats/sexpr-footprint/)

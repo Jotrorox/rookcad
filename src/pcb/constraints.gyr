@@ -1,0 +1,156 @@
+use interchange.preview as pv
+use collections.map
+
+// All dimensions are millimetres. Zero disables one additional limit.
+// Old projects keep their existing rules until a value is supplied.
+pub struct Drilling {
+    pub drill: f64, pub via: f64, pub ring: f64, pub spacing: f64, pub copper: f64,
+}
+
+pub const NO_DRILLING: Drilling = Drilling { drill: 0.0, via: 0.0, ring: 0.0, spacing: 0.0, copper: 0.0 }
+
+pub struct Electrical {
+    pub width: f64, pub min_length: f64, pub max_length: f64, pub skew: f64, pub vias: f64,
+}
+
+pub const NO_ELECTRICAL: Electrical = Electrical { width: 0.0, min_length: 0.0, max_length: 0.0, skew: 0.0, vias: 0.0 }
+
+fn same_drilling(a: Drilling, b: Drilling) -> bool {
+    a.drill == b.drill && a.via == b.via && a.ring == b.ring && a.spacing == b.spacing && a.copper == b.copper
+}
+
+fn same_electrical(a: Electrical, b: Electrical) -> bool {
+    a.width == b.width && a.min_length == b.min_length && a.max_length == b.max_length &&
+        a.skew == b.skew && a.vias == b.vias
+}
+
+pub fn invalid_drilling(r: Drilling) -> usize {
+    let v = [r.drill, r.via, r.ring, r.spacing, r.copper]
+    for i in 0..5 {
+        if !(v[i] == 0.0 || (v[i] >= 0.000001 && v[i] <= 30.0)) { return i }
+    }
+    5
+}
+
+pub fn invalid_electrical(r: Electrical) -> usize {
+    let v = [r.width, r.min_length, r.max_length, r.skew, r.vias]
+    for i in 0..5 {
+        let high: f64 = if i == 0 { 30.0 } else { 40000.0 }
+        if !(v[i] == 0.0 || (v[i] >= 0.000001 && v[i] <= high)) { return i }
+    }
+    if r.max_length > 0.0 && r.min_length > r.max_length { return 2 }
+    if r.vias != r.vias.round() { return 4 }
+    5
+}
+
+pub fn set_drilling(d: &mut Design, r: Drilling) -> bool {
+    if invalid_drilling(r) < 5 { return board_error(d, "Enter drill limits from 0 to 30 mm.") }
+    let next = Drilling { drill: rule_mm(r.drill), via: rule_mm(r.via), ring: rule_mm(r.ring),
+        spacing: rule_mm(r.spacing), copper: rule_mm(r.copper) }
+    if same_drilling(next, d.drilling) { return true }
+    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+    branch(d)
+    record(d, Step.DrillingRules { before: d.drilling, after: next })
+    d.drilling = next
+    true
+}
+
+pub fn electrical_rules(d: &Design, net: usize) -> Electrical {
+    if net < d.project.nets.len() { return d.project.nets[net].electrical.unwrap_or(d.electrical) }
+    d.electrical
+}
+
+pub fn custom_electrical(d: &Design, net: usize) -> bool {
+    net < d.project.nets.len() && d.project.nets[net].electrical.is_some()
+}
+
+// A change on either tab must leave at least one legal track width on
+// every affected net. Do this before branching the undo history.
+fn width_conflict(minimum: f64, maximum: f64) -> bool {
+    maximum > 0.0 && maximum < minimum
+}
+
+fn project_minimum_fits(d: &Design, minimum: f64) -> bool {
+    if width_conflict(minimum, d.electrical.width) { return false }
+    for n in &d.project.nets {
+        if let Some(e) = n.electrical { if width_conflict(minimum, e.width) { return false } }
+    }
+    true
+}
+
+fn has_electrical(d: &Design) -> bool {
+    if !same_electrical(d.electrical, NO_ELECTRICAL) { return true }
+    for n in &d.project.nets { if n.electrical.is_some() { return true } }
+    false
+}
+
+fn apply_electrical(d: &mut Design, net: usize, value: Option<Electrical>) {
+    if net == 0 { d.electrical = value.unwrap_or(NO_ELECTRICAL) }
+    else { d.project.nets[net].electrical = value }
+}
+
+// The background checker has no names. Resolve inferred pairs once, on
+// import or when enabling skew checks. Explicit assignments take priority.
+fn index_mates(d: &mut Design, names: &NameIndex) {
+    for i in 1..d.project.nets.len() {
+        if d.project.nets[i].mate != pv.NO { continue }
+        if let Some(name) = other_lane(d.map.names[i]) {
+            if let Some(j) = map.get(names, &name) {
+                if j != i && d.project.nets[j].mate == pv.NO {
+                    d.project.nets[i].mate = j
+                    d.project.nets[j].mate = i
+                }
+            }
+        }
+    }
+}
+
+fn change_electrical(d: &mut Design, net: usize, value: Option<Electrical>) -> bool {
+    if net != 0 && (net >= d.map.names.len() || d.map.names[net].len() == 0) {
+        return board_error(d, "Choose a named net.")
+    }
+    if !prepare_nets(d) { return board_error(d, "Cannot reserve net rules.") }
+    let before = if net == 0 { Some(d.electrical) } else { d.project.nets[net].electrical }
+    if value.is_none() && before.is_none() { return true }
+    if let Some(next) = value {
+        if let Some(old) = before { if same_electrical(old, next) { return true } }
+        if next.skew > 0.0 {
+            var names: NameIndex = []
+            for i in 1..d.map.names.len() { let _ = map.insert(&mut names, &d.map.names[i], i) }
+            index_mates(d, &names)
+        }
+    }
+    if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
+    branch(d)
+    record(d, Step.ElectricalRules { net: net, before: before, after: value })
+    apply_electrical(d, net, value)
+    true
+}
+
+pub fn set_electrical(d: &mut Design, net: usize, r: Electrical) -> bool {
+    if invalid_electrical(r) < 5 { return board_error(d, "Check the electrical limits and via count.") }
+    let next = Electrical { width: rule_mm(r.width), min_length: rule_mm(r.min_length),
+        max_length: rule_mm(r.max_length), skew: rule_mm(r.skew), vias: r.vias }
+    if width_conflict(net_rules(d, net).min_width, next.width) {
+        return board_error(d, "Maximum width is below the routing minimum.")
+    }
+    if net == 0 && next.width > 0.0 {
+        for n in &d.project.nets {
+            if n.electrical.is_some() { continue }
+            if let Some(rules) = n.custom {
+                if width_conflict(rules.min_width, next.width) {
+                    return board_error(d, "Maximum width is below a net's routing minimum.")
+                }
+            }
+        }
+    }
+    change_electrical(d, net, Some(next))
+}
+
+pub fn clear_electrical(d: &mut Design, net: usize) -> bool {
+    if net == 0 { return set_electrical(d, 0, NO_ELECTRICAL) }
+    if width_conflict(net_rules(d, net).min_width, d.electrical.width) {
+        return board_error(d, "Project width limit is below this net's minimum.")
+    }
+    change_electrical(d, net, None)
+}

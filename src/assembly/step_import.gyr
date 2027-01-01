@@ -1,0 +1,276 @@
+use collections.map
+use collections.vec
+use interchange.preview as pv
+use os.path
+use storage.documents
+use str
+
+// Keep vendor boundary representations intact. A Part 21 import gets a
+// private, dense ID range. Never copy a header, an external reference, or a
+// second DATA section. Quoted # signs and semicolons are product data.
+struct ExchangeRow {
+    start: usize, end: usize, a: u32, b: u32, child: bool,
+}
+type ExchangeIds = [map.Slot<u32, usize>; >..]
+struct ModelProduct { def: usize, rep: usize, at: usize }
+
+// Return the position after a quoted string, including escaped apostrophes.
+fn exchange_string(data: &[u8], start: usize) -> usize {
+    let quote = data[start]
+    var i = start + 1
+    while i < data.len() {
+        if data[i] == quote {
+            if i + 1 == data.len() || data[i + 1] != quote { return i + 1 }
+            i += 1
+        }
+        i += 1
+    }
+    0
+}
+
+fn exchange_compact(data: &[u8], text: &mut [u8; >..]) -> bool {
+    if !text.try_reserve(data.len()) { return false }
+    var i: usize = 0
+    while i < data.len() {
+        let c = data[i]
+        if c == 39 || c == 34 {
+            let end = exchange_string(data, i)
+            if end == 0 { return false }
+            text.extend(&data[i..end])
+            i = end
+        } else if c == 47 && i + 1 < data.len() && data[i + 1] == 42 {
+            i += 2
+            while i + 1 < data.len() && !(data[i] == 42 && data[i + 1] == 47) { i += 1 }
+            if i + 1 >= data.len() { return false }
+            i += 2
+        } else {
+            if c > 32 { text.push(c) }
+            else if c != 32 && c != 9 && c != 13 && c != 10 { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+fn exchange_header(text: &[u8], ap242: &mut bool) -> usize {
+    let prefix = "ISO-10303-21;HEADER;"
+    if !str.starts_with(text, prefix) { return 0 }
+    var i = prefix.len()
+    var schema = false
+    while i < text.len() {
+        let start = i
+        while i < text.len() && text[i] != 59 {
+            if text[i] == 39 || text[i] == 34 { i = exchange_string(text, i)
+                if i == 0 { return 0 } }
+            else { i += 1 }
+        }
+        if i >= text.len() { return 0 }
+        let row = &text[start..i]
+        i += 1
+        if str.eq(row, "ENDSEC") {
+            if schema && str.starts_with(&text[i..text.len()], "DATA;") { return i + 5 }
+            return 0
+        }
+        if str.starts_with(row, "FILE_SCHEMA(") {
+            let modern = str.contains(row, "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING")
+            if modern { ap242 = true }
+            schema = modern || str.contains(row, "AUTOMOTIVE_DESIGN") || str.contains(row, "CONFIG_CONTROL_DESIGN")
+        }
+    }
+    0
+}
+
+fn exchange_number(text: &[u8], start: usize) -> usize {
+    var i = start
+    while i < text.len() && text[i] >= 48 && text[i] <= 57 { i += 1 }
+    i
+}
+
+fn exchange_index(text: &[u8], ids: &mut ExchangeIds, rows: &mut [ExchangeRow; >..], ap242: &mut bool) -> bool {
+    var i = exchange_header(text, ap242)
+    if i == 0 { return false }
+    var length = false
+    var solid = false
+    while i < text.len() && text[i] == 35 {
+        let end = exchange_number(text, i + 1)
+        if end >= text.len() || text[end] != 61 || rows.len() >= 500000 { return false }
+        let key = str.parse_u32(&text[i + 1..end]).unwrap_or(0)
+        if key == 0 || map.insert(ids, key, rows.len()).is_some() { return false }
+        i = end + 1
+        var row = ExchangeRow { start: i, end: i, a: 0, b: 0, child: false }
+        var depth: usize = 0
+        while i < text.len() && text[i] != 59 {
+            let c = text[i]
+            if c == 39 || c == 34 {
+                i = exchange_string(text, i)
+                if i == 0 { return false }
+            } else if c == 35 {
+                let j = exchange_number(text, i + 1)
+                let ref = str.parse_u32(&text[i + 1..j]).unwrap_or(0)
+                if ref == 0 { return false }
+                if row.a == 0 { row.a = ref }
+                else if row.b == 0 { row.b = ref }
+                i = j
+            } else {
+                if c == 40 { depth += 1
+                    if depth > 128 { return false } }
+                if c == 41 { if depth == 0 { return false }
+                    depth -= 1 }
+                i += 1
+            }
+        }
+        if depth != 0 || i >= text.len() || i == row.start || text[i - 1] != 41 { return false }
+        row.end = i
+        let body = &text[row.start..i]
+        if str.starts_with(body, "(LENGTH_UNIT(") || str.starts_with(body, "(CONVERSION_BASED_UNIT(") && str.contains(body, "LENGTH_UNIT(") {
+            // Keep the source representation context and all its units.
+            // The occurrence transform is expressed in the parent's mm.
+            if !str.contains(body, "SI_UNIT(.MILLI.,.METRE.)") && !str.contains(body, "SI_UNIT($,.METRE.)") { return false }
+            length = true
+        }
+        if str.starts_with(body, "MANIFOLD_SOLID_BREP(") || str.starts_with(body, "BREP_WITH_VOIDS(") ||
+            str.starts_with(body, "FACETED_BREP(") { solid = true }
+        if str.starts_with(body, "OPEN_SHELL(") || str.starts_with(body, "SHELL_BASED_SURFACE_MODEL(") { return false }
+        rows.push(row)
+        i += 1
+    }
+    length && solid && str.eq(&text[i..text.len()], "ENDSEC;END-ISO-10303-21;")
+}
+
+fn exchange_body(text: &[u8], row: ExchangeRow) -> &[u8] { &text[row.start..row.end] }
+
+// Some STEP writers export the housing, contacts and shield as separate
+// products sharing a coordinate system. Gather only top-level products.
+// A shape definition for a
+// nested occurrence names the usage instead of the product itself.
+fn exchange_roots(text: &[u8], ids: &ExchangeIds, rows: &mut [ExchangeRow],
+                  roots: &mut [ModelProduct; ..256], base: usize) -> bool {
+    for row in rows {
+        if str.starts_with(exchange_body(text, row), "NEXT_ASSEMBLY_USAGE_OCCURRENCE(") {
+            let child = match map.get(ids, row.b) { Some(index) => index, None => return false }
+            rows[child].child = true
+        }
+    }
+    for row in rows {
+        if !str.starts_with(exchange_body(text, row), "SHAPE_DEFINITION_REPRESENTATION(") { continue }
+        let shape = rows[match map.get(ids, row.a) { Some(index) => index, None => return false }]
+        if !str.starts_with(exchange_body(text, shape), "PRODUCT_DEFINITION_SHAPE(") { continue }
+        let product_id = match map.get(ids, shape.a) { Some(index) => index, None => return false }
+        let def = rows[product_id]
+        if def.child || !str.starts_with(exchange_body(text, def), "PRODUCT_DEFINITION(") { continue }
+        let rep = match map.get(ids, row.b) { Some(index) => index, None => return false }
+        let kind = exchange_body(text, rows[rep])
+        if !str.starts_with(kind, "ADVANCED_BREP_SHAPE_REPRESENTATION(") &&
+            !str.starts_with(kind, "SHAPE_REPRESENTATION(") &&
+            !str.starts_with(kind, "FACETED_BREP_SHAPE_REPRESENTATION(") { continue }
+        // Different representations of the same product would duplicate it.
+        for r in roots { if r.def == base + product_id { return false } }
+        if roots.len() == 256 { return false }
+        roots.push(ModelProduct { def: base + product_id, rep: base + rep, at: 13 }).unwrap()
+    }
+    roots.len() > 0
+}
+
+fn exchange_copy(w: &mut StepFile, text: &[u8], ids: &ExchangeIds, rows: &[ExchangeRow]) -> bool {
+    let base = w.count + 1
+    for row in rows {
+        if !step_space(w, 24 + row.end - row.start) { return false }
+        w.count += 1
+        w.bytes.push(35)
+        str.push_u64(&mut w.bytes, w.count as u64)
+        w.bytes.push(61)
+        var i = row.start
+        var span_start = i
+        while i < row.end {
+            if text[i] == 39 || text[i] == 34 { i = exchange_string(text, i)
+                if i == 0 { return false } }
+            else if text[i] == 35 {
+                let end = exchange_number(text, i + 1)
+                let key = str.parse_u32(&text[i + 1..end]).unwrap_or(0)
+                let index = match map.get(ids, key) { Some(j) => j, None => return false }
+                if !step_space(w, i + 24 - span_start) { return false }
+                w.bytes.extend(&text[span_start..i + 1])
+                str.push_u64(&mut w.bytes, (base + index) as u64)
+                i = end
+                span_start = i
+            } else { i += 1 }
+        }
+        if !step_space(w, row.end + 2 - span_start) { return false }
+        w.bytes.extend(&text[span_start..row.end])
+        w.bytes.extend(";\n")
+    }
+    true
+}
+
+fn exchange_product(w: &mut StepFile, m: &ModelLink, frame: Axes) -> Option<ModelProduct> {
+    let ext = path.ext(&m.path)
+    if m.issue != 0 || !(str.eq_ignore_case(ext, "step") || str.eq_ignore_case(ext, "stp")) { return None }
+    // A STEP occurrence is rigid. Scaling an analytic surface, especially a
+    // circle or a torus, cannot be encoded by normalising its directions.
+    if m.scale.x != 1.0 || m.scale.y != 1.0 || m.scale.z != 1.0 { return None }
+    var data: [u8; >..] = []
+    var text: [u8; >..] = []
+    var ids: ExchangeIds = []
+    var rows: [ExchangeRow; >..] = []
+    if !documents.read_bytes(&mut data, &m.path, MAX_MODEL) || !exchange_compact(&data, &mut text) ||
+        !exchange_index(&text, &mut ids, &mut rows, &mut w.ap242) { return None }
+    var roots: [ModelProduct; ..256] = []
+    if !exchange_roots(&text, &ids, &mut rows, &mut roots, w.count + 1) ||
+        !exchange_copy(w, &text, &ids, &rows) { return None }
+    let body = if roots.len() == 1 { roots[0] } else { exchange_group(w, "Model", &roots, &[13]) }
+    let o = to_board(point(0.0, 0.0, 0.0), frame, m.scale, m.rotation, m.offset)
+    let x = to_board(point(1.0, 0.0, 0.0), frame, m.scale, m.rotation, m.offset)
+    let z = to_board(point(0.0, 0.0, 1.0), frame, m.scale, m.rotation, m.offset)
+    if !finite(o) || !finite(x) || !finite(z) { return None }
+    let axis = step_placement(w, Axes { base: o, x: sub(x, o), y: frame.y, z: sub(z, o) })
+    Some(ModelProduct { def: body.def, rep: body.rep, at: axis })
+}
+
+fn exchange_group(w: &mut StepFile, name: &[u8], children: &[ModelProduct], placements: &[usize]) -> ModelProduct {
+    let rep = step_list(w, "SHAPE_REPRESENTATION", placements, ",#9);\n")
+    let def = product(w, name, "Linked models", rep)
+    for i in 0..children.len() {
+        let v = children[i]
+        let usage = item(w, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('{}','Model {}','',#{},#{},$)", i + 1, i + 1, def, v.def)
+        let shape = item(w, "PRODUCT_DEFINITION_SHAPE('Placement','',#{})", usage)
+        let transform = item(w, "ITEM_DEFINED_TRANSFORMATION('','',#13,#{})", v.at)
+        let relation = item(w, "(REPRESENTATION_RELATIONSHIP('','',#{},#{}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{}) SHAPE_REPRESENTATION_RELATIONSHIP())", v.rep, rep, transform)
+        let _ = item(w, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{})", relation, shape)
+    }
+    ModelProduct { def: def, rep: rep, at: 13 }
+}
+
+fn exchange_parts(w: &mut StepFile, name: &[u8], models: &[ModelLink], frame: Axes) -> bool {
+    if models.len() == 0 || models.len() > 16 { return false }
+    let base = if models.len() == 1 { frame } else { axes(pv.xy(0.0, 0.0), 0.0, false, 0.0) }
+    var children: [ModelProduct; ..16] = []
+    var placements: [usize; ..17] = [13]
+    for m in models {
+        let v = match exchange_product(w, &m, base) { Some(p) => p, None => return false }
+        children.push(v).unwrap()
+        placements.push(v.at).unwrap()
+    }
+    if children.len() == 1 {
+        let v = children[0]
+        step_occurrence(w, name, v.def, v.rep, v.at)
+    } else {
+        let body = exchange_group(w, name, &children, &placements)
+        let axis = step_placement(w, frame)
+        step_occurrence(w, name, body.def, body.rep, axis)
+    }
+    true
+}
+
+fn step_embed(w: &mut StepFile, name: &[u8], models: &[ModelLink], frame: Axes) -> bool {
+    if w.failed { return false }
+    let start = w.bytes.len()
+    let count = w.count
+    let ap242 = w.ap242
+    if exchange_parts(w, name, models, frame) { return true }
+    // No parent occurrence is made until all child files are complete.
+    // On unsupported input the caller can still fall back to a mesh.
+    vec.truncate(&mut w.bytes, start)
+    w.count = count
+    w.ap242 = ap242
+    false
+}

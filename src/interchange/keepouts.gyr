@@ -1,0 +1,145 @@
+use interchange.preview as pv
+use handoff
+use circuit as c
+use str
+use sexpr as sx
+
+const RESTRICTIONS: [&[u8]; 5] = ["tracks", "vias", "footprints", "copperpour", "pads"]
+
+fn read_keepout(t: &sx.Tree, node: usize, fixed: bool) -> Option<pv.Exclusion> {
+    let rules = sx.child(t, node, "keepout")
+    var flags: u8 = 0
+    for i in 0..5 {
+        let v = attribute(t, rules, RESTRICTIONS[i])
+        if str.eq(v, "not_allowed") { flags |= (1 as u8) << i as u32 }
+        else if v.len() != 0 && !str.eq(v, "allowed") { return None }
+    }
+    let list = sx.child(t, node, "layers")
+    var layers = pv.layer_mask(pv.layer_id(attribute(t, node, "layer")))
+    var at = sx.nth(t, list, 1)
+    while at != sx.NONE {
+        let name = sx.text(t, at)
+        if str.eq(name, "*.Cu") { layers = pv.ALL_COPPER }
+        else if str.eq(name, "F&B.Cu") { layers |= 3 }
+        else {
+            let bit = pv.layer_mask(pv.layer_id(name))
+            if bit == 0 { return None }
+            layers |= bit
+        }
+        at = sx.next(t, at)
+    }
+    if layers == 0 || flags == 0 { return None }
+    let polygon = sx.child(t, node, "polygon")
+    var points: pv.Polygon = []
+    at = sx.nth(t, sx.child(t, polygon, "pts"), 1)
+    while at != sx.NONE {
+        if !str.eq(sx.head(t, at), "xy") { return None }
+        let p = match vertex_nm(t, at) { Some(q) => q, None => return None }
+        if points.push(pv.xy(p.x as f64 / 1000000.0, p.y as f64 / 1000000.0)).is_none() { return None }
+        at = sx.next(t, at)
+    }
+    if points.len() < 3 { return None }
+    at = sx.next(t, polygon)
+    while at != sx.NONE {
+        if str.eq(sx.head(t, at), "polygon") { return None }
+        at = sx.next(t, at)
+    }
+    var area = pv.exclusion(points, layers, flags)
+    area.source = node
+    area.fixed = fixed
+    Some(area)
+}
+
+fn keepout_layers(out: &mut [u8; >..], mask: u32) {
+    if mask == pv.ALL_COPPER { out.extend("(layers \"*.Cu\")")
+        return }
+    let single = (mask & (mask - 1)) == 0
+    out.extend(if single { "(layer" } else { "(layers" })
+    for i in 0..32 {
+        let layer = pv.layer_at(i as u8, 32)
+        if (pv.layer_mask(layer) & mask) == 0 { continue }
+        out.push(32)
+        quote(out, pv.layer_name(layer))
+    }
+    out.push(41)
+}
+
+fn keepout_rules(out: &mut [u8; >..], flags: u8) {
+    out.extend("(keepout")
+    for i in 0..5 {
+        out.extend(" (")
+        out.extend(RESTRICTIONS[i])
+        out.extend(if (flags & ((1 as u8) << i as u32)) != 0 { " not_allowed)" } else { " allowed)" })
+    }
+    out.push(41)
+}
+
+fn keepout_polygon(out: &mut [u8; >..], points: &[pv.XY]) -> bool {
+    out.extend("(polygon (pts")
+    for q in points {
+        out.extend(" (xy ")
+        if !pcb_xy(out, q) { return false }
+        out.push(41)
+    }
+    out.extend("))")
+    true
+}
+
+// Keep source names, UUIDs, optional properties and group references. Source
+// order is stable across history. New keepouts always follow imported ones.
+fn patch_keepouts(edits: &mut Patches, data: &mut [u8; >..], b: &Board, f: &LayoutFeatures,
+    m: &pv.BoardMap, seed: u64, removed: &mut usize, added: &mut usize) -> bool {
+    let t = &b.src.tree
+    var index: usize = 0
+    for old in &f.keepouts {
+        let k = old.source
+        if index >= m.keepouts.len() || m.keepouts[index].source != k {
+            if old.fixed { return false }
+            if sx.child(t, k, "net") != sx.NONE { removed += 1 }
+            change(edits, t, k, "")
+            continue
+        }
+        let z = &m.keepouts[index]
+        index += 1
+        var item: [u8; >..<] = []
+        if old.layers != z.layers {
+            if old.fixed || !pv.valid_mask(z.layers, m.layers) { return false }
+            keepout_layers(&mut item, z.layers)
+            let one = sx.child(t, k, "layer")
+            change(edits, t, if one == sx.NONE { sx.child(t, k, "layers") } else { one }, &item)
+        }
+        if old.flags != z.flags {
+            if old.fixed || z.flags == 0 { return false }
+            item.clear()
+            keepout_rules(&mut item, z.flags)
+            change(edits, t, sx.child(t, k, "keepout"), &item)
+        }
+        var same = old.points.len() == z.points.len()
+        if same {
+            for j in 0..z.points.len() {
+                if !c.same(board_point(old.points[j]), board_point(z.points[j])) { same = false }
+            }
+        }
+        if !same {
+            item.clear()
+            if old.fixed || !keepout_polygon(&mut item, &z.points) { return false }
+            change(edits, t, sx.child(t, k, "polygon"), &item)
+        }
+    }
+    for i in index..m.keepouts.len() {
+        let area = &m.keepouts[i]
+        if area.source != pv.NO || !pv.valid_mask(area.layers, m.layers) || area.flags == 0 ||
+            !data.try_reserve(1024 + area.points.len() * 48) { return false }
+        data.extend("\n\t(zone ")
+        data.extend(if b.numeric { "(net 0) (net_name \"\") " } else { "(net \"\") " })
+        added += 1
+        keepout_layers(data, area.layers)
+        pcb_id(data, b, &handoff.object_uuid(seed, i as u64 + 1, 211))
+        data.extend(" (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.2)\n\t\t")
+        keepout_rules(data, area.flags)
+        data.extend("\n\t\t")
+        if !keepout_polygon(data, &area.points) { return false }
+        data.push(41)
+    }
+    !edits.failed
+}

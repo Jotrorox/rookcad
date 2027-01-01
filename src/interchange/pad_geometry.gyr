@@ -1,0 +1,310 @@
+use interchange.preview as pv
+use circuit as c
+use sexpr as sx
+use str
+use collections.vec
+
+// Coordinates refer to unrotated copper in the pad-local frame. Work on
+// integer nanometres until the polygon is known to be simple and partitioned.
+type PadPath = [c.Point; ..128]
+
+fn land_xy(q: c.Point) -> pv.XY {
+    pv.xy(q.x as f64 / 1000000.0, q.y as f64 / 1000000.0)
+}
+
+fn land_part(m: &mut pv.BoardMap, p: &mut pv.Contact, points: [pv.XY; ..3], radius: f64) -> bool {
+    if m.lands.len() >= 500000 || m.lands.len() - p.land.first >= 512 || !m.lands.try_reserve(1) { return false }
+    for q in &points {
+        let reach = (q.x * q.x + q.y * q.y).sqrt() + radius
+        if reach > 500.0 { return false }
+        p.land.extent = p.land.extent.max(reach)
+    }
+    m.lands.push(pv.Land { pad: m.pads.len(), layer: 0, width: 0.0, height: 0.0, radius: radius, points: points })
+    true
+}
+
+fn pad_cross(a: c.Point, b: c.Point, x: c.Point, y: c.Point) -> bool {
+    if a.x.max(b.x) < x.x.min(y.x) || a.x.min(b.x) > x.x.max(y.x) ||
+        a.y.max(b.y) < x.y.min(y.y) || a.y.min(b.y) > x.y.max(y.y) { return false }
+    c.side_of(a, b, x) * c.side_of(a, b, y) <= 0 && c.side_of(x, y, a) * c.side_of(x, y, b) <= 0
+}
+
+fn valid_pad_path(pts: &[c.Point]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let q = pts[(i + 2) % n]
+        if c.same(a, b) || c.on(c.Wire { a: a, b: b, uid: 0 }, q) || c.on(c.Wire { a: b, b: q, uid: 0 }, a) { return false }
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            if pad_cross(a, b, pts[j], pts[(j + 1) % n]) { return false }
+        }
+    }
+    true
+}
+
+fn pad_ear(pts: &[c.Point], a: c.Point, b: c.Point, q: c.Point) -> bool {
+    if c.side_of(a, b, q) <= 0 { return false }
+    for v in pts {
+        if c.same(v, a) || c.same(v, b) || c.same(v, q) { continue }
+        if c.side_of(a, b, v) >= 0 && c.side_of(b, q, v) >= 0 && c.side_of(q, a, v) >= 0 { return false }
+    }
+    true
+}
+
+// Shared by the visual footprint editor and the board reader. A bow-tie,
+// doubled-back edge, or collapsed corner invalidates the entire primitive.
+pub fn triangulate_pad(points: &[pv.XY], out: &mut [[pv.XY; 3]; ..126]) -> bool {
+    out.clear()
+    var path: PadPath = []
+    for q in points {
+        if !(q.x.abs() <= 500.0 && q.y.abs() <= 500.0) ||
+            path.push(c.nm(board_nm(q.x), board_nm(q.y))).is_none() { return false }
+    }
+    if !valid_pad_path(&path) || !partition_land(&path, out) {
+        out.clear()
+        return false
+    }
+    true
+}
+
+fn partition_land(path: &[c.Point], out: &mut [[pv.XY; 3]; ..126]) -> bool {
+    // At the leftmost (then highest) corner, the turn gives the winding.
+    var first: usize = 0
+    for i in 1..path.len() {
+        let a = path[i]
+        let b = path[first]
+        if a.x < b.x || (a.x == b.x && a.y < b.y) { first = i }
+    }
+    let count = path.len()
+    let reverse = c.side_of(path[(first + count - 1) % count], path[first], path[(first + 1) % count]) < 0
+    var pts: PadPath = []
+    for i in 0..count { pts.push(path[if reverse { count - 1 - i } else { i }]).unwrap() }
+    while pts.len() >= 3 {
+        let n = pts.len()
+        for i in 0..n {
+            let a = pts[(i + n - 1) % n]
+            let b = pts[i]
+            let q = pts[(i + 1) % n]
+            if !pad_ear(&pts, a, b, q) { continue }
+            out.push([land_xy(a), land_xy(b), land_xy(q)]).unwrap()
+            for j in i + 1..n { pts[j - 1] = pts[j] }
+            let _ = pts.pop()
+            break
+        }
+        if pts.len() == n { return false }
+    }
+    true
+}
+
+fn pad_primitive(m: &mut pv.BoardMap, p: &mut pv.Contact, t: &sx.Tree, node: usize) -> bool {
+    let tag = sx.head(t, node)
+    let stroke = sx.child(t, node, "stroke")
+    let width = sx.child(t, if stroke == sx.NONE { node } else { stroke }, "width")
+    let w: f64 = if width == sx.NONE { 0.0 } else { sx.number(t, width, 1).unwrap_or(-1.0) }
+    if w < 0.0 || w > 500.0 { return false }
+    let fill = attribute(t, node, "fill")
+    let solid = str.eq(fill, "yes") || str.eq(fill, "solid")
+    var pts: PadPath = []
+    if str.eq(tag, "gr_poly") {
+        var k = sx.nth(t, sx.child(t, node, "pts"), 1)
+        while k != sx.NONE {
+            if !str.eq(sx.head(t, k), "xy") { return false }
+            let q = match vertex_nm(t, k) { Some(q) => q, None => return false }
+            if pts.push(q).is_none() { return false }
+            k = sx.next(t, k)
+        }
+        if pts.len() > 1 && c.same(pts[0], pts[pts.len() - 1]) { let _ = pts.pop() }
+    } else {
+        let circle = str.eq(tag, "gr_circle")
+        let start = sx.child(t, node, if circle { "center" } else { "start" })
+        let a = match vertex_nm(t, start) { Some(q) => q, None => return false }
+        let b = match vertex_nm(t, sx.child(t, node, "end")) { Some(q) => q, None => return false }
+        if circle && solid {
+            let x = (b.x - a.x) as f64 / 1000000.0
+            let y = (b.y - a.y) as f64 / 1000000.0
+            let r = (x * x + y * y).sqrt() + w * 0.5
+            return r > 0.0 && r <= 250.0 && land_part(m, p, [land_xy(a), land_xy(a)], r)
+        }
+        if str.eq(tag, "gr_line") {
+            return w > 0.0 && land_part(m, p, [land_xy(a), land_xy(b)], w * 0.5)
+        }
+        if !str.eq(tag, "gr_rect") { return false }
+        pts = [a, c.nm(b.x, a.y), b, c.nm(a.x, b.y)]
+    }
+    if !valid_pad_path(&pts) || (!solid && w == 0.0) { return false }
+    if solid {
+        var triangles: [[pv.XY; 3]; ..126] = []
+        if !partition_land(&pts, &mut triangles) { return false }
+        for tri in &triangles {
+            if !land_part(m, p, [tri[0], tri[1], tri[2]], 0.0) { return false }
+        }
+    }
+    if w > 0.0 {
+        for i in 0..pts.len() {
+            if !land_part(m, p, [land_xy(pts[i]), land_xy(pts[(i + 1) % pts.len()])], w * 0.5) { return false }
+        }
+    }
+    true
+}
+
+fn stack_override(m: &mut pv.BoardMap, p: &mut pv.Contact, t: &sx.Tree, node: usize, grouped: bool) -> bool {
+    let name = sx.arg(t, node, 1)
+    let layer = pv.layer_id(name)
+    if layer == pv.FRONT || (layer == pv.INNER && (!grouped || !str.eq(name, "Inner"))) ||
+        (grouped && layer != pv.BACK && layer != pv.INNER) { return false }
+    let mask = pv.override_mask(layer)
+    if (p.land.overrides & mask) != 0 { return false }
+    let size = sx.child(t, node, "size")
+    let w = sx.number(t, size, 1).unwrap_or(0.0)
+    let h = sx.number(t, size, 2).unwrap_or(0.0)
+    if w <= 0.0 || h <= 0.0 || w > 500.0 || h > 500.0 { return false }
+    let shape = attribute(t, node, "shape")
+    var radius: f64 = 0.0
+    if str.eq(shape, "circle") {
+        if w != h { return false }
+        radius = w * 0.5
+    } else if str.eq(shape, "oval") { radius = w.min(h) * 0.5 }
+    else if str.eq(shape, "roundrect") {
+        let field = sx.child(t, node, "roundrect_rratio")
+        let ratio: f64 = if field == sx.NONE { 0.25 } else { sx.number(t, field, 1).unwrap_or(-1.0) }
+        if ratio < 0.0 || ratio > 0.5 { return false }
+        radius = w.min(h) * ratio
+    } else if !str.eq(shape, "rect") { return false }
+    var n = sx.nth(t, node, 2)
+    while n != sx.NONE {
+        let key = sx.head(t, n)
+        if !str.eq(key, "shape") && !str.eq(key, "size") && !str.eq(key, "roundrect_rratio") &&
+            !(str.eq(key, "zone_connect") && str.eq(sx.arg(t, n, 1), "-1")) { return false }
+        n = sx.next(t, n)
+    }
+    if m.lands.len() >= 500000 || !m.lands.try_reserve(1) { return false }
+    p.land.extent = p.land.extent.max(w.max(h))
+    p.land.overrides |= mask
+    m.lands.push(pv.Land { pad: m.pads.len(), layer: layer, width: w, height: h, radius: radius, points: [] })
+    true
+}
+
+fn read_pad_parts(m: &mut pv.BoardMap, p: &mut pv.Contact, t: &sx.Tree, node: usize) -> bool {
+    let shape = sx.arg(t, node, 3)
+    let custom = str.eq(shape, "custom")
+    let stack = sx.child(t, node, "padstack")
+    if !custom && stack == sx.NONE { return true }
+    p.land.first = m.lands.len()
+    if custom {
+        let options = sx.child(t, node, "options")
+        let anchor = attribute(t, options, "anchor")
+        if str.eq(anchor, "circle") {
+            if p.width != p.height { return false }
+            p.radius = p.width * 0.5
+        } else if !str.eq(anchor, "rect") { return false }
+        let primitives = sx.child(t, node, "primitives")
+        var k = sx.nth(t, primitives, 1)
+        if k == sx.NONE { return false }
+        while k != sx.NONE {
+            if !pad_primitive(m, p, t, k) { return false }
+            k = sx.next(t, k)
+        }
+    }
+    if stack != sx.NONE {
+        if !str.eq(sx.arg(t, node, 2), "thru_hole") || p.drill_x <= 0.0 { return false }
+        let mode = attribute(t, stack, "mode")
+        let grouped = str.eq(mode, "front_inner_back")
+        if !grouped && !str.eq(mode, "custom") { return false }
+        var k = sx.nth(t, stack, 1)
+        while k != sx.NONE {
+            if str.eq(sx.head(t, k), "layer") {
+                if !stack_override(m, p, t, k, grouped) { return false }
+            } else if !str.eq(sx.head(t, k), "mode") { return false }
+            k = sx.next(t, k)
+        }
+        if p.land.overrides == 0 { return false }
+    }
+    p.land.count = m.lands.len() - p.land.first
+    true
+}
+
+// On malformed or unsupported geometry, keep the original bytes and
+// report a partial check. Never expose a half-built polygon to the router.
+fn map_pad_parts(m: &mut pv.BoardMap, p: &mut pv.Contact, t: &sx.Tree, node: usize) -> bool {
+    let before = m.lands.len()
+    if read_pad_parts(m, p, t, node) { return true }
+    vec.truncate(&mut m.lands, before)
+    p.land = pv.plain_land()
+    m.partial = true
+    false
+}
+
+// A pad stack's front face is the pad header itself. Reversing the
+// physical stack must exchange its dimensions with B.Cu. Missing inner
+// records inherit the original header, independent of the new front.
+fn stack_shape_name(t: &sx.Tree, node: usize) -> &[u8] {
+    if str.eq(sx.head(t, node), "pad") { sx.arg(t, node, 3) } else { attribute(t, node, "shape") }
+}
+
+fn stack_size(out: &mut [u8; >..], t: &sx.Tree, node: usize) {
+    let size = sx.child(t, node, "size")
+    out.extend("(size ")
+    mm(out, sx.nm(t, size, 1).unwrap_or(0))
+    out.push(32)
+    mm(out, sx.nm(t, size, 2).unwrap_or(0))
+    out.push(41)
+}
+
+fn stack_ratio(out: &mut [u8; >..], t: &sx.Tree, node: usize) {
+    if !str.eq(stack_shape_name(t, node), "roundrect") { return }
+    out.extend(" (roundrect_rratio ")
+    mm(out, sx.nm(t, sx.child(t, node, "roundrect_rratio"), 1).unwrap_or(250000))
+    out.push(41)
+}
+
+fn exchange_land(edits: &mut Patches, t: &sx.Tree, dest: usize, src: usize) {
+    let shape = if str.eq(sx.head(t, dest), "pad") { sx.nth(t, dest, 3) }
+        else { sx.nth(t, sx.child(t, dest, "shape"), 1) }
+    change(edits, t, shape, stack_shape_name(t, src))
+    var bytes: [u8; >..] = []
+    stack_size(&mut bytes, t, src)
+    stack_ratio(&mut bytes, t, src)
+    change(edits, t, sx.child(t, dest, "size"), &bytes)
+    let ratio = sx.child(t, dest, "roundrect_rratio")
+    if ratio != sx.NONE { change(edits, t, ratio, "") }
+}
+
+fn mirror_stack(edits: &mut Patches, t: &sx.Tree, node: usize, stack: usize, count: u8) {
+    let grouped = str.eq(attribute(t, stack, "mode"), "front_inner_back")
+    var covered: u32 = 0
+    var swapped = false
+    var n = sx.nth(t, stack, 1)
+    while n != sx.NONE {
+        if str.eq(sx.head(t, n), "layer") {
+            let layer = pv.layer_id(sx.arg(t, n, 1))
+            if layer == pv.BACK {
+                exchange_land(edits, t, node, n)
+                exchange_land(edits, t, n, node)
+                swapped = true
+            } else {
+                covered |= pv.override_mask(layer)
+                if layer != pv.INNER { set_string(edits, t, sx.nth(t, n, 1), pv.layer_name(pv.reverse_layer(layer, count))) }
+            }
+        }
+        n = sx.next(t, n)
+    }
+    if !swapped { return }
+    var extra: [u8; >..] = []
+    let end: usize = if grouped { 2 } else { count as usize - 1 }
+    for i in 1..end {
+        let layer = if grouped { pv.INNER } else { pv.inner(i as u8) }
+        if (pv.override_mask(layer) & covered) != 0 { continue }
+        extra.extend(" (layer ")
+        quote(&mut extra, if grouped { "Inner" } else { pv.layer_name(pv.reverse_layer(layer, count)) })
+        extra.extend(" (shape ")
+        extra.extend(stack_shape_name(t, node))
+        extra.extend(") ")
+        stack_size(&mut extra, t, node)
+        stack_ratio(&mut extra, t, node)
+        extra.push(41)
+    }
+    if extra.len() > 0 { insert(edits, t, stack, &extra) }
+}

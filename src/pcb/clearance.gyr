@@ -5,8 +5,8 @@ use math.scalar64 as math
 // of the width KiCad uses to display it.
 const TOL: f64 = 0.0000005
 
-// Every copper primitive is a segment or an oriented rectangle swept by
-// a disc. This also covers oval, roundrect and rotated rectangular pads.
+// Every copper primitive is a segment or a convex polygon swept by
+// a disc. This covers capsules, rounded rectangles and custom pad pieces.
 struct Shape {
     vertices: [pv.XY; ..4], radius: f64, bounds: pv.Bounds,
     layers: u32, net: usize, foot: usize, pad: bool, body: bool, courtyard: bool,
@@ -16,7 +16,8 @@ fn pad_layers(p: &pv.Contact) -> u32 { pv.contact_mask(p) }
 
 fn trace_shape(t: pv.Line) -> Shape {
     let edge = t.kind == pv.EDGE
-    let r: f64 = if edge { 0.0 } else { t.width * 0.5 }
+    // Curved cuts carry a conservative chord-error envelope through the worker.
+    let r: f64 = if edge && t.width != pv.CHORD_WIDTH { 0.0 } else { t.width * 0.5 }
     var box = pv.box_at(t.a)
     pv.include(&mut box, t.a, r)
     pv.include(&mut box, t.b, r)
@@ -44,10 +45,11 @@ fn separation(a: pv.XY, b: pv.XY) -> f64 {
 }
 
 fn contains_point(s: &Shape, p: pv.XY) -> bool {
-    if s.vertices.len() != 4 { return false }
-    for i in 0..4 {
+    let n = s.vertices.len()
+    if n < 3 { return false }
+    for i in 0..n {
         let a = s.vertices[i]
-        let b = s.vertices[(i + 1) % 4]
+        let b = s.vertices[(i + 1) % n]
         if (b.x - a.x) * (p.y - a.y) < (b.y - a.y) * (p.x - a.x) { return false }
     }
     true
@@ -117,9 +119,12 @@ pub fn attached(d: &Design, id: usize) -> bool {
     if id >= d.map.parts.len() { return false }
     let f = &d.map.parts[id]
     for i in f.first..f.end {
-        let pad = pad_shape(&d.map.pads[i])
-        for t in &d.map.lines { if on_route(t, &pad) { return true } }
-        for t in &d.tracks { if on_route(t, &pad) { return true } }
+        let p = &d.map.pads[i]
+        for j in 0..pv.copper_parts(p) {
+            let pad = pad_piece(&d.map, p, j)
+            for t in &d.map.lines { if on_route(t, &pad) { return true } }
+            for t in &d.tracks { if on_route(t, &pad) { return true } }
+        }
     }
     false
 }

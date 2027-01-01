@@ -1,0 +1,144 @@
+use interchange.preview as pv
+use collections.vec
+use circuit as c
+
+// History stores compact native primitives. Projection into the line
+// cache happens only at commit, undo and redo, never on a cancelled edit.
+struct OutlineEdit { first: usize, split: usize, end: usize }
+
+fn restore_profile(d: &mut Design, start: usize, end: usize) -> bool {
+    var lines: [pv.Line; >..] = []
+    for i in start..end { if !pv.project_cut(&mut lines, d.cuts[i]) { return false } }
+    if !d.map.profile.try_reserve(end - start) || !replace_outline(&mut d.map, &lines) { return false }
+    d.map.profile.clear()
+    vec.append(&mut d.map.profile, &d.cuts[start..end])
+    true
+}
+
+fn commit_profile(d: &mut Design, cuts: &mut [pv.Cut]) -> bool {
+    if !d.editable { return board_error(d, "This outline is locked or has unsupported geometry.") }
+    for i in 0..cuts.len() {
+        let edge = &mut cuts[i]
+        edge.a = on_nm(edge.a)
+        edge.b = on_nm(edge.b)
+        edge.mid = on_nm(edge.mid)
+    }
+    var lines: [pv.Line; >..] = []
+    if !pv.prepare_profile(cuts, &mut lines, false) {
+        return board_error(d, "Close each contour. Cuts must stay inside the outline and cannot touch or cross.")
+    }
+    let old = &d.map.profile
+    if !d.history.try_reserve(1) || !d.cuts.try_reserve(old.len() + cuts.len()) ||
+        !d.map.profile.try_reserve(cuts.len()) || !replace_outline(&mut d.map, &lines) {
+        return board_error(d, "Cannot reserve board outline history.")
+    }
+    branch(d)
+    let first = d.cuts.len()
+    vec.append(&mut d.cuts, &d.map.profile)
+    let split = d.cuts.len()
+    vec.append(&mut d.cuts, cuts)
+    d.map.profile.clear()
+    vec.append(&mut d.map.profile, cuts)
+    record(d, Step.Outline(OutlineEdit { first: first, split: split, end: d.cuts.len() }))
+    extent(d)
+    true
+}
+
+// Redrawing the outside preserves all existing internal milling. Reject
+// any replacement that would strand a cut or turn it into another board.
+pub fn set_profile(d: &mut Design, ring: &[pv.Cut], internal: bool) -> bool {
+    if ring.len() == 0 || ring.len() > pv.CUT_LIMIT { return board_error(d, "Choose a closed profile.") }
+    let old = &d.map.profile
+    if internal && old.len() == 0 { return board_error(d, "Draw an outer contour before cutting the board.") }
+    var cuts: [pv.Cut; >..] = []
+    let end = pv.cut_end(old, 0)
+    if !cuts.try_reserve(old.len() + ring.len()) { return board_error(d, "Cannot reserve board profile.") }
+    if internal { vec.append(&mut cuts, old) }
+    vec.append(&mut cuts, ring)
+    if !internal { vec.append(&mut cuts, &old[end..old.len()]) }
+    commit_profile(d, &mut cuts)
+}
+
+pub fn set_outline(d: &mut Design, points: &[pv.XY]) -> bool {
+    if !d.editable { return board_error(d, "This outline is locked or has unsupported geometry.") }
+    let reason = polygon_check(points)
+    if reason.len() != 0 { return board_error(d, reason) }
+    if same_polygon(&outline_points(&d.map), points) { return true }
+    var ring: [pv.Cut; ..128] = []
+    for i in 0..points.len() { ring.push(pv.cut_line(points[i], points[(i + 1) % points.len()])).unwrap() }
+    set_profile(d, &ring, false)
+}
+
+// A straight tool path Minkowski-summed with a circular cutter. The
+// resulting slot is a closed loop with two actual semicircular end caps.
+pub fn mill_slot(a: pv.XY, b: pv.XY, diameter: f64) -> [pv.Cut; ..4] {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let length = (x * x + y * y).sqrt()
+    if !(diameter >= 0.1 && diameter <= 100.0 && length >= 0.001) { return [] }
+    let k = diameter * 0.5 / length
+    let start = pv.xy(a.x - y * k, a.y + x * k)
+    let end = pv.xy(b.x - y * k, b.y + x * k)
+    let back = pv.xy(b.x + y * k, b.y - x * k)
+    let home = pv.xy(a.x + y * k, a.y - x * k)
+    [pv.cut_line(start, end), pv.cut_arc(end, pv.xy(b.x + x * k, b.y + y * k), back),
+        pv.cut_line(back, home), pv.cut_arc(home, pv.xy(a.x - x * k, a.y - y * k), start)]
+}
+
+pub fn remove_cutout(d: &mut Design, at: pv.XY) -> bool {
+    let old = &d.map.profile
+    var first = pv.cut_end(old, 0)
+    while first < old.len() {
+        let end = pv.cut_end(old, first)
+        var lines: [pv.Line; >..] = []
+        for i in first..end {
+            if !pv.project_cut(&mut lines, old[i]) { return board_error(d, "Cannot read cutout.") }
+        }
+        var inside = false
+        for line in &lines { if crosses_ray(at, line) { inside = !inside } }
+        if inside {
+            var next: [pv.Cut; >..] = []
+            if !vec.try_append(&mut next, &old[0..first]) || !vec.try_append(&mut next, &old[end..old.len()]) {
+                return board_error(d, "Cannot reserve board profile.")
+            }
+            return commit_profile(d, &mut next)
+        }
+        first = end
+    }
+    board_error(d, "Click inside an internal cutout to remove it.")
+}
+
+// A square handle moves a shared endpoint. A round handle changes an
+// arc through-point or translates a circle without changing its radius.
+pub struct CutChange { pub index: usize, pub edge: pv.Cut }
+
+pub fn preview_cut(cuts: &[pv.Cut], id: usize, middle: bool, at: pv.XY) -> [CutChange; ..2] {
+    if id >= cuts.len() || !valid_mm(at) { return [] }
+    let old = cuts[id]
+    let q = on_nm(at)
+    if old.kind == pv.CUT_CIRCLE {
+        let next = if middle { pv.cut_circle(q, pv.xy(old.a.x + q.x - old.mid.x, old.a.y + q.y - old.mid.y)) }
+            else { pv.cut_circle(old.mid, q) }
+        return [CutChange { index: id, edge: next }]
+    }
+    if middle {
+        let next = if c.on(boundary(vertex(old.a), vertex(old.b)), vertex(q)) { pv.cut_line(old.a, old.b) }
+            else { pv.cut_arc(old.a, q, old.b) }
+        return [CutChange { index: id, edge: next }]
+    }
+    let prev = if id > 0 && near(cuts[id - 1].b, old.a) { id - 1 } else { pv.cut_end(cuts, id) - 1 }
+    var a = old
+    var b = cuts[prev]
+    a.a = q
+    b.b = q
+    [CutChange { index: id, edge: a }, CutChange { index: prev, edge: b }]
+}
+
+pub fn reshape_cut(d: &mut Design, id: usize, middle: bool, at: pv.XY) -> bool {
+    let changes = preview_cut(&d.map.profile, id, middle, at)
+    if changes.len() == 0 { return board_error(d, "Choose an outline handle.") }
+    var next: [pv.Cut; >..] = []
+    if !vec.try_append(&mut next, &d.map.profile) { return board_error(d, "Cannot reserve board profile.") }
+    for change in &changes { next[change.index] = change.edge }
+    commit_profile(d, &mut next)
+}

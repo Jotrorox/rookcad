@@ -1,0 +1,67 @@
+// Keep the bounded geometry self-contained for snapshots, undo and the
+// checker thread. Cutouts share a vertex budget, with exclusive end offsets.
+pub const ZONE_SOLID: u8 = 0
+pub const ZONE_THERMAL: u8 = 1
+pub const ZONE_THT: u8 = 2
+pub const ZONE_NONE: u8 = 3
+
+pub struct ZoneStyle {
+    pub priority: usize, pub connect: u8, pub gap: f64, pub spoke: f64,
+    pub spoke_angle: f64, pub spokes: u8,
+    pub hatch: bool, pub hatch_width: f64, pub hatch_gap: f64, pub hatch_angle: f64,
+}
+pub struct Zone {
+    pub net: usize, pub layer: u8, pub points: Polygon, pub style: ZoneStyle,
+    pub holes: Polygon, pub ends: [usize; ..16],
+}
+
+pub fn zone_style() -> ZoneStyle {
+    ZoneStyle { priority: 0, connect: ZONE_SOLID, gap: 0.3, spoke: 0.3,
+        spoke_angle: 0.0, spokes: 4, hatch: false, hatch_width: 0.3, hatch_gap: 0.7, hatch_angle: 0.0 }
+}
+
+pub fn zone(net: usize, layer: u8, points: Polygon) -> Zone {
+    Zone { net: net, layer: layer, points: points, style: zone_style(), holes: [], ends: [] }
+}
+
+pub fn zone_settings_error(s: ZoneStyle) -> &[u8] {
+    if s.priority > 9999 { return "Use a priority from 0 to 9999." }
+    if s.connect > ZONE_NONE { return "Choose how pads connect." }
+    if !(s.gap >= 0.001 && s.gap <= 30.0) { return "Thermal gap must be 0.001 to 30 mm." }
+    if !(s.spoke >= 0.2 && s.spoke <= 30.0) { return "Spoke width must be 0.2 to 30 mm." }
+    if s.spokes < 2 || s.spokes > 8 { return "Use 2 to 8 thermal spokes." }
+    if !(s.spoke_angle.abs() <= 360.0) { return "Enter a spoke angle between −360° and 360°." }
+    if !(s.hatch_angle.abs() <= 360.0) { return "Enter a hatch angle between −360° and 360°." }
+    if !(s.hatch_width >= 0.2 && s.hatch_width <= 30.0) { return "Hatch width must be 0.2 to 30 mm." }
+    if !(s.hatch_gap >= 0.001 && s.hatch_gap <= 30.0) { return "Hatch gap must be 0.001 to 30 mm." }
+    ""
+}
+
+pub fn zone_cutout(z: &Zone, id: usize) -> &[XY] {
+    if id >= z.ends.len() { return &z.holes[0..0] }
+    let first = if id == 0 { 0 } else { z.ends[id - 1] }
+    let end = z.ends[id]
+    if first > end || end > z.holes.len() { return &z.holes[0..0] }
+    &z.holes[first..end]
+}
+
+pub fn add_cutout(z: &mut Zone, polygon: &[XY]) -> bool {
+    if polygon.len() < 3 || polygon.len() > 128 - z.holes.len() || z.ends.len() == 16 { return false }
+    for q in polygon { z.holes.push(q).unwrap() }
+    z.ends.push(z.holes.len()).unwrap()
+    true
+}
+
+pub fn same_zone_settings(a: &Zone, b: &Zone) -> bool {
+    let x = a.style
+    let y = b.style
+    if x.priority != y.priority || x.connect != y.connect || x.hatch != y.hatch ||
+        x.gap != y.gap || x.spoke != y.spoke || x.hatch_width != y.hatch_width || x.hatch_gap != y.hatch_gap ||
+        x.spokes != y.spokes || x.spoke_angle != y.spoke_angle || x.hatch_angle != y.hatch_angle ||
+        a.ends.len() != b.ends.len() || a.holes.len() != b.holes.len() { return false }
+    for i in 0..a.ends.len() { if a.ends[i] != b.ends[i] { return false } }
+    for i in 0..a.holes.len() {
+        if a.holes[i].x != b.holes[i].x || a.holes[i].y != b.holes[i].y { return false }
+    }
+    true
+}

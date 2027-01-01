@@ -28,13 +28,17 @@ async fn main() -> u8 {
     let n = env.arg(1, &mut arg).unwrap_or(0)
     let op = &arg[0..n]
     if str.eq(op, "--help") || str.eq(op, "-h") {
-        fmt.println("rookcad [sheet.rooksch | design.rookpro | board.rookpcb | --demo | --dense | --stress]")
+        fmt.println("rookcad [sheet.rooksch | design.rookpro | board.rookpcb | package.kicad_mod | --demo | --dense | --stress]")
         fmt.println("rookcad --check INPUT")
         fmt.println("rookcad --board-check BOARD")
+        board_logo_help()
         fmt.println("rookcad --save-board BOARD NEW.rookpcb [LAYERS [THICKNESS_MM]]")
         fmt.println("rookcad --fabricate BOARD NEW_DIRECTORY [--preset standard|prototype|assembly] [--panel COLS ROWS GAP_MM]")
         fmt.println("rookcad --board-3d BOARD VIEW.html")
-        fmt.println("rookcad --capture PNG board BOARD")
+        fmt.println("rookcad --board-step BOARD NEW.step [--strict]")
+        fmt.println("rookcad --board-models BOARD")
+        fmt.println("rookcad --capture PNG board BOARD [graphics|keepout|outline|rules|zones]")
+        fmt.println("rookcad --capture PNG footprint-editor [FILE.kicad_mod]")
         fmt.println("rookcad --bundle INPUT NEW_DIRECTORY")
         fmt.println("rookcad --kicad INPUT NEW_SCHEMATIC")
         fmt.println("rookcad --bom INPUT NEW_CSV")
@@ -55,8 +59,11 @@ async fn main() -> u8 {
         return 0
     }
     if str.eq(op, "--board-check") { host.end(check_layout() as i32) }
+    if str.eq(op, "--board-logo") { host.end(board_logo_cli() as i32) }
     if str.eq(op, "--fabricate") { host.end(fabricate_cli() as i32) }
     if str.eq(op, "--save-board") { host.end(save_board_cli() as i32) }
+    if str.eq(op, "--board-models") { host.end(board_models_cli() as i32) }
+    if str.eq(op, "--board-step") { host.end(board_step_cli() as i32) }
     if str.eq(op, "--board-3d") { host.end(board_3d_cli() as i32) }
     if let Some(rc) = drawing_cli(op) { host.end(rc as i32) }
     if let Some(rc) = erc_cli(op) { host.end(rc as i32) }
@@ -85,6 +92,18 @@ async fn main() -> u8 {
     var table = ed.component_panel()
     var board = ed.board_window()
     await desktop(arg, n, &mut table, &mut board)
+}
+
+fn desktop_capture(dev: &gpu.Gpu, path: &[u8]) -> bool {
+    let sz = gpu.size(dev)
+    if let Some(px) = gpu.captured(dev) {
+        return png.write_png(path, sz.width, sz.height, px, true)
+    }
+    false
+}
+
+fn desktop_rendered(frame: usize, quads: usize) {
+    fmt.println("RookCAD: {} frames, {} quads, zero drops", frame, quads)
 }
 
 // Keep the project-wide grid's variable-size buffers separate from the
@@ -176,6 +195,24 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
                 fmt.println("RookCAD: cannot open PCB layout. {}", &e.note)
                 host.end(2)
             }
+            let mode = symbol_arg(5)
+            if str.eq(&mode, "zones") {
+                if board.layout.design.zones.len() > 0 { board.layout.zone = 0 }
+                ed.board_pour_open(board)
+            } else if str.eq(&mode, "graphics") { let _ = ed.board_action(board, ed.BOARD_DRAW) }
+            else if str.eq(&mode, "keepout") { let _ = ed.board_action(board, ed.BOARD_KEEP) }
+            else if str.eq(&mode, "outline") { let _ = ed.board_action(board, ed.BOARD_OUTLINE) }
+            else if str.eq(&mode, "rules") { let _ = ed.board_action(board, ed.BOARD_RULES) }
+            else if mode.len() > 0 { fmt.println("RookCAD: unknown PCB capture mode")
+                host.end(2) }
+        } else if str.eq(&view[0..size_arg], "footprint-editor") {
+            let path = symbol_arg(4)
+            if path.len() == 0 { ed.land_new(&mut e.land) }
+            else if !ed.land_open(&mut e.land, &path) {
+                fmt.println("RookCAD: cannot open footprint. {}", &e.land.message)
+                host.end(2)
+            }
+            ed.land_fit(&mut e)
         } else if str.eq(&view[0..size_arg], "symbols") {
             let query = symbol_arg(4)
             let term: &[u8] = if query.len() > 0 { &query } else { "STM32F405RGTx" }
@@ -345,6 +382,8 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         if n > 0 && !board.layout.active && !ed.dirty(&e) && !str.eq(op, "--demo") && !str.eq(op, "--dense") && !str.eq(op, "--stress") {
             if ix.native_pcb(op) || str.ends_with(op, ".kicad_pcb") {
                 let _ = open_layout(board, &mut e, op)
+            } else if footprint_design_drop(&mut e, op) {
+                // The footprint editor fits its canvas independently of the sheet.
             } else if symbol_drop(&mut e, op) {
                 ed.fit(&mut e)
             } else if is_project(op) {
@@ -476,7 +515,10 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
         // acquire a drawable or submit another frame for unchanged state.
         if !redraw && revision == e.revision && epoch == c.epoch() && pending == c.pending() &&
             dirty == ed.dirty(&e) && str.eq(&note, &e.note) { continue }
-        if capture && frame == 5 { let _ = gpu.capture(&mut dev) }
+        if capture && frame == 5 && !gpu.capture(&mut dev) {
+            fmt.println("RookCAD: cannot start frame capture")
+            host.end(2)
+        }
         gfx.begin(&mut r)
         let (width, height) = gfx.size(&r)
         if width <= 0.0 || height <= 0.0 {
@@ -553,12 +595,11 @@ async fn desktop(initial_arg: [u8; 2048], n: usize, table: &mut ed.ComponentPane
             assert(r.dropped == 0)
             if frame < (if smoke { 39 } else { 7 }) { continue }
             assert(drawing.uploaded == 0 && r.dropped == 0)
-            if capture {
-                let px = gpu.captured(&dev).unwrap()
-                let sz = gpu.size(&dev)
-                assert(png.write_png(&arg[0..path_len], sz.width, sz.height, px, true))
+            if capture && !desktop_capture(&dev, &arg[0..path_len]) {
+                fmt.println("RookCAD: cannot write frame capture")
+                host.end(2)
             }
-            fmt.println("RookCAD: {} frames, {} quads, zero drops", frame, gfx.quads(&r))
+            desktop_rendered(frame, gfx.quads(&r) as usize)
             break
         }
     }

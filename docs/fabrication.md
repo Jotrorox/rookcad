@@ -73,20 +73,31 @@ Three review files stay outside the ZIP.
   an unrouted connection, incomplete checks or unsupported production
   geometry. Inspect the board in the editor for error locations.
 
+Run the [independent CAM check](manufacturing-validation.md) on the folder
+before handoff. It reads the plotted layers and actual drill files and can
+compare the resulting copper connectivity with the saved board.
+
 ## Supported manufacturing geometry
 
-- One simple closed profile of up to 128 straight edges, 2–32 copper
-  layers in even counts, straight tracks and native direct-connect pours.
-  The plotted pours use the same copper strokes as the connectivity check.
-- Circular, oval, rectangular and rounded rectangular pads, centred
+- One closed [board profile](pcb-profiles.md) with straight edges, arcs,
+  circles, internal cutouts and milled slots. Gerber plots retain arcs
+  and circles with multi-quadrant interpolation.
+- 2–32 copper layers in even counts, straight tracks and [copper zones](pcb-zones.md)
+  with thermal reliefs, solid or hatched fill, priorities and cutouts.
+  The plotted pours respect [keepouts](pcb-keepouts.md) and use the same
+  copper strokes as the connectivity check.
+- Circular, oval, rectangular and rounded rectangular pads, [custom
+  polygons and layer-specific pad stacks](pad-stacks.md), centred
   plated and non-plated drills and slots, and tented vias. Blind and
   buried drill pairs require fabricator approval of the stack and
   lamination sequence. Each drill file supports up to 99 tool sizes.
 - Independent mask and paste openings with supported pad margins.
-  Silkscreen supports lines, rectangles, circles and simple labels in a
-  built-in uppercase stroke alphabet. Review the plotted lettering.
-- Curved tracks, profile cutouts, custom pad stacks, offset drills,
-  exposed vias, unsupported pours, rule areas and graphical copper require
+  [Board graphics](pcb-graphics.md) on either silkscreen include lines,
+  rectangles, circles, arcs, polygons, logos and labels in a built-in
+  uppercase stroke alphabet. Dimensions stay on the drawing layer.
+  Review the plotted lettering and artwork against the mask openings.
+- Curved tracks, custom via stacks, offset drills,
+  exposed vias, unsupported pours, complex rule areas and graphical copper require
   changes before export. An empty mask, paste, silk or drill layer can
   be intentional.
 

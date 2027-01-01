@@ -6,8 +6,9 @@ use fabrication
 // A job refers only to the saved copy selected at launch. No preview,
 // later edit or newly opened board is accessible to this thread.
 type Path = [u8; ..2048]
-struct ExportBoard { source: Path, target: Path, view: bool, options: fabrication.Options, expected: u64 }
-pub struct ResultMessage { pub problem: [u8; ..256] }
+enum Output { Fabrication, Viewer, Step }
+struct ExportBoard { source: Path, target: Path, output: Output, options: fabrication.Options, expected: u64, strict: bool, roots: assembly.ModelRoots }
+pub struct ResultMessage { pub problem: [u8; ..256], pub note: [u8; ..256] }
 pub struct Job { handle: Option<thread.Thread>, pub source: Path, pub target: Path, pub view: bool }
 
 pub fn job() -> Job { Job { handle: None, source: [], target: [], view: false } }
@@ -17,11 +18,15 @@ pub fn busy(j: &Job) -> bool { j.handle.is_some() }
 fn run_export() {
     scheduling.worker_priority()
     let req = thread.qget<ExportBoard>()
-    var msg = ResultMessage { problem: [] }
-    if req.view {
-        msg.problem.extend(assembly.write_view(&req.source, &req.target, req.expected))
-    } else {
-        msg.problem = fabrication.export_options(&req.source, &req.target, req.options, req.expected)
+    var msg = ResultMessage { problem: [], note: [] }
+    match req.output {
+        Output.Step => {
+            let report = assembly.write_step_with(&req.source, &req.target, req.expected, req.strict, &req.roots)
+            msg.problem = report.problem
+            msg.note = report.note
+        }
+        Output.Viewer => { msg.problem.extend(assembly.write_view_with(&req.source, &req.target, req.expected, &req.roots)) }
+        Output.Fabrication => { msg.problem = fabrication.export_options(&req.source, &req.target, req.options, req.expected) }
     }
     thread.qput(msg)
 }
@@ -31,6 +36,14 @@ pub fn start(j: &mut Job, source: &[u8], target: &[u8], view: bool) -> bool {
 }
 
 pub fn start_options(j: &mut Job, source: &[u8], target: &[u8], view: bool, options: fabrication.Options, expected: u64 = 0) -> bool {
+    launch(j, source, target, if view { Output.Viewer } else { Output.Fabrication }, options, expected)
+}
+
+pub fn start_step(j: &mut Job, source: &[u8], target: &[u8], expected: u64, strict: bool = false) -> bool {
+    launch(j, source, target, Output.Step, fabrication.defaults(), expected, strict)
+}
+
+fn launch(j: &mut Job, source: &[u8], target: &[u8], output: Output, options: fabrication.Options, expected: u64, strict: bool = false) -> bool {
     if busy(j) || source.len() > 2048 || target.len() > 2048 { return false }
     let handle = match thread.spawn(run_export) { Ok(t) => t, Err(_) => return false }
     j.handle = Some(handle)
@@ -38,8 +51,11 @@ pub fn start_options(j: &mut Job, source: &[u8], target: &[u8], view: bool, opti
     j.source.extend(source)
     j.target.clear()
     j.target.extend(target)
-    j.view = view
-    thread.qput(ExportBoard { source: j.source, target: j.target, view: view, options: options, expected: expected })
+    j.view = match output { Output.Viewer => true, _ => false }
+    let models = match output { Output.Fabrication => false, _ => true }
+    let roots = assembly.model_roots(if models { source } else { "" })
+    thread.qput(ExportBoard { source: j.source, target: j.target, output: output, options: options,
+        expected: expected, strict: strict, roots: roots })
     true
 }
 
@@ -59,7 +75,7 @@ fn wait_for_export(j: &mut Job) -> ResultMessage {
         j.handle = None
         return result
     }
-    ResultMessage { problem: [] }
+    ResultMessage { problem: [], note: [] }
 }
 
 // The ZIP writer has static compression state. Keep it confined to

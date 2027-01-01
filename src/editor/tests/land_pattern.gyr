@@ -1,0 +1,238 @@
+use editor as ed
+use interchange.preview as pv
+use interchange as ix
+use footprints as fp
+use circuit as c
+use os.temp
+use os.file
+use os.env
+use os.dir
+use os.path
+use str
+use pcb
+
+fn land_at(d: &mut ed.LandEditor, x: f64, y: f64) {
+    ed.land_press(d, pv.xy(x, y), pv.xy(x, y), 1)
+}
+
+fn land_field_value(d: &mut ed.LandEditor, code: u8, value: &[u8]) -> bool {
+    ed.land_field(d, code)
+    ed.land_text(d, value)
+    ed.land_commit(d)
+}
+
+#[test]
+fn footprint_design_roundtrip() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-land-", &mut root).unwrap()
+    var dest: [u8; >..] = []
+    path.join(&mut dest, &root, "Switch.kicad_mod")
+    var d = ed.land_editor()
+    ed.land_new(&mut d)
+    assert(!ed.land_save(&mut d, &dest))
+    assert(!ed.land_rename(&mut d, "../Switch"))
+    assert(land_field_value(&mut d, ed.LD_NAME, "Switch"))
+    ed.land_action(&mut d, ed.LD_SMD)
+    land_at(&mut d, 0.0, 0.0)
+    assert(str.eq(&d.items[0].pad.number, "1"))
+    assert(land_field_value(&mut d, ed.LD_NUMBER, "A1"))
+    assert(!land_field_value(&mut d, ed.LD_W, "500.001"))
+    assert(!land_field_value(&mut d, ed.LD_H, "0.000999"))
+    assert(land_field_value(&mut d, ed.LD_W, "0.35"))
+    assert(land_field_value(&mut d, ed.LD_H, "0.35"))
+    ed.land_action(&mut d, ed.LD_ROTATE)
+    ed.land_action(&mut d, ed.LD_POLY)
+    land_at(&mut d, -1.0, -0.5)
+    land_at(&mut d, 1.0, 0.5)
+    land_at(&mut d, -1.0, 0.5)
+    land_at(&mut d, 1.0, -0.5)
+    assert(!ed.land_polygon_finish(&mut d) && d.items[0].pad.shape == fp.RECT)
+    ed.land_action(&mut d, ed.LD_POLY)
+    land_at(&mut d, -1.0, -0.5)
+    land_at(&mut d, 1.0, -0.5)
+    land_at(&mut d, 0.5, 0.5)
+    land_at(&mut d, -1.0, 0.5)
+    assert(ed.land_polygon_finish(&mut d))
+    assert(d.items[0].polygon.len() == 4 && d.items[0].pad.shape == fp.CUSTOM)
+    ed.land_action(&mut d, ed.LD_THROUGH)
+    land_at(&mut d, 3.0, 0.0)
+    assert(land_field_value(&mut d, ed.LD_DRILL_Y, "1.1"))
+    ed.land_action(&mut d, ed.LD_STACK)
+    assert(d.face == 1 && land_field_value(&mut d, ed.LD_W, "1.3"))
+    ed.land_action(&mut d, ed.LD_STACK)
+    assert(d.face == 2 && land_field_value(&mut d, ed.LD_W, "1.5"))
+    ed.land_action(&mut d, ed.LD_SHAPE)
+    assert(d.items[1].back.shape == fp.OVAL)
+    assert(!land_field_value(&mut d, ed.LD_DRILL_X, "1.4"))
+    assert(d.items[1].pad.drill_x == 0.8)
+    ed.land_action(&mut d, ed.LD_HOLE)
+    land_at(&mut d, -4.0, 0.0)
+    assert(land_field_value(&mut d, ed.LD_DRILL_X, "2.0"))
+    ed.land_action(&mut d, ed.LD_LINE)
+    land_at(&mut d, -1.0, -1.2)
+    land_at(&mut d, 3.0, -1.2)
+    ed.land_action(&mut d, ed.LD_BOX)
+    ed.land_action(&mut d, ed.LD_LAYER)
+    ed.land_action(&mut d, ed.LD_LAYER)
+    land_at(&mut d, -6.0, -2.0)
+    land_at(&mut d, 5.0, 2.0)
+    assert(d.items[4].layer == fp.COURTYARD)
+    assert(ed.land_save(&mut d, &dest))
+    assert(!ed.land_dirty(&d))
+    ed.land_action(&mut d, ed.LD_DELETE)
+    assert(d.items[4].kind == 0 && ed.land_dirty(&d))
+    ed.land_undo(&mut d, false)
+    assert(d.items[4].kind == ed.LD_BOX && !ed.land_dirty(&d))
+    var reopened = ed.land_editor()
+    assert(ed.land_open(&mut reopened, &dest))
+    assert(reopened.items.len() == 5 && !ed.land_dirty(&reopened))
+    assert(reopened.items[0].polygon.len() == 4 && reopened.items[0].pad.angle == 90.0)
+    assert(reopened.items[1].pad.drill_y == 1.1 && reopened.items[1].inner.w == 1.3 && reopened.items[1].back.shape == fp.OVAL)
+    assert(reopened.items[2].pad.drill_x == 2.0 && reopened.items[2].pad.shape == fp.OVAL)
+    assert(reopened.items[4].kind == ed.LD_BOX && reopened.items[4].layer == fp.COURTYARD)
+    land_at(&mut reopened, -0.9, 0.0)
+    assert(reopened.selected == 0 && reopened.drag)
+    ed.land_release(&mut reopened, pv.xy(-0.4, 0.0), true)
+    assert(reopened.items[0].pad.x == 0.5 && ed.land_save(&mut reopened, &dest))
+    assert(!ed.land_save(&mut d, &dest))
+    var model = fp.model()
+    assert(fp.read(&mut model, &dest) == fp.OK && model.pads.len() == 3 && fp.contacts(&model) == 2)
+    assert(fp.pick_pad(&model, -0.4, 0.0) == Some(0))
+    file.write_all(&dest, "corrupt").unwrap()
+    assert(!ed.land_open(&mut reopened, &dest) && reopened.items.len() == 5)
+    assert(!ed.land_save(&mut reopened, &dest))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn footprint_design_assignment() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-land-", &mut root).unwrap()
+    var library: [u8; >..] = []
+    path.join(&mut library, &root, "Parts.pretty")
+    dir.create(&library).unwrap()
+    var dest: [u8; >..] = []
+    path.join(&mut dest, &library, "Resistor.kicad_mod")
+    var e = ed.init()
+    e.sheet.parts.push(c.part(c.RES, 1, c.pt(0, 0)))
+    ed.reset(&mut e)
+    e.path.extend(&root)
+    e.path.extend("/demo.rooksch")
+    e.selected = 0
+    ed.land_new(&mut e.land)
+    ed.land_action(&mut e.land, ed.LD_SMD)
+    land_at(&mut e.land, -1.0, 0.0)
+    assert(ed.land_save_library(&mut e, &dest))
+    assert(!ed.land_assign(&mut e) && !ed.dirty(&e))
+    assert(str.ends_with(&e.land.message, "pin 2"))
+    land_at(&mut e.land, 1.0, 0.0)
+    assert(ed.land_save_library(&mut e))
+    assert(ed.land_assign(&mut e) && ed.dirty(&e))
+    assert(str.eq(&e.sheet.parts[0].footprint, "Parts:Resistor"))
+    land_board(&e, &root)
+    ed.undo(&mut e, false)
+    assert(!ed.dirty(&e) && file.exists(&dest))
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn footprint_design_user_library() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-land-default-", &mut root).unwrap()
+    var folder: [u8; >..] = []
+    path.join(&mut folder, &root, "Custom.pretty")
+    var previous: [u8; 4096] = undefined
+    let old = env.get("ROOKCAD_MAPPED_FOOTPRINT_DIR", &mut previous)
+    env.set("ROOKCAD_MAPPED_FOOTPRINT_DIR", &folder).unwrap()
+    var e = ed.init()
+    e.sheet.parts.push(c.part(c.RES, 1, c.pt(0, 0)))
+    ed.reset(&mut e)
+    assert(!ed.land_has_target(&e))
+    ed.land_new(&mut e.land)
+    ed.land_action(&mut e.land, ed.LD_SMD)
+    land_at(&mut e.land, -1.0, 0.0)
+    land_at(&mut e.land, 1.0, 0.0)
+    let id = fp.mapped_id(&e.land.name)
+    let destination = fp.mapped_file(&folder, &id)
+    assert(ed.land_save_library(&mut e) && str.eq(&destination, &e.land.path))
+    assert(!ed.land_assign(&mut e))
+    e.selected = 0
+    assert(ed.land_has_target(&e))
+    var changed = ed.land_editor()
+    assert(ed.land_open(&mut changed, &destination))
+    land_at(&mut changed, 1.0, 0.0)
+    ed.land_release(&mut changed, pv.xy(2.0, 0.0), true)
+    assert(ed.land_save(&mut changed, &destination))
+    assert(!ed.land_assign(&mut e) && !ed.dirty(&e))
+    assert(ed.land_open(&mut e.land, &destination))
+    assert(ed.land_assign(&mut e) && str.eq(&e.sheet.parts[0].footprint, &id))
+    if let Some(n) = old { env.set("ROOKCAD_MAPPED_FOOTPRINT_DIR", &previous[0..n]).unwrap() }
+    else { env.unset("ROOKCAD_MAPPED_FOOTPRINT_DIR").unwrap() }
+    dir.remove_all(&root).unwrap()
+}
+
+fn land_board(e: &ed.Editor, root: &[u8]) {
+    var plan = ix.plan()
+    assert(ix.create_plan(&mut plan, &e.sheet, &e.path) && plan.conflicts == 0)
+    var board: [u8; >..] = []
+    path.join(&mut board, root, "demo.rookpcb")
+    assert(ix.forward(&plan, &e.sheet, &board))
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &board) && d.map.pads.len() == 2)
+}
+
+#[test]
+fn footprint_design_copy_and_history() {
+    var e = ed.init()
+    ed.start(&mut e)
+    ed.action(&mut e, ed.COMMANDS)
+    let all = ed.choices(&e)
+    assert(all.len() > 0)
+    ed.type_text(&mut e, "footprint editor")
+    assert(ed.rows(&e) == 1 && ed.choices(&e)[0] == ed.FP_EDITOR)
+    var file_path: fp.Path = []
+    let roots = fp.native_roots()
+    let d = &mut e.land
+    var catalog = fp.catalog()
+    assert(fp.scan(&mut catalog, &roots))
+    for i in 0..fp.count(&catalog) {
+        assert(fp.locate(&mut file_path, &roots, fp.choice(&catalog, i)) == fp.OK)
+        assert(ed.land_open(d, &file_path, true) && ed.land_dirty(d) && d.path.len() == 0)
+    }
+    assert(fp.locate(&mut file_path, &roots, "Resistor_SMD:R_0805_2012Metric") == fp.OK)
+    assert(ed.land_open(d, &file_path, true) && ed.land_dirty(d) && d.path.len() == 0)
+    assert(str.ends_with(&d.name, "_copy"))
+    ed.land_tool(d, ed.LD_SELECT)
+    land_at(d, -0.9, 0.0)
+    ed.land_release(d, pv.xy(-0.9, 0.0), true)
+    assert(ed.land_selected(d))
+    let source = d.selected
+    assert(d.items[source].paste && d.items[source].mask && !d.items[source].pad.back)
+    ed.land_action(d, ed.LD_PASTE)
+    ed.land_action(d, ed.LD_LAYER)
+    ed.land_action(d, ed.LD_DUPLICATE)
+    assert(source != d.selected && str.eq(&d.items[d.selected].pad.number, "3"))
+    assert(!d.items[d.selected].paste && d.items[d.selected].mask && d.items[d.selected].pad.back)
+    ed.land_undo(d, false)
+    ed.land_undo(d, false)
+    assert(!d.items[source].pad.back)
+    var root: [u8; >..] = []
+    temp.create_dir("rook-land-copy-", &mut root).unwrap()
+    var target: [u8; >..] = []
+    path.join(&mut target, &root, "Backup.kicad_mod")
+    file.write_all(&target, "reserved").unwrap()
+    let old_name = d.name
+    assert(!ed.land_save_library(&mut e, &target))
+    assert(str.eq(&old_name, &d.name))
+    ed.land_undo(d, true)
+    assert(d.items[source].pad.back)
+    file.remove(&target).unwrap()
+    assert(ed.land_save_library(&mut e, &target) && str.eq(&d.name, "Backup"))
+    ed.land_undo(d, false)
+    assert(ed.land_dirty(d) && str.eq(&d.name, &old_name))
+    assert(ed.land_rename(d, "Branched") && ed.land_dirty(d))
+    ed.land_undo(d, true)
+    assert(ed.land_dirty(d) && str.eq(&d.name, "Branched"))
+    assert(ed.land_open(d, &target) && !d.items[source].paste && d.items[source].pad.back)
+    dir.remove_all(&root).unwrap()
+}

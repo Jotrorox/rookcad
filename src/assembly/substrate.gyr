@@ -1,0 +1,59 @@
+use interchange.preview as pv
+use collections.vec
+
+struct SlabSide { top: f64, bottom: f64 }
+
+fn wall_x(e: pv.Line, y: f64) -> f64 {
+    if y == e.a.y { return e.a.x }
+    if y == e.b.y { return e.b.x }
+    e.a.x + (e.b.x - e.a.x) * ((y - e.a.y) / (e.b.y - e.a.y))
+}
+
+// Every pair of consecutive vertex heights bounds an open strip with
+// a fixed left-to-right order of edges. Pairing its crossings fills
+// concavities and leaves each milling loop open on both board faces.
+fn cut_substrate(s: &mut Scene, m: &pv.BoardMap) -> bool {
+    var rows: [f64; >..] = []
+    var sides: [pv.Line; >..] = []
+    var live: [pv.Line; >..<] = []
+    var spans: [SlabSide; >..<] = []
+    let h = m.thickness
+    if !rows.try_reserve(m.edges) || !sides.try_reserve(m.edges) ||
+        !live.try_reserve(m.edges) || !spans.try_reserve(m.edges) { return false }
+    for t in &m.lines {
+        if t.kind != pv.EDGE { continue }
+        quad(s, BOARD, CORE, flat(t.a, 0.0), flat(t.a, h), flat(t.b, h), flat(t.b, 0.0))
+        rows.push(t.a.y)
+        if t.a.y != t.b.y { sides.push(t) }
+    }
+    vec.sort(&mut rows, fn(a: f64, b: f64) -> bool { a < b })
+    vec.sort(&mut sides, fn(a: pv.Line, b: pv.Line) -> bool { a.a.y.min(a.b.y) < b.a.y.min(b.b.y) })
+    var next: usize = 0
+    for i in 1..rows.len() {
+        let y = rows[i - 1]
+        let t = rows[i]
+        if y == t { continue }
+        while next < sides.len() && sides[next].a.y.min(sides[next].b.y) <= y {
+            live.push(sides[next])
+            next += 1
+        }
+        spans.clear()
+        var j: usize = 0
+        while j < live.len() {
+            let item = live[j]
+            if item.a.y.max(item.b.y) <= y { let _ = vec.swap_remove(&mut live, j)
+                continue }
+            spans.push(SlabSide { top: wall_x(item, y), bottom: wall_x(item, t) })
+            j += 1
+        }
+        if spans.len() % 2 != 0 || s.faces.len() >= MAX_TRIANGLES { return false }
+        vec.sort(&mut spans, fn(a: SlabSide, b: SlabSide) -> bool { a.top + a.bottom < b.top + b.bottom })
+        for k in 0..spans.len() / 2 {
+            let a = spans[k * 2]
+            let b = spans[k * 2 + 1]
+            quad(s, BOARD, MASK, point(a.top, y, h), point(b.top, y, h), point(b.bottom, t, h), point(a.bottom, t, h))
+            quad(s, BOARD, MASK, point(b.top, y, 0.0), point(a.top, y, 0.0), point(a.bottom, t, 0.0), point(b.bottom, t, 0.0))
+        }
+    }
+    true
+}

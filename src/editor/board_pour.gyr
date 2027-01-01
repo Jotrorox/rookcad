@@ -1,0 +1,240 @@
+use pcb
+use interchange.preview as pv
+use win
+use sexpr as sx
+use win.{Event, Button, Key}
+use str
+use fmt
+
+// The defaults are local to the open board. Editing an existing pour
+// changes just that pour. No preview state enters geometry or undo.
+pub struct PourSettings {
+    pub active: bool, pub defaults: pv.ZoneStyle,
+    pub fields: BoardRules, pub hatch: bool, pub connect: u8,
+    pub cutout: usize, pub ring: usize, pub hover_ring: usize,
+}
+
+fn pour_settings() -> PourSettings {
+    PourSettings { active: false, defaults: pv.zone_style(), fields: board_rules(),
+        hatch: false, connect: pv.ZONE_SOLID, cutout: pv.NO, ring: pv.NO, hover_ring: pv.NO }
+}
+
+pub fn board_pour_open(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if e.blocked || b.pour.active || b.rules.active || b.space.active || b.drag || b.pan ||
+        b.vertex != pv.NO || board_route_active(b) || (b.points.len() > 0 && b.tool != BOARD_POUR) { return }
+    if b.pour.cutout != pv.NO {
+        board_note(e, "Finish this cutout or cancel with Escape.")
+        return
+    }
+    if b.net == 0 && b.zone == pv.NO {
+        board_note(e, "Choose a board with an assigned net first.")
+        return
+    }
+    let style = if b.zone < b.design.zones.len() { b.design.zones[b.zone].style } else { b.pour.defaults }
+    b.pour.active = true
+    b.pour.hatch = style.hatch
+    b.pour.connect = style.connect
+    let fields = &mut b.pour.fields
+    let priority = fmt.text(n = 16, "{}", style.priority)
+    fields.values[0].clear()
+    fields.values[0].extend(fmt.bytes(&priority))
+    fields.values[1] = board_dimension(style.gap)
+    fields.values[2] = board_dimension(style.spoke)
+    let spokes = fmt.text(n = 12, "{}", style.spokes)
+    fields.values[3].clear()
+    fields.values[3].extend(fmt.bytes(&spokes))
+    fields.values[4] = board_dimension(style.spoke_angle)
+    fields.values[5] = board_dimension(style.hatch_width)
+    fields.values[6] = board_dimension(style.hatch_gap)
+    fields.values[7] = board_dimension(style.hatch_angle)
+    rules_focus(fields, 0)
+    b.message.clear()
+}
+
+pub fn pour_draft(s: &PourSettings) -> pv.ZoneStyle {
+    let v = &s.fields.values
+    pv.ZoneStyle { priority: str.parse_u64(&v[0]).unwrap_or(10000) as usize, connect: s.connect, hatch: s.hatch,
+        gap: grid_value(&v[1]).unwrap_or(0) as f64 / 1000000.0, spoke: grid_value(&v[2]).unwrap_or(0) as f64 / 1000000.0,
+        spokes: str.parse_u64(&v[3]).unwrap_or(0).min(9) as u8,
+        spoke_angle: sx.millimetres(&v[4]).unwrap_or(361000000) as f64 / 1000000.0,
+        hatch_width: grid_value(&v[5]).unwrap_or(0) as f64 / 1000000.0, hatch_gap: grid_value(&v[6]).unwrap_or(0) as f64 / 1000000.0,
+        hatch_angle: sx.millimetres(&v[7]).unwrap_or(361000000) as f64 / 1000000.0 }
+}
+
+fn pour_apply(e: &mut BoardWindow, cutout: bool) {
+    let b = &mut e.layout
+    let s = pour_draft(&b.pour)
+    if pv.zone_settings_error(s).len() > 0 || b.pour.fields.error.len() > 0 { return }
+    if b.zone < b.design.zones.len() {
+        var z = b.design.zones[b.zone]
+        z.style = s
+        let err = &mut b.pour.fields.error
+        err.clear()
+        if cutout && (z.holes.len() > 125 || z.ends.len() == 16) {
+            err.extend("No more cutouts fit in this zone.")
+            return
+        }
+        if !pcb.set_zone(&mut b.design, b.zone, z) {
+            err.extend(&b.design.error)
+            return
+        }
+        if cutout {
+            b.pour.cutout = b.zone
+            b.zone = pv.NO
+            b.pour.ring = pv.NO
+            b.tool = BOARD_POUR
+            board_layer(e, z.layer)
+            b.net = z.net
+            b.points.clear()
+            board_note(e, "Draw a cutout inside the selected copper zone.")
+        }
+        b.pour.active = false
+        board_refresh(e)
+    } else {
+        b.pour.defaults = s
+        b.pour.active = false
+        if b.tool != BOARD_POUR { let _ = board_action(e, BOARD_POUR) }
+        board_hover(e)
+    }
+}
+
+// Coincident contours on the same copper layer can still be selected and
+// edited separately. Keep the newly selected contour first in hit testing.
+fn board_cycle_pour(e: &mut BoardWindow, previous: bool) {
+    let b = &mut e.layout
+    let count = b.design.zones.len()
+    if b.zone >= count { return }
+    b.zone = (b.zone + if previous { count - 1 } else { 1 }) % count
+    b.pour.ring = pv.NO
+    b.net = b.design.zones[b.zone].net
+    board_layer(e, b.design.zones[b.zone].layer)
+    b.message.clear()
+    board_hover(e)
+}
+
+fn board_remove_pour(b: &mut BoardEditor) -> bool {
+    if b.zone >= b.design.zones.len() { return false }
+    let old = &b.design.zones[b.zone]
+    if b.pour.ring >= old.ends.len() { return pcb.remove_zone(&mut b.design, b.zone) }
+    var z = b.design.zones[b.zone]
+    z.holes.clear()
+    z.ends.clear()
+    for i in 0..old.ends.len() {
+        if i != b.pour.ring && !pv.add_cutout(&mut z, pv.zone_cutout(old, i)) { return false }
+    }
+    pcb.set_zone(&mut b.design, b.zone, z)
+}
+
+pub fn pour_panel(e: &BoardWindow) -> BoardControl {
+    let w = (e.w - 24.0).min(440.0).max(306.0)
+    let h = (e.h - 20.0).min(544.0).max(420.0)
+    BoardControl { x: ((e.w - w) * 0.5).round(), y: ((e.h - h) * 0.5).round(), w: w, h: h, code: 0 }
+}
+
+// Numeric fields are kept together so Tab can follow the visual order.
+pub const POUR_CONNECTION: u8 = 8
+pub const POUR_FILL: u8 = 9
+pub const POUR_CANCEL: u8 = 10
+pub const POUR_APPLY: u8 = 11
+pub const POUR_CUTOUT: u8 = 12
+
+pub fn pour_boxes(e: &BoardWindow) -> BoardControls {
+    let p = pour_panel(e)
+    var boxes: BoardControls = []
+    let right = p.x + p.w - 18.0
+    let stride = (p.h - 154.0) / 10.0
+    let order: [u8; 10] = [0, 2, 3, 4, 5, 7, 8, 9, 1, 6]
+    for i in 0..order.len() {
+        let y = p.y + 59.0 + stride * order[i] as f32
+        let w: f32 = if i < POUR_CONNECTION as usize { 146.0 } else { 162.0 }
+        board_box(&mut boxes, i as u8, right - w, y.round(), w, (stride - 4.0).min(31.0))
+    }
+    let y = p.y + p.h - 45.0
+    board_box(&mut boxes, POUR_CANCEL, right - 158.0, y, 74.0, 30.0)
+    board_box(&mut boxes, POUR_APPLY, right - 76.0, y, 76.0, 30.0)
+    if e.layout.zone < e.layout.design.zones.len() { board_box(&mut boxes, POUR_CUTOUT, p.x + 18.0, y, 100.0, 30.0) }
+    boxes
+}
+
+pub fn pour_hit(e: &BoardWindow) -> usize {
+    for r in pour_boxes(e) {
+        if e.mx >= r.x && e.mx < r.x + r.w && e.my >= r.y && e.my < r.y + r.h { return r.code as usize }
+    }
+    pv.NO
+}
+
+fn board_pour_cursor(e: &BoardWindow) -> win.Cursor {
+    let i = pour_hit(e)
+    if i < POUR_CONNECTION as usize { win.Cursor.IBeam } else if i == pv.NO { win.Cursor.Arrow } else { win.Cursor.Pointer }
+}
+
+fn pour_choose(e: &mut BoardWindow, i: usize) {
+    let s = &mut e.layout.pour
+    if i == POUR_CONNECTION as usize || i == POUR_FILL as usize { s.fields.error.clear() }
+    if i < POUR_CONNECTION as usize { rules_focus(&mut s.fields, i) }
+    else if i == POUR_CONNECTION as usize { s.connect = (s.connect + 1) % 4 }
+    else if i == POUR_FILL as usize { s.hatch = !s.hatch }
+    else if i == POUR_CANCEL as usize { s.active = false
+        board_hover(e) }
+    else if i == POUR_APPLY as usize || i == POUR_CUTOUT as usize { pour_apply(e, i == POUR_CUTOUT as usize) }
+}
+
+fn pour_key(e: &mut BoardWindow, key: Key, mods: win.Mods) {
+    let v = &mut e.layout.pour.fields
+    let n = v.values[v.field].len()
+    match key {
+        Key.Escape => pour_choose(e, POUR_CANCEL as usize),
+        Key.Return | Key.PadEnter => pour_choose(e, POUR_APPLY as usize),
+        Key.PageUp => pour_choose(e, POUR_CONNECTION as usize),
+        Key.PageDown => pour_choose(e, POUR_FILL as usize),
+        Key.H => if e.layout.zone < e.layout.design.zones.len() { pour_choose(e, POUR_CUTOUT as usize) },
+        Key.Up | Key.Down | Key.Tab => {
+            let prev = key == Key.Up || (key == Key.Tab && mods.shift)
+            rules_focus(v, (v.field + if prev { v.values.len() - 1 } else { 1 }) % v.values.len())
+        }
+        Key.A => if mods.cmd || mods.ctrl { rules_focus(v, v.field) },
+        Key.Backspace | Key.Delete => {
+            if v.caret == v.anchor {
+                if key == Key.Backspace && v.anchor > 0 { v.anchor -= 1 }
+                if key == Key.Delete && v.anchor < n { v.anchor += 1 }
+            }
+            rules_splice(v, "")
+        }
+        Key.Home | Key.End | Key.Left | Key.Right => {
+            v.caret = match key {
+                Key.Home => 0, Key.End => n, Key.Left => v.caret.max(1) - 1,
+                _ => (v.caret + 1).min(n),
+            }
+            if !mods.shift { v.anchor = v.caret }
+        }
+        _ => {}
+    }
+}
+
+fn board_pour_event(e: &mut BoardWindow, event: Event) -> bool {
+    let b = &mut e.layout
+    match event {
+        Event.Resize { .. } | Event.ScaleChanged(_) | Event.Focus(_) | Event.Close | Event.Quit => return false,
+        Event.KeyUp { mods, .. } => { b.modifier = mods.cmd || mods.ctrl }
+        Event.KeyDown { key, mods, repeat } => {
+            b.modifier = mods.cmd || mods.ctrl
+            if !repeat || key == Key.Backspace || key == Key.Delete || key == Key.Left || key == Key.Right {
+                pour_key(e, key, mods)
+            }
+        }
+        Event.Text(data) => if !b.modifier && data.len() > 0 && data[0] >= 32 && !str.eq_ignore_case(&data, "p") {
+            rules_splice(&mut b.pour.fields, &data)
+        },
+        Event.MouseMove { x, y } => { e.mx = x / e.scale
+            e.my = y / e.scale }
+        Event.MouseDown { button, x, y, .. } => {
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Left { pour_choose(e, pour_hit(e)) }
+            else if button == Button.Right { pour_choose(e, POUR_CANCEL as usize) }
+        }
+        _ => {}
+    }
+    true
+}

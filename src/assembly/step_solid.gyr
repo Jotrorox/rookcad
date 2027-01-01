@@ -1,0 +1,218 @@
+use str
+use fmt
+use collections.vec
+use interchange.preview as pv
+use pcb
+
+// Boundary representation of a vertical extrusion. Each extrusion edge
+// has one EDGE_CURVE shared by its neighbouring faces. Even a full circle
+// is split into two analytic arcs so no seam p-curves are needed.
+struct StepSolid { sides: [usize; >..], lower: [usize; >..], upper: [usize; >..], voids: [usize; >..] }
+struct StepVertex { at: Point, location: usize, vertex: usize }
+struct Post { low: StepVertex, high: StepVertex, edge: usize }
+
+fn step_solid() -> StepSolid { StepSolid { sides: [], lower: [], upper: [], voids: [] } }
+fn sense(yes: bool) -> &[u8] { if yes { ".T." } else { ".F." } }
+
+fn step_mm(x: f64) -> f64 { if x.abs() < 0.0000000005 { 0.0 } else { x } }
+fn step_point_id(w: &mut StepFile, p: Point) -> usize {
+    item(w, "CARTESIAN_POINT('',({:.9},{:.9},{:.9}))", step_mm(p.x), step_mm(p.y), step_mm(p.z))
+}
+
+fn step_direction(w: &mut StepFile, v: Point) -> usize {
+    let len = magnitude(v)
+    if !(len > 0.000000001) { w.failed = true
+        return 0 }
+    let q = mul(v, 1.0 / len)
+    item(w, "DIRECTION('',({:.12},{:.12},{:.12}))", q.x, q.y, q.z)
+}
+
+fn step_vertex(w: &mut StepFile, p: Point) -> StepVertex {
+    let loc = step_point_id(w, p)
+    let id = item(w, "VERTEX_POINT('',#{})", loc)
+    StepVertex { at: p, location: loc, vertex: id }
+}
+
+fn step_straight(w: &mut StepFile, a: StepVertex, b: StepVertex) -> usize {
+    let dir = step_direction(w, sub(b.at, a.at))
+    let vector = item(w, "VECTOR('',#{},1.)", dir)
+    let line = item(w, "LINE('',#{},#{})", a.location, vector)
+    item(w, "EDGE_CURVE('',#{},#{},#{},.T.)", a.vertex, b.vertex, line)
+}
+
+fn step_arc(w: &mut StepFile, a: StepVertex, b: StepVertex, axis: usize, r: f64, ccw: bool) -> usize {
+    let circle = item(w, "CIRCLE('',#{},{:.9})", axis, r)
+    item(w, "EDGE_CURVE('',#{},#{},#{},{})", a.vertex, b.vertex, circle, sense(ccw))
+}
+
+fn step_post(w: &mut StepFile, p: pv.XY, z0: f64, z1: f64) -> Post {
+    let a = step_vertex(w, step_xyz(flat(p, z0)))
+    let b = step_vertex(w, step_xyz(flat(p, z1)))
+    let edge = step_straight(w, a, b)
+    Post { low: a, high: b, edge: edge }
+}
+
+fn oriented(w: &mut StepFile, edge: usize, forward: bool) -> usize {
+    item(w, "ORIENTED_EDGE('',*,*,#{},{})", edge, sense(forward))
+}
+
+fn step_wire(w: &mut StepFile, edges: &[usize], outer: bool) -> usize {
+    let wire = step_list(w, "EDGE_LOOP", edges)
+    item(w, "{}('',#{},.T.)", if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }, wire)
+}
+
+fn step_cap(w: &mut StepFile, bounds: &[usize], z: f64, up: bool) -> usize {
+    let p = step_point_id(w, point(0.0, 0.0, z))
+    let axis = item(w, "AXIS2_PLACEMENT_3D('',#{},#11,#12)", p)
+    let plane = item(w, "PLANE('',#{})", axis)
+    let tail = fmt.text(n = 48, ",#{},{});\n", plane, sense(up))
+    step_list(w, "ADVANCED_FACE", bounds, fmt.bytes(&tail))
+}
+
+fn step_shell(w: &mut StepFile, solid: &mut StepSolid, z0: f64, z1: f64) -> usize {
+    let bottom = step_cap(w, &solid.lower, z0, false)
+    let top = step_cap(w, &solid.upper, z1, true)
+    solid.sides.push(bottom)
+    solid.sides.push(top)
+    step_list(w, "CLOSED_SHELL", &solid.sides)
+}
+
+fn step_wall(w: &mut StepFile, solid: &mut StepSolid, lower: &mut [usize; >..], upper: &mut [usize; >..],
+    a: Post, b: Post, path: pv.CurvePath) {
+    var low: usize = 0
+    var high: usize = 0
+    var surface: usize = 0
+    if path.sweep == 0.0 {
+        low = step_straight(w, a.low, b.low)
+        high = step_straight(w, a.high, b.high)
+        let v = sub(b.low.at, a.low.at)
+        let n = step_direction(w, point(v.y, -v.x, 0.0))
+        let x = step_direction(w, v)
+        let axis = item(w, "AXIS2_PLACEMENT_3D('',#{},#{},#{})", a.low.location, n, x)
+        surface = item(w, "PLANE('',#{})", axis)
+    } else {
+        let c = flat(path.center, a.low.at.z)
+        let offset = sub(a.low.at, c)
+        let r = magnitude(offset)
+        let radial = step_direction(w, offset)
+        let cp = step_point_id(w, c)
+        let cq = step_point_id(w, flat(path.center, a.high.at.z))
+        let base = item(w, "AXIS2_PLACEMENT_3D('',#{},#11,#{})", cp, radial)
+        let top = item(w, "AXIS2_PLACEMENT_3D('',#{},#11,#{})", cq, radial)
+        low = step_arc(w, a.low, b.low, base, r, path.sweep > 0.0)
+        high = step_arc(w, a.high, b.high, top, r, path.sweep > 0.0)
+        surface = item(w, "CYLINDRICAL_SURFACE('',#{},{:.9})", base, r)
+    }
+    let loop_edges = [oriented(w, low, true), oriented(w, b.edge, true), oriented(w, high, false), oriented(w, a.edge, false)]
+    let bound = step_wire(w, &loop_edges, true)
+    let face = item(w, "ADVANCED_FACE('',(#{}),#{},{})", bound, surface, sense(path.sweep >= 0.0))
+    solid.sides.push(face)
+    lower.push(oriented(w, low, false))
+    upper.push(oriented(w, high, true))
+}
+
+// Normalize the signed area of the exact profile, including circular
+// segments. Material is on the left of the top wire. Cavities have the
+// opposite traversal, independent of the order in the source file.
+fn step_ring(w: &mut StepFile, solid: &mut StepSolid, contour: &[pv.Cut], z0: f64, z1: f64,
+    hole: bool, cap_low: bool = false, cap_high: bool = false) -> bool {
+    if contour.len() == 0 || !(z1 - z0 > 0.0000001) { return false }
+    var area: f64 = 0.0
+    let origin = contour[0].a
+    for edge in contour {
+        let path = match pv.cut_path(edge) { Some(p) => p, None => return false }
+        let a = flat(edge.a, 0.0)
+        let b = flat(edge.b, 0.0)
+        let o = flat(origin, 0.0)
+        area += cross(sub(a, o), sub(b, o)).z
+        if path.sweep != 0.0 {
+            let r = sub(a, flat(path.center, 0.0))
+            area += dot(r, r) * path.sweep - cross(r, sub(b, flat(path.center, 0.0))).z
+        }
+    }
+    if area.abs() < 0.000000001 { return false }
+    // Board coordinates have positive Y down. STEP uses right-handed
+    // mechanical axes, so the reflected contour also reverses its winding.
+    let reverse = (area > 0.0) != hole
+    let first = step_post(w, origin, z0, z1)
+    var a = first
+    var low: [usize; >..] = []
+    var high: [usize; >..] = []
+    for i in 0..contour.len() {
+        let edge = contour[if reverse { contour.len() - 1 - i } else { i }]
+        var path = match pv.cut_path(edge) { Some(p) => p, None => return false }
+        path.center.y = -path.center.y
+        if !reverse { path.sweep = -path.sweep }
+        if edge.kind == pv.CUT_CIRCLE {
+            let q = pv.xy(2.0 * edge.mid.x - edge.a.x, 2.0 * edge.mid.y - edge.a.y)
+            let opposite = step_post(w, q, z0, z1)
+            path.sweep *= 0.5
+            step_wall(w, solid, &mut low, &mut high, a, opposite, path)
+            a = opposite
+        }
+        let b = if i + 1 == contour.len() { first } else { step_post(w, if reverse { edge.a } else { edge.b }, z0, z1) }
+        step_wall(w, solid, &mut low, &mut high, a, b, path)
+        a = b
+    }
+    vec.reverse(&mut low)
+    let bottom = step_wire(w, &low, !hole || cap_low)
+    let top = step_wire(w, &high, !hole || cap_high)
+    if cap_low { solid.sides.push(step_cap(w, &[bottom], z0, true)) }
+    else { solid.lower.push(bottom) }
+    if cap_high { solid.sides.push(step_cap(w, &[top], z1, false)) }
+    else { solid.upper.push(top) }
+    true
+}
+
+fn step_block(w: &mut StepFile, faces: &[Face], frame: Axes) -> usize {
+    let base = [faces[0].a, faces[0].b, faces[0].c, faces[1].b]
+    var edges: [pv.Cut; ..4] = []
+    for i in 0..4 {
+        let a = step_local(frame, base[i])
+        let b = step_local(frame, base[(i + 1) % 4])
+        edges.push(pv.cut_line(pv.xy(a.x, a.y), pv.xy(b.x, b.y))).unwrap()
+    }
+    var solid = step_solid()
+    let lo = step_local(frame, base[0]).z
+    let hi = step_local(frame, faces[2].a).z
+    if !step_ring(w, &mut solid, &edges, lo, hi, false) { w.failed = true
+        return 0 }
+    let shell = step_shell(w, &mut solid, lo, hi)
+    item(w, "MANIFOLD_SOLID_BREP('',#{})", shell)
+}
+
+fn step_board(w: &mut StepFile, d: &pcb.Design) -> &[u8] {
+    var solid = step_solid()
+    let m = &d.map
+    let h = m.thickness
+    var first: usize = 0
+    while first < m.profile.len() {
+        let end = pv.cut_end(&m.profile, first)
+        if !step_ring(w, &mut solid, &m.profile[first..end], 0.0, h, first > 0) { return "Invalid STEP profile geometry." }
+        first = end
+    }
+    let problem = step_bores(w, &mut solid, d)
+    if problem.len() != 0 { return problem }
+    let shell = step_shell(w, &mut solid, 0.0, h)
+    var body: usize = 0
+    if solid.voids.len() == 0 { body = item(w, "MANIFOLD_SOLID_BREP('PCB',#{})", shell) }
+    else {
+        // Buried drills are internal cavities. STEP requires their outer
+        // shells in the reverse orientation of a positive solid.
+        let prefix = fmt.text(n = 64, "#{}=BREP_WITH_VOIDS('PCB',#{},(", w.count + 1, shell)
+        if !step_space(w, 96 + solid.voids.len() * 16) { return "STEP drill geometry exceeds the output limit." }
+        w.count += 1
+        body = w.count
+        w.bytes.extend(fmt.bytes(&prefix))
+        for i in 0..solid.voids.len() {
+            if i > 0 { w.bytes.push(b',') }
+            w.bytes.push(b'#')
+            str.push_u64(&mut w.bytes, solid.voids[i] as u64)
+        }
+        w.bytes.extend("));\n")
+    }
+    step_style(w, body, MASK)
+    let axis = item(w, "AXIS2_PLACEMENT_3D('',#10,#11,#12)")
+    step_part(w, "PCB", "Substrate", &[13, body], "ADVANCED_BREP_SHAPE_REPRESENTATION", axis)
+    ""
+}

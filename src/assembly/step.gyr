@@ -1,0 +1,319 @@
+use fmt
+use fmt.Writer
+use math.scalar64 as math
+use os.clock
+use os.file
+use os.path
+use pcb
+use sexpr as sx
+use storage.documents
+use str
+use str.utf8
+use time
+
+// AP214 Part 21. Each occurrence gets its own product and placement so
+// assembly readers can select, hide and move individual references.
+const MAX_STEP: usize = 256 * 1024 * 1024
+struct StepFile {
+    bytes: [u8; >..<], count: usize, failed: bool,
+    styles: [usize; 13], items: [usize; >..], placements: [usize; >..],
+    root: usize, representation: usize, schema: usize, ap242: bool,
+}
+
+fn step_space(w: &mut StepFile, n: usize) -> bool {
+    if w.failed || w.bytes.len() + n > MAX_STEP || !w.bytes.try_reserve(n) {
+        w.failed = true
+        return false
+    }
+    true
+}
+
+#[format]
+fn item(w: &mut StepFile, body: fn(&mut Writer)) -> usize {
+    var line: [u8; 512] = undefined
+    var dest = fmt.writer(&mut line)
+    body(&mut dest)
+    let n = fmt.written(&dest)
+    if n > line.len() || !step_space(w, n + 24) { w.failed = true
+        return 0 }
+    w.count += 1
+    w.bytes.push(b'#')
+    str.push_u64(&mut w.bytes, w.count as u64)
+    w.bytes.push(b'=')
+    w.bytes.extend(&line[0..n])
+    w.bytes.extend(";\n")
+    w.count
+}
+
+// A face can have thousands of drill boundaries. Stream unbounded entity
+// lists into the checked output buffer. #13 is the board frame, #9 the
+// geometric representation context. Reserve the root id before its children.
+fn step_list(w: &mut StepFile, kind: &[u8], ids: &[usize], tail: &[u8] = ");\n", reserved: usize = 0) -> usize {
+    if ids.len() == 0 || !step_space(w, 128 + ids.len() * 16) { w.failed = true
+        return 0 }
+    if reserved == 0 { w.count += 1 }
+    let id = if reserved == 0 { w.count } else { reserved }
+    w.bytes.push(b'#')
+    str.push_u64(&mut w.bytes, id as u64)
+    w.bytes.push(b'=')
+    w.bytes.extend(kind)
+    w.bytes.extend("('',(")
+    for i in 0..ids.len() {
+        if i > 0 { w.bytes.push(b',') }
+        if i % 12 == 11 { w.bytes.push(10) }
+        w.bytes.push(b'#')
+        str.push_u64(&mut w.bytes, ids[i] as u64)
+    }
+    w.bytes.push(b')')
+    w.bytes.extend(tail)
+    id
+}
+
+fn step_code(label: &mut [u8; ..160], word: u32) {
+    let hex = "0123456789ABCDEF"
+    for i in 0..4 { label.push(hex[((word >> ((3 - i) * 4) as u32) & 15) as usize]).unwrap() }
+}
+
+fn step_label(raw: &[u8]) -> [u8; ..160] {
+    if raw.len() == 0 || raw.len() > 32 { return "Component" }
+    var label: [u8; ..160] = []
+    // Board references are at most 32 UTF-8 bytes. Encode the entire
+    // string as UTF-16 when it contains a Part 21 directive or non-ASCII.
+    for c in raw {
+        if c < 32 || c > 126 || c == 92 || c == 59 {
+            label.clear()
+            label.extend("\\X2\\")
+            var chars = utf8.chars(raw)
+            while let Some(cp) = utf8.next(&mut chars) {
+                if cp < 65536 { step_code(&mut label, cp) }
+                else {
+                    step_code(&mut label, 0xD800 + ((cp - 65536) >> 10))
+                    step_code(&mut label, 0xDC00 + (cp & 1023))
+                }
+            }
+            label.extend("\\X0\\")
+            return label
+        }
+        if c == 39 { label.push(c).unwrap() }
+        label.push(c).unwrap()
+    }
+    label
+}
+
+fn product(w: &mut StepFile, name: &[u8], description: &[u8], rep: usize) -> usize {
+    let label = step_label(name)
+    let prod = item(w, "PRODUCT('{}','{}','{}',(#3))", &label, &label, description)
+    let series = item(w, "PRODUCT_DEFINITION_FORMATION('','',#{})", prod)
+    let def = item(w, "PRODUCT_DEFINITION('design','',#{},#4)", series)
+    let shape = item(w, "PRODUCT_DEFINITION_SHAPE('','',#{})", def)
+    let _ = item(w, "SHAPE_DEFINITION_REPRESENTATION(#{},#{})", shape, rep)
+    let _ = item(w, "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{}))", prod)
+    def
+}
+
+fn step_start(w: &mut StepFile) {
+    var timestamp: [u8; 32] = undefined
+    let size = time.format_rfc3339_secs(clock.wall(), &mut timestamp).unwrap_or(0)
+    w.bytes.extend("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('RookCAD PCB assembly'),'2;1');\nFILE_NAME('Assembly','")
+    w.bytes.extend(&timestamp[0..size])
+    w.bytes.extend("',('RookCAD'),('RookCAD'),'RookCAD','RookCAD','');\n")
+    // Reserve room to declare the richer schema if an imported product
+    // uses AP242. The substrate and ordinary packages use AP214 entities.
+    w.schema = w.bytes.len()
+    w.bytes.extend(SCHEMA_242)
+    w.bytes.extend("\nENDSEC;\nDATA;\n")
+    w.bytes.extend("#1=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#2);\n")
+    w.bytes.extend("#2=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n")
+    w.bytes.extend("#3=PRODUCT_CONTEXT('',#2,'mechanical');\n#4=PRODUCT_DEFINITION_CONTEXT('part definition',#2,'design');\n")
+    w.bytes.extend("#5=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n")
+    w.bytes.extend("#6=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n")
+    w.bytes.extend("#7=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n")
+    w.bytes.extend("#8=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-7),#5,'distance_accuracy_value','');\n")
+    w.bytes.extend("#9=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#8)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5,#6,#7)) REPRESENTATION_CONTEXT('','3D'));\n")
+    w.bytes.extend("#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=DIRECTION('',(0.,0.,1.));\n#12=DIRECTION('',(1.,0.,0.));\n")
+    w.bytes.extend("#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n")
+    w.count = 14
+    w.representation = 14
+    w.placements.push(13)
+    w.root = product(w, "RookCAD assembly", "PCB assembly", 14)
+}
+
+fn step_part(w: &mut StepFile, name: &[u8], description: &[u8], geometry: &[usize], kind: &[u8], axis: usize) {
+    let rep = step_list(w, kind, geometry, ",#9);\n")
+    let def = product(w, name, description, rep)
+    step_occurrence(w, name, def, rep, axis)
+}
+
+fn step_occurrence(w: &mut StepFile, name: &[u8], def: usize, rep: usize, axis: usize, child_axis: usize = 13) {
+    let next = w.placements.len()
+    w.placements.push(axis)
+    let root = w.root
+    let parent = w.representation
+    let usage = item(w, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('{}','{}','',#{},#{},$)", next, &step_label(name), root, def)
+    let shape = item(w, "PRODUCT_DEFINITION_SHAPE('Placement','',#{})", usage)
+    let transform = item(w, "ITEM_DEFINED_TRANSFORMATION('','',#{},#{})", child_axis, axis)
+    let relation = item(w, "(REPRESENTATION_RELATIONSHIP('','',#{},#{}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{}) SHAPE_REPRESENTATION_RELATIONSHIP())", rep, parent, transform)
+    let _ = item(w, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{})", relation, shape)
+}
+
+// Undo only the footprint placement from the viewer mesh. Local model
+// offsets, rotations and scales remain part of the child geometry.
+fn step_local(frame: Axes, p: Point) -> Point {
+    let delta = sub(p, frame.base)
+    point(dot(delta, frame.x), dot(delta, frame.y), dot(delta, frame.z))
+}
+
+fn step_placement(w: &mut StepFile, frame: Axes) -> usize {
+    let loc = step_point_id(w, step_xyz(frame.base))
+    let normal_id = step_direction(w, step_xyz(frame.z))
+    let x = step_direction(w, step_xyz(frame.x))
+    item(w, "AXIS2_PLACEMENT_3D('',#{},#{},#{})", loc, normal_id, x)
+}
+
+fn step_style(w: &mut StepFile, id: usize, mat: u32) {
+    var style = w.styles[mat as usize]
+    if style == 0 {
+        let c = color(mat)
+        let rgb = item(w, "COLOUR_RGB('',{:.6},{:.6},{:.6})", (c >> 16) as f64 / 255.0,
+            ((c >> 8) & 255) as f64 / 255.0, (c & 255) as f64 / 255.0)
+        let fill = item(w, "FILL_AREA_STYLE_COLOUR('',#{})", rgb)
+        let area = item(w, "FILL_AREA_STYLE('',(#{}))", fill)
+        let surface = item(w, "SURFACE_STYLE_FILL_AREA(#{})", area)
+        let side_style = item(w, "SURFACE_SIDE_STYLE('',(#{}))", surface)
+        let usage = item(w, "SURFACE_STYLE_USAGE(.BOTH.,#{})", side_style)
+        style = item(w, "PRESENTATION_STYLE_ASSIGNMENT((#{}))", usage)
+        w.styles[mat as usize] = style
+    }
+    let styled = item(w, "STYLED_ITEM('',(#{}),#{})", style, id)
+    w.items.push(styled)
+}
+
+const SCHEMA_214: &[u8] = "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));"
+const SCHEMA_242: &[u8] = "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));"
+
+fn step_end(w: &mut StepFile) {
+    if !w.ap242 {
+        for i in 0..SCHEMA_242.len() {
+            w.bytes[w.schema + i] = if i < SCHEMA_214.len() { SCHEMA_214[i] } else { 32 }
+        }
+    }
+    let root = w.representation
+    let _ = step_list(w, "SHAPE_REPRESENTATION", &w.placements, ",#9);\n", root)
+    let _ = step_list(w, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION", &w.items, ",#9);\n")
+    w.bytes.extend("ENDSEC;\nEND-ISO-10303-21;\n")
+}
+
+pub struct StepResult { pub problem: [u8; ..256], pub note: [u8; ..256] }
+fn step_error(message: &[u8]) -> StepResult {
+    var r = StepResult { problem: [], note: [] }
+    r.problem.extend(message)
+    r
+}
+
+fn step_missing(ref: &[u8], reason: &[u8]) -> StepResult {
+    let report = fmt.text(n = 256, "STEP export stopped at {}. {}. Inspect --board-models or supply a closed model.", ref, reason)
+    step_error(fmt.bytes(&report))
+}
+
+pub fn write_step(source: &[u8], target: &[u8], expected: u64 = 0, strict: bool = false) -> StepResult {
+    write_step_with(source, target, expected, strict, &model_roots(source))
+}
+
+pub fn write_step_with(source: &[u8], target: &[u8], expected: u64, strict: bool, roots: &ModelRoots) -> StepResult {
+    let ext = path.ext(target)
+    if (!str.eq_ignore_case(ext, "step") && !str.eq_ignore_case(ext, "stp")) || file.exists(target) || file.is_link(target) {
+        return step_error("Choose a new .step or .stp file for the assembly.")
+    }
+    var d = pcb.design()
+    if !pcb.load(&mut d, source) { return step_error(&d.error) }
+    if expected != 0 && pcb.revision(&d) != expected { return step_error("The board changed on disk. Reopen it before exporting.") }
+    if d.map.profile.len() == 0 { return step_error("STEP export needs a closed, valid board outline.") }
+    var tree = sx.tree()
+    if !sx.parse(&mut tree, pcb.board_bytes(&d)) { return step_error("Cannot parse footprint model links.") }
+    var node = sx.first(&tree, sx.ROOT)
+    var w = StepFile { bytes: [], count: 0, failed: false, placements: [], root: 0, representation: 0, schema: 0, ap242: false,
+        styles: [0; 13], items: [] }
+    step_start(&mut w)
+    let problem = step_board(&mut w, &d)
+    if problem.len() > 0 { return step_error(problem) }
+    var open: usize = 0
+    var exact: usize = 0
+    var nominal: usize = 0
+    var simplified: usize = 0
+    var scene_data = scene()
+    for id in 0..d.map.parts.len() {
+        let k = next_footprint(&tree, node)
+        if k == sx.NONE { return step_error("Cannot match a footprint to its component model.") }
+        node = sx.next(&tree, k)
+        if token(&tree, sx.child(&tree, k, "attr"), "dnp") { continue }
+        let foot = &d.map.parts[id]
+        let frame = axes(foot.at, foot.angle * math.PI_F64 / 180.0, foot.back, d.map.thickness)
+        var links: ModelLinks = []
+        resolve_links(&mut links, roots, &d, &tree, k)
+        if strict && links.len() == 0 { return step_missing(&foot.reference, "No visible model") }
+        var step_only = links.len() > 0
+        var stl_only = step_only
+        for link in &links {
+            if strict && link.issue != 0 { return step_missing(&foot.reference, model_issue(link.issue)) }
+            let stl = str.eq_ignore_case(path.ext(&link.path), "stl")
+            step_only = step_only && link.issue == 0 && !stl
+            stl_only = stl_only && link.issue == 0 && stl
+        }
+        // Keep analytic solids independent of preview tessellation and its
+        // triangle limit. The strict path never substitutes a chord mesh.
+        if step_only && step_embed(&mut w, &foot.reference, &links, frame) {
+            exact += 1
+            continue
+        }
+        if strict && !stl_only { return step_missing(&foot.reference, "Cannot preserve the full STEP geometry") }
+        component_at(&mut scene_data, &d, &tree, k, id, &links)
+        if scene_data.partial { return step_error("The component models exceed the assembly geometry limit.") }
+        let part = &scene_data.parts[scene_data.parts.len() - 1]
+        if strict && part.source != IMPORTED { return step_missing(&foot.reference, "Cannot read the linked model") }
+        if part.source == GENERATED { nominal += 1 }
+        let placement = step_placement(&mut w, frame)
+        if w.failed { break }
+        // Each nominal body, terminal and pin is a separate solid within
+        // the reference. Linked models use the same transformed triangles
+        // as the live view, including scale, rotation, offset and side.
+        var geometry: [usize; >..] = [13]
+        var kind: &[u8] = "ADVANCED_BREP_SHAPE_REPRESENTATION"
+        let faces = &scene_data.faces[part.start..part.end]
+        if faces[0].material == MODEL {
+            kind = step_mesh(&mut w, faces, frame, &mut geometry)
+            if !stl_only { simplified += 1 }
+            if str.eq(kind, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION") {
+                if strict { return step_missing(&foot.reference, "The mesh is open or non-manifold") }
+                open += 1
+            }
+        } else {
+            if faces.len() % BLOCK_TRIANGLES != 0 { return step_error("Incomplete package geometry.") }
+            for i in 0..faces.len() / BLOCK_TRIANGLES {
+                let at = i * BLOCK_TRIANGLES
+                let solid = step_block(&mut w, &faces[at..at + BLOCK_TRIANGLES], frame)
+                step_style(&mut w, solid, faces[at].material)
+                geometry.push(solid)
+            }
+        }
+        if geometry.len() <= 1 { return step_error("Cannot encode a component model in the STEP assembly.") }
+        let label = match part.source {
+            IMPORTED => if stl_only { "Linked STL mesh" } else { "Faceted model" }, GENERATED => "Nominal model",
+            APPROXIMATE => "Estimated body", _ => "Missing model link",
+        }
+        step_part(&mut w, &foot.reference, label, &geometry, kind, placement)
+    }
+    step_end(&mut w)
+    if w.failed { return step_error("Cannot encode this STEP assembly within the 256 MiB limit.") }
+    if !documents.create_new(target, &w.bytes) { return step_error("Choose a new, writable STEP file.") }
+    var result = StepResult { problem: [], note: [] }
+    let total = scene_data.parts.len() + exact
+    let note = fmt.text(n = 256, "STEP saved. {} {}, {} linked ({} analytic STEP), {} nominal, {} estimated, {} missing {}, {} open {}.{}",
+        total, if total == 1 { "part" } else { "parts" },
+        scene_data.linked + exact, exact, nominal, scene_data.estimated, scene_data.missing,
+        if scene_data.missing == 1 { "link" } else { "links" }, open, if open == 1 { "mesh" } else { "meshes" },
+        if simplified > 0 { " Some linked STEP geometry was faceted." } else { "" })
+    result.note.extend(fmt.bytes(&note))
+    result
+}
+
+fn step_xyz(p: Point) -> Point { point(p.x, -p.y, p.z) }

@@ -34,6 +34,12 @@ struct TrackPatch { id: usize, before: pv.Line, after: pv.Line }
 // An empty 'kept' slice means delete all segments in 'ids'.
 fn commit_copper(d: &mut Design, motion: Motion, ids: &[usize], kept: &[pv.Line],
         path: &[pv.Line], holes: &[pv.Contact], moves: &[Motion] = &[]) -> bool {
+    if d.map.keepouts.len() != 0 {
+        if !motion_allowed(d, motion) { return board_error(d, "Placement enters a keepout.") }
+        for item in moves {
+            if !motion_allowed(d, item) { return board_error(d, "Group move enters a keepout.") }
+        }
+    }
     if !d.history.try_reserve(1) || !d.patches.try_reserve(ids.len()) || !d.moves.try_reserve(moves.len()) ||
         !d.tracks.try_reserve(path.len()) || !d.segments.try_reserve(path.len()) ||
         !d.map.pads.try_reserve(holes.len()) || !d.vias.try_reserve(holes.len()) {
@@ -103,6 +109,8 @@ pub fn replacement_check(d: &Design, removed: &[usize], lines: &[pv.Line], vias:
             return "Invalid via"
         }
         let a = pad_shape(p)
+        let drilling = via_constraints(d, p, &vias[0..i], removed, lines)
+        if drilling.len() != 0 { return drilling }
         let reason = copper_except(d, &a, removed, pv.NO, checks)
         if reason.len() != 0 { return reason }
         for t in lines {
@@ -185,19 +193,17 @@ pub fn move_track(d: &mut Design, id: usize, delta: pv.XY) -> bool {
     var last = false
     for i in 0..track_count(d) + d.map.pads.len() {
         if i == id { continue }
-        var shape: Shape = undefined
-        if i < track_count(d) {
+        let (hit_a, hit_b) = if i < track_count(d) {
             let other = track(d, i)
             if other.kind != t.kind || other.net != t.net { continue }
-            shape = trace_shape(other)
+            let shape = trace_shape(other)
+            if !touches(&line, &shape) { continue }
+            (touches(&a, &shape), touches(&b, &shape))
         } else {
             let p = &d.map.pads[i - track_count(d)]
-            if p.net != t.net || (pad_layers(p) & pv.layer_mask(t.kind)) == 0 { continue }
-            shape = pad_shape(p)
+            if p.net != t.net || !pad_touches(&d.map, p, &line) { continue }
+            (pad_touches(&d.map, p, &a), pad_touches(&d.map, p, &b))
         }
-        if !touches(&line, &shape) { continue }
-        let hit_a = touches(&a, &shape)
-        let hit_b = touches(&b, &shape)
         if !hit_a && !hit_b { return board_error(d, "Split a tapped track before moving it") }
         first = first || hit_a
         last = last || hit_b

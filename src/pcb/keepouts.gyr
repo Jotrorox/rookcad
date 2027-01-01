@@ -1,0 +1,150 @@
+use interchange.preview as pv
+use collections.vec
+
+struct KeepoutEdit { index: usize, before: Option<pv.Exclusion>, after: Option<pv.Exclusion> }
+
+fn apply_keepout(list: &mut [pv.Exclusion; >..<], edit: &KeepoutEdit, redo: bool) -> bool {
+    let value = if redo { edit.after } else { edit.before }
+    if let Some(area) = value {
+        if edit.before.is_none() || edit.after.is_none() { return vec.try_insert(list, edit.index, area) }
+        list[edit.index] = area
+    } else { let _ = vec.remove(list, edit.index) }
+    true
+}
+
+fn change_keepout(d: &mut Design, edit: KeepoutEdit) -> bool {
+    if !d.history.try_reserve(1) || !d.exclusions.try_reserve(1) ||
+        !apply_keepout(&mut d.map.keepouts, &edit, true) {
+        return board_error(d, "Cannot reserve keepout history.")
+    }
+    branch(d)
+    record(d, Step.Keepout(d.exclusions.len()))
+    d.exclusions.push(edit)
+    extent(d)
+    true
+}
+
+pub fn set_keepout(d: &mut Design, index: usize, points: pv.Polygon, layers: u32, flags: u8) -> bool {
+    if !pv.valid_mask(layers, d.map.layers) { return board_error(d, "Choose active copper layers.") }
+    if flags == 0 || flags > 31 { return board_error(d, "Select at least one keepout restriction.") }
+    let reason = polygon_check(&points)
+    if reason.len() != 0 { return board_error(d, reason) }
+    var path = points
+    for i in 0..path.len() { path[i] = on_nm(path[i]) }
+    var next = pv.exclusion(path, layers, flags)
+    if index == pv.NO {
+        if d.map.keepouts.len() >= 4096 { return board_error(d, "Keepout area limit reached.") }
+        return change_keepout(d, KeepoutEdit { index: d.map.keepouts.len(), before: None, after: Some(next) })
+    }
+    if index >= d.map.keepouts.len() { return board_error(d, "Select a keepout.") }
+    let old = d.map.keepouts[index]
+    if old.fixed { return board_error(d, "This keepout is locked or grouped.") }
+    if old.layers == layers && old.flags == flags && same_polygon(&old.points, &path) { return true }
+    next.source = old.source
+    change_keepout(d, KeepoutEdit { index: index, before: Some(old), after: Some(next) })
+}
+
+pub fn remove_keepout(d: &mut Design, index: usize) -> bool {
+    if index >= d.map.keepouts.len() { return board_error(d, "Select a keepout.") }
+    let area = d.map.keepouts[index]
+    if area.fixed { return board_error(d, "This keepout is locked or grouped.") }
+    change_keepout(d, KeepoutEdit { index: index, before: Some(area), after: None })
+}
+
+// Compare the full conductor or package against a concave boundary. The gap
+// test catches crossings, rounded ends, and a keepout wholly inside a body.
+// A shape entirely within the area has no crossing, so also test one point.
+fn keepout_edge(area: &pv.Exclusion, index: usize) -> Shape {
+    let a = area.points[index]
+    let b = area.points[(index + 1) % area.points.len()]
+    trace_shape(pv.Line { a: a, b: b, kind: pv.EDGE, width: 0.0, net: 0 })
+}
+
+fn keepout_hit(m: &pv.BoardMap, s: &Shape, flag: u8) -> Option<pv.XY> {
+    for z in &m.keepouts {
+        if (z.layers & s.layers) == 0 || (z.flags & flag) == 0 || !close_boxes(z.bounds, s.bounds) { continue }
+        if polygon_contains(&z.points, s.vertices[0]) { return Some(s.vertices[0]) }
+        for i in 0..z.points.len() {
+            let edge = keepout_edge(&z, i)
+            if !close_boxes(edge.bounds, s.bounds) { continue }
+            let g = gap(s, &edge)
+            if g.size <= TOL { return Some(g.at) }
+        }
+    }
+    None
+}
+
+fn package_keepout(m: &pv.BoardMap, id: usize) -> Option<pv.XY> {
+    let f = &m.parts[id]
+    if let Some(s) = placement_shape(m, id, f.courtyard, true) {
+        return keepout_hit(m, &s, pv.NO_FOOTPRINTS)
+    }
+    if let Some(s) = package_body(m, id) { return keepout_hit(m, &s, pv.NO_FOOTPRINTS) }
+    // No reliable closed courtyard or fabrication body. Use the same
+    // conservative extent as footprint picking, including exposed pads.
+    let box = f.bounds
+    var s = trace_shape(pv.Line { a: f.at, b: f.at, kind: if f.back { pv.BACK } else { pv.FRONT }, width: 0.0, net: 0 })
+    if box.u > box.x && box.v > box.y {
+        s.vertices = [pv.xy(box.x, box.y), pv.xy(box.u, box.y), pv.xy(box.u, box.v), pv.xy(box.x, box.v)]
+        s.bounds = box
+    }
+    keepout_hit(m, &s, pv.NO_FOOTPRINTS)
+}
+
+fn pad_keepout(m: &pv.BoardMap, p: &pv.Contact) -> Option<pv.XY> {
+    for i in 0..pv.copper_parts(p) {
+        if let Some(q) = keepout_hit(m, &pad_piece(m, p, i), pv.NO_PADS) { return Some(q) }
+    }
+    None
+}
+
+fn motion_allowed(d: &Design, motion: Motion) -> bool {
+    let id = match motion {
+        Motion.Place { id, .. } => id,
+        Motion.Orient { id, .. } => id,
+        Motion.Via { id, .. } => return keepout_hit(&d.map, &pad_shape(&d.map.pads[id]), pv.NO_VIAS).is_none(),
+        _ => return true,
+    }
+    if package_keepout(&d.map, id).is_some() { return false }
+    let f = &d.map.parts[id]
+    for i in f.first..f.end {
+        if pad_keepout(&d.map, &d.map.pads[i]).is_some() { return false }
+    }
+    true
+}
+
+const DRC_KEEP_TRACK: u8 = 11
+const DRC_KEEP_VIA: u8 = 12
+const DRC_KEEP_FOOT: u8 = 13
+const DRC_KEEP_PAD: u8 = 14
+
+fn check_keepouts(d: &Design, r: &mut Analysis) {
+    let m = &d.map
+    if m.keepouts.len() == 0 { return }
+    for area in &m.keepouts {
+        if polygon_check(&area.points).len() > 0 || !pv.valid_mask(area.layers, m.layers) { r.partial = true }
+    }
+    var budget: usize = 16000000
+    for i in 0..m.parts.len() {
+        if budget < m.keepouts.len() { r.partial = true
+            return }
+        budget -= m.keepouts.len()
+        if let Some(q) = package_keepout(m, i) { report_issue(r, q, 0, DRC_KEEP_FOOT) }
+    }
+    for p in &m.pads {
+        if budget < m.keepouts.len() { r.partial = true
+            return }
+        budget -= m.keepouts.len()
+        if p.foot == pv.NO {
+            if let Some(q) = keepout_hit(m, &pad_shape(&p), pv.NO_VIAS) { report_issue(r, q, p.net, DRC_KEEP_VIA) }
+        } else if let Some(q) = pad_keepout(m, &p) { report_issue(r, q, p.net, DRC_KEEP_PAD) }
+    }
+    for i in 0..track_count(d) {
+        let line = track(d, i)
+        if !pv.copper(line.kind) { continue }
+        if budget < m.keepouts.len() { r.partial = true
+            return }
+        budget -= m.keepouts.len()
+        if let Some(q) = keepout_hit(m, &trace_shape(line), pv.NO_TRACKS) { report_issue(r, q, line.net, DRC_KEEP_TRACK) }
+    }
+}

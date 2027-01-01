@@ -1,0 +1,230 @@
+use math.scalar64 as math
+use fmt
+use circuit as c
+use str
+
+pub const ART_LINE: u8 = 1
+pub const ART_RECT: u8 = 2
+pub const ART_CIRCLE: u8 = 3
+pub const ART_POLY: u8 = 4
+pub const ART_TEXT: u8 = 5
+pub const ART_DIM: u8 = 6
+pub const ART_ARC: u8 = 7
+
+// A drawn object owns its absolute coordinates. Keep the immutable source
+// node even after deletion so unrelated items never need to be rewritten.
+pub const LOGO_FACE_LIMIT: usize = 32768
+pub const GRAPHIC_LIMIT: usize = 65536
+pub type LogoFace = [XY; ..4]
+
+pub struct BoardGraphic {
+    // All faces of one compound mark refer to its first graphic. The
+    // source group node is preserved when a loaded mark is edited.
+    pub logo: usize, pub owner: usize, pub next_face: usize,
+    pub kind: u8, pub layer: u8, pub points: Polygon, pub text: [u8; ..96],
+    pub width: f64, pub size: f64, pub pitch: f64, pub angle: f64, pub offset: f64,
+    pub solid: bool, pub mirror: bool, pub node: usize, pub fixed: bool, pub changed: bool, pub removed: bool,
+}
+
+pub fn board_graphic(kind: u8, layer: u8) -> BoardGraphic {
+    BoardGraphic { logo: NO, owner: NO, next_face: NO, kind: kind, layer: layer, points: [], text: [], width: 0.15, size: 1.0,
+        pitch: 1.0, angle: 0.0, offset: -2.0, solid: false, mirror: layer == BACK,
+        node: NO, fixed: false, changed: false, removed: false }
+}
+
+pub fn graphic_layer(layer: u8) -> &[u8] {
+    if layer == FRONT { "F.SilkS" } else if layer == BACK { "B.SilkS" } else { "Dwgs.User" }
+}
+
+// A small, single-stroke alphabet keeps reference printing independent of
+// the desktop's fonts. Digits index a 3 by 3 grid, spaces lift the pen.
+pub fn lettering(ch: u8) -> &[u8] {
+    match str.upper(ch) {
+        b'0' => "02860", b'1' => "317 68", b'2' => "025368", b'3' => "0286 35",
+        b'4' => "035 28", b'5' => "203586", b'6' => "206853", b'7' => "026",
+        b'8' => "02860 35", b'9' => "682035", b'A' => "6028 35", b'B' => "6024386",
+        b'C' => "2068", b'D' => "601576", b'E' => "2068 35", b'F' => "602 35",
+        b'G' => "206854", b'H' => "06 28 35", b'I' => "02 17 68", b'J' => "02863",
+        b'K' => "06 238", b'L' => "068", b'M' => "60428", b'N' => "6082",
+        b'O' => "02860", b'P' => "60253", b'Q' => "02860 48", b'R' => "60253 48",
+        b'S' => "203586", b'T' => "02 17", b'U' => "0682", b'V' => "072",
+        b'W' => "06482", b'X' => "08 26", b'Y' => "042 47", b'Z' => "0268",
+        b'-' => "35", b'_' => "68", b'+' => "35 17", b'/' => "62", b'.' => "77",
+        b' ' => " ", b'=' => "35 68", b'(' => "137", b')' => "157", b':' => "11 77",
+        _ => "",
+    }
+}
+
+pub fn graphic_length(a: XY, b: XY) -> f64 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    (x * x + y * y).sqrt()
+}
+
+pub fn graphic_valid(g: &BoardGraphic) -> bool {
+    if g.layer != FRONT && g.layer != BACK && g.layer != BODY { return false }
+    if !(g.width >= 0.005 && g.width <= 30.0) &&
+        !(g.width == 0.0 && g.solid && g.kind == ART_POLY) { return false }
+    if g.kind == ART_TEXT || g.kind == ART_DIM {
+        if !(g.size >= 0.05 && g.size < 100.0 && g.pitch >= 0.05 && g.pitch < 100.0 &&
+            g.width <= g.size.min(g.pitch) * 0.45 && g.angle.abs() <= 36000.0) { return false }
+    }
+    let limit = c.LIMIT as f64 / 1000000.0
+    for p in &g.points {
+        if !(p.x.abs() <= limit && p.y.abs() <= limit) { return false }
+    }
+    if g.kind == ART_TEXT {
+        if g.points.len() != 1 || str.trim(&g.text).len() == 0 { return false }
+        for ch in &g.text { if lettering(ch).len() == 0 { return false } }
+        return true
+    }
+    if g.kind == ART_POLY { return g.points.len() >= 3 }
+    if g.kind == ART_ARC { return g.points.len() == 3 && cut_path(cut_arc(g.points[0], g.points[1], g.points[2])).is_some() }
+    if g.points.len() != 2 || graphic_length(g.points[0], g.points[1]) < 0.000001 { return false }
+    if g.kind == ART_RECT { return g.points[0].x != g.points[1].x && g.points[0].y != g.points[1].y }
+    if g.kind == ART_DIM {
+        if g.layer != BODY || !(g.offset.abs() <= limit) { return false }
+        let label = dimension_label(g)
+        return label.points[0].x.abs() <= limit && label.points[0].y.abs() <= limit
+    }
+    g.kind == ART_LINE || g.kind == ART_CIRCLE
+}
+
+// The signed normal distance to the measurement line is independent of
+// the span. Moving either endpoint therefore updates both arrows and value.
+pub fn graphic_offset(g: &BoardGraphic, at: XY) -> f64 {
+    let p = g.points[0]
+    let q = g.points[1]
+    ((q.x - p.x) * (at.y - p.y) - (q.y - p.y) * (at.x - p.x)) / graphic_length(p, q).max(0.000001)
+}
+
+pub fn graphic_span(g: &BoardGraphic) -> (XY, XY) {
+    let a = g.points[0]
+    let b = g.points[1]
+    let f = g.offset / graphic_length(a, b).max(0.000001)
+    let x = (a.y - b.y) * f
+    let y = (b.x - a.x) * f
+    (xy(a.x + x, a.y + y), xy(b.x + x, b.y + y))
+}
+
+pub fn dimension_label(g: &BoardGraphic) -> BoardGraphic {
+    let (a, b) = graphic_span(g)
+    let len = graphic_length(a, b)
+    var label = board_graphic(ART_TEXT, BODY)
+    label.width = g.width
+    label.size = g.size
+    label.pitch = g.pitch
+    let value = fmt.text(n = 48, "{:.2} mm", len)
+    label.text.extend(fmt.bytes(&value))
+    label.angle = math.atan2_f64(a.y - b.y, b.x - a.x) * 180.0 / math.PI_F64
+    if label.angle > 90.0 { label.angle -= 180.0 }
+    if label.angle < -90.0 { label.angle += 180.0 }
+    let (sn, cs) = math.sincos_f64(label.angle * math.PI_F64 / 180.0)
+    let gap = label.size * 0.75 + label.width
+    label.points.push(xy((a.x + b.x) * 0.5 - sn * gap, (a.y + b.y) * 0.5 - cs * gap)).unwrap()
+    label
+}
+
+fn art_stroke(out: &mut [Line; >..<], a: XY, b: XY, width: f64) {
+    out.push(Line { kind: SILK, a: a, b: b, width: width, net: 0 })
+}
+
+fn graphic_glyphs(g: &BoardGraphic, out: &mut [Line; >..<]) {
+    let at = g.points[0]
+    let (sn, cs) = math.sincos_f64(g.angle * math.PI_F64 / 180.0)
+    let pitch = if g.mirror { -g.pitch } else { g.pitch }
+    for i in 0..g.text.len() {
+        var previous: Option<XY> = None
+        for code in lettering(g.text[i]) {
+            if code == b' ' { previous = None
+                continue }
+            let n = code - b'0'
+            let x = pitch * (i as f64 - g.text.len() as f64 * 0.5 + 0.16 + (n % 3) as f64 * 0.34)
+            let y = g.size * ((n / 3) as f64 - 1.0) * 0.5
+            let p = xy(at.x + x * cs + y * sn, at.y + y * cs - x * sn)
+            if let Some(q) = previous { art_stroke(out, q, p, g.width) }
+            previous = Some(p)
+        }
+    }
+}
+
+pub fn graphic_contour(g: &BoardGraphic) -> Polygon {
+    if g.points.len() < 2 { return [] }
+    let p = g.points[0]
+    let q = g.points[1]
+    if g.kind == ART_RECT { return [p, xy(q.x, p.y), q, xy(p.x, q.y)] }
+    if g.kind == ART_CIRCLE {
+        let r = graphic_length(p, q)
+        var poly: Polygon = []
+        for i in 0..128 {
+            let (sn, cs) = math.sincos_f64(i as f64 * math.PI_F64 / 64.0)
+            poly.push(xy(p.x + r * cs, p.y + r * sn)).unwrap()
+        }
+        return poly
+    }
+    if g.kind == ART_POLY { return g.points }
+    []
+}
+
+// Reuse a single scratch list while rendering or picking a board.
+pub fn graphic_lines(g: &BoardGraphic, out: &mut [Line; >..<]) {
+    out.clear()
+    if g.removed || g.points.len() == 0 || g.width == 0.0 { return }
+    if g.kind == ART_TEXT { graphic_glyphs(g, out)
+        return }
+    if g.points.len() < 2 { return }
+    let p = g.points[0]
+    let q = g.points[1]
+    if g.kind == ART_LINE { art_stroke(out, p, q, g.width)
+        return }
+    if g.kind == ART_DIM {
+        let len = graphic_length(p, q)
+        if len < 0.000001 { return }
+        let (a, b) = graphic_span(g)
+        art_stroke(out, p, a, g.width)
+        art_stroke(out, q, b, g.width)
+        art_stroke(out, a, b, g.width)
+        let f = (g.size * 1.27).min(len * 0.3) / len
+        let dx = (b.x - a.x) * f
+        let dy = (b.y - a.y) * f
+        let sides: [f64; 2] = [-0.32, 0.32]
+        for k in sides {
+            art_stroke(out, a, xy(a.x + dx - k * dy, a.y + dy + k * dx), g.width)
+            art_stroke(out, b, xy(b.x - dx - k * dy, b.y - dy + k * dx), g.width)
+        }
+        graphic_glyphs(&dimension_label(g), out)
+        return
+    }
+    if g.kind == ART_ARC {
+        if g.points.len() == 3 {
+            let edge = cut_arc(p, q, g.points[2])
+            if let Some(path) = cut_path(edge) {
+                var prev = p
+                for i in 1..path.count + 1 {
+                    let next = cut_sample(edge, path, i)
+                    art_stroke(out, prev, next, g.width)
+                    prev = next
+                }
+                return
+            }
+        }
+        art_stroke(out, p, q, g.width)
+        return
+    }
+    let poly = graphic_contour(g)
+    for i in 0..poly.len() { art_stroke(out, poly[i], poly[(i + 1) % poly.len()], g.width) }
+}
+
+pub fn include_graphic(box: &mut Bounds, g: &BoardGraphic) {
+    if g.removed { return }
+    if g.kind == ART_DIM || g.kind == ART_TEXT || g.kind == ART_ARC {
+        var lines: [Line; >..<] = []
+        graphic_lines(g, &mut lines)
+        for t in &lines {
+            include(box, t.a, t.width * 0.5)
+            include(box, t.b, t.width * 0.5)
+        }
+    } else if g.kind == ART_CIRCLE {
+        include(box, g.points[0], graphic_length(g.points[0], g.points[1]) + g.width * 0.5)
+    } else { for p in &g.points { include(box, p, g.width * 0.5) } }
+}

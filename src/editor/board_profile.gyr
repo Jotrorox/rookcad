@@ -1,0 +1,190 @@
+use interchange.preview as pv
+use pcb
+use win.Key
+
+pub const PROFILE_PATH: u8 = 0
+pub const PROFILE_ROUND: u8 = 1
+pub const PROFILE_CUT: u8 = 2
+pub const PROFILE_BORE: u8 = 3
+pub const PROFILE_SLOT: u8 = 4
+pub const PROFILE_REMOVE: u8 = 5
+pub const PROFILE_RESHAPE: u8 = 6
+
+// points stores the end vertices. An optional through-point belongs to
+// the following side, including the implicit last-to-first closing edge.
+pub struct BoardProfile {
+    pub pick: usize, pub middle: bool, pub mode: u8, pub width: f64, pub arc: bool, pub mid: [Option<pv.XY>; 128],
+}
+
+fn board_profile() -> BoardProfile {
+    BoardProfile { pick: pv.NO, middle: false, mode: PROFILE_PATH, width: 1.0, arc: false, mid: [None; 128] }
+}
+
+pub fn profile_title(mode: u8) -> &[u8] {
+    match mode {
+        PROFILE_PATH => "Board perimeter", PROFILE_CUT => "Internal cutout",
+        PROFILE_ROUND => "Circular perimeter", PROFILE_BORE => "Circular cutout",
+        PROFILE_SLOT => "Milled slot", PROFILE_RESHAPE => "Reshape contour", _ => "Remove cutout",
+    }
+}
+
+pub fn profile_hint(b: &BoardEditor) -> &[u8] {
+    let n = b.points.len()
+    let p = &b.profile
+    if p.mode == PROFILE_RESHAPE && n > 0 { return "Click to place the handle    Backspace  Deselect    Esc  Cancel" }
+    if n == 0 { return "Tab  Change outline tool    Shift+Tab  Previous    Esc  Select" }
+    if p.mode == PROFILE_ROUND || p.mode == PROFILE_BORE { return "Click the rim to set the radius    Esc  Cancel" }
+    if p.mode == PROFILE_SLOT { return "Click the other end    [ ]  Cutter width    Shift  Coarse    Esc  Cancel" }
+    if p.arc { return "Click a point on the arc    A  Straight segment    Esc  Cancel" }
+    if p.mid[n - 1].is_some() { return "Click the arc endpoint    Backspace  Retract    Enter  Close with arc" }
+    "A  Start arc    Enter  Close    Backspace  Retract    Esc  Cancel"
+}
+
+fn board_profile_key(e: &mut BoardWindow, key: Key, shift: bool) -> bool {
+    let b = &mut e.layout
+    let p = &mut b.profile
+    if key == Key.Tab {
+        if b.points.len() > 0 { board_note(e, "Finish the contour or press Escape before changing tools.") }
+        else { p.mode = (p.mode + if shift { 6 } else { 1 }) % 7
+            b.message.clear() }
+        return true
+    }
+    if key == Key.A && (p.mode == PROFILE_PATH || p.mode == PROFILE_CUT) {
+        b.message.clear()
+        if b.points.len() == 0 { board_note(e, "Place the start of the arc first.") }
+        else if p.mid[b.points.len() - 1].is_some() { p.mid[b.points.len() - 1] = None }
+        else { p.arc = !p.arc }
+        return true
+    }
+    if p.mode == PROFILE_SLOT && (key == Key.LeftBracket || key == Key.RightBracket) {
+        let step: f64 = if shift { 1.0 } else { 0.1 }
+        p.width = (p.width + if key == Key.LeftBracket { -step } else { step }).max(0.1).min(100.0)
+        b.message.clear()
+        return true
+    }
+    false
+}
+
+fn board_profile_retract(b: &mut BoardEditor) {
+    let index = b.points.len() - 1
+    if b.profile.arc { b.profile.arc = false }
+    else if b.profile.mid[index].is_some() { b.profile.mid[index] = None }
+    else { let _ = b.points.pop()
+        b.profile.pick = pv.NO }
+}
+
+pub fn profile_side(b: &BoardEditor, index: usize, end: pv.XY) -> pv.Cut {
+    let a = b.points[index]
+    if let Some(mid) = b.profile.mid[index] { return pv.cut_arc(a, mid, end) }
+    pv.cut_line(a, end)
+}
+
+pub fn profile_pair(b: &BoardEditor, end: pv.XY) -> [pv.Cut; ..4] {
+    if b.profile.mode == PROFILE_SLOT { return pcb.mill_slot(b.points[0], end, b.profile.width) }
+    [pv.cut_circle(b.points[0], end)]
+}
+
+fn profile_done(e: &mut BoardWindow, ok: bool) {
+    if !ok { board_failure(e)
+        return }
+    let b = &mut e.layout
+    board_stop(b)
+    b.tool = BOARD_MOVE
+    b.pad = pv.NO
+    b.selected = pv.NO
+    board_refresh(e)
+}
+
+fn board_profile_finish(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    let mode = b.profile.mode
+    let n = b.points.len()
+    if mode != PROFILE_PATH && mode != PROFILE_CUT { board_note(e, "Choose the second point on the board.")
+        return }
+    if n < 2 || b.profile.arc { board_note(e, "Complete each side before closing the contour.")
+        return }
+    var ring: [pv.Cut; ..128] = []
+    var curved = false
+    for i in 0..n {
+        let edge = profile_side(b, i, b.points[(i + 1) % n])
+        if edge.kind == pv.CUT_ARC { curved = true }
+        ring.push(edge).unwrap()
+    }
+    let ok = if !curved && mode == PROFILE_PATH { pcb.set_outline(&mut b.design, &b.points) }
+        else { pcb.set_profile(&mut b.design, &ring, mode == PROFILE_CUT) }
+    profile_done(e, ok)
+}
+
+fn board_profile_press(e: &mut BoardWindow, clicks: u8) {
+    let b = &mut e.layout
+    let p = &mut b.profile
+    let n = b.points.len()
+    if p.mode == PROFILE_RESHAPE { profile_handle_press(e)
+        return }
+    if p.mode == PROFILE_REMOVE {
+        let ok = pcb.remove_cutout(&mut b.design, board_point(e))
+        profile_done(e, ok)
+        return
+    }
+    let q = board_shape_endpoint(e)
+    if n == 0 { b.points.push(q).unwrap()
+        return }
+    if p.mode != PROFILE_PATH && p.mode != PROFILE_CUT {
+        let ring = profile_pair(b, q)
+        let ok = pcb.set_profile(&mut b.design, &ring, p.mode != PROFILE_ROUND)
+        profile_done(e, ok)
+        return
+    }
+    if board_near(q, b.points[n - 1], 0.0000005) {
+        if clicks > 1 { board_profile_finish(e) }
+        return
+    }
+    if p.arc { p.mid[n - 1] = Some(q)
+        p.arc = false
+        return }
+    if pv.cut_path(profile_side(b, n - 1, q)).is_none() {
+        board_note(e, "Choose three distinct, non-collinear points for the arc.")
+        return
+    }
+    if n >= 2 && board_near(q, b.points[0], 0.0000005) { board_profile_finish(e)
+        return }
+    if b.points.push(q).is_none() { board_note(e, "Use Enter to finish at 128 corners.")
+        return }
+    if clicks > 1 { board_profile_finish(e) }
+}
+
+pub fn profile_control(edge: pv.Cut) -> pv.XY {
+    if edge.kind == pv.CUT_LINE { return pv.xy((edge.a.x + edge.b.x) * 0.5, (edge.a.y + edge.b.y) * 0.5) }
+    edge.mid
+}
+
+fn profile_handle_press(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    let p = &mut b.profile
+    if b.points.len() > 0 {
+        let ok = pcb.reshape_cut(&mut b.design, p.pick, p.middle, board_shape_endpoint(e))
+        profile_done(e, ok)
+        return
+    }
+    let q = board_point(e)
+    let reach = 8.0 / b.view.zoom as f64
+    var best = reach * reach
+    var chosen = q
+    let cuts = &b.design.map.profile
+    for i in 0..cuts.len() {
+        for middle in [false, true] {
+            let at = if middle { profile_control(cuts[i]) } else { cuts[i].a }
+            let x = at.x - q.x
+            let y = at.y - q.y
+            let dist = x * x + y * y
+            if dist >= best { continue }
+            best = dist
+            p.pick = i
+            p.middle = middle
+            chosen = at
+        }
+    }
+    if p.pick == pv.NO { board_note(e, "Pick a square endpoint or a round control point.")
+        return }
+    b.points.push(chosen).unwrap()
+}

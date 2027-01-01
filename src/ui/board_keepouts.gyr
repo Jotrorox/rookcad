@@ -1,0 +1,107 @@
+use pcb
+use editor as ed
+use editor.{BoardWindow, BoardEditor, TOP}
+use interchange.preview as pv
+use gfx
+use fmt
+
+const KEEP_INK: u32 = 0xEC92C1
+
+fn keepout_button(d: &mut Draw, b: &BoardEditor, r: ed.BoardControl, hot: bool) {
+    let labels: [&[u8]; 5] = ["1  Tracks", "2  Vias", "3  Parts", "4  Pours", "5  Pads"]
+    let index = (r.code - ed.BOARD_KEEP_TRACKS) as usize
+    let x = r.x + 8.0
+    let y = r.y + r.h * 0.5 + 4.0
+    if r.code == ed.BOARD_KEEP_DELETE {
+        text(d, x + 5.0, y, 12.0, "Delete", if hot { BRIGHT } else { RED })
+        return
+    }
+    let on = index < 5 && (b.keep.flags & ((1 as u8) << index as u32)) != 0
+    rect(d, r.x, r.y, r.w, r.h, 4.0, if hot { ACTIVE } else if on { 0x423045 } else { FIELD })
+    if index < 5 {
+        let color = if on { KEEP_INK } else { MUTED }
+        rect(d, x, y - 8.0, 7.0, 7.0, 2.0, color)
+        if !on { rect(d, x + 1.0, y - 7.0, 5.0, 5.0, 1.0, FIELD) }
+        text(d, x + 14.0, y, 12.0, labels[index], if on { BRIGHT } else { FG })
+        return
+    }
+    var name: &[u8] = if b.keep.layers == pv.ALL_COPPER { "All Cu" } else { "Multi" }
+    for i in 0..b.design.map.layers as usize {
+        let layer = pv.layer_at(i as u8, b.design.map.layers)
+        if b.keep.layers == pv.layer_mask(layer) { name = pv.layer_name(layer) }
+    }
+    let label = fmt.text(n = 32, "Tab  {}", name)
+    fitted_label(d, d.mono, 11.5, x, y, r.w - 14.0, fmt.bytes(&label), MINT)
+}
+
+fn keepout_hint(b: &BoardEditor) -> &[u8] {
+    if b.keep.corner != pv.NO { return "Release to place corner    Esc  Cancel" }
+    if b.keep.id != pv.NO { return "Drag a corner to reshape    1–5  Restrictions    Tab  Layer scope    Delete  Remove" }
+    if b.points.len() > 0 { return "Enter  Finish keepout    Backspace  Undo corner    Esc  Cancel" }
+    "Click corners or select a keepout border    1–5  Restrictions    Tab  Active or all layers"
+}
+
+// Short ticks along the inside edge distinguish a keepout from a pour
+// without hiding existing tracks or pads under a solid overlay.
+fn keepout_border(d: &mut Draw, v: pv.Window, z: &pv.Exclusion, ink: u32, selected: bool) -> bool {
+    if gfx.quads(d.r) + 6144 >= gfx.capacity(d.r) { return false }
+    polygon_stroke(d, v, &z.points, ink, true, selected)
+    let n = z.points.len()
+    var area: f64 = 0.0
+    for i in 0..n {
+        let a = z.points[i]
+        let b = z.points[(i + 1) % n]
+        area += a.x * b.y - a.y * b.x
+    }
+    let side: f32 = if area > 0.0 { 1.0 } else { -1.0 }
+    for i in 0..n {
+        let (x, y) = pv.screen(v, z.points[i])
+        let (u, t) = pv.screen(v, z.points[(i + 1) % n])
+        let dx = u - x
+        let dy = t - y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len < 10.0 { continue }
+        let count = (len / 13.0).max(1.0).min(96.0) as usize
+        if gfx.quads(d.r) + count + 6144 >= gfx.capacity(d.r) { return false }
+        for k in 0..count {
+            let at = (k as f32 + 0.5) / count as f32
+            let a = x + at * dx
+            let b = y + at * dy
+            ln(d, a, b, a + (dx - side * dy) * 4.0 / len, b + (dy + side * dx) * 4.0 / len, 1.2, ink)
+        }
+    }
+    true
+}
+
+fn layout_keepouts(d: &mut Draw, e: &BoardWindow) -> bool {
+    let b = &e.layout
+    let v = b.view
+    let drag = b.keep.corner != pv.NO
+    for i in 0..b.design.map.keepouts.len() {
+        let z = &b.design.map.keepouts[i]
+        let selected = b.keep.id == i
+        if selected && drag { continue }
+        let (x, y) = pv.screen(v, pv.xy(z.bounds.x, z.bounds.y))
+        let (u, t) = pv.screen(v, pv.xy(z.bounds.u, z.bounds.v))
+        if x > ed.board_width(e) || u < 0.0 || t < TOP || y > e.h { continue }
+        let color = if selected { BRIGHT } else if (z.layers & pv.layer_mask(b.layer)) != 0 { KEEP_INK } else { 0x855C77 }
+        if !keepout_border(d, v, z, color, selected) { return false }
+    }
+    if b.tool != ed.BOARD_KEEP { return true }
+    let ink = if b.points.len() >= 3 && pcb.polygon_check(&b.points).len() > 0 { RED } else { KEEP_INK }
+    polygon_stroke(d, v, &b.points, ink, drag, true)
+    if !drag && !b.pan && ed.board_inside(e) {
+        let (x, y) = pv.screen(v, ed.board_endpoint(e))
+        let n = b.points.len()
+        if n > 0 {
+            let (u, t) = pv.screen(v, b.points[n - 1])
+            ln(d, u, t, x, y, 1.8, ink)
+            if n >= 2 {
+                let (a, c) = pv.screen(v, b.points[0])
+                closing_guide(d, x, y, a, c, ink)
+            }
+        }
+        board_crosshair(d, x, y, ink)
+    }
+    true
+}

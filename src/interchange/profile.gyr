@@ -1,0 +1,101 @@
+use interchange.preview as pv
+use collections.vec
+use sexpr as sx
+use str
+use handoff
+
+fn profile_point(t: &sx.Tree, k: usize) -> Option<pv.XY> {
+    let v = match vertex_nm(t, k) { Some(p) => p, None => return None }
+    Some(pv.xy(v.x as f64 / 1000000.0, v.y as f64 / 1000000.0))
+}
+
+fn read_profile_object(cuts: &mut [pv.Cut; >..], t: &sx.Tree, k: usize) -> bool {
+    let tag = sx.head(t, k)
+    if cuts.len() >= pv.CUT_LIMIT || !cuts.try_reserve(4) { return false }
+    if str.eq(tag, "gr_poly") {
+        var i = sx.nth(t, sx.child(t, k, "pts"), 1)
+        let first = match profile_point(t, i) { Some(p) => p, None => return false }
+        let start = cuts.len()
+        var prev = first
+        while i != sx.NONE {
+            if !str.eq(sx.head(t, i), "xy") { return false }
+            let point = match profile_point(t, i) { Some(p) => p, None => return false }
+            i = sx.next(t, i)
+            if prev.x == point.x && prev.y == point.y { continue }
+            if cuts.len() >= pv.CUT_LIMIT || !cuts.try_reserve(1) { return false }
+            cuts.push(pv.cut_line(prev, point))
+            prev = point
+        }
+        if prev.x != first.x || prev.y != first.y {
+            if !cuts.try_reserve(1) { return false }
+            cuts.push(pv.cut_line(prev, first))
+        }
+        return cuts.len() - start >= 3
+    }
+    let circle = str.eq(tag, "gr_circle")
+    let a = match profile_point(t, sx.child(t, k, if circle { "center" } else { "start" })) {
+        Some(p) => p, None => return false,
+    }
+    let b = match profile_point(t, sx.child(t, k, "end")) { Some(p) => p, None => return false }
+    if circle { cuts.push(pv.cut_circle(a, b)) }
+    else if str.eq(tag, "gr_arc") {
+        let mid = match profile_point(t, sx.child(t, k, "mid")) { Some(p) => p, None => return false }
+        cuts.push(pv.cut_arc(a, mid, b))
+    } else if str.eq(tag, "gr_rect") {
+        let u = pv.xy(b.x, a.y)
+        let v = pv.xy(a.x, b.y)
+        cuts.push(pv.cut_line(a, u))
+        cuts.push(pv.cut_line(u, b))
+        cuts.push(pv.cut_line(b, v))
+        cuts.push(pv.cut_line(v, a))
+    } else if str.eq(tag, "gr_line") { cuts.push(pv.cut_line(a, b)) }
+    else { return false }
+    true
+}
+
+// Publish only a complete profile. The caller retains a read-only
+// preview of source strokes when the original has gaps or intersections.
+fn map_profile(m: &mut pv.BoardMap, t: &sx.Tree, nodes: &[usize]) -> bool {
+    if m.edges != 0 { return false }
+    if nodes.len() == 0 { return true }
+    var cuts: [pv.Cut; >..] = []
+    for k in nodes { if !read_profile_object(&mut cuts, t, k) { return false } }
+    var lines: [pv.Line; >..] = []
+    if !pv.prepare_profile(&mut cuts, &mut lines, true) ||
+        m.lines.len() + lines.len() > 500000 || !m.lines.try_reserve(lines.len()) ||
+        !vec.try_append(&mut m.profile, &cuts) { return false }
+    for line in &lines {
+        m.lines.push(line)
+        pv.include(&mut m.bounds, line.a, 0.0)
+    }
+    m.edges = lines.len()
+    true
+}
+
+fn outline_bytes(out: &mut [u8; >..], b: &Board, m: &pv.BoardMap, seed: u64) -> bool {
+    if m.profile.len() == 0 || m.edges < 3 { return false }
+    var count: usize = 0
+    for edge in &m.profile {
+        count += 1
+        if !out.try_reserve(320) { return false }
+        if edge.kind == pv.CUT_CIRCLE {
+            out.extend("\n\t(gr_circle (center ")
+            if !pcb_xy(out, edge.mid) { return false }
+        } else {
+            out.extend(if edge.kind == pv.CUT_ARC { "\n\t(gr_arc (start " } else { "\n\t(gr_line (start " })
+            if !pcb_xy(out, edge.a) { return false }
+            if edge.kind == pv.CUT_ARC {
+                out.extend(") (mid ")
+                if !pcb_xy(out, edge.mid) { return false }
+            }
+        }
+        out.extend(") (end ")
+        if !pcb_xy(out, edge.b) { return false }
+        if b.version >= 20221018 { out.extend(") (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\")") }
+        else { out.extend(") (layer \"Edge.Cuts\") (width 0.1)") }
+        if edge.kind == pv.CUT_CIRCLE { out.extend(" (fill no)") }
+        pcb_id(out, b, &handoff.object_uuid(seed, count as u64, 202))
+        out.push(41)
+    }
+    true
+}

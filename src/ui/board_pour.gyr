@@ -1,0 +1,103 @@
+use editor as ed
+use editor.{BoardWindow, BoardEditor}
+use interchange.preview as pv
+use gfx
+use fmt
+
+fn pour_connection(mode: u8) -> &[u8] {
+    match mode {
+        pv.ZONE_SOLID => "Solid",
+        pv.ZONE_THERMAL => "Thermal relief",
+        pv.ZONE_THT => "Thermal on THT",
+        _ => "Isolated",
+    }
+}
+
+fn layout_pour_info(d: &mut Draw, b: &BoardEditor, x: f32) {
+    if b.tool == ed.BOARD_POUR {
+        let hole = b.pour.cutout != pv.NO
+        text(d, x, 266.0, 14.0, if hole { "Zone cutout" } else { "Copper zone" }, BRIGHT)
+        let count = fmt.text(n = 32, "{} corner{}", b.points.len(), if b.points.len() == 1 { "" } else { "s" })
+        mono(d, x + 135.0, 266.0, 11.0, fmt.bytes(&count), MUTED, false)
+        if hole {
+            layout_net_label(d, b, b.net, x, 292.0, 216.0)
+            text(d, x, 315.0, 12.0, "Stay inside the selected zone.", FG)
+            text(d, x, 338.0, 12.0, "Enter  Finish    Esc  Cancel", MUTED)
+        } else {
+            let style = b.pour.defaults
+            let label = fmt.text(n = 80, "{}  ·  {}  ·  Priority {}", if style.hatch { "Hatch" } else { "Fill" },
+                pour_connection(style.connect), style.priority)
+            fitted_label(d, d.face, 12.0, x, 323.0, 216.0, fmt.bytes(&label), FG)
+            mono(d, x, 343.0, 11.0, "Shift+P", MUTED, false)
+        }
+        return
+    }
+    let z = &b.design.zones[b.zone]
+    let hole = b.pour.ring < z.ends.len()
+    if !hole && b.design.zones.len() > 1 {
+        let index = fmt.text(n = 48, "Zone {} / {}", b.zone + 1, b.design.zones.len())
+        fitted_label(d, d.face, 14.0, x, 266.0, 138.0, fmt.bytes(&index), BRIGHT)
+    } else { text(d, x, 266.0, 14.0, if hole { "Zone cutout" } else { "Copper zone" }, BRIGHT) }
+    layout_net_label(d, b, z.net, x, 291.0, 135.0)
+    mono(d, x + 149.0, 291.0, 11.0, pv.layer_name(z.layer), FG, false)
+    let label = fmt.text(n = 80, "{}  ·  {}  ·  Priority {}", if z.style.hatch { "Hatch" } else { "Fill" },
+        pour_connection(z.style.connect), z.style.priority)
+    fitted_label(d, d.face, 12.0, x, 314.0, 216.0, fmt.bytes(&label), FG)
+    mono(d, x, 343.0, 11.0, "Shift+P", MUTED, false)
+}
+
+fn layout_pour_dialog(d: &mut Draw, e: &BoardWindow) {
+    let b = &e.layout
+    let s = &b.pour
+    let v = &s.fields
+    let style = ed.pour_draft(s)
+    let reason = pv.zone_settings_error(style)
+    let p = ed.pour_panel(e)
+    let boxes = ed.pour_boxes(e)
+    let hit = ed.pour_hit(e)
+    let x = p.x + 18.0
+    let w = p.w - 36.0
+    let existing = b.zone < b.design.zones.len()
+    gfx.rect(d.r, 0.0, 0.0, e.w * d.scale, e.h * d.scale, gfx.rgba(SCRIM, 0.54))
+    floating_panel(d, p.x, p.y, p.w, p.h)
+    text(d, x, p.y + 27.0, 16.0, if existing { "Copper zone settings" } else { "New copper zone" }, BRIGHT)
+    let layer = if existing { b.design.zones[b.zone].layer } else { b.layer }
+    mono(d, x, p.y + 48.0, 12.0, pv.layer_name(layer), FG, false)
+    layout_net_label(d, b, if existing { b.design.zones[b.zone].net } else { b.net }, x + 72.0, p.y + 48.0, w - 76.0)
+    let labels: [&[u8]; 10] = ["Priority", "Thermal gap", "Spoke width", "Spoke count", "First spoke angle",
+        "Hatch width", "Hatch gap", "Hatch angle", "Pad connection", "Fill pattern"]
+    for i in 0..labels.len() {
+        let r = boxes[i]
+        let y = r.y + r.h * 0.5
+        let dim = ((i >= 1 && i <= 4) && s.connect != pv.ZONE_THERMAL && s.connect != pv.ZONE_THT) ||
+            ((i >= 5 && i <= 7) && !s.hatch)
+        fitted_label(d, d.face, 13.0, x, y + 4.5, r.x - x - 5.0, labels[i], if dim { MUTED } else { FG })
+        if r.code < ed.POUR_CONNECTION {
+            let unit: &[u8] = if i == 0 || i == 3 { "" } else if i == 4 || i == 7 { "°" } else { "mm" }
+            layout_rule_field(d, v, r, reason.len() != 0 && v.field == i, hit == i, unit)
+        } else {
+            let value = if r.code == ed.POUR_CONNECTION { pour_connection(s.connect) } else if s.hatch { "Hatched" } else { "Solid" }
+            rect(d, r.x, r.y, r.w, r.h, 5.0, if hit == i { ACTIVE } else { FIELD })
+            text(d, r.x + 10.0, y + 4.5, 13.0, value, MINT)
+            text(d, r.x + r.w - 20.0, y + 4.5, 13.0, "›", FG)
+        }
+    }
+    let hint = if v.error.len() > 0 { &v.error[0..v.error.len()] }
+        else if reason.len() > 0 { reason }
+        else if v.field == 0 { "Higher priority wins where zones overlap." }
+        else if v.field == 4 || v.field == 7 { "Positive angles turn counterclockwise from the right." }
+        else if v.field == 3 { "Choose 2 to 8 equally spaced spokes." }
+        else { "PgUp  Pad connection     PgDn  Fill pattern" }
+    fitted_label(d, d.face, 12.0, x, p.y + p.h - 70.0, w, hint,
+        if v.error.len() > 0 || reason.len() > 0 { RED } else { MUTED })
+    rect(d, p.x + 1.0, p.y + p.h - 59.0, p.w - 2.0, 1.0, 0.0, EDGE)
+    for i in labels.len()..boxes.len() {
+        let r = boxes[i]
+        let label: &[u8] = if r.code == ed.POUR_CANCEL { "Cancel" } else if r.code == ed.POUR_CUTOUT { "Add cutout" } else { "Apply" }
+        let primary = r.code == ed.POUR_APPLY && reason.len() == 0 && v.error.len() == 0
+        let color = if primary { if hit == i { 0xAAF4DE } else { MINT } } else if hit == i { ACTIVE } else { HOVER }
+        rect(d, r.x, r.y, r.w, r.h, 5.0, color)
+        draw_run(d.r, d.face, 13.0 * d.scale, (r.x + r.w * 0.5) * d.scale, (r.y + 19.5) * d.scale,
+            label, if primary { PANEL } else if r.code != ed.POUR_CANCEL && (reason.len() > 0 || v.error.len() > 0) { DISABLED } else { FG }, true)
+    }
+}

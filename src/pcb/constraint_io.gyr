@@ -1,0 +1,96 @@
+use interchange.preview as pv
+use collections.map
+use collections.intern
+use encoding.json
+use encoding.json.write.Writer
+
+fn limit_value(row: json.Value, key: &[u8]) -> f64 {
+    let v = json.get(row, key)
+    if !json.exists(v) || json.is_null(v) { return 0.0 }
+    let mm = json.as_f64(v).unwrap_or(-1.0)
+    if mm == 0.0 { return 0.0 }
+    if mm >= 0.000001 && mm <= 40000.0 { rule_mm(mm) } else { -1.0 }
+}
+
+fn read_drilling(rules: json.Value) -> Drilling {
+    Drilling { drill: limit_value(rules, "min_through_hole_diameter"), via: limit_value(rules, "min_via_diameter"),
+        ring: limit_value(rules, "min_via_annular_width"), spacing: limit_value(rules, "min_hole_to_hole"),
+        copper: limit_value(rules, "min_hole_clearance") }
+}
+
+fn write_drilling(w: &mut Writer, rules: json.Value, v: Drilling) {
+    let names: [&[u8]; 5] = ["min_through_hole_diameter", "min_via_diameter", "min_via_annular_width",
+        "min_hole_to_hole", "min_hole_clearance"]
+    let values = [v.drill, v.via, v.ring, v.spacing, v.copper]
+    for i in 0..5 {
+        let key = names[i]
+        if values[i] != 0.0 || json.has(rules, key) { write_mm(w, rules, key, values[i], limit_value(rules, key)) }
+    }
+}
+
+fn read_electrical(row: json.Value) -> Option<Electrical> {
+    if !json.is_object(row) { return None }
+    let e = Electrical { width: limit_value(row, "max_track_width"), min_length: limit_value(row, "min_length"),
+        max_length: limit_value(row, "max_length"), skew: limit_value(row, "max_skew"),
+        vias: limit_value(row, "max_vias") }
+    if invalid_electrical(e) < 5 { return None }
+    Some(e)
+}
+
+// Net names are exact JSON keys. They take part in the same rename pass
+// as KiCad netclass assignments during forward annotation.
+fn import_electrical(d: &mut Design, settings: json.Value, names: &NameIndex) -> bool {
+    let limits = json.get(settings, "rookcad_electrical")
+    if !json.exists(limits) { return true }
+    if !json.is_object(limits) { return false }
+    if json.has(limits, "defaults") {
+        d.electrical = match read_electrical(json.get(limits, "defaults")) { Some(v) => v, None => return false }
+    }
+    let nets = json.get(limits, "nets")
+    if json.exists(nets) && !json.is_object(nets) { return false }
+    var seen = intern.new()
+    var entries = json.iter(nets)
+    while let Some(row) = json.next(&mut entries) {
+        let name = match json.decode<pv.NetName>(json.key(row)) { Ok(v) => v, Err(_) => return false }
+        if name.len() == 0 || intern.lookup(&seen, &name).is_some() { return false }
+        let _ = intern.intern(&mut seen, &name)
+        let e = read_electrical(row)
+        if e.is_none() { return false }
+        if let Some(i) = map.get(names, &name) { d.project.nets[i].electrical = e }
+    }
+    index_mates(d, names)
+    true
+}
+
+fn write_electrical(w: &mut Writer, e: Electrical) {
+    w.begin_object().key("max_track_width").float(e.width).key("min_length").float(e.min_length)
+    w.key("max_length").float(e.max_length).key("max_skew").float(e.skew).key("max_vias").uint(e.vias as u64).end()
+}
+
+fn project_electrical(w: &mut Writer, d: &Design, settings: json.Value) -> bool {
+    let existing = json.get(settings, "rookcad_electrical")
+    if !json.exists(existing) && !has_electrical(d) { return true }
+    w.key("rookcad_electrical").begin_object()
+    if !keep_settings(w, existing, &["defaults", "nets"]) { return false }
+    w.key("defaults")
+    write_electrical(w, d.electrical)
+    w.key("nets").begin_object()
+    // Preserve constraints for nets absent from this layout revision.
+    if json.has(existing, "nets") {
+        var names: NameIndex = []
+        for i in 1..d.map.names.len() { let _ = map.insert(&mut names, &d.map.names[i], i) }
+        var entries = json.iter(json.get(existing, "nets"))
+        while let Some(row) = json.next(&mut entries) {
+            let name = match json.decode<pv.NetName>(json.key(row)) { Ok(v) => v, Err(_) => return false }
+            if map.get(&names, &name).is_none() { w.key(&name).raw(json.raw(row)) }
+        }
+    }
+    for i in 1..d.project.nets.len() {
+        if let Some(e) = d.project.nets[i].electrical {
+            w.key(&d.map.names[i])
+            write_electrical(w, e)
+        }
+    }
+    w.end().end()
+    true
+}

@@ -1,0 +1,270 @@
+use editor as ed
+use interchange.preview as pv
+use pcb
+use win
+use win.{Event, Button, Key}
+use str
+use fmt
+use os.temp
+use os.dir
+use os.path
+
+fn graphic_button(e: &mut ed.BoardWindow, code: u8) {
+    for r in ed.board_draw_controls(e) {
+        if r.code != code { continue }
+        let x = (r.x + 5.0) * e.scale
+        let y = (r.y + 5.0) * e.scale
+        let _ = ed.board_event(e, Event.MouseDown { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS })
+        let _ = ed.board_event(e, Event.MouseUp { button: Button.Left, x: x, y: y, clicks: 1, mods: win.NO_MODS })
+        return
+    }
+    assert(false)
+}
+
+#[test]
+fn layout_board_graphics_drawing_editing_and_history() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let _ = layout_key(&mut e, Key.A)
+    assert(e.layout.tool == ed.BOARD_DRAW)
+    assert(ed.menu_available(ed.PASTE as u32, ed.MENU_GRAPHICS))
+    assert(ed.menu_available(ed.MENU_ALL, ed.MENU_GRAPHICS))
+    graphic_button(&mut e, pv.ART_LINE)
+    let a = pv.xy(107.0, 83.0)
+    let b = pv.xy(110.0, 83.0)
+    layout_click(&mut e, a)
+    assert(!e.layout.design.dirty && ed.board_draw_busy(&e.layout))
+    assert(ed.board_action(&mut e, ed.BOARD_SAVE) == 0)
+    assert(ed.board_action(&mut e, ed.BOARD_FABRICATE) == 0)
+    let _ = ed.board_event(&mut e, Event.Focus(false))
+    assert(e.layout.drawing.item.points.len() == 1 && e.layout.tool == ed.BOARD_DRAW)
+    layout_click(&mut e, b)
+    assert(e.layout.drawing.selected == 0 && e.layout.design.map.graphics.len() == 1)
+    layout_mouse(&mut e, a, true)
+    layout_mouse(&mut e, pv.xy(106.5, 83.0), false)
+    assert(e.layout.design.map.graphics[0].points[0].x == 106.5)
+    layout_mouse(&mut e, pv.xy(108.0, 83.0), true)
+    layout_mouse(&mut e, pv.xy(108.0, 84.0), false)
+    assert(e.layout.design.map.graphics[0].points[1].y == 84.0)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.tool == ed.BOARD_DRAW && e.layout.design.map.graphics[0].points[1].y == 83.0)
+    let _ = layout_key(&mut e, Key.Num6)
+    let _ = ed.board_event(&mut e, Event.Text([b'6']))
+    let _ = ed.board_event(&mut e, Event.Text([b'R', b'E', b'V', b' ', b'A']))
+    let _ = layout_key(&mut e, Key.Return)
+    let _ = layout_key(&mut e, Key.L)
+    let _ = layout_key(&mut e, Key.T)
+    layout_click(&mut e, pv.xy(111.0, 80.0))
+    let label = e.layout.design.map.graphics[1]
+    assert(str.eq(&label.text, "REV A") && label.mirror && label.angle == -90.0 && label.layer == pv.BACK)
+    assert(!pcb.can_undo(&e.layout.design, true))
+    graphic_button(&mut e, ed.DRAW_LABEL)
+    let _ = ed.board_event(&mut e, Event.Text([b'R', b'2']))
+    let _ = layout_key(&mut e, Key.Return)
+    assert(str.eq(&e.layout.design.map.graphics[1].text, "R2"))
+    graphic_button(&mut e, pv.ART_DIM)
+    for p in [a, b, pv.xy(108.0, 85.0)] { layout_click(&mut e, p) }
+    let dim = e.layout.design.map.graphics[2]
+    assert(dim.layer == pv.BODY && dim.offset == 2.0 && str.eq(&pv.dimension_label(&dim).text, "3.00 mm"))
+    layout_mouse(&mut e, pv.xy(108.5, 85.0), true)
+    layout_mouse(&mut e, pv.xy(108.5, 84.25), false)
+    assert(e.layout.design.map.graphics[2].offset == 1.25)
+    layout_mouse(&mut e, b, true)
+    layout_mouse(&mut e, pv.xy(111.0, 83.0), false)
+    assert(str.eq(&pv.dimension_label(&e.layout.design.map.graphics[2]).text, "4.00 mm"))
+    graphic_button(&mut e, ed.DRAW_LOGO)
+    layout_click(&mut e, pv.xy(115.0, 82.0))
+    layout_click(&mut e, pv.xy(118.0, 85.0))
+    assert(e.layout.design.map.graphics[3].points.len() == 20 && e.layout.design.map.graphics[3].solid)
+    graphic_button(&mut e, ed.DRAW_COPY)
+    assert(e.layout.design.map.graphics.len() == 5 && e.layout.design.map.graphics[4].points[0].x == 115.5)
+    let _ = layout_key(&mut e, Key.Delete)
+    assert(e.layout.design.map.graphics[4].removed)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(!e.layout.design.map.graphics[4].removed)
+    graphic_button(&mut e, ed.DRAW_DONE)
+    assert(e.layout.tool == ed.BOARD_MOVE && e.layout.checks.air.len() == 3)
+}
+
+#[test]
+fn layout_svg_polygon_logo_rejects_malformed_or_ambiguous_shapes() {
+    let points = ed.logo_polygon("<svg><polygon points=\"5,2 15,0 12,10 5,2\"/></svg>")
+    assert(points.len() == 3 && points[0].x == 0.0 && points[1].x == 1.0 && points[2].y == 1.0)
+    let square = ed.logo_polygon("<path d='M1,1 h8 v7 h-8 z'/>")
+    assert(square.len() == 4 && square[2].x == 1.0 && square[2].y == 1.0)
+    let mark = ed.logo_polygon("<svg viewBox='0 0 40 20'><path d='M0,10 Q10,-8 20,10 C15,18 5,18 0,10 Z'/></svg>")
+    assert(mark.len() == 20 && mark[4].y == 0.0 && mark[14].y == 1.0)
+    assert(ed.logo_polygon("<path d='M0,0 L1,0 L1,1'/>").len() == 3)
+    assert(ed.logo_polygon("<polygon transform='scale(2)' points='0,0 2,1 1,0'/>").len() == 3)
+    for value in [ "<path d='M1,1h3v3z M9,9h2v2z'/>", "<path d='M1,1 L2,4'/>", "<polygon points='0 0 1 1 2'/>",
+        "<polygon points='0,0 5,5 5,0 0,5'/>",
+        "<polygon points='0,0 2,1 1,0'/><polygon points='1,1 2,1 1,0'/>"] {
+        assert(ed.logo_polygon(value).len() == 0)
+    }
+}
+
+#[test]
+fn layout_board_graphics_closed_shapes_arc_and_locked_copy() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let _ = layout_key(&mut e, Key.A)
+    let p = pv.xy(107.0, 80.0)
+    let q = pv.xy(110.0, 82.0)
+    let r = pv.xy(107.0, 82.0)
+    let _ = layout_key(&mut e, Key.Num3)
+    graphic_button(&mut e, ed.DRAW_FILL)
+    layout_click(&mut e, p)
+    layout_click(&mut e, q)
+    assert(e.layout.design.map.graphics[0].solid && e.layout.design.map.graphics[0].kind == pv.ART_RECT)
+    let _ = layout_key(&mut e, Key.Num4)
+    layout_click(&mut e, p)
+    layout_click(&mut e, r)
+    let _ = layout_key(&mut e, Key.T)
+    let circle = &e.layout.design.map.graphics[1]
+    assert(circle.kind == pv.ART_CIRCLE && circle.points[0].x == p.x && circle.points[0].y == p.y)
+    assert(circle.points[1].x == 105.0 && circle.points[1].y == 80.0)
+    let _ = layout_key(&mut e, Key.Num5)
+    layout_click(&mut e, p)
+    layout_click(&mut e, q)
+    let _ = layout_key(&mut e, Key.Backspace)
+    assert(e.layout.drawing.item.points.len() == 1)
+    layout_click(&mut e, r)
+    layout_click(&mut e, q)
+    let _ = layout_key(&mut e, Key.Return)
+    assert(e.layout.design.map.graphics[2].kind == pv.ART_POLY)
+    let _ = layout_key(&mut e, Key.Num8)
+    for at in [p, r, q] { layout_click(&mut e, at) }
+    assert(e.layout.design.map.graphics[3].kind == pv.ART_ARC)
+    let _ = layout_key(&mut e, Key.Escape)
+    e.layout.design.map.graphics[3].fixed = true
+    layout_click(&mut e, r)
+    assert(e.layout.drawing.selected == 3 && e.layout.drawing.item.fixed)
+    let _ = layout_key(&mut e, Key.Delete)
+    assert(!e.layout.design.map.graphics[3].removed)
+    graphic_button(&mut e, ed.DRAW_COPY)
+    assert(e.layout.drawing.selected == 4 && !e.layout.design.map.graphics[4].fixed)
+}
+
+fn logo_ink(faces: &[pv.LogoFace], x: f64, y: f64) -> bool {
+    for face in faces { if pcb.polygon_contains(&face, pv.xy(x, y)) { return true } }
+    false
+}
+
+#[test]
+fn layout_svg_fill_resolves_winding_holes_overlapping_shapes_and_self_crossings() {
+    var faces: [pv.LogoFace; >..<] = []
+    assert(ed.logo_fill("<path d='M0 0H10V10H0Z M2 2H8V8H2Z'/>", &mut faces).is_some())
+    assert(logo_ink(&faces, 0.5, 0.5))
+    assert(ed.logo_fill("<path fill-rule='evenodd' d='M0 0H10V10H0Z M2 2H8V8H2Z'/>", &mut faces).is_some())
+    assert(!logo_ink(&faces, 0.5, 0.5) && logo_ink(&faces, 0.1, 0.5))
+    assert(ed.logo_fill("<path d='M0 0H10V10H0Z M2 2V8H8V2Z'/>", &mut faces).is_some())
+    assert(!logo_ink(&faces, 0.5, 0.5))
+    assert(ed.logo_fill("<path d='M0 0L10 10H0L10 0Z'/>", &mut faces).is_some())
+    assert(logo_ink(&faces, 0.5, 0.3) && logo_ink(&faces, 0.5, 0.7) && !logo_ink(&faces, 0.1, 0.5))
+    assert(ed.logo_fill("<svg><g transform='translate(2 5)'><rect width='6' height='6'/><g transform='translate(4 4)'><circle cx='3' cy='3' r='3'/></g></g></svg>", &mut faces).is_some())
+    assert(logo_ink(&faces, 0.1, 0.1) && logo_ink(&faces, 0.55, 0.55) && logo_ink(&faces, 0.8, 0.7))
+    assert(!logo_ink(&faces, 0.8, 0.2) && !logo_ink(&faces, 0.1, 0.8))
+    assert(ed.logo_fill("<path fill-rule='evenodd' d='M0 0H10V10H0Z M0 0H10V10H0Z'/>", &mut faces).is_none())
+    assert(faces.len() == 0)
+}
+
+#[test]
+fn layout_compound_svg_logo_group_move_resize_rotate_history_and_exchange() {
+    var e = ed.board_window()
+    load_layout(&mut e)
+    let _ = layout_key(&mut e, Key.A)
+    assert(ed.board_import_logo(&mut e, "<svg><path fill-rule='evenodd' d='M0 0H10V10H0Z M2 2H8V8H2Z M4 4H6V6H4Z'/><rect x='11' width='1' height='10'/></svg>"))
+    let count = e.layout.logo_faces.len()
+    assert(count > 3 && !e.layout.design.dirty)
+    assert(!ed.board_import_logo(&mut e, "<path d='bad'/>") && e.layout.logo_faces.len() == count)
+    let a = pv.xy(106.0, 72.0)
+    let b = pv.xy(118.0, 82.0)
+    layout_click(&mut e, a)
+    layout_click(&mut e, b)
+    assert(e.layout.design.map.graphics.len() == count && e.layout.drawing.selected == 0)
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.map.graphics.len() == 0 && !e.layout.design.dirty)
+    let _ = layout_key(&mut e, Key.Y, true)
+    assert(e.layout.design.map.graphics.len() == count)
+    layout_click(&mut e, pv.xy(109.0, 75.0))
+    assert(e.layout.drawing.selected == pv.NO)
+    layout_click(&mut e, pv.xy(111.0, 77.0))
+    assert(e.layout.drawing.selected == 0)
+    layout_mouse(&mut e, pv.xy(117.5, 75.0), true)
+    layout_mouse(&mut e, pv.xy(118.5, 75.0), false)
+    assert(e.layout.drawing.item.points[0].x == 107.0)
+    layout_mouse(&mut e, pv.xy(119.0, 82.0), true)
+    layout_mouse(&mut e, pv.xy(119.0, 80.0), false)
+    assert(e.layout.drawing.item.points[2].y == 80.0)
+    let _ = layout_key(&mut e, Key.T)
+    assert(e.layout.drawing.item.points[2].x == 117.0 && e.layout.drawing.item.points[2].y == 82.0)
+    graphic_button(&mut e, ed.DRAW_LAYER)
+    for face in &e.layout.design.map.graphics { assert(face.layer == pv.BACK && face.width == 0.0 && face.logo == 0) }
+    graphic_button(&mut e, ed.DRAW_COPY)
+    assert(e.layout.design.map.graphics.len() == count * 2 && e.layout.drawing.selected == count)
+    let _ = layout_key(&mut e, Key.Delete)
+    for i in count..count*2 { assert(e.layout.design.map.graphics[i].removed) }
+    let _ = layout_key(&mut e, Key.Z, true)
+    for i in count..count*2 { assert(!e.layout.design.map.graphics[i].removed) }
+    let _ = layout_key(&mut e, Key.Z, true)
+    assert(e.layout.design.map.graphics.len() == count)
+
+    var dirpath: [u8; >..] = []
+    temp.create_dir("rook-logo-", &mut dirpath).unwrap()
+    var native: [u8; >..] = []
+    var copy: [u8; >..] = []
+    var clean: [u8; >..] = []
+    path.join(&mut native, &dirpath, "logo.rookpcb")
+    path.join(&mut copy, &dirpath, "logo.kicad_pcb")
+    path.join(&mut clean, &dirpath, "clean.rookpcb")
+    let d = &mut e.layout.design
+    assert(pcb.save(d, &native) && pcb.load(d, &native))
+    assert(d.map.graphics.len() == count && d.map.graphics[0].logo == 0)
+    assert(pcb.save_copy(d, &copy) && pcb.load(d, &copy))
+    for i in 0..count {
+        let g = &d.map.graphics[i]
+        assert(g.logo == 0 && g.owner != pv.NO && !g.fixed && g.layer == pv.BACK)
+        assert(g.next_face == if i + 1 < count { i + 1 } else { pv.NO })
+    }
+    assert(!pcb.set_graphic(d, 1, d.map.graphics[1]))
+    assert(pcb.remove_graphic(d, 1))
+    for g in &d.map.graphics { assert(g.removed) }
+    assert(pcb.save_copy(d, &clean) && pcb.load(d, &clean))
+    assert(d.map.graphics.len() == 0 && !str.contains(pcb.board_bytes(d), "RookCAD Logo"))
+    dir.remove_all(&dirpath).unwrap()
+}
+
+#[test]
+fn layout_large_svg_uses_active_edges_and_preserves_every_island() {
+    // All 65,536 edges are at distinct vertical bands. Comparing every
+    // pair or rescanning all edges on every row would be quadratic.
+    var svg: [u8; >..] = []
+    svg.extend("<svg>")
+    for i in 0..16384 {
+        var line: [u8; 80] = undefined
+        let n = fmt.write(&mut line, "<path d='M0 {}h1v1h-1z'/>", i * 2).unwrap()
+        svg.extend(&line[0..n])
+    }
+    svg.extend("</svg>")
+    var faces: [pv.LogoFace; >..<] = []
+    assert(ed.native_logo_fill(&svg, &mut faces).is_some() && faces.len() == 16384)
+    assert(faces[0][0].y == 0.0 && faces[16383][2].y == 1.0)
+    assert(logo_ink(&faces, 0.5, 0.5 / 32767.0) && !logo_ink(&faces, 0.5, 1.5 / 32767.0))
+}
+
+#[test]
+fn layout_svg_multiple_intersections_within_one_band_are_all_resolved() {
+    // Both paths cross themselves inside the same band. Their diagonals
+    // also cross each other so processing only the first crossing fails.
+    var faces: [pv.LogoFace; >..<] = []
+    assert(ed.native_logo_fill("<svg><path d='M0 0L10 10H0L10 0Z'/><path d='M3 0L13 10H3L13 0Z'/></svg>", &mut faces).is_some())
+    for y in 0..20 {
+        for x in 0..26 {
+            let tx = x as f64 * 0.5 + 0.25
+            let ty = y as f64 * 0.5 + 0.125
+            let half = (ty - 5.0).abs()
+            let ink = (tx - 5.0).abs() < half || (tx - 8.0).abs() < half
+            assert(logo_ink(&faces, tx / 13.0, ty / 10.0) == ink)
+        }
+    }
+}

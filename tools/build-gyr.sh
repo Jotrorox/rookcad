@@ -1,9 +1,12 @@
 #!/bin/sh
-# Build the stock Gyr sources with the local analysis patch for desktop apps.
-# All changes live under .gyr/. The source checkout is only read.
+# With no argument, prepare the same pinned compiler used by tools/build.sh.
+# An explicit source path keeps the old workflow for testing local Gyr edits.
 set -eu
 cd "$(dirname "$0")/.."
-src=${1:-${GYR_SOURCE:-../gyr}}
+if [ "$#" -eq 0 ]; then
+    exec tools/gyr --bootstrap-only
+fi
+src=$1
 if [ ! -f "$src/src/stacks.c" ] || [ ! -f "$src/meson.build" ]; then
     echo "Usage: tools/build-gyr.sh /path/to/gyr-source" >&2
     exit 2

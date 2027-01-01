@@ -1,0 +1,136 @@
+use collections.map
+use interchange.preview as pv
+
+// Recover topology from linked triangle models. Each corner is welded
+// at the output precision, then neighbouring faces are wound consistently
+// before deciding whether a connected shell can be exported as a solid.
+struct MeshKey { x: i64, y: i64, z: i64 }
+struct MeshSide { face: usize, side: usize }
+struct MeshTriangle {
+    vertex: [usize; 3], edge: [usize; 3], forward: [bool; 3],
+    neighbour: [usize; 3], reverse_neighbour: [bool; 3], seen: bool, flip: bool,
+}
+struct MeshShell { id: usize, closed: bool }
+
+fn step_mesh_vertex(w: &mut StepFile, table: &mut [map.Slot<MeshKey, usize>; >..],
+    points: &mut [StepVertex; >..], p: Point) -> usize {
+    let k = MeshKey { x: (p.x * 1000000000.0).round() as i64, y: (p.y * 1000000000.0).round() as i64,
+        z: (p.z * 1000000000.0).round() as i64 }
+    if let Some(id) = map.get(table, k) { return id }
+    let id = points.len()
+    let _ = map.insert(table, k, id)
+    points.push(step_vertex(w, p))
+    id
+}
+
+fn step_mesh_face(w: &mut StepFile, face: MeshTriangle, points: &[StepVertex], invert: bool) -> usize {
+    let flip = face.flip != invert
+    let a = points[face.vertex[0]]
+    let x = sub(points[face.vertex[if flip { 2 } else { 1 }]].at, a.at)
+    let y = sub(points[face.vertex[if flip { 1 } else { 2 }]].at, a.at)
+    let n = step_direction(w, cross(x, y))
+    let u = step_direction(w, x)
+    let axes = item(w, "AXIS2_PLACEMENT_3D('',#{},#{},#{})", a.location, n, u)
+    let surface = item(w, "PLANE('',#{})", axes)
+    var edges: [usize; ..3] = []
+    for i in 0..3 {
+        let j: usize = if flip { 2 - i } else { i }
+        edges.push(oriented(w, face.edge[j], face.forward[j] != flip)).unwrap()
+    }
+    let bound = step_wire(w, &edges, true)
+    item(w, "ADVANCED_FACE('',(#{}),#{},.T.)", bound, surface)
+}
+
+fn step_mesh_shell(w: &mut StepFile, triangles: &mut [MeshTriangle], points: &[StepVertex], first: usize) -> MeshShell {
+    var order: [usize; >..] = []
+    order.push(first)
+    triangles[first].seen = true
+    let origin = points[triangles[first].vertex[0]].at
+    var closed = true
+    var volume: f64 = 0.0
+    var i: usize = 0
+    while i < order.len() {
+        let face = triangles[order[i]]
+        let a = sub(points[face.vertex[0]].at, origin)
+        let b = sub(points[face.vertex[1]].at, origin)
+        let c = sub(points[face.vertex[2]].at, origin)
+        let v = dot(a, cross(b, c))
+        volume += if face.flip { -v } else { v }
+        for j in 0..3 {
+            let other = face.neighbour[j]
+            if other == pv.NO { closed = false
+                continue }
+            let flip = face.flip != face.reverse_neighbour[j]
+            if triangles[other].seen {
+                if triangles[other].flip != flip { closed = false }
+            } else {
+                triangles[other].seen = true
+                triangles[other].flip = flip
+                order.push(other)
+            }
+        }
+        i += 1
+    }
+    closed = closed && volume.abs() > 0.000000000001
+    var faces: [usize; >..] = []
+    for index in &order {
+        if w.failed { break }
+        faces.push(step_mesh_face(w, triangles[index], points, closed && volume < 0.0))
+    }
+    let id = step_list(w, if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }, &faces)
+    MeshShell { id: id, closed: closed }
+}
+
+fn step_mesh(w: &mut StepFile, faces: &[Face], frame: Axes, geometry: &mut [usize; >..]) -> &[u8] {
+    var vertices: [map.Slot<MeshKey, usize>; >..] = []
+    var sides: [map.Slot<(usize, usize), MeshSide>; >..] = []
+    var points: [StepVertex; >..] = []
+    var triangles: [MeshTriangle; >..] = []
+    for t in faces {
+        if w.failed { break }
+        var face = MeshTriangle { vertex: [0; 3], edge: [0; 3], forward: [false; 3], neighbour: [pv.NO; 3],
+            reverse_neighbour: [false; 3], seen: false, flip: false }
+        let coords = [t.a, t.b, t.c]
+        for j in 0..3 { face.vertex[j] = step_mesh_vertex(w, &mut vertices, &mut points, step_xyz(step_local(frame, coords[j]))) }
+        for j in 0..3 {
+            let a = face.vertex[j]
+            let b = face.vertex[(j + 1) % 3]
+            if a == b { w.failed = true
+                break }
+            let key = (a.min(b), a.max(b))
+            face.forward[j] = a < b
+            if let Some(other) = map.get(&sides, key) {
+                let neighbour = &mut triangles[other.face]
+                if neighbour.neighbour[other.side] == pv.NO {
+                    let reverse = face.forward[j] == neighbour.forward[other.side]
+                    face.neighbour[j] = other.face
+                    face.reverse_neighbour[j] = reverse
+                    neighbour.neighbour[other.side] = triangles.len()
+                    neighbour.reverse_neighbour[other.side] = reverse
+                    face.edge[j] = neighbour.edge[other.side]
+                    continue
+                }
+            }
+            // Split a non-manifold edge into separate shell boundaries.
+            let _ = map.insert(&mut sides, key, MeshSide { face: triangles.len(), side: j })
+            face.edge[j] = step_straight(w, points[a.min(b)], points[a.max(b)])
+        }
+        triangles.push(face)
+    }
+    var shells: [MeshShell; >..] = []
+    var closed = true
+    for i in 0..triangles.len() {
+        if w.failed { break }
+        if triangles[i].seen { continue }
+        let shell = step_mesh_shell(w, &mut triangles, &points, i)
+        shells.push(shell)
+        closed = closed && shell.closed
+    }
+    for shell in &shells {
+        let body = if closed { item(w, "MANIFOLD_SOLID_BREP('',#{})", shell.id) }
+            else { item(w, "SHELL_BASED_SURFACE_MODEL('',(#{}))", shell.id) }
+        step_style(w, body, MODEL)
+        geometry.push(body)
+    }
+    if closed { "ADVANCED_BREP_SHAPE_REPRESENTATION" } else { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" }
+}

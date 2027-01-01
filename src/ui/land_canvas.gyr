@@ -1,0 +1,115 @@
+use editor as ed
+use editor.{Editor, LandItem, LD_TOP, LD_SIDE, FOOT}
+use interchange as ix
+use interchange.preview as pv
+use footprints as fp
+use gfx
+
+fn land_outline(d: &mut Draw, v: PadView, item: &LandItem, color: u32) {
+    let x = pad_x(v, item.pad.x)
+    let y = pad_y(v, item.pad.y)
+    let u = pad_x(v, item.end.x)
+    let t = pad_y(v, item.end.y)
+    let w = (item.pad.width as f32 * v.scale).max(0.8)
+    if item.kind == ed.LD_LINE { ln(d, x, y, u, t, w, color) }
+    else if item.kind == ed.LD_CIRCLE {
+        let r = ((u - x) * (u - x) + (t - y) * (t - y)).sqrt()
+        gfx.ring(d.r, x * d.scale, y * d.scale, (r + w * 0.5) * d.scale, w * d.scale, gfx.rgb(color))
+    } else {
+        ln(d, x, y, u, y, w, color)
+        ln(d, u, y, u, t, w, color)
+        ln(d, u, t, x, t, w, color)
+        ln(d, x, t, x, y, w, color)
+    }
+}
+
+fn land_draw_item(d: &mut Draw, v: PadView, item: &LandItem, layer: u8, selected: bool, preview: bool) {
+    let accent = if preview { BLUE_HOVER } else { MINT }
+    if !ed.land_pad(item) {
+        land_outline(d, v, item, if selected || preview { accent } else { pad_ink(item.layer) })
+        return
+    }
+    let p = ed.land_visible_pad(item, layer)
+    let color = if selected || preview { accent } else if item.kind == ed.LD_HOLE { MUTED }
+        else if p.back { FP_BACK } else { FP_COPPER }
+    if p.shape == fp.CUSTOM && item.polygon.len() <= 64 {
+        // The native fill suppresses antialiasing on internal triangle seams.
+        var points: [(f32, f32); ..64] = []
+        for q in &item.polygon {
+            let a = ed.land_world(&p, q)
+            points.push((pad_x(v, a.x) * d.scale, pad_y(v, a.y) * d.scale)).unwrap()
+        }
+        gfx.poly(d.r, &points, gfx.rgb(color))
+    } else if p.shape == fp.CUSTOM {
+        var triangles: [[pv.XY; 3]; ..126] = []
+        if ix.triangulate_pad(&item.polygon, &mut triangles) {
+            for triangle in &triangles {
+                let a = ed.land_world(&p, triangle[0])
+                let b = ed.land_world(&p, triangle[1])
+                let c = ed.land_world(&p, triangle[2])
+                gfx.triangle(d.r, pad_x(v, a.x) * d.scale, pad_y(v, a.y) * d.scale,
+                    pad_x(v, b.x) * d.scale, pad_y(v, b.y) * d.scale,
+                    pad_x(v, c.x) * d.scale, pad_y(v, c.y) * d.scale, gfx.rgb(color))
+            }
+        }
+    }
+    pad_shape(d, v, &p, color)
+    pad_number(d, v, &p)
+}
+
+fn land_canvas(d: &mut Draw, e: &Editor) -> bool {
+    let s = &e.land
+    let w = (e.w - LD_SIDE).max(1.0)
+    let h = (e.h - LD_TOP - FOOT).max(1.0)
+    let v = PadView { x: w * 0.5 + s.ox as f32, y: LD_TOP + h * 0.5 + s.oy as f32, scale: s.zoom as f32,
+        left: 0.0, top: LD_TOP, w: w, h: h }
+    design_clip(d, 0.0, LD_TOP, w, h)
+    var spacing = ed.LD_GRIDS[s.grid] as f32 * v.scale
+    while spacing < 10.0 || w * h > 20000.0 * spacing * spacing { spacing *= 2.0 }
+    let x0 = v.x - (v.x / spacing).floor() * spacing
+    let y0 = v.y + ((LD_TOP - v.y) / spacing).ceil() * spacing
+    ln(d, 0.0, v.y, w, v.y, 1.0, EDGE)
+    ln(d, v.x, LD_TOP, v.x, LD_TOP + h, 1.0, EDGE)
+    for i in 0..(w / spacing) as usize + 1 {
+        for j in 0..(h / spacing) as usize + 1 {
+            gfx.circle(d.r, (x0 + i as f32 * spacing) * d.scale, (y0 + j as f32 * spacing) * d.scale, d.scale, gfx.rgb(FRAME))
+        }
+    }
+    ln(d, v.x - 7.0, v.y, v.x + 7.0, v.y, 1.0, MUTED)
+    ln(d, v.x, v.y - 7.0, v.x, v.y + 7.0, 1.0, MUTED)
+    var ok = true
+    let inside = ed.land_canvas(e)
+    for i in 0..s.items.len() {
+        let item = &s.items[i]
+        if item.kind == 0 || (i == s.selected && s.drag && inside) { continue }
+        if gfx.quads(d.r) + 6000 >= gfx.capacity(d.r) { ok = false
+            break }
+        land_draw_item(d, v, item, s.face, i == s.selected, false)
+    }
+    let q = ed.land_point(e)
+    let x = pad_x(v, q.x)
+    let y = pad_y(v, q.y)
+    if s.tool == ed.LD_POLY {
+        var px = x
+        var py = y
+        for j in 0..s.points.len() {
+            let at = s.points[s.points.len() - j - 1]
+            let a = pad_x(v, at.x)
+            let b = pad_y(v, at.y)
+            if inside || j > 0 { ln(d, a, b, px, py, 1.6, BLUE_HOVER) }
+            rect(d, a - 3.0, b - 3.0, 6.0, 6.0, 1.0, BLUE_HOVER)
+            px = a
+            py = b
+        }
+        if s.points.len() >= 2 && inside { closing_guide(d, x, y, px, py, BLUE) }
+    } else if inside && (s.drag || s.points.len() != 0 || (s.tool >= ed.LD_SMD && s.tool <= ed.LD_HOLE)) {
+        let item = ed.land_preview(s, q)
+        land_draw_item(d, v, &item, s.face, false, true)
+    }
+    if inside && s.tool != ed.LD_SELECT {
+        ln(d, x - 8.0, y, x + 8.0, y, 1.0, FG)
+        ln(d, x, y - 8.0, x, y + 8.0, 1.0, FG)
+    }
+    gfx.pop_clip(d.r)
+    ok
+}

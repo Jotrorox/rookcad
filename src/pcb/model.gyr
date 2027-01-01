@@ -9,17 +9,23 @@ use circuit as c
 enum Step {
     Route { first: usize, count: usize, holes: usize, added: usize, start: usize, end: usize, motion: Motion },
     NetRules { net: usize, before: Option<pv.Rules>, after: Option<pv.Rules> },
+    DrillingRules { before: Drilling, after: Drilling },
+    ElectricalRules { net: usize, before: Option<Electrical>, after: Option<Electrical> },
     Rules { before: pv.Rules, after: pv.Rules },
     Stack { before: u8, after: u8, old_mm: f64, new_mm: f64 },
     ImpedanceChange { before: Impedance, after: Impedance },
-    Outline(usize),
+    Outline(OutlineEdit),
+    Graphic(usize),
+    Keepout(usize),
     Pour(usize),
 }
 
-struct OutlineEdit { before: [pv.Line; ..128], after: [pv.Line; ..128] }
 struct PourEdit { index: usize, before: Option<pv.Zone>, after: Option<pv.Zone> }
 
 pub struct Design {
+    exclusions: [KeepoutEdit; >..<],
+    pub drilling: Drilling, pub electrical: Electrical,
+    artwork: [GraphicEdit; >..<], logo_edits: [LogoEdit; >..<],
     pub map: pv.BoardMap, pub tracks: [pv.Line; >..<], pub path: [u8; ..2048],
     pub error: [u8; ..256], pub dirty: bool, pub rules: pv.Rules,
     file_stamp: u64, pub impedance: Impedance, check_epoch: u64, previous_step: usize,
@@ -27,15 +33,16 @@ pub struct Design {
     source: [u8; >..<], history: [Step; >..<], cursor: usize, saved: usize,
     segments: [pv.Line; >..<], vias: [pv.Contact; >..<], original_pads: usize,
     project: RuleProject, patches: [TrackPatch; >..<], moves: [Motion; >..<],
-    outlines: [OutlineEdit; >..<], pours: [PourEdit; >..<],
+    cuts: [pv.Cut; >..<], pours: [PourEdit; >..<],
 }
 
 pub fn design() -> Design {
-    Design { map: pv.empty(), tracks: [], path: [], error: [], dirty: false,
+    Design { exclusions: [], artwork: [], logo_edits: [], map: pv.empty(), tracks: [], path: [], error: [], dirty: false,
         rules: pv.default_rules(), zones: [], editable: true, original_pads: 0,
+        drilling: NO_DRILLING, electrical: NO_ELECTRICAL,
         file_stamp: 0, impedance: default_impedance(), check_epoch: 0, previous_step: pv.NO,
         project: empty_project(), patches: [], moves: [],
-        source: [], history: [], segments: [], vias: [], outlines: [], pours: [], cursor: 0, saved: 0 }
+        source: [], history: [], segments: [], vias: [], cuts: [], pours: [], cursor: 0, saved: 0 }
 }
 
 pub fn board_bytes(d: &Design) -> &[u8] { &d.source }
@@ -80,17 +87,21 @@ pub fn load(d: &mut Design, path: &[u8]) -> bool {
     d.project.wrote_pro = false
     d.project.wrote_dru = false
     d.rules = next.rules
+    d.drilling = next.drilling
+    d.electrical = next.electrical
     d.editable = next.editable
     d.impedance = next.impedance
     d.file_stamp = next.file_stamp
     d.check_epoch += 1
     d.previous_step = pv.NO
-    if d.editable && d.map.edges > 0 && outline_points(&d.map).len() == 0 { d.editable = false }
     d.original_pads = d.map.pads.len()
     d.vias.clear()
     d.patches.clear()
     d.moves.clear()
-    d.outlines.clear()
+    d.cuts.clear()
+    d.artwork.clear()
+    d.logo_edits.clear()
+    d.exclusions.clear()
     d.pours.clear()
     d.tracks.clear()
     d.history.clear()
@@ -202,7 +213,9 @@ fn extent(d: &mut Design) {
         pv.include(&mut box, line.a, 0.0)
         pv.include(&mut box, line.b, 0.0)
     }
+    for area in &d.map.keepouts { for p in &area.points { pv.include(&mut box, p, 0.0) } }
     for zone in &d.zones { for p in &zone.points { pv.include(&mut box, p, 0.0) } }
+    for g in &d.map.graphics { pv.include_graphic(&mut box, &g) }
     // A blank KiCad board still needs a usable view to start its outline.
     if box.x > box.u { box = pv.Bounds { x: 80.0, y: 60.0, u: 120.0, v: 90.0 } }
     d.map.bounds = box
@@ -225,7 +238,13 @@ fn branch(d: &mut Design) {
                 vec.truncate(&mut d.patches, start)
                 if let Motion.Batch { first, .. } = motion { vec.truncate(&mut d.moves, first) }
             }
-            Step.Outline(_) => { let _ = d.outlines.pop() }
+            Step.Outline(edit) => { vec.truncate(&mut d.cuts, edit.first) }
+            Step.Graphic(first) => {
+                let start = d.artwork[first].start
+                if start != pv.NO { vec.truncate(&mut d.logo_edits, start) }
+                vec.truncate(&mut d.artwork, first)
+            }
+            Step.Keepout(_) => { let _ = d.exclusions.pop() }
             Step.Pour(_) => { let _ = d.pours.pop() }
             _ => {}
         }
@@ -258,7 +277,7 @@ pub fn via(d: &Design, at: pv.XY, net: usize) -> pv.Contact {
     let rules = net_rules(d, net)
     let w = rules.via_size
     let hole = rules.via_drill
-    pv.Contact { foot: pv.NO, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
+    pv.Contact { land: pv.plain_land(), npth: false, foot: pv.NO, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
         at: q, anchor: q, back: false, width: w, height: w, angle: 0.0, radius: w * 0.5,
         start_layer: pv.FRONT, end_layer: pv.BACK, drill_x: hole, drill_y: hole }
 }
@@ -309,6 +328,10 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
         }
         Step.ImpedanceChange { before, after } => { d.impedance = if redo { after } else { before } }
         Step.NetRules { net, before, after } => { d.project.nets[net].custom = if redo { after } else { before } }
+        Step.DrillingRules { before, after } => { d.drilling = if redo { after } else { before } }
+        Step.ElectricalRules { net, before, after } => {
+            apply_electrical(d, net, if redo { after } else { before })
+        }
         Step.Rules { before, after } => { d.rules = if redo { after } else { before } }
         Step.Route { first, count, holes, added, start, end, motion } => {
             if redo {
@@ -325,11 +348,18 @@ pub fn undo(d: &mut Design, redo: bool) -> bool {
                 set_track(d, p.id, if redo { p.after } else { p.before })
             }
         }
-        Step.Outline(i) => {
-            let edit = d.outlines[i]
-            if !replace_outline(&mut d.map, if redo { &edit.after } else { &edit.before }) {
+        Step.Outline(edit) => {
+            let start = if redo { edit.split } else { edit.first }
+            let end = if redo { edit.end } else { edit.split }
+            if !restore_profile(d, start, end) {
                 return board_error(d, "Cannot restore outline")
             }
+        }
+        Step.Graphic(i) => {
+            if !restore_graphics(d, i, redo) { return board_error(d, "Cannot restore artwork") }
+        }
+        Step.Keepout(i) => {
+            if !apply_keepout(&mut d.map.keepouts, &d.exclusions[i], redo) { return board_error(d, "Cannot restore keepout") }
         }
         Step.Pour(i) => {
             let edit = d.pours[i]

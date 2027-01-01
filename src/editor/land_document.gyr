@@ -1,0 +1,346 @@
+use footprints as fp
+use interchange.preview as pv
+use sexpr as sx
+use fmt
+use fmt.{Writer, add_str}
+use str
+use os.file
+use os.dir
+use os.path as fs_path
+use storage
+use storage.documents
+
+#[format]
+fn land_emit(w: &mut Writer, body: fn(&mut Writer)) { body(w) }
+
+pub fn land_layer_name(layer: u8) -> &[u8] {
+    match layer { fp.SILK => "F.SilkS", fp.FAB => "F.Fab", fp.COURTYARD => "F.CrtYd", _ => "" }
+}
+
+pub fn land_shape_name(shape: u8) -> &[u8] {
+    match shape {
+        fp.RECT => "rect", fp.CIRCLE => "circle", fp.OVAL => "oval",
+        fp.ROUNDRECT => "roundrect", fp.CUSTOM => "custom", _ => "",
+    }
+}
+
+fn land_write_face(w: &mut Writer, face: LandFace, layer: &[u8]) {
+    if face.shape == 0 { return }
+    land_emit(w, " (layer \"{}\" (shape {}) (size {:.6} {:.6})", layer, land_shape_name(face.shape), face.w, face.h)
+    if face.shape == fp.ROUNDRECT { add_str(w, " (roundrect_rratio 0.25)") }
+    add_str(w, ")")
+}
+
+fn land_write_pad(w: &mut Writer, v: &LandItem) {
+    let p = &v.pad
+    let kind: &[u8] = if v.kind == LD_SMD { "smd" } else if v.kind == LD_HOLE { "np_thru_hole" } else { "thru_hole" }
+    land_emit(w, "\n  (pad \"{}\" {} {} (at {:.6} {:.6} {:.6}) (size {:.6} {:.6})",
+        &p.number, kind, land_shape_name(p.shape), p.x, p.y, p.angle, p.width, p.height)
+    if p.drill_x > 0.0 {
+        if p.drill_x == p.drill_y { land_emit(w, " (drill {:.6})", p.drill_x) }
+        else { land_emit(w, " (drill oval {:.6} {:.6})", p.drill_x, p.drill_y) }
+        add_str(w, " (layers \"*.Cu\" \"*.Mask\")")
+    } else {
+        add_str(w, if p.back { " (layers \"B.Cu\"" } else { " (layers \"F.Cu\"" })
+        if v.mask { add_str(w, if p.back { " \"B.Mask\"" } else { " \"F.Mask\"" }) }
+        if v.paste { add_str(w, if p.back { " \"B.Paste\"" } else { " \"F.Paste\"" }) }
+        add_str(w, ")")
+    }
+    if p.shape == fp.ROUNDRECT { land_emit(w, " (roundrect_rratio {:.6})", v.ratio) }
+    if p.shape == fp.CUSTOM {
+        add_str(w, " (options (clearance outline) (anchor rect)) (primitives (gr_poly (pts")
+        for q in &v.polygon { land_emit(w, " (xy {:.6} {:.6})", q.x, q.y) }
+        add_str(w, ") (width 0) (fill yes)))")
+    }
+    if v.inner.shape != 0 || v.back.shape != 0 {
+        add_str(w, " (padstack (mode front_inner_back)")
+        land_write_face(w, v.inner, "Inner")
+        land_write_face(w, v.back, "B.Cu")
+        add_str(w, ")")
+    }
+    add_str(w, ")")
+}
+
+fn land_generate(buf: &mut [u8], name: &[u8], items: &[LandItem]) -> usize {
+    if !fp.valid_mapped_name(name) { return 0 }
+    var any = false
+    var through = false
+    var top: f64 = 0.0
+    for v in items {
+        if v.kind == 0 { continue }
+        if land_valid(&v).len() != 0 { return 0 }
+        if v.kind == LD_THROUGH { through = true }
+        let p = &v.pad
+        if land_pad(&v) {
+            any = true
+            top = top.min(p.y - (p.width + p.height) * 0.5)
+            for q in &v.polygon { top = top.min(land_world(p, q).y) }
+        } else {
+            top = top.min(p.y).min(v.end.y)
+            if v.kind == LD_CIRCLE { top = top.min(p.y - (v.end.x - p.x).abs() - (v.end.y - p.y).abs()) }
+        }
+    }
+    if !any { return 0 }
+    var w = fmt.writer(buf)
+    land_emit(&mut w, "(footprint \"{}\" (version 20260206) (generator \"rookcad\") (layer \"F.Cu\")", name)
+    add_str(&mut w, if through { " (attr through_hole)" } else { " (attr smd)" })
+    land_emit(&mut w, "\n  (property \"Reference\" \"REF**\" (at 0 {:.6}) (layer \"F.SilkS\") (effects (font (size 0.8 0.8) (thickness 0.12))))", top - 1.2)
+    add_str(&mut w, "\n  (property \"Value\" \"\" (at 0 0) (layer \"F.Fab\") (hide yes) (effects (font (size 0.8 0.8) (thickness 0.12))))")
+    for v in items {
+        if v.kind == 0 { continue }
+        if land_pad(&v) { land_write_pad(&mut w, &v)
+            continue }
+        let kind: &[u8] = if v.kind == LD_BOX { "rect" } else if v.kind == LD_CIRCLE { "circle" } else { "line" }
+        let anchor: &[u8] = if v.kind == LD_CIRCLE { "center" } else { "start" }
+        land_emit(&mut w, "\n  (fp_{} ({} {:.6} {:.6}) (end {:.6} {:.6}) (stroke (width {:.6}) (type solid))",
+            kind, anchor, v.pad.x, v.pad.y, v.end.x, v.end.y, v.pad.width)
+        if v.kind != LD_LINE { add_str(&mut w, " (fill no)") }
+        land_emit(&mut w, " (layer \"{}\"))", land_layer_name(v.layer))
+    }
+    add_str(&mut w, "\n)\n")
+    fmt.written(&w)
+}
+
+fn land_encode(bytes: &mut [u8; >..], name: &[u8], items: &[LandItem]) -> bool {
+    var dry: [u8; 1] = undefined
+    let n = land_generate(&mut dry, name, items)
+    n > 0 && n <= 16777216 && storage.grow(bytes, n) && land_generate(bytes, name, items) == n
+}
+
+fn land_read_face(t: &sx.Tree, id: usize) -> Option<LandFace> {
+    let size = sx.child(t, id, "size")
+    let shape = sx.arg(t, sx.child(t, id, "shape"), 1)
+    for k in [fp.RECT, fp.CIRCLE, fp.OVAL, fp.ROUNDRECT] {
+        if str.eq(shape, land_shape_name(k)) {
+            return Some(LandFace { shape: k, w: sx.number(t, size, 1).unwrap_or(0.0), h: sx.number(t, size, 2).unwrap_or(0.0) })
+        }
+    }
+    None
+}
+
+fn land_pad_details(v: &mut LandItem, t: &sx.Tree, id: usize) -> bool {
+    let p = &v.pad
+    if p.kind == fp.CONNECT || p.offset_x != 0.0 || p.offset_y != 0.0 ||
+        p.shape == fp.TRAPEZOID || sx.child(t, id, "net") != sx.NONE { return false }
+    if v.kind == LD_HOLE {
+        if p.number.len() > 0 || p.width != p.drill_x || p.height != p.drill_y { return false }
+    } else if !p.electrical || (v.kind == LD_SMD && p.drill_x > 0.0) { return false }
+    if v.kind == LD_SMD {
+        v.mask = false
+        v.paste = false
+        var k = sx.nth(t, sx.child(t, id, "layers"), 1)
+        while k != sx.NONE {
+            let layer = sx.text(t, k)
+            if str.eq(layer, if p.back { "B.Mask" } else { "F.Mask" }) { v.mask = true }
+            else if str.eq(layer, if p.back { "B.Paste" } else { "F.Paste" }) { v.paste = true }
+            else if !str.eq(layer, if p.back { "B.Cu" } else { "F.Cu" }) { return false }
+            k = sx.next(t, k)
+        }
+    }
+    if p.shape == fp.ROUNDRECT { v.ratio = sx.number(t, sx.child(t, id, "roundrect_rratio"), 1).unwrap_or(0.25) }
+    if p.shape == fp.CUSTOM {
+        let options = sx.child(t, id, "options")
+        let poly = sx.nth(t, sx.child(t, id, "primitives"), 1)
+        if !str.eq(sx.arg(t, sx.child(t, options, "anchor"), 1), "rect") ||
+            !str.eq(sx.head(t, poly), "gr_poly") || sx.next(t, poly) != sx.NONE ||
+            !str.eq(sx.arg(t, sx.child(t, poly, "fill"), 1), "yes") ||
+            sx.number(t, sx.child(t, poly, "width"), 1).unwrap_or(-1.0) != 0.0 { return false }
+        var k = sx.nth(t, sx.child(t, poly, "pts"), 1)
+        while k != sx.NONE {
+            if !str.eq(sx.head(t, k), "xy") { return false }
+            let x = match sx.number(t, k, 1) { Some(x) => x, None => return false }
+            let y = match sx.number(t, k, 2) { Some(y) => y, None => return false }
+            if v.polygon.push(pv.xy(x, y)).is_none() { return false }
+            k = sx.next(t, k)
+        }
+    }
+    let stack = sx.child(t, id, "padstack")
+    if stack == sx.NONE { return true }
+    if v.kind != LD_THROUGH || !str.eq(sx.arg(t, sx.child(t, stack, "mode"), 1), "front_inner_back") { return false }
+    var k = sx.child(t, stack, "layer")
+    while k != sx.NONE {
+        let f = match land_read_face(t, k) { Some(face) => face, None => return false }
+        if str.eq(sx.arg(t, k, 1), "Inner") { v.inner = f }
+        else if str.eq(sx.arg(t, k, 1), "B.Cu") { v.back = f }
+        else { return false }
+        k = sx.next(t, k)
+    }
+    true
+}
+
+fn land_read_item(t: &sx.Tree, id: usize, kind: u8) -> Option<LandItem> {
+    var v = land_blank(kind)
+    let start = sx.child(t, id, if kind == LD_CIRCLE { "center" } else { "start" })
+    let end = sx.child(t, id, "end")
+    v.pad.x = sx.number(t, start, 1).unwrap_or(10001.0)
+    v.pad.y = sx.number(t, start, 2).unwrap_or(10001.0)
+    v.end = pv.xy(sx.number(t, end, 1).unwrap_or(10001.0), sx.number(t, end, 2).unwrap_or(10001.0))
+    v.pad.width = sx.number(t, sx.child(t, sx.child(t, id, "stroke"), "width"), 1).unwrap_or(0.0)
+    let layer = sx.arg(t, sx.child(t, id, "layer"), 1)
+    let fill = sx.arg(t, sx.child(t, id, "fill"), 1)
+    if fill.len() > 0 && !str.eq(fill, "no") && !str.eq(fill, "none") { return None }
+    for k in [fp.SILK, fp.FAB, fp.COURTYARD] {
+        if str.eq(layer, land_layer_name(k)) { v.layer = k
+            return Some(v) }
+    }
+    None
+}
+
+// Load into staging storage first. Editing a library preview or a supported
+// third-party module creates a new copy. Only a byte-for-byte match with
+// our encoder may be saved back in place.
+fn land_decode(items: &mut [LandItem; >..<], m: &mut fp.Model, bytes: &[u8]) -> bool {
+    var t = sx.tree()
+    if !fp.parse(m, bytes) || !sx.parse(&mut t, bytes) || !fp.valid_mapped_name(&m.name) || m.pads.len() == 0 { return false }
+    var id = sx.nth(&t, sx.ROOT, 2)
+    var pad: usize = 0
+    while id != sx.NONE {
+        let key = sx.head(&t, id)
+        if str.eq(key, "pad") {
+            if pad >= m.pads.len() { return false }
+            let p = m.pads[pad]
+            var v = land_blank(if p.kind == fp.SMD { LD_SMD } else if p.kind == fp.THROUGH { LD_THROUGH } else { LD_HOLE })
+            v.pad = p
+            if !land_pad_details(&mut v, &t, id) || land_valid(&v).len() != 0 || !items.try_reserve(1) { return false }
+            items.push(v)
+            pad += 1
+        } else if str.starts_with(key, "fp_") {
+            let kind = if str.eq(key, "fp_line") { LD_LINE } else if str.eq(key, "fp_rect") { LD_BOX }
+                else if str.eq(key, "fp_circle") { LD_CIRCLE } else { return false }
+            let v = match land_read_item(&t, id, kind) { Some(v) => v, None => return false }
+            if land_valid(&v).len() != 0 || !items.try_reserve(1) { return false }
+            items.push(v)
+        } else if str.eq(key, "zone") || str.eq(key, "net_tie_pad_groups") || str.eq(key, "model") { return false }
+        if items.len() > 4096 { return false }
+        id = sx.next(&t, id)
+    }
+    pad == m.pads.len()
+}
+
+pub fn land_open(d: &mut LandEditor, path: &[u8], copy: bool = false) -> bool {
+    var bytes: [u8; >..<] = []
+    var verify: [u8; >..] = []
+    var items: [LandItem; >..<] = []
+    var m = fp.model()
+    if path.len() > 4096 || !fp.read_module(&mut bytes, path) || !land_decode(&mut items, &mut m, &bytes) ||
+        !land_encode(&mut verify, &m.name, &items) || !d.items.try_reserve(items.len()) {
+        return land_note(d, "Cannot open the footprint. Check the file and supported geometry.")
+    }
+    land_new(d)
+    d.name.clear()
+    d.name.extend(&m.name)
+    for v in &items { d.items.push(v) }
+    if copy || !str.eq(&bytes, &verify) || !str.ends_with(path, ".kicad_mod") || !str.eq(fs_path.stem(path), &m.name) {
+        if d.name.len() <= 123 { d.name.extend("_copy") }
+        d.saved = pv.NO
+        return land_note(d, "Editing a geometry copy. Check pad layers and properties before saving.", false)
+    }
+    d.path.extend(path)
+    d.original = d.name
+    d.fingerprint = str.hash(&bytes)
+    true
+}
+
+pub fn land_save(d: &mut LandEditor, path: &[u8], save_as: bool = false) -> bool {
+    let name = fs_path.stem(path)
+    let rename = !str.eq(name, &d.name)
+    if !str.ends_with(path, ".kicad_mod") || path.len() > 4096 || (rename && !save_as) {
+        return land_note(d, "Use the footprint name as the .kicad_mod filename.")
+    }
+    if !fp.valid_mapped_name(name) { return land_note(d, fp.message(fp.INVALID_NAME)) }
+    // A failed Save As must leave even the name and redo history intact.
+    if rename && (d.cursor >= 8192 || !d.history.try_reserve(1)) {
+        return land_note(d, "Cannot reserve space for the new name.")
+    }
+    var bytes: [u8; >..] = []
+    var items: [LandItem; >..<] = []
+    var m = fp.model()
+    if !land_encode(&mut bytes, name, &d.items) || !land_decode(&mut items, &mut m, &bytes) {
+        return land_note(d, "Add at least one valid pad or mounting hole before saving.")
+    }
+    if !save_as && str.eq(&d.path, path) && str.eq(&d.name, &d.original) {
+        let info = match file.lstat(path) { Ok(m) => m, Err(_) => return land_note(d, "Reopen the footprint or save a copy.") }
+        var old: [u8; >..<] = []
+        if info.kind != file.Kind.File || file.readonly(&info) || !fp.read_module(&mut old, path) || str.hash(&old) != d.fingerprint {
+            return land_note(d, "This file changed or is read-only. Reopen it or save a copy.")
+        }
+        if file.write_atomic_mode(path, &bytes, info.mode).is_err() { return land_note(d, "Cannot replace this footprint.") }
+    } else if !documents.create_new(path, &bytes) { return land_note(d, "Choose an unused name and a writable library folder.") }
+    if rename { assert(land_rename(d, name)) }
+    var location: fp.Path = []
+    location.extend(path)
+    d.path = location
+    d.original = d.name
+    d.fingerprint = str.hash(&bytes)
+    d.saved = d.cursor
+    land_note(d, "Saved and verified the footprint.", false)
+}
+
+pub fn land_save_library(e: &mut Editor, chosen: &[u8] = "") -> bool {
+    let d = &mut e.land
+    var path: fp.Path = []
+    if chosen.len() > 0 {
+        if chosen.len() > 4096 { return land_note(d, "Choose a shorter file path.") }
+        path.extend(chosen)
+    } else if d.path.len() != 0 && str.eq(&d.name, &d.original) { path = d.path }
+    else {
+        let folder = fp.mapped_directory()
+        let id = fp.mapped_id(&d.name)
+        var existing: fp.Path = []
+        let roots = fp.libraries(&e.hierarchy.manifest, &e.path)
+        if fp.locate(&mut existing, &roots, &id) == fp.OK { return land_note(d, fp.message(fp.NAME_TAKEN)) }
+        path = fp.mapped_file(&folder, &id)
+        if path.len() == 0 || dir.create_all(&folder).is_err() { return land_note(d, fp.message(fp.WRITE_FAILED)) }
+    }
+    if !land_save(d, &path, chosen.len() > 0) { return false }
+    e.packages.scanned = false
+    e.packages.roots = fp.EMPTY_ROOTS
+    true
+}
+
+pub fn land_has_target(e: &Editor) -> bool {
+    !e.blocked && !e.verifying && (e.selected < e.sheet.parts.len() || e.grouped != 0)
+}
+
+pub fn land_assign(e: &mut Editor) -> bool {
+    let d = &mut e.land
+    if !land_has_target(e) { return land_note(d, fp.message(fp.NOT_ASSIGNABLE)) }
+    if land_dirty(d) || d.path.len() == 0 { return land_note(d, "Save the current footprint first.") }
+    let folder = fs_path.dirname(&d.path)
+    let library: &[u8] = if str.eq(folder, &fp.mapped_directory()) { "RookCAD_Mapped" }
+        else { str.strip_suffix(fs_path.basename(folder), ".pretty").unwrap_or("") }
+    if library.len() == 0 || library.len() + d.name.len() >= 256 { return land_note(d, "Save in an indexed .pretty library first.") }
+    var name: [u8; ..256] = []
+    name.extend(library)
+    name.extend(":")
+    name.extend(&d.name)
+    var ids: [usize; >..<] = []
+    package_targets(&mut ids, e)
+    let roots = fp.libraries(&e.hierarchy.manifest, &e.path)
+    let result = fp.assign_checked(&mut e.sheet, &roots, &ids, &name, Some(d.fingerprint))
+    if result.code == fp.SOURCE_CHANGED { return land_note(d, "The library resolves to a different or changed file. Review it before assigning.") }
+    if result.code == fp.MISSING_PAD || result.code == fp.EXTRA_PAD {
+        let detail = fmt.text(n = 192, "{} {}", fp.message(result.code), &result.number)
+        return land_note(d, fmt.bytes(&detail))
+    }
+    if result.code != fp.OK { return land_note(d, fp.message(result.code)) }
+    ids.clear()
+    for i in 0..e.sheet.parts.len() {
+        if !str.eq(&e.sheet.parts[i].footprint, &e.base.parts[i].footprint) { ids.push(i) }
+    }
+    if ids.len() > 0 { publish_records(e, &ids, &[]) }
+    d.active = false
+    note(e, "Assigned footprint to the selected components.")
+    true
+}
+
+pub fn land_copy_preview(e: &mut Editor) {
+    var path: fp.Path = []
+    if !package_valid(e) || fp.locate(&mut path, &e.packages.roots, package_id(e)) != fp.OK ||
+        !land_open(&mut e.land, &path, true) {
+        e.packages.mapper.error = fp.INVALID_FILE
+        return
+    }
+    cancel(e)
+    land_fit(e)
+}

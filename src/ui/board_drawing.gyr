@@ -1,0 +1,214 @@
+use editor as ed
+use editor.{BoardWindow, TOP, FOOT}
+use interchange.preview as pv
+use gfx
+use gfx.path
+use fmt
+
+// Fill a single mask so internal diagonals never show through a concave
+// logo. Local coordinates let the renderer reuse the mask while panning.
+fn art_fill(d: &mut Draw, v: pv.Window, pts: &[pv.XY], ink: u32) {
+    if pts.len() < 3 { return }
+    let at = pts[0]
+    let (x, y) = pv.screen(v, at)
+    let scale = d.scale * v.zoom
+    var shape = path.new()
+    if path.move_to(&mut shape, 0.0, 0.0).is_err() { return }
+    for i in 1..pts.len() {
+        let u = (pts[i].x - at.x) as f32 * scale
+        let t = (pts[i].y - at.y) as f32 * scale
+        if path.line_to(&mut shape, u, t).is_err() { return }
+    }
+    if path.close(&mut shape).is_ok() { let _ = gfx.fill_path(d.r, &shape, x * d.scale, y * d.scale, gfx.rgb(ink)) }
+}
+
+fn art_handle(d: &mut Draw, v: pv.Window, p: pv.XY) {
+    let (x, y) = pv.screen(v, p)
+    rect(d, x - 4.0, y - 4.0, 8.0, 8.0, 2.0, MINT)
+    rect(d, x - 2.5, y - 2.5, 5.0, 5.0, 1.0, CANVAS)
+}
+
+fn board_art_paint(d: &mut Draw, g: &pv.BoardGraphic, v: pv.Window, ink: u32, handles: bool, lines: &mut [pv.Line; >..<]) {
+    if g.removed || g.points.len() == 0 { return }
+    pv.graphic_lines(g, lines)
+    if gfx.quads(d.r) + lines.len() + 5120 >= gfx.capacity(d.r) { return }
+    if g.solid {
+        if g.kind == pv.ART_CIRCLE && g.points.len() == 2 {
+            let (x, y) = pv.screen(v, g.points[0])
+            gfx.circle(d.r, x * d.scale, y * d.scale, pv.graphic_length(g.points[0], g.points[1]) as f32 * v.zoom * d.scale, gfx.rgb(ink))
+        } else { art_fill(d, v, &pv.graphic_contour(g), ink) }
+    }
+    for t in lines {
+        if t.a.x == t.b.x && t.a.y == t.b.y {
+            let (x, y) = pv.screen(v, t.a)
+            gfx.circle(d.r, x * d.scale, y * d.scale, (v.zoom * t.width as f32 * 0.5).max(0.5) * d.scale, gfx.rgb(ink))
+        } else { trace_line(d, v, t, ink) }
+    }
+    if !handles || g.kind == pv.ART_TEXT { return }
+    for p in &g.points { art_handle(d, v, p) }
+    if g.kind == pv.ART_DIM && g.points.len() == 2 {
+        let (a, b) = pv.graphic_span(g)
+        art_handle(d, v, pv.xy((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))
+    }
+}
+
+fn art_ink(layer: u8) -> u32 {
+    if layer == pv.FRONT { 0xE2E9F1 } else if layer == pv.BACK { 0x87B9EF } else { 0xD5A9F9 }
+}
+
+fn layout_drawing(d: &mut Draw, e: &BoardWindow) {
+    let b = &e.layout
+    let a = &b.drawing
+    let active = b.tool == ed.BOARD_DRAW
+    var lines: [pv.Line; >..<] = []
+    for i in 0..b.design.map.graphics.len() {
+        if active && !b.pan && i == a.selected { continue }
+        let g = &b.design.map.graphics[i]
+        if g.logo != pv.NO {
+            if g.logo == i { art_logo(d, e, g, art_ink(g.layer), false) }
+        } else { board_art_paint(d, g, b.view, art_ink(g.layer), false, &mut lines) }
+    }
+    if !active || b.pan { return }
+    let g = ed.board_draw_preview(e)
+    let editing = a.selected != pv.NO || a.mode != ed.DRAW_PICK
+    if editing && ed.compound_logo(b) { art_logo(d, e, &g, MINT, true) }
+    else if editing { board_art_paint(d, &g, b.view, if g.fixed { WARM } else { MINT }, !g.fixed, &mut lines) }
+    if a.mode != ed.DRAW_PICK && ed.board_draw_canvas(e) {
+        let at = ed.board_point(e)
+        let q = pv.xy((at.x / b.grid).round() * b.grid, (at.y / b.grid).round() * b.grid)
+        let (x, y) = pv.screen(b.view, q)
+        board_crosshair(d, x, y, MINT)
+    }
+}
+
+fn art_button(d: &mut Draw, e: &BoardWindow, r: ed.BoardControl, hot: bool) {
+    let a = &e.layout.drawing
+    let g = &a.item
+    let k = r.code
+    let active = k == a.mode || (k == ed.DRAW_LABEL && a.typing)
+    let primary = k == ed.DRAW_DONE
+    let ink = if primary { PANEL } else if k == ed.DRAW_DELETE { RED } else if active { MINT }
+        else if k == ed.DRAW_LAYER { art_ink(g.layer) } else if hot { BRIGHT } else { FG }
+    rect(d, r.x, r.y, r.w, r.h, 5.0, if primary { MINT } else if active { TOOL_BG } else if hot { ACTIVE } else { FIELD })
+    if k == ed.DRAW_LABEL {
+        let x = r.x + 8.0
+        if a.typing && a.replace { rect(d, x - 2.0, r.y + 4.0, r.w - 12.0, r.h - 8.0, 3.0, ACTIVE) }
+        if g.text.len() == 0 { text(d, x, r.y + 18.0, 12.0, "Type label…", MUTED) }
+        else { fitted_label(d, d.mono, 12.0, x, r.y + 18.0, r.w - 16.0, &g.text, ink) }
+        if a.typing { rect(d, r.x + 2.0, r.y + 5.0, 2.0, r.h - 10.0, 1.0, MINT) }
+        return
+    }
+    if k == ed.DRAW_INK {
+        let name = ed.ink_code(&a.palette, a.ink)
+        let x = r.x + 10.0
+        if a.ink >= 3 && a.ink - 3 < a.palette.len() {
+            rect(d, x, r.y + 8.0, 12.0, 12.0, 3.0, a.palette[a.ink-3])
+            mono(d, x + 17.0, r.y + 18.0, 11.0, &name, ink, false)
+        } else {
+            let label: &[u8] = if a.ink == 0 { "All ink" } else if a.ink == 1 { "Dark ink" } else { "Light ink" }
+            text(d, x, r.y + 18.0, 12.0, label, ink)
+        }
+        text(d, r.x + r.w - 16.0, r.y + 18.0, 12.0, "›", MUTED)
+        return
+    }
+    let tool_names = ["Pick", "Line", "Box", "Circle", "Polygon", "Text", "Dim", "Arc", "Logo"]
+    var buf: [u8; 64] = undefined
+    let n: usize = if k == ed.DRAW_GRID { fmt.write(&mut buf, "Grid {}", &ed.board_dimension(e.layout.grid)).unwrap_or(0) }
+        else if k == ed.DRAW_THRESHOLD { fmt.write(&mut buf, "{} {}%", if a.ink == 0 { "Alpha" }
+            else if a.ink <= 2 { "Tone" } else { "Tolerance" }, a.threshold).unwrap_or(0) }
+        else if k == ed.DRAW_WIDTH { fmt.write(&mut buf, "Stroke {}", &ed.board_dimension(g.width)).unwrap_or(0) }
+        else if k == ed.DRAW_SIZE { fmt.write(&mut buf, "Height {}", &ed.board_dimension(g.size)).unwrap_or(0) }
+        else { 0 }
+    let s = d.scale
+    if n > 0 {
+        draw_run(d.r, d.face, 12.0 * s, (r.x + r.w * 0.5) * s, (r.y + 18.0) * s, &buf[0..n], ink, true)
+        return
+    }
+    let label: &[u8] = if k < 9 { tool_names[k as usize] }
+        else { match k {
+            ed.DRAW_LAYER => pv.graphic_layer(g.layer), ed.DRAW_IMPORT => "Import SVG…",
+            ed.DRAW_FILL => if g.solid { "Filled" } else { "Outline" },
+            ed.DRAW_TURN => "Rotate 90°", ed.DRAW_COPY => "Duplicate",
+            ed.DRAW_DELETE => "Delete", ed.DRAW_DONE => "Done",
+            ed.DRAW_FINISH => if a.typing { "Apply text" } else { "Close shape" },
+            _ => "",
+        } }
+    draw_run(d.r, d.face, 12.0 * s, (r.x + r.w * 0.5) * s, (r.y + 18.0) * s, label, ink, true)
+}
+
+fn layout_draw_controls(d: &mut Draw, e: &BoardWindow) {
+    let left = ed.board_draw_left(e)
+    let x = left + 12.0
+    let a = &e.layout.drawing
+    rect(d, left, TOP, e.w - left, (e.h - TOP - FOOT).max(0.0), 0.0, PANEL)
+    rect(d, left, TOP, 1.0, (e.h - TOP - FOOT).max(0.0), 0.0, EDGE)
+    text(d, x, TOP + 27.0, 14.0, "Board graphics", BRIGHT)
+    mono(d, x + 169.0, TOP + 27.0, 11.0, "1–9", MUTED, false)
+    rect(d, x, TOP + 143.0, 224.0, 1.0, 0.0, EDGE)
+    if a.item.fixed { text(d, x + 10.0, TOP + 170.0, 12.0, "Locked", WARM) }
+    else if a.item.kind == pv.ART_DIM { text(d, x + 10.0, TOP + 170.0, 12.0, "Dwgs.User", art_ink(pv.BODY)) }
+    let hit = ed.board_draw_hit(e)
+    for r in ed.board_draw_controls(e) { art_button(d, e, r, r.code == hit) }
+    if e.h < TOP + FOOT + 410.0 { return }
+    rect(d, x, TOP + 342.0, 224.0, 1.0, 0.0, EDGE)
+    text(d, x, TOP + 365.0, 12.0, "Dimensions in mm", FG)
+    text(d, x, TOP + 386.0, 12.0, if a.item.layer == pv.BODY { "Drawing only · excluded from silk" }
+        else if a.item.layer == pv.BACK { "Back silk · mirrored text" } else { "Front silkscreen" }, MUTED)
+    if e.h >= TOP + FOOT + 470.0 && a.mode == ed.DRAW_LOGO {
+        text(d, x, TOP + 424.0, 12.0, "Pick two corners to size the logo.", FG)
+        let hint: &[u8] = if e.layout.svg_source.len() == 0 { "Paste SVG or choose Import SVG." }
+            else if a.ink >= 3 { "1% matches the exact colour." }
+            else { "Cycle ink to separate colours." }
+        text(d, x, TOP + 444.0, 12.0, hint, FG)
+    } else if e.h >= TOP + FOOT + 470.0 && a.item.logo != pv.NO {
+        text(d, x, TOP + 424.0, 12.0, "Compound logo", FG)
+        text(d, x, TOP + 444.0, 12.0, "Drag a corner to resize or mirror.", FG)
+    }
+}
+
+// Accumulate neighbouring trapezoids in the same vector mask. Drawing
+// antialiased faces individually would leave seams across solid regions.
+fn logo_piece(d: &mut Draw, shape: &mut path.Path, v: pv.Window, at: pv.XY, pts: &[pv.XY], ink: u32) {
+    if pts.len() < 3 { return }
+    if path.outline(shape).xs.len() + pts.len() + 1 > 16000 {
+        let (x, y) = pv.screen(v, at)
+        let _ = gfx.fill_path(d.r, shape, x * d.scale, y * d.scale, gfx.rgb(ink))
+        shape = path.new()
+    }
+    let scale = d.scale * v.zoom
+    for i in 0..pts.len() {
+        let x = (pts[i].x - at.x) as f32 * scale
+        let y = (pts[i].y - at.y) as f32 * scale
+        if i == 0 { let _ = path.move_to(shape, x, y) }
+        else { let _ = path.line_to(shape, x, y) }
+    }
+    let _ = path.close(shape)
+}
+
+fn art_logo(d: &mut Draw, e: &BoardWindow, g: &pv.BoardGraphic, ink: u32, preview: bool) {
+    if g.points.len() == 0 || g.removed { return }
+    let b = &e.layout
+    let a = &b.drawing
+    let at = g.points[0]
+    var shape = path.new()
+    if preview && a.selected == pv.NO {
+        for tile in &b.logo_faces {
+            let pts = ed.logo_map(a, g, &tile)
+            logo_piece(d, &mut shape, b.view, at, &pts, ink)
+        }
+    } else {
+        var i = g.logo
+        while i < b.design.map.graphics.len() {
+            let face = &b.design.map.graphics[i]
+            i = face.next_face
+            if face.removed { continue }
+            if preview {
+                let pts = ed.logo_map(a, g, &face.points)
+                logo_piece(d, &mut shape, b.view, at, &pts, ink)
+            } else { logo_piece(d, &mut shape, b.view, at, &face.points, ink) }
+        }
+    }
+    let (x, y) = pv.screen(b.view, at)
+    let _ = gfx.fill_path(d.r, &shape, x * d.scale, y * d.scale, gfx.rgb(ink))
+    if preview { for p in &g.points { art_handle(d, b.view, p) } }
+}

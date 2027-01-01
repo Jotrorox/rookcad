@@ -1,0 +1,114 @@
+use editor as ed
+use pcb
+use interchange.preview as pv
+use gfx
+use fmt
+
+fn profile_stroke(d: &mut Draw, v: pv.Window, edge: pv.Cut, ink: u32) {
+    if let Some(path) = pv.cut_path(edge) {
+        var a = edge.a
+        for i in 1..path.count + 1 {
+            if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return }
+            let b = pv.cut_sample(edge, path, i)
+            let (x, y) = pv.screen(v, a)
+            let (u, t) = pv.screen(v, b)
+            ln(d, x, y, u, t, 1.8, ink)
+            a = b
+        }
+    }
+}
+
+fn profile_preview(d: &mut Draw, e: &ed.BoardWindow, invalid: bool) {
+    let b = &e.layout
+    let v = b.view
+    let n = b.points.len()
+    let mode = b.profile.mode
+    let live = ed.board_inside(e) && !b.pan && !b.rules.active
+    let ink = if invalid || mode == ed.PROFILE_REMOVE { RED } else { MINT }
+    let q = ed.board_endpoint(e)
+    let (x, y) = pv.screen(v, q)
+    if mode == ed.PROFILE_RESHAPE {
+        let cuts = &b.design.map.profile
+        if n == 0 {
+            for edge in cuts {
+                if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return }
+                let (u, t) = pv.screen(v, edge.a)
+                let (mx, my) = pv.screen(v, ed.profile_control(edge))
+                rect(d, u - 3.5, t - 3.5, 7.0, 7.0, 1.5, ink)
+                gfx.ring(d.r, mx * d.scale, my * d.scale, 4.0 * d.scale, 1.5 * d.scale, gfx.rgb(ink))
+            }
+        } else if live {
+            for change in pcb.preview_cut(cuts, b.profile.pick, b.profile.middle, q) {
+                profile_stroke(d, v, change.edge, ink)
+            }
+            board_crosshair(d, x, y, ink)
+        }
+        return
+    }
+    if live { board_crosshair(d, x, y, ink) }
+    if n == 0 { return }
+    let (sx, sy) = pv.screen(v, b.points[0])
+    if mode != ed.PROFILE_PATH && mode != ed.PROFILE_CUT {
+        gfx.ring(d.r, sx * d.scale, sy * d.scale, 4.0 * d.scale, 1.5 * d.scale, gfx.rgb(ink))
+        if !live { return }
+        for edge in ed.profile_pair(b, q) { profile_stroke(d, v, edge, ink) }
+        closing_guide(d, sx, sy, x, y, ink)
+        let a = q.x - b.points[0].x
+        let c = q.y - b.points[0].y
+        let length = (a * a + c * c).sqrt()
+        let label = if mode == ed.PROFILE_SLOT { "Travel" } else { "Radius" }
+        var buf: [u8; 64] = undefined
+        let k = fmt.write(&mut buf, "{}  {:.3} mm", label, length).unwrap_or(0)
+        mono(d, x + 12.0, y - 10.0, 11.0, &buf[0..k], ink, false)
+        return
+    }
+    for i in 0..n {
+        if gfx.quads(d.r) + 4096 >= gfx.capacity(d.r) { return }
+        let (u, t) = pv.screen(v, b.points[i])
+        if i + 1 < n || live {
+            let tail = if i + 1 < n { b.points[i + 1] } else { q }
+            profile_stroke(d, v, ed.profile_side(b, i, tail), ink)
+        }
+        if let Some(mid) = b.profile.mid[i] {
+            let (mx, my) = pv.screen(v, mid)
+            gfx.ring(d.r, mx * d.scale, my * d.scale, 4.0 * d.scale, 1.4 * d.scale, gfx.rgb(ink))
+        }
+        rect(d, u - 3.5, t - 3.5, 7.0, 7.0, 1.5, ink)
+        rect(d, u - 2.0, t - 2.0, 4.0, 4.0, 0.5, CANVAS)
+    }
+    if n >= 2 && live {
+        closing_guide(d, x, y, sx, sy, ink)
+        gfx.ring(d.r, sx * d.scale, sy * d.scale, 8.0 * d.scale, 1.5 * d.scale, gfx.rgb(ink))
+    }
+}
+
+fn profile_info(d: &mut Draw, b: &ed.BoardEditor, x: f32) {
+    let n = b.points.len()
+    let mode = b.profile.mode
+    text(d, x, 266.0, 14.0, ed.profile_title(mode), BRIGHT)
+    if mode == ed.PROFILE_RESHAPE {
+        text(d, x, 291.0, 13.0, if n == 0 { "Pick a handle." } else { "Pick its new position." }, FG)
+        text(d, x, 314.0, 12.0, "Square  End    Round  Curve", MUTED)
+    } else if mode == ed.PROFILE_REMOVE {
+        text(d, x, 291.0, 13.0, "Click inside a cutout.", FG)
+        text(d, x, 314.0, 12.0, "The perimeter stays in place.", MUTED)
+    } else if mode == ed.PROFILE_SLOT {
+        var buf: [u8; 64] = undefined
+        let k = fmt.write(&mut buf, "Cutter  {:.2} mm", b.profile.width).unwrap_or(0)
+        mono(d, x, 291.0, 12.0, &buf[0..k], MINT, false)
+        text(d, x, 314.0, 12.0, if n == 0 { "Pick the start of the slot." } else { "Pick the end of the slot." }, FG)
+    } else if mode == ed.PROFILE_ROUND || mode == ed.PROFILE_BORE {
+        text(d, x, 291.0, 13.0, if n == 0 { "Pick the centre." } else { "Pick a point on the rim." }, FG)
+        text(d, x, 314.0, 12.0, if mode == ed.PROFILE_ROUND { "Replaces the perimeter." } else { "Cuts through the board." }, MUTED)
+    } else {
+        let prompt: &[u8] = if n == 0 { "Pick the first corner." }
+            else if b.profile.arc { "Pick a point on the arc." }
+            else if b.profile.mid[n - 1].is_some() { "Pick the arc endpoint." }
+            else { "Pick the next corner." }
+        text(d, x, 291.0, 13.0, prompt, FG)
+        text(d, x, 314.0, 12.0, "A  Arc    Enter  Close contour", MUTED)
+    }
+    let hint: &[u8] = if n == 0 { "Tab  Change outline tool" }
+        else if mode == ed.PROFILE_SLOT { "[ ]  Width    Esc  Cancel" } else { "Backspace  Retract    Esc  Cancel" }
+    text(d, x, 338.0, 12.0, hint, MUTED)
+}

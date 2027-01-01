@@ -8,6 +8,9 @@ pub fn set_rules(d: &mut Design, rules: pv.Rules) -> bool {
     if !pv.valid_rules(next) { return board_error(d, pv.rules_error(next)) }
     let old = d.rules
     if same_rules(next, old) { return true }
+    if next.min_width > old.min_width && !project_minimum_fits(d, next.min_width) {
+        return board_error(d, "Minimum width exceeds an electrical limit.")
+    }
     if !d.history.try_reserve(1) { return board_error(d, "Cannot reserve undo history") }
     branch(d)
     record(d, Step.Rules { before: old, after: next })
@@ -18,27 +21,6 @@ pub fn set_rules(d: &mut Design, rules: pv.Rules) -> bool {
 fn same_polygon(a: &[pv.XY], b: &[pv.XY]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() { if !near(a[i], b[i]) { return false } }
-    true
-}
-
-pub fn set_outline(d: &mut Design, points: &[pv.XY]) -> bool {
-    if !d.editable { return board_error(d, "This outline is locked or has unsupported geometry.") }
-    let reason = polygon_check(points)
-    if reason.len() != 0 { return board_error(d, reason) }
-    if same_polygon(&outline_points(&d.map), points) { return true }
-    var edit = OutlineEdit { before: [], after: outline_lines(points) }
-    for line in &d.map.lines {
-        if line.kind == pv.EDGE && edit.before.push(line).is_none() {
-            return board_error(d, "The existing outline is too complex to replace.")
-        }
-    }
-    if !d.history.try_reserve(1) || !d.outlines.try_reserve(1) || !replace_outline(&mut d.map, &edit.after) {
-        return board_error(d, "Cannot replace this board outline.")
-    }
-    branch(d)
-    record(d, Step.Outline(d.outlines.len()))
-    d.outlines.push(edit)
-    extent(d)
     true
 }
 
@@ -68,13 +50,21 @@ pub fn set_zone(d: &mut Design, index: usize, zone: pv.Zone) -> bool {
     if index != pv.NO && index >= d.zones.len() { return board_error(d, "Choose an existing pour.") }
     var next = zone
     for i in 0..next.points.len() { next.points[i] = on_nm(next.points[i]) }
+    for i in 0..next.holes.len() { next.holes[i] = on_nm(next.holes[i]) }
+    next.style.gap = rule_mm(next.style.gap)
+    next.style.spoke = rule_mm(next.style.spoke)
+    next.style.spoke_angle = rule_mm(next.style.spoke_angle)
+    next.style.hatch_angle = rule_mm(next.style.hatch_angle)
+    next.style.hatch_width = rule_mm(next.style.hatch_width)
+    next.style.hatch_gap = rule_mm(next.style.hatch_gap)
     let reason = zone_check(d, &next, index)
     if reason.len() > 0 { return board_error(d, reason) }
     if index == pv.NO {
         return change_pour(d, PourEdit { index: d.zones.len(), before: None, after: Some(next) })
     }
     let old = d.zones[index]
-    if old.net == next.net && old.layer == next.layer && same_polygon(&old.points, &next.points) { return true }
+    if old.net == next.net && old.layer == next.layer && pv.same_zone_settings(&old, &next) &&
+        same_polygon(&old.points, &next.points) { return true }
     change_pour(d, PourEdit { index: index, before: Some(old), after: Some(next) })
 }
 

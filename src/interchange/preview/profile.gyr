@@ -1,0 +1,226 @@
+use math.scalar64 as math
+use collections.vec
+use circuit as c
+
+// Exact Edge.Cuts objects. A circle starts and ends at its rim point,
+// with the centre in mid. An arc passes through mid on the way to b.
+pub const CUT_LINE: u8 = 0
+pub const CUT_ARC: u8 = 1
+pub const CUT_CIRCLE: u8 = 2
+pub const CUT_LIMIT: usize = 2048
+pub const CHORD_LIMIT: usize = 8192
+// A projected edge carries the diameter of its chord-error envelope.
+// The renderer applies a minimum stroke and Gerber uses the true curve.
+pub const CHORD_WIDTH: f64 = 0.004
+pub struct Cut { pub kind: u8, pub a: XY, pub mid: XY, pub b: XY }
+pub struct CurvePath { pub center: XY, pub sweep: f64, pub count: usize }
+
+pub fn stroke_width(line: Line) -> f64 {
+    if line.kind == EDGE && line.width == CHORD_WIDTH { 0.1 } else { line.width }
+}
+
+pub fn cut_line(a: XY, b: XY) -> Cut { Cut { kind: CUT_LINE, a: a, mid: a, b: b } }
+pub fn cut_arc(a: XY, mid: XY, b: XY) -> Cut { Cut { kind: CUT_ARC, a: a, mid: mid, b: b } }
+pub fn cut_circle(center: XY, rim: XY) -> Cut { Cut { kind: CUT_CIRCLE, a: rim, mid: center, b: rim } }
+
+fn cut_same(a: XY, b: XY) -> bool { a.x == b.x && a.y == b.y }
+
+fn cut_point(p: XY) -> c.Point {
+    c.nm((p.x * 1000000.0).round() as i64, (p.y * 1000000.0).round() as i64)
+}
+
+fn cut_inside(p: XY) -> bool {
+    let bound = c.LIMIT as f64 / 1000000.0
+    p.x.abs() <= bound && p.y.abs() <= bound
+}
+
+pub fn cut_path(edge: Cut) -> Option<CurvePath> {
+    let a = edge.a
+    let b = edge.b
+    if !cut_inside(a) || !cut_inside(b) || !cut_inside(edge.mid) ||
+        (edge.kind == CUT_CIRCLE) != cut_same(a, b) { return None }
+    if edge.kind == CUT_LINE { return Some(CurvePath { center: a, sweep: 0.0, count: 1 }) }
+    var center = edge.mid
+    var sweep = 2.0 * math.PI_F64
+    if edge.kind == CUT_ARC {
+        let u = edge.mid.x - a.x
+        let v = edge.mid.y - a.y
+        let x = b.x - a.x
+        let y = b.y - a.y
+        let det = 2.0 * (u * y - v * x)
+        if det.abs() < 0.0000000001 { return None }
+        let h = u * u + v * v
+        let r = x * x + y * y
+        center = xy(a.x + (y * h - v * r) / det, a.y + (u * r - x * h) / det)
+        sweep = math.atan2_f64(b.y - center.y, b.x - center.x) -
+            math.atan2_f64(a.y - center.y, a.x - center.x)
+        if sweep < 0.0 && det > 0.0 { sweep += 2.0 * math.PI_F64 }
+        if sweep > 0.0 && det < 0.0 { sweep -= 2.0 * math.PI_F64 }
+    } else if edge.kind != CUT_CIRCLE { return None }
+    let dx = a.x - center.x
+    let dy = a.y - center.y
+    let radius = (dx * dx + dy * dy).sqrt()
+    if !(radius >= 0.001 && radius <= 100000.0 && sweep.abs() > 0.0) { return None }
+    // Sagitta <= radius * angle^2 / 8. Reserve another nanometre for
+    // rounding and sample complete circles in multiples of four.
+    var n = (sweep.abs() * (radius / (4.0 * CHORD_WIDTH - 0.000008)).sqrt()).ceil().max(3.0) as usize
+    if edge.kind == CUT_CIRCLE { n = (n.max(16) + 3) / 4 * 4 }
+    if n > CHORD_LIMIT { return None }
+    Some(CurvePath { center: center, sweep: sweep, count: n })
+}
+
+pub fn cut_sample(edge: Cut, path: CurvePath, i: usize) -> XY {
+    if i == 0 { return edge.a }
+    if i >= path.count { return edge.b }
+    let x = edge.a.x - path.center.x
+    let y = edge.a.y - path.center.y
+    let (sn, cs) = math.sincos_f64(path.sweep * i as f64 / path.count as f64)
+    xy(path.center.x + cs * x - sn * y, path.center.y + sn * x + cs * y)
+}
+
+// Exclusive loop end. Called on profiles already joined and checked.
+pub fn cut_end(cuts: &[Cut], first: usize) -> usize {
+    for i in first..cuts.len() {
+        if cut_same(cuts[i].b, cuts[first].a) { return i + 1 }
+    }
+    cuts.len()
+}
+
+pub fn project_cut(lines: &mut [Line; >..], edge: Cut) -> bool {
+    let path = match cut_path(edge) { Some(p) => p, None => return false }
+    if lines.len() + path.count > CHORD_LIMIT || !lines.try_reserve(path.count) { return false }
+    var a = edge.a
+    for i in 1..path.count + 1 {
+        let b = cut_sample(edge, path, i)
+        if !cut_inside(b) || c.same(cut_point(a), cut_point(b)) { return false }
+        let width: f64 = if edge.kind == CUT_LINE { 0.1 } else { CHORD_WIDTH }
+        lines.push(Line { kind: EDGE, net: 0, width: width, a: a, b: b })
+        a = b
+    }
+    true
+}
+
+fn cut_distance(p: XY, a: XY, b: XY) -> f64 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let t = (((p.x - a.x) * x + (p.y - a.y) * y) / (x * x + y * y)).max(0.0).min(1.0)
+    let u = p.x - a.x - x * t
+    let v = p.y - a.y - y * t
+    u * u + v * v
+}
+
+fn cuts_intersect(a: Line, b: Line) -> bool {
+    let margin = if a.width == CHORD_WIDTH || b.width == CHORD_WIDTH { CHORD_WIDTH } else { 0.0 }
+    if a.a.x.max(a.b.x) + margin < b.a.x.min(b.b.x) || a.a.x.min(a.b.x) - margin > b.a.x.max(b.b.x) ||
+        a.a.y.max(a.b.y) + margin < b.a.y.min(b.b.y) || a.a.y.min(a.b.y) - margin > b.a.y.max(b.b.y) { return false }
+    let u = cut_point(a.a)
+    let v = cut_point(a.b)
+    let x = cut_point(b.a)
+    let y = cut_point(b.b)
+    if c.side_of(u, v, x) * c.side_of(u, v, y) <= 0 && c.side_of(x, y, u) * c.side_of(x, y, v) <= 0 { return true }
+    // Reject even tangencies hidden between two sampled chords.
+    let gap = margin * margin
+    gap > 0.0 && (cut_distance(a.a, b.a, b.b) <= gap || cut_distance(a.b, b.a, b.b) <= gap ||
+        cut_distance(b.a, a.a, a.b) <= gap || cut_distance(b.b, a.a, a.b) <= gap)
+}
+
+fn loop_contains(lines: &[Line], p: XY) -> bool {
+    var inside = false
+    for t in lines {
+        if (t.a.y > p.y) != (t.b.y > p.y) &&
+            p.x < t.a.x + (p.y - t.a.y) * (t.b.x - t.a.x) / (t.b.y - t.a.y) { inside = !inside }
+    }
+    inside
+}
+
+struct Loop { first: usize, start: usize, end: usize }
+
+// Join arbitrarily ordered and reversed source segments. All loops must
+// be simple, one must surround all others, and cavities cannot nest.
+pub fn prepare_profile(cuts: &mut [Cut], lines: &mut [Line; >..], reorder: bool) -> bool {
+    if cuts.len() == 0 || cuts.len() > CUT_LIMIT { return false }
+    var loops: [Loop; >..] = []
+    var i: usize = 0
+    while i < cuts.len() {
+        let first = i
+        let start = lines.len()
+        loop {
+            let item = cuts[i]
+            if !project_cut(lines, item) { return false }
+            i += 1
+            if cut_same(cuts[first].a, item.b) { break }
+            var j = i
+            while j < cuts.len() && !cut_same(cuts[j].a, item.b) && !cut_same(cuts[j].b, item.b) { j += 1 }
+            if j == cuts.len() || (!reorder && j != i) { return false }
+            var next = cuts[j]
+            if !cut_same(next.a, item.b) {
+                if !reorder { return false }
+                next.a = next.b
+                next.b = cuts[j].a
+            }
+            cuts[j] = cuts[i]
+            cuts[i] = next
+        }
+        let end = lines.len()
+        if end - start < 3 || !loops.try_reserve(1) { return false }
+        loops.push(Loop { first: first, start: start, end: end })
+        for j in start..end {
+            let edge = lines[j]
+            let prev = lines[if j > start { j - 1 } else { end - 1 }]
+            let a = cut_point(prev.a)
+            let b = cut_point(edge.a)
+            let q = cut_point(edge.b)
+            if c.on(c.Wire { a: a, b: b, uid: 0 }, q) || c.on(c.Wire { a: b, b: q, uid: 0 }, a) { return false }
+            for k in 0..j {
+                if (k + 1 == j && j > start) || (k == start && j + 1 == end) { continue }
+                if cuts_intersect(edge, lines[k]) { return false }
+            }
+        }
+    }
+    var outer = NO
+    for ring in &loops {
+        var depth: usize = 0
+        for other in &loops {
+            if ring.first != other.first && loop_contains(&lines[other.start..other.end], lines[ring.start].a) { depth += 1 }
+        }
+        if depth > 1 { return false }
+        if depth == 0 {
+            if outer != NO { return false }
+            outer = ring.first
+            if outer != 0 && !reorder { return false }
+        }
+    }
+    if outer == NO { return false }
+    if outer > 0 {
+        for ring in &loops {
+            if ring.first == outer { vec.rotate_left(lines, ring.start)
+                break }
+        }
+        vec.rotate_left(cuts, outer)
+    }
+    true
+}
+
+// Exact arc extrema matter for board dimensions and panel offsets.
+pub fn profile_bounds(cuts: &[Cut]) -> Bounds {
+    var box = bounds()
+    for edge in cuts {
+        include(&mut box, edge.a, 0.0)
+        include(&mut box, edge.b, 0.0)
+        if edge.kind == CUT_LINE { continue }
+        let path = cut_path(edge).unwrap()
+        let x = edge.a.x - path.center.x
+        let y = edge.a.y - path.center.y
+        let r = (x * x + y * y).sqrt()
+        let angle = math.atan2_f64(y, x)
+        let pts = [xy(r, 0.0), xy(0.0, r), xy(-r, 0.0), xy(0.0, -r)]
+        for i in 0..4 {
+            var delta = math.PI_F64 * 0.5 * i as f64 - angle
+            if path.sweep < 0.0 { delta = -delta }
+            if delta < 0.0 { delta += 2.0 * math.PI_F64 }
+            if delta > 2.0 * math.PI_F64 { delta -= 2.0 * math.PI_F64 }
+            if delta <= path.sweep.abs() { include(&mut box, xy(path.center.x + pts[i].x, path.center.y + pts[i].y), 0.0) }
+        }
+    }
+    box
+}

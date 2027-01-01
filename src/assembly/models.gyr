@@ -1,0 +1,237 @@
+use footprints as fp
+use os.env
+use os.file
+use os.path
+use pcb
+use sexpr as sx
+use str
+
+// A model lives in the footprint's local coordinate system. Offsets and
+// resolved paths are independent of the current front or rear placement.
+struct ModelLink {
+    path: [u8; ..4096], scale: Point, rotation: Point, offset: Point,
+    inferred: bool, issue: u8,
+}
+
+type ModelLinks = [ModelLink; ..16]
+const MODEL_MISSING: u8 = 1
+const MODEL_TRANSFORM: u8 = 2
+const MODEL_FORMAT: u8 = 3
+const MODEL_VARIABLE: u8 = 4
+const MODEL_LIMIT: u8 = 5
+const MODEL_INVALID: u8 = 6
+
+fn model_issue(code: u8) -> &[u8] {
+    match code {
+        MODEL_MISSING => "Model file not found",
+        MODEL_TRANSFORM => "Invalid model transformation",
+        MODEL_FORMAT => "Unsupported model file extension",
+        MODEL_VARIABLE => "Unknown model directory variable",
+        MODEL_LIMIT => "More than 16 models on one footprint",
+        MODEL_INVALID => "Unreadable footprint module",
+        _ => "",
+    }
+}
+
+// Read the environment once, on the calling thread. Only this bounded
+// snapshot crosses the file worker's queue. Never expand arbitrary keys.
+const MODEL_VARS: [&[u8]; 7] = ["ROOKCAD_3DMODEL_DIR", "KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR",
+    "KICAD8_3DMODEL_DIR", "KICAD7_3DMODEL_DIR", "KICAD6_3DMODEL_DIR", "KISYS3DMOD"]
+const MODEL_INSTALLS: [&[u8]; 7] = [
+    "/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels",
+    "/Applications/KiCad.app/Contents/SharedSupport/3dmodels",
+    "/usr/local/share/kicad/3dmodels", "/usr/share/kicad/3dmodels", "/app/share/kicad/3dmodels",
+    "/snap/kicad/current/usr/share/kicad/3dmodels", "C:/Program Files/KiCad/10.0/share/kicad/3dmodels",
+]
+pub struct ModelRoots {
+    libraries: fp.Roots, project: fp.Path, folders: [fp.Path; 9], isolated: bool,
+}
+
+pub fn model_roots(source: &[u8]) -> ModelRoots {
+    var value: [u8; 4097] = undefined
+    var roots = ModelRoots { libraries: fp.roots(), project: [], folders: [[]; 9], isolated: false }
+    if source.len() == 0 || (env.get("ROOKCAD_BUILTINS_ONLY", &mut value).unwrap_or(0) == 1 && value[0] == b'1') {
+        roots.isolated = true
+        return roots
+    }
+    roots.libraries = fp.libraries(source, "")
+    var local: [u8; >..] = []
+    path.join(&mut local, path.dirname(source), "3dmodels")
+    if local.len() <= 4096 && file.is_dir(&local) { roots.project.extend(&local) }
+    for i in 0..MODEL_VARS.len() {
+        let n = env.get(MODEL_VARS[i], &mut value).unwrap_or(0)
+        if n > 0 && n <= 4096 { roots.folders[i].extend(&value[0..n]) }
+    }
+    for i in 0..2 {
+        let n = env.get(if i == 0 { "HOME" } else { "ProgramFiles" }, &mut value).unwrap_or(0)
+        let tail: &[u8] = if i == 0 { MODEL_INSTALLS[0] } else { "/KiCad/10.0/share/kicad/3dmodels" }
+        if n > 0 && n + tail.len() <= 4096 {
+            roots.folders[7 + i].extend(&value[0..n])
+            roots.folders[7 + i].extend(tail)
+        }
+    }
+    roots
+}
+
+fn new_model(inferred: bool) -> ModelLink {
+    ModelLink { path: [], scale: point(1.0, 1.0, 1.0), rotation: point(0.0, 0.0, 0.0),
+        offset: point(0.0, 0.0, 0.0), inferred: inferred, issue: MODEL_MISSING }
+}
+
+fn model_file(out: &mut ModelLink, name: &[u8]) -> bool {
+    if name.len() > 4096 || !file.is_file(name) { return false }
+    var real: [u8; >..] = []
+    if path.canonicalize(&mut real, name).is_err() || real.len() > 4096 { return false }
+    out.path.clear()
+    out.path.extend(&real)
+    out.issue = 0
+    true
+}
+
+fn model_candidate(out: &mut ModelLink, folder: &[u8], name: &[u8]) -> bool {
+    var candidate: [u8; >..] = []
+    path.join(&mut candidate, folder, name)
+    let ext = path.ext(name)
+    let legacy = str.eq_ignore_case(ext, "wrl")
+    if !legacy && model_file(out, &candidate) { return true }
+    // KiCad libraries frequently vary extension case across platforms.
+    // Only a legacy VRML reference may select a different file format.
+    for suffix in ["step", "stp", "STEP", "STP", "stl", "STL"] {
+        if legacy {
+            if str.eq_ignore_case(suffix, "stl") { continue }
+        } else if !str.eq_ignore_case(ext, suffix) || str.eq(ext, suffix) { continue }
+        var other: [u8; >..] = []
+        path.with_ext(&mut other, &candidate, suffix)
+        if model_file(out, &other) { return true }
+    }
+    false
+}
+
+fn in_model_roots(out: &mut ModelLink, r: &ModelRoots, name: &[u8], preferred: usize) -> bool {
+    if r.isolated || path.is_abs(name) { return false }
+    var components = str.split(name, b'/')
+    while let Some(part) = components.next() {
+        if str.eq(part, "..") || str.find(part, b':').is_some() { return false }
+    }
+    // A project can ship the exact model tree beside its board. The
+    // application-specific location overrides versioned installation paths.
+    if r.project.len() > 0 && model_candidate(out, &r.project, name) { return true }
+    if r.folders[0].len() > 0 && model_candidate(out, &r.folders[0], name) { return true }
+    if preferred > 0 && preferred < MODEL_VARS.len() && r.folders[preferred].len() > 0 &&
+        model_candidate(out, &r.folders[preferred], name) { return true }
+    for i in 1..r.folders.len() {
+        if i != preferred && r.folders[i].len() > 0 && model_candidate(out, &r.folders[i], name) { return true }
+    }
+    for folder in MODEL_INSTALLS { if model_candidate(out, folder, name) { return true } }
+    false
+}
+
+fn resolve_model(out: &mut ModelLink, r: &ModelRoots, folder: &[u8], library: &[u8], raw: &[u8]) {
+    if raw.len() == 0 || raw.len() > 4096 || str.find(raw, 0).is_some() { return }
+    for b in raw { out.path.push(if b == b'\\' { b'/' } else { b }).unwrap() }
+    let input = out.path
+    let name = &input[0..input.len()]
+    let ext = path.ext(name)
+    if !str.eq_ignore_case(ext, "step") && !str.eq_ignore_case(ext, "stp") &&
+        !str.eq_ignore_case(ext, "stl") && !str.eq_ignore_case(ext, "wrl") {
+        out.issue = MODEL_FORMAT
+        return
+    }
+    if str.starts_with(name, "${") {
+        let end = str.find(name, b'}').unwrap_or(0)
+        if end <= 2 || end + 2 >= name.len() || name[end + 1] != b'/' { out.issue = MODEL_VARIABLE
+            return }
+        let key = &name[2..end]
+        let suffix = &name[end + 2..name.len()]
+        if path.is_abs(suffix) { return }
+        if str.eq(key, "KIPRJMOD") { let _ = model_candidate(out, folder, suffix)
+            return }
+        for i in 0..MODEL_VARS.len() {
+            if str.eq(key, MODEL_VARS[i]) {
+                let _ = in_model_roots(out, r, suffix, i)
+                return
+            }
+        }
+        out.issue = MODEL_VARIABLE
+        return
+    }
+    if model_candidate(out, folder, name) { return }
+    if library.len() > 0 && !path.is_abs(name) { let _ = model_candidate(out, library, name) }
+}
+
+fn model_vector(t: &sx.Tree, node: usize, key: &[u8], value: &mut Point) -> bool {
+    let v = sx.child(t, node, key)
+    if v == sx.NONE { return true }
+    let xyz = sx.child(t, v, "xyz")
+    let p = point(sx.number(t, xyz, 1).unwrap_or(100001.0),
+        sx.number(t, xyz, 2).unwrap_or(100001.0), sx.number(t, xyz, 3).unwrap_or(100001.0))
+    if !finite(p) { return false }
+    value.x = p.x
+    value.y = p.y
+    value.z = p.z
+    true
+}
+
+fn read_links(out: &mut ModelLinks, r: &ModelRoots, folder: &[u8], library: &[u8], t: &sx.Tree, parent: usize) -> bool {
+    var link = sx.child(t, parent, "model")
+    let specified = link != sx.NONE
+    while link != sx.NONE {
+        if str.eq(sx.head(t, link), "model") && !token(t, link, "hide") && !str.eq(sx.arg(t, sx.child(t, link, "hide"), 1), "yes") {
+            if out.len() >= 16 { out[15].issue = MODEL_LIMIT
+                return true }
+            var m = new_model(library.len() != 0)
+            resolve_model(&mut m, r, folder, library, sx.arg(t, link, 1))
+            if !model_vector(t, link, "scale", &mut m.scale) || !model_vector(t, link, "rotate", &mut m.rotation) ||
+                !model_vector(t, link, "offset", &mut m.offset) || m.scale.x * m.scale.y * m.scale.z == 0.0 {
+                m.issue = MODEL_TRANSFORM
+            }
+            if sx.child(t, link, "offset") == sx.NONE && sx.child(t, link, "at") != sx.NONE {
+                if !model_vector(t, link, "at", &mut m.offset) { m.issue = MODEL_TRANSFORM }
+                m.offset = mul(m.offset, 25.4)
+                if !finite(m.offset) { m.issue = MODEL_TRANSFORM }
+            }
+            out.push(m).unwrap()
+        }
+        link = sx.next(t, link)
+    }
+    specified
+}
+
+// Preserve an explicit (even hidden or broken) link. An exact module
+// match takes priority over guesses because it includes model transforms.
+fn resolve_links(out: &mut ModelLinks, r: &ModelRoots, d: &pcb.Design, t: &sx.Tree, k: usize) {
+    out.clear()
+    let folder = path.dirname(&d.path)
+    if read_links(out, r, folder, "", t, k) || r.isolated { return }
+    let id = sx.arg(t, k, 1)
+    if !fp.valid_id(id) { return }
+    var path_name: fp.Path = []
+    if fp.locate_external(&mut path_name, &r.libraries, id) == fp.OK {
+        var bytes: [u8; >..<] = []
+        var module = sx.tree()
+        if !fp.read_module(&mut bytes, &path_name) || !sx.parse(&mut module, &bytes) ||
+            (!str.eq(sx.head(&module, sx.ROOT), "footprint") && !str.eq(sx.head(&module, sx.ROOT), "module")) {
+            var broken = new_model(true)
+            broken.path = path_name
+            broken.issue = MODEL_INVALID
+            out.push(broken).unwrap()
+            return
+        }
+        if read_links(out, r, folder, path.dirname(&path_name), &module, sx.ROOT) { return }
+    }
+    // Standalone model libraries may be installed without .pretty files.
+    let colon = str.find(id, b':').unwrap()
+    var base: [u8; ..544] = []
+    base.extend(&id[0..colon])
+    base.extend(".3dshapes/")
+    base.extend(&id[colon + 1..id.len()])
+    for ext in [".step", ".stp", ".stl"] {
+        var name = base
+        name.extend(ext)
+        var m = new_model(true)
+        if model_candidate(&mut m, folder, &name) || in_model_roots(&mut m, r, &name, MODEL_VARS.len()) {
+            out.push(m).unwrap()
+            return
+        }
+    }
+}

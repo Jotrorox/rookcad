@@ -1,0 +1,202 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+use os.file
+use str
+
+fn limit_count(r: &pcb.Analysis, text: &[u8]) -> usize {
+    var count: usize = 0
+    for issue in &r.issues { if str.contains(issue.reason, text) { count += 1 } }
+    count
+}
+
+#[test]
+fn advanced_drilling_checks_offsets_slots_and_unplated_holes() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    edit_nets(&mut d)
+    pour_edge(&mut d, pour_box(-2.0, -2.0, 10.0, 10.0))
+    copper_pad(&mut d, 1.0, 1.0, 1, false)
+    // A rotated slot runs along board Y and has its drill offset in X.
+    d.map.pads[0].angle = 1.57079632679
+    d.map.pads[0].anchor.x += 0.1
+    d.map.pads[0].width = 2.0
+    d.map.pads[0].radius = 0.0
+    d.map.pads[0].drill_x = 1.6
+    d.map.pads[0].drill_y = 0.5
+    copper_pad(&mut d, 1.1, 2.5, 1, false)
+    d.map.pads[1].foot = 0
+    d.map.pads[1].npth = true
+    d.map.pads[1].drill_x = 0.8
+    var limits = pcb.NO_DRILLING
+    limits.spacing = 0.3
+    limits.ring = 0.15
+    limits.drill = 0.5
+    assert(pcb.set_drilling(&mut d, limits))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0)
+    limits.spacing = 0.301
+    limits.ring = 0.151
+    limits.drill = 0.501
+    assert(pcb.set_drilling(&mut d, limits))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 3)
+    assert(limit_count(&r, "Hole spacing") == 1 && limit_count(&r, "Annular") == 1 && limit_count(&r, "Drill below") == 1)
+    for issue in &r.issues {
+        if str.contains(issue.reason, "Annular") { assert(str.contains(&pcb.issue_detail(&d, &issue), "0.15 < 0.151 mm")) }
+    }
+    assert(pcb.undo(&mut d, false))
+    pcb.analyze(&d, &mut r)
+    assert(r.issues.len() == 0)
+    d.map.pads[1].anchor.y = 2.1
+    pcb.analyze(&d, &mut r)
+    assert(limit_count(&r, "Overlapping drill") == 1)
+}
+
+#[test]
+fn advanced_annular_ring_checks_the_smallest_layer_in_a_pad_stack() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    edit_nets(&mut d)
+    pour_edge(&mut d, pour_box(-2.0, -2.0, 10.0, 10.0))
+    assert(pcb.set_stack(&mut d, 4, 1.6))
+    copper_pad(&mut d, 2.0, 2.0, 1, false)
+    d.map.pads[0].drill_x = 0.5
+    d.map.pads[0].drill_y = 0.5
+    d.map.pads[0].land.count = 1
+    d.map.pads[0].land.overrides = pv.layer_mask(pv.inner(1))
+    d.map.lands.push(pv.Land { layer: pv.inner(1), pad: 0, width: 0.8, height: 0.8, radius: 0.4, points: [] })
+    var drill = pcb.NO_DRILLING
+    drill.ring = 0.20
+    assert(pcb.set_drilling(&mut d, drill))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 1 && limit_count(&r, "Annular") == 1)
+    assert(str.contains(&pcb.issue_detail(&d, &r.issues[0]), "0.15 < 0.2 mm   A"))
+}
+
+#[test]
+fn advanced_drilling_checks_route_previews_and_physical_spans() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    edit_nets(&mut d)
+    pour_edge(&mut d, pour_box(-10.0, -10.0, 20.0, 20.0))
+    assert(pcb.set_stack(&mut d, 4, 1.6))
+    let point = pv.xy(2.0, 2.0)
+    let front = pcb.span_via(&d, point, 1, pv.FRONT, pv.inner(1))
+    let back = pcb.span_via(&d, point, 1, pv.inner(2), pv.BACK)
+    d.map.pads.push(front)
+    d.map.pads.push(back)
+    var limits = pcb.Drilling { drill: 0.3, via: 0.6, ring: 0.15, spacing: 0.8, copper: 0.7 }
+    assert(pcb.set_drilling(&mut d, limits))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0)
+    assert(pcb.via_check(&d, pv.xy(3.0, 2.0), 1).len() != 0)
+    assert(pcb.via_check(&d, pv.xy(3.1, 2.0), 1).len() == 0)
+    let cross = routing_line(pv.xy(0.0, 2.8), pv.xy(5.0, 2.8), 2)
+    assert(!pcb.add_tracks(&mut d, &[cross]) && str.contains(&d.error, "drill"))
+    var safe = cross
+    safe.net = 1
+    assert(pcb.add_tracks(&mut d, &[safe]))
+    d.tracks[0].net = 2
+    limits.via = 0.601
+    assert(pcb.set_drilling(&mut d, limits))
+    pcb.analyze(&d, &mut r)
+    assert(limit_count(&r, "Copper too close to drill") == 1 && limit_count(&r, "Via below") == 2)
+    assert(pcb.via_check(&d, pv.xy(9.0, 2.0), 1).len() > 0)
+}
+
+#[test]
+fn electrical_limits_apply_to_named_pairs_and_background_check_snapshots() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    for name in ["", "USB_D+", "USB_D-"] { routing_net(&mut d, name) }
+    pour_edge(&mut d, pour_box(-2.0, -2.0, 20.0, 20.0))
+    d.map.lines.push(routing_line(pv.xy(0.0, 0.0), pv.xy(3.0, 4.0), 1))
+    d.tracks.push(routing_line(pv.xy(0.0, 10.0), pv.xy(7.0, 10.0), 2))
+    d.map.pads.push(pcb.via(&d, pv.xy(1.0, 10.0), 2))
+    d.map.pads.push(pcb.via(&d, pv.xy(6.0, 10.0), 2))
+    var limits = pcb.Electrical { width: 0.2, min_length: 5.0, max_length: 7.0, skew: 2.0, vias: 2.0 }
+    assert(pcb.set_electrical(&mut d, 0, limits))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0)
+    limits.vias = 1.5
+    assert(!pcb.set_electrical(&mut d, 2, limits))
+    limits.vias = 1.0
+    limits.width = 0.15
+    limits.max_length = 6.99
+    limits.skew = 1.99
+    assert(pcb.set_electrical(&mut d, 2, limits))
+    assert(!pcb.add_tracks(&mut d, &[routing_line(pv.xy(8.0, 10.0), pv.xy(9.0, 10.0), 2)]))
+    limits = pcb.NO_ELECTRICAL
+    limits.min_length = 5.01
+    assert(pcb.set_electrical(&mut d, 1, limits))
+    for _i in 0..1024 { d.map.lines.push(conductor_line(pv.xy(1.0, 1.0), pv.xy(2.0, 2.0), pv.SILK, 0)) }
+    var worker = pcb.check_worker()
+    worker.enabled = true
+    recheck_board(&mut worker, &d, &mut r)
+    assert(!r.partial && r.issues.len() == 5)
+    assert(limit_count(&r, "pair exceeds") == 1 && limit_count(&r, "vias on net") == 1 && limit_count(&r, "wider") == 1)
+    assert(limit_count(&r, "shorter") == 1 && limit_count(&r, "longer") == 1)
+    for issue in &r.issues {
+        if str.contains(issue.reason, "vias on net") { assert(str.contains(&pcb.issue_detail(&d, &issue), "2 > 1   USB_D-")) }
+    }
+    assert(pcb.clear_electrical(&mut d, 2))
+    recheck_board(&mut worker, &d, &mut r)
+    assert(!r.partial && r.issues.len() == 1 && r.issues[0].net == 1)
+    assert(pcb.undo(&mut d, false))
+    recheck_board(&mut worker, &d, &mut r)
+    assert(r.issues.len() == 5 && worker.transferred == 3)
+    var holes = pcb.NO_DRILLING
+    holes.ring = 0.16
+    assert(pcb.set_drilling(&mut d, holes))
+    recheck_board(&mut worker, &d, &mut r)
+    assert(limit_count(&r, "Annular") == 2 && worker.transferred == 0)
+    pcb.stop_checks(&mut worker)
+}
+
+#[test]
+fn advanced_limits_round_trip_native_and_project_and_reject_bad_settings() {
+    var d = pcb.design()
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-constraints-", &mut folder).unwrap()
+    assert(pcb.load(&mut d, "examples/layout/signal-link.kicad_pcb"))
+    let net = d.map.pads[0].net
+    let drill = pcb.Drilling { drill: 0.28, via: 0.55, ring: 0.121005, spacing: 0.23, copper: 0.27 }
+    var e = pcb.Electrical { width: 1.5, min_length: 0.0, max_length: 1203.345678, skew: 0.75, vias: 10.0 }
+    assert(pcb.set_drilling(&mut d, drill) && pcb.set_electrical(&mut d, 0, e))
+    e.min_length = 10.0
+    assert(pcb.set_electrical(&mut d, net, e))
+    for filename in ["saved.rookpcb", "export.kicad_pcb"] {
+        let path = settings_path(&folder, filename)
+        assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+        assert(d.drilling.ring == 0.121005 && d.drilling.drill == 0.28 && d.drilling.spacing == 0.23)
+        assert(d.drilling.copper == 0.27 && d.drilling.via == 0.55 && d.electrical.min_length == 0.0)
+        assert(d.electrical.vias == 10.0 && d.electrical.max_length == 1203.345678)
+        assert(pcb.custom_electrical(&d, net) && pcb.electrical_rules(&d, net).min_length == 10.0)
+        assert(!pcb.custom_rules(&d, net))
+    }
+    file.write_all(&settings_path(&folder, "export.kicad_pro"), "{\"net_settings\":{\"rookcad_electrical\":{\"defaults\":{\"max_vias\":2.5}}}}").unwrap()
+    assert(pcb.load(&mut d, &settings_path(&folder, "export.kicad_pcb")))
+    var r = pcb.analysis()
+    pcb.analyze(&d, &mut r)
+    assert(r.partial && !pcb.save(&mut d, &settings_path(&folder, "invalid.rookpcb")))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn advanced_routing_and_electrical_width_ranges_must_intersect() {
+    var d = pcb.design()
+    edit_nets(&mut d)
+    var rules = d.rules
+    rules.min_width = 0.3
+    var e = pcb.NO_ELECTRICAL
+    e.width = 0.2
+    assert(pcb.set_electrical(&mut d, 0, e))
+    assert(!pcb.set_rules(&mut d, rules) && !pcb.set_net_rules(&mut d, 1, rules))
+    assert(pcb.set_electrical(&mut d, 1, pcb.NO_ELECTRICAL))
+    assert(pcb.set_net_rules(&mut d, 1, rules) && !pcb.clear_electrical(&mut d, 1))
+    assert(pcb.clear_electrical(&mut d, 0) && pcb.clear_electrical(&mut d, 1))
+    assert(!pcb.set_electrical(&mut d, 0, e) && pcb.undo(&mut d, false))
+    assert(pcb.custom_electrical(&d, 1))
+}

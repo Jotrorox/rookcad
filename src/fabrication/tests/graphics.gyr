@@ -1,0 +1,130 @@
+use pcb
+use interchange.preview as pv
+use board_output as jobs
+use os.dir
+use os.temp
+use str
+
+#[test]
+fn native_board_graphics_roundtrip_and_manufacture_only_the_two_silk_layers() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-graphics-", &mut folder).unwrap()
+    let path = fab_path(&folder, "graphics.rookpcb")
+    let next = fab_path(&folder, "next.kicad_pcb")
+    let dest = fab_path(&folder, "fab")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    var logo = pv.board_graphic(pv.ART_POLY, pv.BACK)
+    logo.points = [pv.xy(109.0, 83.0), pv.xy(112.0, 82.0), pv.xy(111.0, 83.0), pv.xy(112.0, 84.0)]
+    logo.solid = true
+    assert(pcb.set_graphic(&mut d, pv.NO, logo))
+    var label = pv.board_graphic(pv.ART_TEXT, pv.FRONT)
+    label.points = [pv.xy(116.0, 84.0)]
+    label.text.extend("R1+")
+    assert(pcb.set_graphic(&mut d, pv.NO, label))
+    var arc = pv.board_graphic(pv.ART_ARC, pv.FRONT)
+    arc.points = [pv.xy(105.0, 84.0), pv.xy(106.0, 83.0), pv.xy(107.0, 84.0)]
+    assert(pcb.set_graphic(&mut d, pv.NO, arc))
+    var dim = pv.board_graphic(pv.ART_DIM, pv.BODY)
+    dim.points = [pv.xy(100.0, 71.0), pv.xy(124.0, 71.0)]
+    dim.offset = -2.0
+    assert(pcb.set_graphic(&mut d, pv.NO, dim))
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.map.graphics.len() == 4 && d.map.graphics[0].solid && d.map.graphics[0].kind == pv.ART_POLY)
+    assert(d.map.graphics[2].kind == pv.ART_ARC && d.map.graphics[3].kind == pv.ART_DIM)
+    assert(str.contains(pcb.board_bytes(&d), "(dimension") && str.contains(pcb.board_bytes(&d), "24.00 mm"))
+    assert(jobs.fabricate(&path, &dest).len() == 0)
+    let front = fab_read(&dest, "graphics-F_Silkscreen.gbr")
+    let rear = fab_read(&dest, "graphics-B_Silkscreen.gbr")
+    assert(str.contains(&front, "X105000000Y-84000000") && !str.contains(&rear, "X105000000Y-84000000"))
+    assert(str.contains(&rear, "G36*") && str.contains(&rear, "X109000000Y-83000000"))
+    assert(!str.contains(&front, "Y-69000000") && !str.contains(&rear, "Y-69000000"))
+    assert(pcb.remove_graphic(&mut d, 0) && pcb.undo(&mut d, false) && !d.dirty)
+    assert(pcb.undo(&mut d, true) && d.dirty)
+    label.text = [b'B', b'2']
+    assert(pcb.set_graphic(&mut d, 1, label))
+    assert(pcb.save_copy(&mut d, &next) && pcb.load(&mut d, &next))
+    assert(d.map.graphics.len() == 3 && str.eq(&d.map.graphics[0].text, "B2"))
+    assert(!str.contains(pcb.board_bytes(&d), "(gr_poly"))
+    dir.remove_all(&folder).unwrap()
+}
+
+fn logo_region_count(data: &[u8]) -> usize {
+    var count: usize = 0
+    var i: usize = 0
+    while i < data.len() {
+        let start = str.find_str(&data[i..data.len()], "G36*").unwrap_or(data.len())
+        if start == data.len() { break }
+        i += start + 4
+        count += 1
+    }
+    count
+}
+
+#[test]
+fn compound_svg_groups_retain_holes_and_print_only_on_their_own_side() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-logos-", &mut folder).unwrap()
+    let path = "examples/layout/compound-logo.rookpcb"
+    let dest = fab_path(&folder, "fab")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, path))
+    var top: usize = 0
+    var bottom: usize = 0
+    var ink = false
+    for g in &d.map.graphics {
+        assert(g.logo != pv.NO && !g.fixed && g.solid && g.width == 0.0)
+        if g.layer == pv.FRONT {
+            // The first O has a clear centre and a solid left rim.
+            assert(!pcb.polygon_contains(&g.points, pv.xy(112.15, 72.5)))
+            if pcb.polygon_contains(&g.points, pv.xy(111.4, 72.5)) { ink = true }
+            top += 1
+        } else { bottom += 1 }
+    }
+    assert(top > 1 && bottom > 1 && ink)
+    assert(jobs.fabricate(path, &dest).len() == 0)
+    let front = fab_read(&dest, "compound-logo-F_Silkscreen.gbr")
+    let rear = fab_read(&dest, "compound-logo-B_Silkscreen.gbr")
+    assert(logo_region_count(&front) == top && logo_region_count(&rear) == bottom)
+    assert(str.contains(&front, "X109376238Y-71500000") && !str.contains(&rear, "X109376238Y-71500000"))
+    assert(str.contains(&rear, "X113260000Y-82250000") && !str.contains(&front, "X113260000Y-82250000"))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn dense_logo_roundtrips_as_one_edit_and_every_face_reaches_gerber() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-dense-silk-", &mut folder).unwrap()
+    let path = fab_path(&folder, "dots.rookpcb")
+    let dest = fab_path(&folder, "plots")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    var faces: [pv.LogoFace; >..<] = []
+    // Cross both the former group size and the old whole-board limit.
+    let count: usize = 16385
+    for i in 0..count {
+        let x = 106.0 + (i % 256) as f64 * 0.04
+        let y = 71.4 + (i / 256) as f64 * 0.03
+        faces.push([pv.xy(x, y), pv.xy(x + 0.02, y), pv.xy(x + 0.02, y + 0.02), pv.xy(x, y + 0.02)])
+    }
+    assert(pcb.edit_logo(&mut d, pv.NO, pv.FRONT, &faces))
+    assert(pcb.undo(&mut d, false) && d.map.graphics.len() == 0)
+    assert(pcb.undo(&mut d, true) && d.map.graphics.len() == count)
+    assert(pcb.edit_logo(&mut d, count - 1, pv.BACK, &faces))
+    assert(pcb.undo(&mut d, false) && d.map.graphics[count - 1].layer == pv.FRONT)
+    // Reject invalid input before pruning redo history or changing a face.
+    faces[count - 1] = []
+    assert(!pcb.edit_logo(&mut d, 0, pv.BODY, &faces))
+    assert(pcb.undo(&mut d, true) && d.map.graphics[0].layer == pv.BACK)
+    assert(pcb.save(&mut d, &path) && pcb.load(&mut d, &path))
+    assert(d.map.graphics.len() == count)
+    for g in &d.map.graphics { assert(g.logo == 0 && !g.fixed && g.layer == pv.BACK) }
+    assert(pcb.remove_graphic(&mut d, count - 1) && d.map.graphics[0].removed)
+    assert(pcb.undo(&mut d, false) && !d.map.graphics[count - 1].removed && !d.dirty)
+    assert(jobs.fabricate(&path, &dest).len() == 0)
+    var bottom = fab_read(&dest, "dots-B_Silkscreen.gbr")
+    var top = fab_read(&dest, "dots-F_Silkscreen.gbr")
+    assert(logo_region_count(&bottom) == count)
+    assert(logo_region_count(&top) == 0)
+    dir.remove_all(&folder).unwrap()
+}

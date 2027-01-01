@@ -1,0 +1,98 @@
+use collections.vec
+use interchange.preview as pv
+use pcb
+
+// Model a slot as the sweep of a round tool along a short line. The
+// rotation and drill anchor match the Excellon output, including offsets.
+struct Bore { a: Point, b: Point, r: f64, z0: f64, z1: f64, left: f64, right: f64 }
+fn bore_offset(p: Point, x: Point, y: Point, sx: f64, sy: f64) -> pv.XY {
+    pv.xy(p.x + sx * x.x + sy * y.x, p.y + sx * x.y + sy * y.y)
+}
+
+fn bore_wire(b: Bore) -> [pv.Cut; ..4] {
+    let v = sub(b.b, b.a)
+    let len = magnitude(v)
+    if len < 0.0000001 {
+        return [pv.cut_circle(pv.xy(b.a.x, b.a.y), pv.xy(b.a.x + b.r, b.a.y))]
+    }
+    let x = mul(v, b.r / len)
+    let y = point(-x.y, x.x, 0.0)
+    let p0 = bore_offset(b.a, x, y, 0.0, -1.0)
+    let p1 = bore_offset(b.b, x, y, 0.0, -1.0)
+    let p2 = bore_offset(b.b, x, y, 0.0, 1.0)
+    let p3 = bore_offset(b.a, x, y, 0.0, 1.0)
+    [pv.cut_line(p0, p1), pv.cut_arc(p1, bore_offset(b.b, x, y, 1.0, 0.0), p2),
+        pv.cut_line(p2, p3), pv.cut_arc(p3, bore_offset(b.a, x, y, -1.0, 0.0), p0)]
+}
+
+fn bore_inside(b: Bore, edges: &[pv.Line]) -> bool {
+    var interior = false
+    for edge in edges {
+        let a = edge.a
+        let q = edge.b
+        if (a.y > b.a.y) != (q.y > b.a.y) && b.a.x < a.x + (q.x - a.x) * (b.a.y - a.y) / (q.y - a.y) {
+            interior = !interior
+        }
+        let delta = if edge.width == pv.CHORD_WIDTH { 0.5 * pv.CHORD_WIDTH } else { 0.0 }
+        if b.right + delta < a.x.min(q.x) || b.left - delta > a.x.max(q.x) { continue }
+        let start = flat(a, 0.0)
+        let r = b.r + delta + 0.0000001
+        if edge_distance(b.a, sub(b.b, b.a), start, sub(flat(q, 0.0), start)) <= r * r { return false }
+    }
+    interior
+}
+
+fn step_bores(w: &mut StepFile, solid: &mut StepSolid, d: &pcb.Design) -> &[u8] {
+    let m = &d.map
+    let stack = stack_heights(m)
+    var edges: [pv.Line; >..] = []
+    for line in &m.lines { if line.kind == pv.EDGE { edges.push(line) } }
+    var holes: [Bore; >..] = []
+    for pad in &m.pads {
+        if pad.drill_x == 0.0 && pad.drill_y == 0.0 { continue }
+        let radius = pad.drill_x.min(pad.drill_y) * 0.5
+        if !(radius >= 0.001) { return "Check the drill dimensions before exporting STEP." }
+        let axis = axes(pad.anchor, pad.angle, false, 0.0)
+        let dx = (pad.drill_x - pad.drill_y).max(0.0) * 0.5
+        let dy = (pad.drill_y - pad.drill_x).max(0.0) * 0.5
+        let a = local(axis, -dx, -dy, 0.0)
+        let b = local(axis, dx, dy, 0.0)
+        var z0: f64 = 0.0
+        var z1 = m.thickness
+        if pad.foot == pv.NO {
+            if !pcb.valid_span(d, &pad) { return "Check via spans before exporting STEP." }
+            if pad.start_layer != pv.FRONT { z1 = stack[pv.layer_index(pad.start_layer, 32) as usize] }
+            if pad.end_layer != pv.BACK { z0 = stack[pv.layer_index(pad.end_layer, 32) as usize] }
+            if !(z0 >= 0.0 && z1 > z0 && z1 <= m.thickness) { return "Cannot resolve the via depth in this stack." }
+        }
+        let hole = Bore { a: a, b: b, r: radius, z0: z0, z1: z1, left: a.x.min(b.x) - radius, right: a.x.max(b.x) + radius }
+        if !bore_inside(hole, &edges) { return "A drill touches a profile or is outside the substrate. Check the board and cutouts." }
+        holes.push(hole)
+    }
+    // A shell with intersecting inner wires is invalid. Check only
+    // adjacent X ranges and overlapping depths before writing the B-rep.
+    vec.sort(&mut holes, fn(a: Bore, b: Bore) -> bool { a.left < b.left })
+    for i in 0..holes.len() {
+        let b = holes[i]
+        for j in i + 1..holes.len() {
+            let other = holes[j]
+            if other.left > b.right + 0.0000001 { break }
+            if other.z0 > b.z1 || other.z1 < b.z0 { continue }
+            let r = b.r + other.r + 0.0000001
+            if edge_distance(b.a, sub(b.b, b.a), other.a, sub(other.b, other.a)) <= r * r {
+                return "Overlapping or touching drill cuts would make an invalid STEP solid."
+            }
+        }
+        let wire = bore_wire(b)
+        let bottom = b.z0 > 0.0
+        let top = b.z1 < m.thickness
+        if bottom && top {
+            var cavity = step_solid()
+            if !step_ring(w, &mut cavity, &wire, b.z0, b.z1, false) { return "Invalid buried via geometry." }
+            let shell = step_shell(w, &mut cavity, b.z0, b.z1)
+            solid.voids.push(item(w, "ORIENTED_CLOSED_SHELL('',*,#{},.F.)", shell))
+        } else if !step_ring(w, solid, &wire, b.z0, b.z1, true, bottom, top) { return "Invalid drill geometry." }
+        if w.failed { return "Cannot encode this STEP assembly within the 256 MiB limit." }
+    }
+    ""
+}

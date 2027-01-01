@@ -4,7 +4,7 @@ use interchange.preview as pv
 use gfx
 use fmt
 
-fn layout_rule_field(d: &mut Draw, v: &ed.BoardRules, box: BoardControl, invalid: bool, hot: bool) {
+fn layout_rule_field(d: &mut Draw, v: &ed.BoardRules, box: BoardControl, invalid: bool, hot: bool, unit: &[u8] = "mm") {
     let i = box.code as usize
     let focus = v.field == i
     let value = &v.values[i]
@@ -21,13 +21,13 @@ fn layout_rule_field(d: &mut Draw, v: &ed.BoardRules, box: BoardControl, invalid
         rect(d, caret, y - 8.0, 1.0, 16.0, 0.0, frame)
     }
     mono(d, x, y + 4.5, 13.0, value, BRIGHT, false)
-    text(d, box.x + box.w - 32.0, y + 4.0, 12.0, "mm", MUTED)
+    text(d, box.x + box.w - 32.0, y + 4.0, 12.0, unit, MUTED)
 }
 
 fn layout_rules(d: &mut Draw, e: &BoardWindow) {
     let v = &e.layout.rules
     let draft = ed.rules_draft(v)
-    let invalid = pv.invalid_rule(draft)
+    let invalid = ed.invalid_board_rule(v)
     let valid = invalid == 5 && v.error.len() == 0
     let p = ed.rules_panel(e)
     let boxes = ed.rules_boxes(p)
@@ -37,29 +37,55 @@ fn layout_rules(d: &mut Draw, e: &BoardWindow) {
     gfx.rect(d.r, 0.0, 0.0, e.w * d.scale, e.h * d.scale, gfx.rgba(SCRIM, 0.54))
     floating_panel(d, p.x, p.y, p.w, p.h)
     text(d, x, p.y + 27.0, 16.0, "Design rules", BRIGHT)
-    if v.net == 0 {
-        fitted_label(d, d.face, 13.0, x, p.y + 48.0, w - 76.0, "Project defaults", MINT)
+    let tabs: [&[u8]; 3] = ["Routing", "Drilling", "Electrical"]
+    for i in 0..3 {
+        let r = boxes[10 + i]
+        let active = v.page == i
+        rect(d, r.x, r.y, r.w, r.h, 4.0, if active || hit == 10 + i { ACTIVE } else { FIELD })
+        draw_run(d.r, d.face, 13.0 * d.scale, (r.x + r.w * 0.5) * d.scale,
+            (r.y + 17.0) * d.scale, tabs[i], if active { MINT } else { FG }, true)
+    }
+    if v.page == ed.RULES_DRILLING {
+        fitted_label(d, d.face, 13.0, x, p.y + 84.0, w, "Board manufacturing limits", MINT)
+    } else if v.net == 0 {
+        fitted_label(d, d.face, 13.0, x, p.y + 84.0, w - 76.0, "Project defaults", MINT)
     } else {
-        fitted_label(d, d.face, 13.0, x, p.y + 48.0, w - 76.0, &e.layout.design.map.names[v.net], MINT)
+        fitted_label(d, d.face, 13.0, x, p.y + 84.0, w - 76.0, &e.layout.design.map.names[v.net], MINT)
     }
     for i in 8..10 {
+        if v.page == ed.RULES_DRILLING { break }
         let r = boxes[i]
         rect(d, r.x, r.y, r.w, r.h, 5.0, if hit == i { ACTIVE } else { HOVER })
         draw_run(d.r, d.face, 14.0 * d.scale, (r.x + 15.0) * d.scale,
             (r.y + 17.0) * d.scale, if i == 8 { "<" } else { ">" }, FG, true)
     }
-    let fields: [&[u8]; 5] = ["Copper clearance", "Board edge clearance", "Minimum track width", "Via diameter", "Via drill diameter"]
+    let fields: [&[u8]; 5] = if v.page == ed.RULES_DRILLING {
+        ["Minimum drill diameter", "Minimum via diameter", "Minimum annular ring", "Hole to hole clearance", "Hole to copper clearance"]
+    } else if v.page == ed.RULES_ELECTRICAL {
+        ["Maximum track width", "Minimum net length", "Maximum net length", "Maximum pair skew", "Maximum vias per net"]
+    } else { ["Copper clearance", "Board edge clearance", "Minimum track width", "Via diameter", "Via drill diameter"] }
     let divider = (boxes[2].y + boxes[2].h + boxes[3].y) * 0.5
     rect(d, x, divider.round(), w, 1.0, 0.0, EDGE)
     for i in 0..5 {
         let r = boxes[i]
         fitted_label(d, d.face, 13.0, x, r.y + r.h * 0.5 + 4.5, r.x - x - 5.0, fields[i], if invalid == i { RED } else { FG })
-        layout_rule_field(d, v, r, invalid == i, hit == i)
+        let unit = if v.page == ed.RULES_ELECTRICAL && i == 4 { "" } else { "mm" }
+        layout_rule_field(d, v, r, invalid == i, hit == i, unit)
     }
     var buf: [u8; 100] = undefined
     let hint = if v.error.len() > 0 { &v.error[0..v.error.len()] }
+        else if !valid && v.page == ed.RULES_DRILLING { "Enter a value between 0 and 30 mm." }
+        else if !valid && v.page == ed.RULES_ELECTRICAL {
+            if invalid == 4 { "Enter a whole number from 0 to 40,000." }
+            else if invalid == 0 { "Enter a width between 0 and 30 mm." }
+            else if invalid == 2 { "Check the maximum length against the minimum." }
+            else { "Enter a length between 0 and 40,000 mm." }
+        }
         else if !valid { pv.rules_error(draft) }
-        else if v.switching { "Apply or cancel first to switch nets." }
+        else if v.switching { "Apply or cancel before changing rules." }
+        else if v.page == ed.RULES_DRILLING { "All nets. Enter 0 to disable an individual limit." }
+        else if v.page == ed.RULES_ELECTRICAL && v.inherit { "Inherited from project. Edit to override this net." }
+        else if v.page == ed.RULES_ELECTRICAL { "0 disables a limit. Lengths use track centerlines." }
         else if v.inherit { "Inherited from project and net classes." }
         else if v.field >= 3 {
             let n = fmt.write(&mut buf, "New vias only. Annular ring {:.3} mm.", (draft.via_size - draft.via_drill) * 0.5).unwrap_or(0)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build an ad-hoc signed macOS application for local use.
+# Sign privately with the requested Developer ID, or ad hoc for development.
 set -eu
 cd "$(dirname "$0")/.."
 if [ "$(uname -s)" != Darwin ]; then
@@ -14,7 +14,8 @@ app=$stage/RookCAD.app
 icons=$stage/RookCAD.iconset
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 
-.gyr/compiler/build/gyr build --locked --release -o "$app/Contents/MacOS/RookCAD"
+tools/build.sh -o "$app/Contents/MacOS/RookCAD"
+mv "$app/Contents/MacOS/rookcad-svg.NOTICES.txt" "$app/Contents/Resources/"
 for size in 16 32 128 256 512; do
     for scale in 1 2; do
         pixels=$((size * scale))
@@ -45,9 +46,32 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
-codesign --verify --strict --verbose "$app"
+sign_apple_code() {
+    if [ -n "${ROOKCAD_SIGN_IDENTITY:-}" ]; then
+        timestamp=--timestamp=none
+        if [ "${ROOKCAD_TIMESTAMP:-0}" = 1 ]; then timestamp=--timestamp; fi
+        codesign --force --options runtime "$timestamp" --sign "$ROOKCAD_SIGN_IDENTITY" "$1"
+        codesign --display --verbose=2 "$1" 2>&1 | grep '^Authority=Developer ID Application:' || {
+            echo "Expected a Developer ID Application certificate." >&2
+            exit 1
+        }
+    else
+        codesign --force --sign - "$1"
+    fi
+}
+verify_rookcad_bundle() {
+    test -x "$1/Contents/MacOS/RookCAD"
+    test -x "$1/Contents/MacOS/rookcad-svg"
+    cmp tools/svg-renderer/NOTICES.txt "$1/Contents/Resources/rookcad-svg.NOTICES.txt"
+    codesign --verify --strict --verbose "$1/Contents/MacOS/rookcad-svg"
+    codesign --verify --strict --verbose "$1"
+}
+sign_apple_code "$app/Contents/MacOS/rookcad-svg"
+sign_apple_code "$app"
+verify_rookcad_bundle "$app"
 ditto -c -k --keepParent "$app" "$stage/RookCAD.zip"
+ditto -x -k "$stage/RookCAD.zip" "$stage/verify"
+verify_rookcad_bundle "$stage/verify/RookCAD.app"
 
 # Replace the previous build only after the new bundle and archive are ready.
 if [ -e build/RookCAD.app ]; then mv build/RookCAD.app "$stage/previous.app"; fi

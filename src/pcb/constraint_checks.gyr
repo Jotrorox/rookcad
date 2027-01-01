@@ -1,0 +1,226 @@
+use interchange.preview as pv
+use math.scalar64 as math
+use fmt
+
+const DRC_DRILL: u8 = 20
+const DRC_VIA_MIN: u8 = 21
+const DRC_RING: u8 = 22
+const DRC_HOLE_GAP: u8 = 23
+const DRC_HOLE_COPPER: u8 = 24
+const DRC_MAX_WIDTH: u8 = 25
+const DRC_MIN_LENGTH: u8 = 26
+const DRC_MAX_LENGTH: u8 = 27
+const DRC_SKEW: u8 = 28
+const DRC_VIA_COUNT: u8 = 29
+
+fn constraint_text(code: u8) -> &[u8] {
+    match code {
+        DRC_DRILL => "Drill below minimum diameter",
+        DRC_VIA_MIN => "Via below minimum diameter",
+        DRC_RING => "Annular ring below minimum",
+        DRC_HOLE_GAP => "Hole spacing below minimum",
+        DRC_HOLE_COPPER => "Copper too close to drill",
+        DRC_MAX_WIDTH => "Track wider than maximum",
+        DRC_MIN_LENGTH => "Net shorter than minimum",
+        DRC_MAX_LENGTH => "Net longer than maximum",
+        DRC_SKEW => "Differential pair exceeds skew",
+        DRC_VIA_COUNT => "Too many vias on net",
+        _ => "Layout issue",
+    }
+}
+
+// Keep names and text on the UI thread. A reported value can be only
+// one nanometre beyond a limit, so trim zeros after formatting in mm.
+fn issue_mm(mm: f64) -> [u8; ..40] {
+    var buf: [u8; 40] = undefined
+    var n = fmt.write(&mut buf, "{:.6}", mm).unwrap_or(0)
+    while n > 0 && buf[n - 1] == b'0' { n -= 1 }
+    if n > 0 && buf[n - 1] == b'.' { n -= 1 }
+    var out: [u8; ..40] = []
+    out.extend(&buf[0..n])
+    out
+}
+
+pub fn issue_detail(d: &Design, issue: &Issue) -> [u8; ..256] {
+    var out: [u8; ..256] = []
+    out.extend(issue.reason)
+    if issue.limit > 0.0 {
+        out.extend("   ")
+        out.extend(&issue_mm(issue.actual))
+        out.extend(if issue.actual > issue.limit { " > " } else { " < " })
+        out.extend(&issue_mm(issue.limit))
+        if issue.code != DRC_VIA_COUNT { out.extend(" mm") }
+    }
+    if issue.net != 0 && issue.net < d.map.names.len() {
+        let name = &d.map.names[issue.net]
+        if name.len() > 0 && out.len() + 3 + name.len() <= 256 {
+            out.extend("   ")
+            out.extend(name)
+        }
+    }
+    out
+}
+
+fn drill_size(p: &pv.Contact) -> f64 {
+    if p.drill_y > 0.0 { p.drill_x.min(p.drill_y) } else { p.drill_x }
+}
+
+// In the pad's local frame a slot is a swept disc. The minimum ring is
+// the signed distance from the farther spine endpoint to the rounded
+// rectangle, less the cutter radius. This also handles offset drills.
+fn annular_ring(p: &pv.Contact) -> f64 {
+    let (sn, cs) = math.sincos_f64(p.angle)
+    let dx = p.anchor.x - p.at.x
+    let dy = p.anchor.y - p.at.y
+    let tool = drill_size(p) * 0.5
+    let x = (dx * cs - dy * sn).abs() + (p.drill_x * 0.5 - tool).max(0.0) - p.width * 0.5 + p.radius
+    let y = (dy * cs + dx * sn).abs() + (p.drill_y * 0.5 - tool).max(0.0) - p.height * 0.5 + p.radius
+    let outside = (x.max(0.0) * x.max(0.0) + y.max(0.0) * y.max(0.0)).sqrt()
+    p.radius - outside - x.max(y).min(0.0) - tool
+}
+
+fn minimum_ring(d: &Design, p: &pv.Contact) -> f64 {
+    if p.land.overrides == 0 { return annular_ring(p) }
+    var ring: f64 = 1000000.0
+    for i in 0..d.map.layers as usize {
+        let layer = pv.layer_at(i as u8, d.map.layers)
+        if (pad_layers(p) & pv.layer_mask(layer)) == 0 { continue }
+        ring = ring.min(annular_ring(&pv.layer_contact(&d.map, p, layer)))
+    }
+    ring
+}
+
+fn append_drills(d: &Design, r: &mut Analysis, shapes: &mut [Shape; >..]) -> bool {
+    var count: usize = 0
+    for p in &d.map.pads { if p.drill_x > 0.0 { count += 1 } }
+    if !shapes.try_reserve(count) { return false }
+    for i in 0..d.map.pads.len() {
+        let p = &d.map.pads[i]
+        if p.drill_x <= 0.0 { continue }
+        if drill_size(p) < d.drilling.drill - TOL {
+            report_issue(r, p.anchor, p.net, DRC_DRILL, drill_size(p), d.drilling.drill)
+        }
+        if p.foot == pv.NO && p.width < d.drilling.via - TOL {
+            report_issue(r, p.at, p.net, DRC_VIA_MIN, p.width, d.drilling.via)
+        }
+        if d.drilling.ring > 0.0 && !p.npth {
+            let ring = minimum_ring(d, p)
+            if ring < d.drilling.ring - TOL { report_issue(r, p.anchor, p.net, DRC_RING, ring, d.drilling.ring) }
+        }
+        var hole = drill_shape(p)
+        // The hole suffix uses the pad index to ignore its own copper.
+        hole.foot = i
+        shapes.push(hole)
+    }
+    true
+}
+
+fn check_drill_pair(d: &Design, r: &mut Analysis, hole: &Shape, other: &Shape, index: usize, first_hole: usize) {
+    if other.body || (hole.layers & other.layers) == 0 { return }
+    if index >= first_hole {
+        let g = gap(hole, other)
+        if g.size <= TOL { report_issue(r, g.at, hole.net, DRC_OVERLAP_HOLE) }
+        else if g.size < d.drilling.spacing - TOL { report_issue(r, g.at, hole.net, DRC_HOLE_GAP, g.size, d.drilling.spacing) }
+        return
+    }
+    if d.drilling.copper == 0.0 || (hole.net == other.net && hole.net != 0) { return }
+    if other.pad && shape_pad(&d.map, index) == hole.foot { return }
+    let g = gap(hole, other)
+    if g.size < d.drilling.copper - TOL { report_issue(r, g.at, other.net, DRC_HOLE_COPPER, g.size.max(0.0), d.drilling.copper) }
+}
+
+fn too_wide(d: &Design, net: usize, width: f64) -> bool {
+    let limit = electrical_rules(d, net).width
+    limit > 0.0 && width > limit + TOL
+}
+
+struct NetMeasure { at: pv.XY, last_via: pv.XY, length: f64, vias: usize, pins: usize }
+
+fn check_electrical(d: &Design, r: &mut Analysis) {
+    if !has_electrical(d) { return }
+    // A worker carries resolved net limits, without copying net names.
+    let count = d.project.nets.len().max(d.map.names.len())
+    var stats: [NetMeasure; >..] = []
+    if !stats.try_reserve(count) { r.partial = true
+        return }
+    for _i in 0..count { stats.push(NetMeasure { at: pv.xy(0.0, 0.0), last_via: pv.xy(0.0, 0.0), length: 0.0, vias: 0, pins: 0 }) }
+    for pad in &d.map.pads {
+        if pad.net == 0 || pad.net >= count { continue }
+        let m = &mut stats[pad.net]
+        m.at = pad.at
+        if pad.foot == pv.NO {
+            m.vias += 1
+            m.last_via = pad.at
+        } else { m.pins += 1 }
+    }
+    for i in 0..track_count(d) {
+        let t = track(d, i)
+        if t.net == 0 || t.net >= count || !pv.enabled(t.kind, d.map.layers) { continue }
+        stats[t.net].at = t.a
+        stats[t.net].length += separation(t.a, t.b).sqrt()
+    }
+    for i in 1..count {
+        let a = stats[i]
+        let limit = electrical_rules(d, i)
+        if limit.vias > 0.0 && a.vias > limit.vias as usize {
+            report_issue(r, a.last_via, i, DRC_VIA_COUNT, a.vias as f64, limit.vias)
+        }
+        if a.length < limit.min_length - TOL && (a.pins >= 2 || a.length > 0.0) {
+            report_issue(r, a.at, i, DRC_MIN_LENGTH, a.length, limit.min_length)
+        }
+        if limit.max_length > 0.0 && a.length > limit.max_length + TOL { report_issue(r, a.at, i, DRC_MAX_LENGTH, a.length, limit.max_length) }
+        if i >= d.project.nets.len() { continue }
+        let j = d.project.nets[i].mate
+        if j <= i || j >= d.project.nets.len() || d.project.nets[j].mate != i { continue }
+        let b = stats[j]
+        let other = electrical_rules(d, j).skew
+        let skew = if limit.skew > 0.0 && other > 0.0 { limit.skew.min(other) } else { limit.skew.max(other) }
+        if skew > 0.0 && (a.length - b.length).abs() > skew + TOL {
+            if a.length > b.length { report_issue(r, a.at, i, DRC_SKEW, a.length - b.length, skew) }
+            else { report_issue(r, b.at, j, DRC_SKEW, b.length - a.length, skew) }
+        }
+    }
+}
+
+// DRC on a partially routed net can report a length or skew issue until
+// the last segment is in place. Only physical limits constrain previews.
+fn drill_near_copper(limit: f64, hole: &Shape, other: &Shape) -> bool {
+    limit > 0.0 && (hole.layers & other.layers) != 0 && (hole.net != other.net || hole.net == 0) &&
+        close_boxes(hole.bounds, other.bounds, limit) && gap(hole, other).size < limit - TOL
+}
+
+fn via_constraints(d: &Design, p: &pv.Contact, prior: &[pv.Contact], removed: &[usize] = &[],
+        added: &[pv.Line] = &[], skip: usize = pv.NO) -> &[u8] {
+    let v = d.drilling
+    if drill_size(p) < v.drill - TOL { return constraint_text(DRC_DRILL) }
+    if p.width < v.via - TOL { return constraint_text(DRC_VIA_MIN) }
+    if v.ring > 0.0 && minimum_ring(d, p) < v.ring - TOL { return constraint_text(DRC_RING) }
+    if v.copper == 0.0 && v.spacing == 0.0 { return "" }
+    let hole = drill_shape(p)
+    let copper = pad_shape(p)
+    for i in 0..d.map.pads.len() + prior.len() {
+        if i == skip { continue }
+        let q = if i < d.map.pads.len() { &d.map.pads[i] } else { &prior[i - d.map.pads.len()] }
+        if (pad_layers(q) & hole.layers) == 0 { continue }
+        if q.drill_x > 0.0 {
+            let other = drill_shape(q)
+            if close_boxes(hole.bounds, other.bounds, v.spacing) && gap(&hole, &other).size < v.spacing - TOL {
+                return constraint_text(DRC_HOLE_GAP)
+            }
+            if drill_near_copper(v.copper, &other, &copper) { return constraint_text(DRC_HOLE_COPPER) }
+        }
+        if v.copper == 0.0 || p.net == q.net { continue }
+        for j in 0..pv.copper_parts(q) {
+            if drill_near_copper(v.copper, &hole, &pad_piece(&d.map, q, j)) { return constraint_text(DRC_HOLE_COPPER) }
+        }
+    }
+    if v.copper > 0.0 {
+        for i in 0..track_count(d) + added.len() {
+            if has_id(removed, i) { continue }
+            let t = if i < track_count(d) { track(d, i) } else { added[i - track_count(d)] }
+            if !pv.enabled(t.kind, d.map.layers) || t.net == p.net { continue }
+            if drill_near_copper(v.copper, &hole, &trace_shape(t)) { return constraint_text(DRC_HOLE_COPPER) }
+        }
+    }
+    ""
+}

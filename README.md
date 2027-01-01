@@ -2,8 +2,9 @@
 
 RookCAD is a native schematic and PCB editor written in [Gyr](https://github.com/Jotrorox/gyr).
 Draw a schematic, assign packages, route a multilayer board and inspect
-the assembly in 3D. RookCAD includes [symbols and footprints](docs/libraries.md),
-a layout checker and a Gerber and drill exporter. The editor and these
+the assembly in 3D. RookCAD includes [145 symbols and 333 footprints](docs/libraries.md),
+a [footprint editor](docs/footprint-editor.md), layout checks and Gerber,
+drill and STEP export. The editor and these
 workflows run without a separate CAD installation.
 
 A project uses `.rookpro` and `.rooksch` files. Reusable symbol libraries use `.rooksym`. A [board](docs/pcb.md)
@@ -15,36 +16,48 @@ stack, and **Manufacture** creates production and review files. The
 
 ## Build and run
 
-The native editor requires a GPU. The build below uses Git, Meson, Ninja,
-`patch` and a C compiler with 128-bit integer support, such as Clang on
-Apple silicon. Run these commands from a fresh RookCAD checkout.
+The native editor requires a GPU. To build on macOS or Linux, install Git,
+Python 3, Meson, Ninja, `tar`, `patch`, a current stable Rust toolchain
+with Cargo, and a C compiler with 128-bit integer support, such as Clang
+on Apple silicon. From a fresh checkout, run
 
 ```sh
-mkdir -p .gyr
-git clone --no-checkout https://github.com/Jotrorox/gyr.git .gyr/source
-git -C .gyr/source checkout --detach 59a4183200ff467a8301a9cdcfb00ee93f738a36
-tools/build-gyr.sh .gyr/source
-.gyr/compiler/build/gyr build --locked --release -o rookcad
+tools/build.sh
 ./rookcad examples/controller/f405.rookpro
 ```
 
-The [build script](tools/build-gyr.sh) makes a local compiler under
-`.gyr/compiler`. The [patch](tools/gyr-desktop.patch) raises the analysis
-limits needed to keep the PCB and schematic open at the same time. If
-you built an earlier version of RookCAD, rerun `tools/build-gyr.sh` with
-the pinned source path before rebuilding the editor. The patch also checks for event registrations
-and executor spawns before tracing potential waiters through the entire
-call graph. It preserves signed coordinate comparisons in optimized builds
-when the compiler inlines a point on an axis. The original source tree
-stays unchanged.
-Keep the source directory in place because the compiler uses its libraries.
-For a compatible existing Gyr checkout, supply its path to the script and
-skip the clone and checkout steps.
+The [build script](tools/build.sh) runs a locked release build. Use
+`tools/build.sh -o FILE` for another destination. The [Gyr launcher](tools/gyr)
+finds the pinned revision in a local Git repository (`GYR_SOURCE`,
+`.gyr/source` or `../gyr`) or fetches it from GitHub on the first build.
+It reads the committed files without changing the source checkout, applies
+the [desktop compiler patch](tools/gyr-desktop.patch), and caches the
+compiler and libraries under `.gyr/toolchains`. Changes to the pin or patch
+trigger a rebuild automatically. A cached build works offline. Set
+`ROOKCAD_OFFLINE=1` to prevent downloads even on the first run. An
+offline build needs the pinned Gyr source and the locked Cargo packages
+in the local caches.
 
-On Apple silicon, run `tools/build-app.sh` after building the compiler to
-create `build/RookCAD.app` and `build/RookCAD.zip`. The app is ad-hoc
-signed for local use on macOS 14 or later. Launch it with
-`open build/RookCAD.app`.
+The build installs `rookcad-svg` and its notices alongside the executable.
+Keep them together when moving a standalone build. The macOS app includes
+them in its bundle. The helper uses resvg for advanced static artwork,
+including text, stylesheets and colour separations. You can edit and
+manufacture a saved logo without the original SVG or its fonts.
+
+On Apple silicon, run `tools/build-app.sh` to create `build/RookCAD.app`
+and `build/RookCAD.zip` for macOS 14 or later. Launch with
+`open build/RookCAD.app`. Local development builds use ad hoc signing.
+To sign with Developer ID, choose a **Developer ID Application** identity
+from `security find-identity -v -p codesigning` and run
+`ROOKCAD_SIGN_IDENTITY="<certificate hash>" tools/build-app.sh`.
+This enables the hardened runtime and signs locally. Set
+`ROOKCAD_TIMESTAMP=1` to request a secure timestamp from Apple.
+The script verifies the bundle and its archived copy locally. It never
+submits the app for notarization or publishes the archive.
+Use `build/RookCAD.app/Contents/MacOS/RookCAD` in place for command-line
+operations with the signed app. The bundle signature covers its property
+list and resources. Build a separate CLI with `tools/build.sh` if you
+need to move the executable on its own.
 
 Press **Cmd+K** on macOS or **Ctrl+K** elsewhere to search commands.
 **A** opens the symbol sidebar. Use **Shift+A** for the full browser with
@@ -64,6 +77,21 @@ shows separate results for the active sheet and the whole circuit.
   follow the [layout exercise](docs/pcb.md). The [routed example](examples/layout/signal-link-routed.rookpcb)
   uses a via and a copper pour. Try **B** for a via, **P** for a pour,
   **O** for the board outline and **R** for design rules.
+- The [advanced Signal link](examples/layout/advanced.rookpcb) combines
+  five-spoke thermal reliefs and angled hatching, a keepout, custom pads, a rounded
+  perimeter, two bores, a milled slot and a dimension. Press **H** to
+  edit keepouts, **A** to draw graphics and **Shift+E** to export STEP.
+  Use **Manufacture → Export STEP with Required Models…** to require
+  [detailed component geometry](docs/pcb-3d.md#resolve-detailed-component-models).
+  To check the exchanged board in KiCad, copy [Example.pretty](examples/footprints/Example.pretty)
+  and its [fp-lib-table](examples/footprints/fp-lib-table) beside the new
+  KiCad project. Merge the entry if the project already has a library table.
+- The [compound logo](examples/layout/compound-logo.rookpcb) uses
+  [SVG artwork](examples/layout/compound-logo.svg) with cutouts, curves and strokes.
+  Import [PULSE](examples/layout/ink-separation.svg) in Graphics to try
+  [printing the masked icon and lettering separately](docs/pcb-graphics.md#select-printable-ink).
+- Open [HybridLink](examples/footprints/Workshop.pretty/HybridLink.kicad_mod)
+  to try the [footprint editor](docs/footprint-editor.md).
 - The [differential routing exercise](examples/layout/differential.rookpcb)
   has matched pad pairs. Press **X**, then **Tab** to cycle routing modes.
 - The [four-layer example](examples/layout/four-layer.rookpcb) has an inner
@@ -87,6 +115,7 @@ run the following commands from the repository root. Choose new output paths.
 ./rookcad examples/layout/signal-link.rookpcb
 ./rookcad --board-check examples/layout/four-layer.rookpcb
 ./rookcad --board-3d examples/layout/four-layer.rookpcb Assembly.html
+./rookcad --board-step examples/layout/advanced.rookpcb Assembly.step
 ./rookcad --fabricate examples/layout/four-layer.rookpcb Fabrication
 ./rookcad --release examples/controller/f405.rooksch controller-docs examples/controller/assembly.json
 ./rookcad --help
@@ -104,9 +133,12 @@ stack, drill spans and design limits with the fabricator.
 | Place, wire, annotate and edit fields | [Editor](docs/editor-guide.md) · [Bulk editing and shortcuts](docs/productivity.md) |
 | Route schematic wires, pairs and buses | [Routing](docs/routing.md) |
 | Place footprints and route copper | [PCB layout](docs/pcb.md) · [Editing and recovery](docs/pcb-editing.md) · [Layer stacks](docs/pcb-layers.md) |
+| Design a footprint | [Footprint editor](docs/footprint-editor.md) · [Custom pads and pad stacks](docs/pad-stacks.md) |
+| Shape the board and its copper | [Profiles and milling](docs/pcb-profiles.md) · [Zones and thermals](docs/pcb-zones.md) · [Keepouts](docs/pcb-keepouts.md) |
+| Add labels, logos and dimensions | [PCB graphics](docs/pcb-graphics.md) |
 | Push tracks, route differential pairs and match lengths | [Interactive routing](docs/pcb-routing.md) |
 | Set project and per-net limits | [PCB design rules](docs/pcb-rules.md) |
-| Review and manufacture a board | [3D viewer](docs/pcb-3d.md) · [Fabrication package](docs/fabrication.md) |
+| Review and manufacture a board | [3D viewer and STEP export](docs/pcb-3d.md) · [Fabrication package](docs/fabrication.md) |
 | Define components and assign packages | [Built-in libraries](docs/libraries.md) · [Symbol editor](docs/symbols.md) · [Footprint checks](docs/footprints.md) |
 | Organize and verify a circuit | [Projects, buses and constraints](docs/hierarchy.md) · [Project component table](docs/hierarchy.md#project-component-table) · [Electrical rules](docs/electrical-rules.md) |
 | Exchange design changes | [Schematic and PCB synchronization](docs/pcb-sync.md) · [Optional KiCad interchange](docs/interchange.md) |
@@ -117,17 +149,24 @@ stack, drill spans and design limits with the fabricator.
 ## Verify the build
 
 ```sh
-.gyr/compiler/build/gyr build tools/check-coordinates.gyr --host native --locked --release -o .gyr/coordinates
+tools/gyr build tools/check-coordinates.gyr --host native --locked --release -o .gyr/coordinates
 .gyr/coordinates
-ROOKCAD_TEST_BIN="$PWD/rookcad" .gyr/compiler/build/gyr test --locked --until 180s
+python3 tools/check-desktop-compiler.py
+ROOKCAD_TEST_BIN="$PWD/rookcad" tools/gyr test --locked --until 180s
 ./rookcad --gpu-test
 ./rookcad --smoke
 ```
 
-Run `python3 tools/check-native.py ./rookcad` to exercise native symbol libraries,
-PCB creation, synchronization, corruption handling and panel export with
-only the built-in parts.
+Run `python3 tools/check-bootstrap.py` to verify a fresh compiler build,
+offline reuse and automatic rebuilding after a patch change in a temporary
+directory. Run `python3 tools/check-native.py ./rookcad` to exercise native symbol libraries,
+PCB creation, synchronization, custom geometry, STEP, corruption handling
+and panel export with only the built-in parts.
 `node tools/check-assembly.mjs ./rookcad` checks the standalone viewer.
+`python3 tools/check-svg.py ./rookcad` checks imported SVG artwork against
+the resulting Gerber regions.
+The [STEP guide](docs/pcb-3d.md#export-a-mechanical-step-assembly) includes
+an independent geometry check with Open CASCADE.
 
 Optional compatibility checks use an installed KiCad CLI. Run
 `python3 tools/check-kicad.py examples/exchange` to compare pin connectivity,
@@ -141,7 +180,7 @@ On macOS this additional check opens and closes a small AppKit window,
 exercises the native menu items and verifies event delivery.
 
 ```sh
-.gyr/compiler/build/gyr build tools/check-macos-menus.gyr --host native --locked -o .gyr/check-macos-menus
+tools/gyr build tools/check-macos-menus.gyr --host native --locked -o .gyr/check-macos-menus
 .gyr/check-macos-menus
 ```
 

@@ -6,7 +6,7 @@ use fmt
 // placement path. A synthetic source distinguishes it from user files.
 // Regenerate only the selected definition when the browser requests it.
 pub const NATIVE_SYMBOL_PATH = "rookcad://symbols/RookCAD.rooksym"
-const NATIVE_COUNT: usize = 14
+const HEADER_ROWS: usize = 20
 
 fn starter(s: &mut Symbol, name: &[u8], prefix: &[u8], value: &[u8], description: &[u8], package: &[u8]) {
     s.name.extend(name)
@@ -17,30 +17,26 @@ fn starter(s: &mut Symbol, name: &[u8], prefix: &[u8], value: &[u8], description
 }
 
 fn native_info(s: &mut Symbol, i: usize) {
-    match i {
-        0 => starter(s, "R", "R", "10k", "Resistor, 0603", "Resistor_SMD:R_0603_1608Metric"),
-        1 => starter(s, "C", "C", "100n", "Ceramic capacitor, 0603", "Capacitor_SMD:C_0603_1608Metric"),
-        2 => starter(s, "LED", "D", "", "Light emitting diode, cathode on pin 1", "LED_SMD:LED_0603_1608Metric"),
-        3 => starter(s, "Crystal", "Y", "8MHz", "Quartz crystal, HC49-U", "Crystal:Crystal_HC49-U_Vertical"),
-        4 => starter(s, "SW_Push", "SW", "", "Normally open push button", "Button_Switch_SMD:SW_SPST_B3U-1000P"),
-        5 => starter(s, "AMS1117-3.3", "U", "", "Fixed 3.3 V regulator", "Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
-        6 => starter(s, "W25Q32JVSS", "U", "", "32 Mbit SPI flash memory", "Package_SO:SOIC-8_5.3x5.3mm_P1.27mm"),
-        7 => starter(s, "STM32F405RGTx", "U", "", "STM32F4 microcontroller, 64 pins", "Package_QFP:LQFP-64_10x10mm_P0.5mm"),
-        8 => starter(s, "USB_C_Receptacle_USB2.0_16P", "J", "", "USB-C 16-pin receptacle, HRO TYPE-C-31-M-12",
-            "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"),
-        _ => {
-            let count = i - 7
-            var name: [u8; 32] = undefined
-            var id: [u8; 96] = undefined
-            let n = fmt.write(&mut name, "Conn_01x0{}_Pin", count).unwrap()
-            let k = fmt.write(&mut id, "Connector_PinHeader_2.54mm:PinHeader_1x0{}_P2.54mm_Vertical", count).unwrap()
-            starter(s, &name[0..n], "J", "", "Single-row vertical header, 2.54 mm pitch", &id[0..k])
-        }
+    if i < DEVICES.len() {
+        let (name, prefix, value, description, package, _) = DEVICES[i]
+        starter(s, name, prefix, value, description, package)
+        return
     }
+    let h = i - DEVICES.len()
+    let count = h % HEADER_ROWS + 1
+    let cols = h / HEADER_ROWS + 1
+    let pad = if count < 10 { "0" } else { "" }
+    var name: [u8; 32] = undefined
+    var id: [u8; 96] = undefined
+    let n = fmt.write(&mut name, "Conn_0{}x{}{}_Pin", cols, pad, count).unwrap()
+    let k = fmt.write(&mut id, "Connector_PinHeader_2.54mm:PinHeader_{}x{}{}_P2.54mm_Vertical", cols, pad, count).unwrap()
+    let description = if cols == 1 { "Single-row vertical header, 2.54 mm pitch" }
+        else { "Double-row vertical header, odd and even pins, 2.54 mm pitch" }
+    starter(s, &name[0..n], "J", "", description, &id[0..k])
 }
 
 fn index_native(c: &mut Catalog, library: usize) -> bool {
-    for i in 0..NATIVE_COUNT {
+    for i in 0..DEVICES.len() + 2 * HEADER_ROWS {
         var s = empty()
         native_info(&mut s, i)
         if !push_entry(c, Entry { library: library, name: s.name, value: s.value,
@@ -57,24 +53,35 @@ fn native_pin(s: &mut Symbol, number: &[u8], name: &[u8], role: u8, at: Point, l
 }
 
 // Leads terminate on a 1.27 mm grid. All dimensions below are nanometres.
-fn two_terminal(s: &mut Symbol, i: usize) -> bool {
+fn leads(s: &mut Symbol, gap: i64, left: &[u8], right: &[u8]) -> bool {
     s.show_names = false
     s.show_numbers = false
-    let gap: i64 = if i == 1 { 400000 } else if i == 0 { 2 * GRID } else { GRID }
-    if !native_pin(s, "1", if i == 2 { "K" } else { "" }, PASSIVE, point(-4 * GRID, 0), 4 * GRID - gap, 0) ||
-        !native_pin(s, "2", if i == 2 { "A" } else { "" }, PASSIVE, point(4 * GRID, 0), 4 * GRID - gap, 180) { return false }
-    if i == 0 { return rectangle(s, point(-gap, -900000), point(gap, 900000), 200000) }
-    if i == 4 {
-        return circle(s, point(-gap, 0), 240000, NORMAL) && circle(s, point(gap, 0), 240000, NORMAL) &&
-            line(s, point(-gap, -500000), point(gap, -500000), 200000) &&
-            line(s, point(0, -500000), point(0, -1550000), 200000)
+    native_pin(s, "1", left, PASSIVE, point(-4 * GRID, 0), 4 * GRID - gap, 0) &&
+        native_pin(s, "2", right, PASSIVE, point(4 * GRID, 0), 4 * GRID - gap, 180)
+}
+
+fn diode(s: &mut Symbol, art: Art) -> bool {
+    if !leads(s, GRID, "K", "A") ||
+        !line(s, point(-GRID, -GRID), point(-GRID, GRID), 240000) ||
+        !line(s, point(GRID, -GRID), point(GRID, GRID), 240000) ||
+        !line(s, point(-GRID, 0), point(GRID, GRID), NORMAL) ||
+        !line(s, point(-GRID, 0), point(GRID, -GRID), NORMAL) { return false }
+    match art {
+        Art.Zener => return line(s, point(-GRID, -GRID), point(-GRID - 550000, -GRID + 300000), NORMAL) &&
+            line(s, point(-GRID, GRID), point(-GRID + 550000, GRID - 300000), NORMAL),
+        Art.Schottky => {
+            let signs: [i64; 2] = [-1, 1]
+            for sign in signs {
+                let x = -GRID + sign * 620000
+                let y = sign * GRID
+                if !line(s, point(-GRID, y), point(x, y), NORMAL) ||
+                    !line(s, point(x, y), point(x, y - sign * 380000), NORMAL) { return false }
+            }
+            return true
+        }
+        Art.Led => {}
+        _ => return true,
     }
-    if !line(s, point(-gap, -GRID), point(-gap, GRID), 240000) ||
-        !line(s, point(gap, -GRID), point(gap, GRID), 240000) { return false }
-    if i == 1 { return true }
-    if i == 3 { return rectangle(s, point(-750000, -1800000), point(750000, 1800000), NORMAL) }
-    if !line(s, point(-gap, 0), point(gap, GRID), NORMAL) ||
-        !line(s, point(-gap, 0), point(gap, -GRID), NORMAL) { return false }
     for j in 0..2 {
         let x = 500000 + j as i64 * 950000
         let peak = point(x, -2900000)
@@ -136,39 +143,63 @@ fn connector_usb(s: &mut Symbol) -> bool {
     true
 }
 
+fn contact_block(s: &mut Symbol, pins: &[Terminal]) -> bool {
+    let count = pins.len()
+    let rows = (count + 1) / 2
+    let h = rows as i64 + 1
+    var w: i64 = 5
+    // Allow room for the longest pin legend on each side, retaining the
+    // existing 16-grid body width of the SPI flash.
+    for (name, _) in pins { w = w.max((name.len() as i64 * 4 + 4) / 5) }
+    if !rectangle(s, point(-w * GRID, -h * GRID), point(w * GRID, h * GRID), 200000) { return false }
+    for i in 0..count {
+        let (name, role) = pins[i]
+        let row = if i < rows { i } else { count - 1 - i }
+        let y = row as i64 * 2 + 1 - rows as i64
+        if !numbered_contact(s, i + 1, name, role, if i < rows { -w } else { w }, y) { return false }
+    }
+    true
+}
+
 fn native_geometry(s: &mut Symbol, i: usize) -> bool {
-    if i < 5 { return two_terminal(s, i) }
-    if i == 5 {
-        return rectangle(s, point(-4 * GRID, -2 * GRID), point(4 * GRID, 2 * GRID), 200000) &&
-            native_pin(s, "1", "GND", SUPPLY, point(0, 4 * GRID), 2 * GRID, 90) &&
-            side_contact(s, "2", "VO", SOURCE, 4, -1) && side_contact(s, "3", "VI", SUPPLY, -4, -1)
-    }
-    if i == 6 {
-        let names: [&[u8]; 8] = ["CS#", "DO/IO1", "WP#/IO2", "GND", "DI/IO0", "CLK", "HOLD#/IO3", "VCC"]
-        let roles: [u8; 8] = [INPUT, BIDIR, BIDIR, SUPPLY, BIDIR, INPUT, BIDIR, SUPPLY]
-        if !rectangle(s, point(-8 * GRID, -5 * GRID), point(8 * GRID, 5 * GRID), 200000) { return false }
-        for j in 0..names.len() {
-            let y = if j < 4 { j as i64 * 2 - 3 } else { 11 - j as i64 * 2 }
-            if !numbered_contact(s, j + 1, names[j], roles[j], if j < 4 { -8 } else { 8 }, y) { return false }
+    if i < DEVICES.len() {
+        let art = DEVICES[i].5
+        return match art {
+            Art.Controller => controller(s),
+            Art.Usb => connector_usb(s),
+            Art.Block(pins) => contact_block(s, pins),
+            Art.Regulator(input, ref, out, adjust) =>
+                rectangle(s, point(-4 * GRID, -2 * GRID), point(4 * GRID, 2 * GRID), 200000) &&
+                native_pin(s, ref, if adjust { "ADJ" } else { "GND" }, if adjust { INPUT } else { SUPPLY },
+                    point(0, 4 * GRID), 2 * GRID, 90) &&
+                side_contact(s, out, "VO", SOURCE, 4, -1) && side_contact(s, input, "VI", SUPPLY, -4, -1),
+            Art.Led | Art.Diode | Art.Zener | Art.Schottky => diode(s, art),
+            Art.Bjt(pnp, base, collector, emitter) => bipolar(s, pnp, base, collector, emitter),
+            Art.Fet(p, drain, source) => mosfet(s, p, drain, source),
+            _ => passive_drawing(s, art),
         }
-        return true
     }
-    if i == 7 { return controller(s) }
-    if i == 8 { return connector_usb(s) }
-    let count = i - 7
+    let count = (i - DEVICES.len()) % HEADER_ROWS + 1
+    let dual = i - DEVICES.len() >= HEADER_ROWS
     let h = count as i64 * GRID
+    let w: i64 = if dual { 2 } else { 1 }
     s.show_names = false
-    if !rectangle(s, point(-GRID, -h), point(GRID, h), NORMAL) { return false }
+    if !rectangle(s, point(-w * GRID, -h), point(w * GRID, h), NORMAL) { return false }
     for j in 0..count {
         let y = 2 * j as i64 + 1 - count as i64
-        if !numbered_contact(s, j + 1, "", PASSIVE, -1, y) || !circle(s, point(0, y * GRID), 400000, NORMAL) { return false }
+        let first = if dual { 2 * j + 1 } else { j + 1 }
+        if !numbered_contact(s, first, "", PASSIVE, -w, y) ||
+            !circle(s, point((1 - w) * GRID, y * GRID), 400000, NORMAL) { return false }
+        if dual && (!numbered_contact(s, first + 1, "", PASSIVE, w, y) ||
+            !circle(s, point(GRID, y * GRID), 400000, NORMAL)) { return false }
     }
     true
 }
 
 fn load_native(dst: &mut Symbol, name: &[u8], unit: u16, style: u16) -> bool {
     if unit != 1 || style != 1 { return false }
-    for i in 0..NATIVE_COUNT {
+    for i in 0..DEVICES.len() + 2 * HEADER_ROWS {
+        if i < DEVICES.len() && !str.eq(name, DEVICES[i].0) { continue }
         var s = empty()
         native_info(&mut s, i)
         if str.eq(name, &s.name) { return native_geometry(&mut s, i) && finish(&mut s) && copy(dst, &s) }

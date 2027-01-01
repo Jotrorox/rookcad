@@ -34,6 +34,11 @@ def check_board(rookcad, kicad, design, board, count, save=False):
         raise ValueError(f"{design.name} has {len(issues)} schematic parity issues. First: {issues[0]['description']}")
     if not {"warning", "error"}.issubset(data["included_severities"]):
         raise ValueError("KiCad must include warnings and errors")
+    # These are unrouted drafts, but both the first layout and the
+    # reannotated copy must carry the correct package definitions.
+    for issue in data["violations"]:
+        if issue["type"].startswith("lib_footprint"):
+            raise ValueError(f"{board.name} library check failed: {issue['description']}")
     review = run(rookcad, "--eco", design, board)
     if review != f"{count} matched footprints, 0 changes, 0 conflicts":
         raise ValueError(f"{design.name} still differs from its board\n{review}")
@@ -116,26 +121,53 @@ def check_example(root, rookcad, kicad, controller):
           "zero parity issues before and after, original board restored exactly", flush=True)
 
 
+def check_mismatch(kicad, board):
+    """A 20 µm change to one land must still trigger the real KiCad comparison."""
+    variant = board.with_stem("edited-pad")
+    text = board.read_text(encoding="utf-8")
+    reference = text.index('(property "Reference" "C1"')
+    pad = text.index('(pad "1" ', reference)
+    start = text.index("(size ", pad) + len("(size ")
+    end = text.index(" ", start)
+    variant.write_text(text[:start] + f"{float(text[start:end]) + .02:.4f}" + text[end:], encoding="utf-8")
+    shutil.copyfile(board.with_suffix(".kicad_pro"), variant.with_suffix(".kicad_pro"))
+    report = variant.with_suffix(".json")
+    run(kicad, "pcb", "drc", "--refill-zones", "--format", "json", "-o", report, variant)
+    issues = json.loads(report.read_text(encoding="utf-8"))["violations"]
+    if len(issues) != 1 or issues[0]["type"] != "lib_footprint_mismatch" or issues[0]["severity"] != "warning":
+        raise ValueError(f"Expected exactly one library warning after editing C1, got {issues[:2]}")
+
+
 def check_routed(root, rookcad, kicad):
     """Refill a separate export so the native reference board stays untouched."""
     project = EXAMPLES / "controller/f405.rookpro"
     board = root / "routed.kicad_pcb"
     report = root / "routed.json"
-    run(rookcad, "--save-board", project.with_suffix(".rookpcb"), board)
-    run(kicad, "pcb", "drc", "--refill-zones", "--save-board", "--format", "json", "-o", report, board)
+    source = project.with_suffix(".rookpcb")
+    run(rookcad, "--save-board", source, board)
+    modules = sorted((root / "RookCAD-footprints").glob("*.pretty/*.kicad_mod"))
+    if not (root / "fp-lib-table").is_file() or len(modules) != 10:
+        raise ValueError("Expected the controller's ten distinct footprints in local libraries")
+    # A local copy of a native package must not mask external model links.
+    def links(path):
+        return {part["ref"]: part["models"] for part in json.loads(run(rookcad, "--board-models", path))["parts"]}
+
+    if links(source) != links(board):
+        raise ValueError("The footprint library changed model resolution during board export")
+    check_mismatch(kicad, board)
+    run(kicad, "pcb", "drc", "--refill-zones", "--save-board", "--exit-code-violations",
+        "--format", "json", "-o", report, board)
     result = json.loads(report.read_text(encoding="utf-8"))
     if not {"warning", "error"}.issubset(result["included_severities"]):
         raise ValueError("The controller report omitted warnings or errors")
     if result["unconnected_items"]:
         raise ValueError("The routed controller has open connections after refill")
-    # RookCAD's built-in footprints deliberately differ from installed libraries.
-    for issue in result["violations"]:
-        if issue["severity"] != "warning" or issue["type"] not in {"lib_footprint_mismatch", "lib_footprint_issues"}:
-            raise ValueError(f"Unexpected routed controller issue: {issue['description']}")
+    if result["violations"]:
+        raise ValueError(f"Unexpected routed controller issue: {result['violations'][0]['description']}")
     run(rookcad, "--board-check", board)
     if run(rookcad, "--eco", project, board) != "35 matched footprints, 0 changes, 0 conflicts":
         raise ValueError("The refilled controller no longer matches the original project")
-    print(f"Routed controller passed both checkers after refill, {len(result['violations'])} library warnings")
+    print("Routed controller passed both checkers after refill, 35 placements, 10 local packages, zero warnings")
 
 
 def main():

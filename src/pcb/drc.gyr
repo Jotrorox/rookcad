@@ -23,9 +23,15 @@ const DRC_OUTSIDE: u8 = 7
 const DRC_VIA_SIZE: u8 = 8
 const DRC_WIDTH: u8 = 9
 const DRC_COURTYARD: u8 = 10
+const DRC_PAD_SPLIT: u8 = 62
 
 fn issue_text(code: u8) -> &[u8] {
     match code {
+        DRC_PAD_SPLIT => "Custom pad copper disconnected from anchor",
+        DRC_KEEP_TRACK => "Track enters keepout",
+        DRC_KEEP_VIA => "Via enters keepout",
+        DRC_KEEP_FOOT => "Footprint enters keepout",
+        DRC_KEEP_PAD => "Pad enters keepout",
         DRC_COURTYARD => "Footprint courtyards overlap",
         DRC_OVERLAP_BODY => "Footprint bodies overlap",
         DRC_EDGE_GAP => "Copper too close to board edge",
@@ -36,14 +42,14 @@ fn issue_text(code: u8) -> &[u8] {
         DRC_OUTSIDE => "Copper outside board outline",
         DRC_VIA_SIZE => "Check via size and drill",
         DRC_WIDTH => "Track narrower than minimum",
-        _ => "Layout issue",
+        _ => constraint_text(code),
     }
 }
 
-fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, code: u8) {
+fn report_issue(r: &mut Analysis, at: pv.XY, net: usize, code: u8, actual: f64 = 0.0, limit: f64 = 0.0) {
     if r.issues.len() >= 4096 || !r.issues.try_reserve(1) { r.partial = true
         return }
-    r.issues.push(Issue { at: at, reason: issue_text(code), net: net, code: code })
+    r.issues.push(Issue { at: at, reason: issue_text(code), net: net, code: code, actual: actual, limit: limit })
 }
 
 fn check_pair(a: &Shape, b: &Shape, d: &Design, r: &mut Analysis) -> bool {
@@ -66,7 +72,7 @@ fn check_pair(a: &Shape, b: &Shape, d: &Design, r: &mut Analysis) -> bool {
     let g = gap(a, b)
     if !same_net && g.size >= limit - TOL { return false }
     if edge {
-        report_issue(r, g.at, a.net.max(b.net), DRC_EDGE_GAP)
+        report_issue(r, g.at, a.net.max(b.net), DRC_EDGE_GAP, g.size.max(0.0), limit)
         return false
     }
     let contact = g.size <= TOL
@@ -79,7 +85,7 @@ fn check_pair(a: &Shape, b: &Shape, d: &Design, r: &mut Analysis) -> bool {
     if contact && a.net != 0 && b.net != 0 {
         report_issue(r, g.at, a.net, DRC_SHORTED)
     } else {
-        report_issue(r, g.at, a.net.max(b.net), DRC_COPPER_GAP)
+        report_issue(r, g.at, a.net.max(b.net), DRC_COPPER_GAP, g.size.max(0.0), limit)
     }
     false
 }
@@ -92,14 +98,6 @@ fn drill_shape(p: pv.Contact) -> Shape {
     hole.height = if p.drill_y > 0.0 { p.drill_y } else { p.drill_x }
     hole.radius = hole.width.min(hole.height) * 0.5
     pad_shape(&hole)
-}
-
-// A footprint can be moved onto a standalone via. Copper on the same
-// net may touch, but drilled holes cannot overlap.
-fn check_drills(p: pv.Contact, q: pv.Contact, r: &mut Analysis) {
-    if (p.foot != pv.NO && q.foot != pv.NO) || p.drill_x <= 0.0 || q.drill_x <= 0.0 { return }
-    let g = gap(&drill_shape(p), &drill_shape(q))
-    if g.size <= TOL { report_issue(r, g.at, p.net, DRC_OVERLAP_HOLE) }
 }
 
 // A one-axis sweep visits every pad in a column even when most are
@@ -117,8 +115,8 @@ fn interval(box: pv.Bounds, id: usize, rows: bool) -> Interval {
 
 fn earlier_interval(a: Interval, b: Interval) -> bool { a.low < b.low }
 
-fn check_islands(shapes: &[Shape], parents: &mut [usize], d: &Design, r: &mut Analysis) {
-    let reach = largest_clearance(d)
+fn check_islands(shapes: &[Shape], parents: &mut [usize], first_hole: usize, d: &Design, r: &mut Analysis) {
+    let reach = largest_clearance(d).max(d.drilling.spacing).max(d.drilling.copper)
     let n = shapes.len()
     let count = (n + STRIP - 1) / STRIP
     var order: [Interval; >..] = []
@@ -173,10 +171,14 @@ fn check_islands(shapes: &[Shape], parents: &mut [usize], d: &Design, r: &mut An
                     budget -= 1
                     let y = order[k].id
                     if !close_boxes(shapes[x].bounds, shapes[y].bounds, reach) { continue }
-                    if check_pair(&shapes[x], &shapes[y], d, r) {
-                        if x < d.map.pads.len() && y < d.map.pads.len() {
-                            check_drills(d.map.pads[x], d.map.pads[y], r)
-                        }
+                    if x >= first_hole || y >= first_hole {
+                        check_drill_pair(d, r, &shapes[x.max(y)], &shapes[x.min(y)], x.min(y), first_hole)
+                        continue
+                    }
+                    if shapes[x].pad && shapes[x].layers == 0 || shapes[y].pad && shapes[y].layers == 0 { continue }
+                    let join = if same_land(&d.map, x, y) { touches(&shapes[x], &shapes[y]) }
+                        else { check_pair(&shapes[x], &shapes[y], d, r) }
+                    if join {
                         let u = island(parents, x)
                         let v = island(parents, y)
                         parents[u] = v
@@ -268,12 +270,14 @@ fn analyze_geometry(d: &Design, r: &mut Analysis) {
     r.air.clear()
     r.issues.clear()
     r.partial = d.map.partial || d.project.partial
+    check_keepouts(d, r)
     fill_zones(d, r)
+    check_electrical(d, r)
     var shapes: [Shape; >..] = []
     var parents: [usize; >..] = []
     var edges: [pv.Line; >..<] = []
     let n = d.map.pads.len() + d.map.lines.len() + d.tracks.len()
-    let total = n + 2 * d.map.parts.len() + r.fill.len()
+    let total = n + d.map.lands.len() + 2 * d.map.parts.len() + r.fill.len()
     if !shapes.try_reserve(total) || !parents.try_reserve(total) || !edges.try_reserve(d.map.edges) { r.partial = true
         r.fill.clear()
         return }
@@ -283,11 +287,15 @@ fn analyze_geometry(d: &Design, r: &mut Analysis) {
         r.partial = true }
     for p in &d.map.pads {
         if p.foot == pv.NO && !valid_span(d, &p) { r.partial = true }
-        shapes.push(pad_shape(&p))
+        shapes.push(pad_piece(&d.map, &p, 0))
         if p.foot == pv.NO && !(p.drill_x > 0.0 && p.drill_x < p.width) {
             report_issue(r, p.at, p.net, DRC_VIA_SIZE)
         }
         check_outline(&edges, p.at, p.net, r)
+    }
+    for i in 0..d.map.lands.len() {
+        let p = &d.map.pads[d.map.lands[i].pad]
+        shapes.push(pad_piece(&d.map, p, 1 + i - p.land.first))
     }
     for i in 0..d.map.lines.len() + d.tracks.len() {
         let t = if i < d.map.lines.len() { d.map.lines[i] } else { d.tracks[i - d.map.lines.len()] }
@@ -295,7 +303,11 @@ fn analyze_geometry(d: &Design, r: &mut Analysis) {
         if t.kind != pv.EDGE && !pv.enabled(t.kind, d.map.layers) { continue }
         shapes.push(trace_shape(t))
         if t.kind == pv.EDGE { continue }
-        if t.width < net_rules(d, t.net).min_width - TOL { report_issue(r, t.a, t.net, DRC_WIDTH) }
+        let min_width = net_rules(d, t.net).min_width
+        if t.width < min_width - TOL { report_issue(r, t.a, t.net, DRC_WIDTH, t.width, min_width) }
+        if too_wide(d, t.net, t.width) {
+            report_issue(r, t.a, t.net, DRC_MAX_WIDTH, t.width, electrical_rules(d, t.net).width)
+        }
         check_outline(&edges, t.a, t.net, r)
     }
     for i in 0..d.map.parts.len() {
@@ -307,8 +319,25 @@ fn analyze_geometry(d: &Design, r: &mut Analysis) {
     }
     let first_fill = shapes.len()
     for line in &r.fill { shapes.push(trace_shape(line)) }
-    for i in 0..shapes.len() { parents.push(i) }
-    check_islands(&shapes, &mut parents, d, r)
+    // Hole shapes participate in the spatial sweep but never join islands.
+    let first_hole = shapes.len()
+    if !append_drills(d, r, &mut shapes) { r.partial = true }
+    for i in 0..first_hole { parents.push(i) }
+    // Every layer of a plated stack connects through the barrel. Polygon
+    // pieces, on the other hand, must actually touch the rest of the pad.
+    for i in 0..d.map.lands.len() {
+        let item = &d.map.lands[i]
+        if item.points.len() == 0 { parents[d.map.pads.len() + i] = item.pad }
+    }
+    check_islands(&shapes, &mut parents, first_hole, d, r)
+    for i in 0..d.map.lands.len() {
+        let id = d.map.pads.len() + i
+        let owner = d.map.lands[i].pad
+        if island(&mut parents, id) != island(&mut parents, owner) {
+            report_issue(r, shapes[id].vertices[0], shapes[id].net, DRC_PAD_SPLIT)
+            break
+        }
+    }
     if r.fill.len() > 0 { prune_isolated(d, r, &mut parents, first_fill) }
     ratsnest(&d.map, &mut parents, r)
 }

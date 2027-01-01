@@ -138,10 +138,34 @@ fn pad(a: &mut Artwork, p: &pv.Contact, margin: f64, ratio: f64) {
     }
 }
 
+// Region contours and round strokes exactly reproduce the union used by
+// DRC. Inner pad overrides never leak into an outer mask or paste layer.
+fn plot_land(a: &mut Artwork, m: &pv.BoardMap, p: &pv.Contact, side: u8, margin: f64, ratio: f64) {
+    pad(a, &pv.layer_contact(m, p, side), margin, ratio)
+    for k in p.land.first..p.land.first + p.land.count {
+        let item = &m.lands[k]
+        if item.points.len() == 0 || (pv.extra_layers(m, p, item) & pv.layer_mask(side)) == 0 { continue }
+        let pts = pv.land_points(p, item)
+        if pts.len() == 2 { line(a, pts[0], pts[1], 2.0 * (item.radius + margin)) }
+        else {
+            region(a, &pts)
+            if margin > 0.0 {
+                for i in 0..pts.len() { line(a, pts[i], pts[(i + 1) % pts.len()], 2.0 * margin) }
+            }
+        }
+        if a.failed { return }
+    }
+}
+
 fn draw_layer(a: &mut Artwork, j: &Job, layer: &Layer) -> bool {
     let m = &j.d.map
     if layer.kind == PROFILE {
-        for i in 0..j.outline.len() { line(a, j.outline[i], j.outline[(i + 1) % j.outline.len()], 0.1) }
+        // The profile writer preserves the exact arcs (including full circles).
+        for edge in &m.profile {
+            if edge.kind == pv.CUT_LINE { continue }
+            let centre = pv.cut_path(edge).unwrap().center
+            if (centre.x - edge.a.x).abs() > 9999.99 || (centre.y - edge.a.y).abs() > 9999.99 { return false }
+        }
     } else if layer.kind == SILK {
         for item in &j.silk {
             if item.back == (layer.side == pv.BACK) && !silk(a, j, item) { return false }
@@ -157,11 +181,11 @@ fn draw_layer(a: &mut Artwork, j: &Job, layer: &Layer) -> bool {
             let p = &m.pads[i]
             let h = j.holes[i]
             if layer.kind == CU && h.plated && (pv.contact_mask(p) & pv.layer_mask(layer.side)) != 0 {
-                pad(a, p, 0.0, 0.0)
+                plot_land(a, m, p, layer.side, 0.0, 0.0)
             } else if layer.kind == MASK && (h.mask & layer.side) != 0 {
-                pad(a, p, h.margin, 0.0)
+                plot_land(a, m, p, layer.side, h.margin, 0.0)
             } else if layer.kind == PASTE && (h.paste & layer.side) != 0 {
-                pad(a, p, h.shrink, h.ratio)
+                plot_land(a, m, p, layer.side, h.shrink, h.ratio)
             }
         }
     }
@@ -180,6 +204,7 @@ fn gerber(w: &mut Writer, j: &Job, p: &Layer, a: &Artwork) {
     emit(w, "%TF.FileFunction,{}*%\n%TF.FilePolarity,{}*%\n", &p.role, if p.kind == MASK { "Negative" } else { "Positive" })
     fmt.add_str(w, "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n")
     for i in 0..a.tools.len() { emit(w, "%ADD{}C,{:.6}*%\n", i + 10, a.tools[i] as f64 / 1000000.0) }
+    if p.kind == PROFILE { gerber_profile(w, j) }
     var selected = pv.NO
     for copy in 0..j.copies {
         let delta = offset(j, copy)

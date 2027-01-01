@@ -1,0 +1,60 @@
+use encoding.json
+use pcb
+use sexpr as sx
+use str
+
+fn next_footprint(t: &sx.Tree, start: usize) -> usize {
+    var node = start
+    while node != sx.NONE && !str.eq(sx.head(t, node), "footprint") { node = sx.next(t, node) }
+    node
+}
+
+// The path audit requires no triangulation or STEP write. A resolved file
+// still needs to pass the geometry checks of the requested exporter.
+pub fn model_report(out: &mut [u8; >..], source: &[u8]) -> bool {
+    var d = pcb.design()
+    if !pcb.load(&mut d, source) { return false }
+    var t = sx.tree()
+    if !sx.parse(&mut t, pcb.board_bytes(&d)) { return false }
+    let roots = model_roots(source)
+    var node = sx.first(&t, sx.ROOT)
+    var rows: usize = 0
+    var buffer: [u8; 32768] = undefined
+    out.extend("{\"parts\":[")
+    for foot in &d.map.parts {
+        let k = next_footprint(&t, node)
+        if k == sx.NONE { return false }
+        node = sx.next(&t, k)
+        if token(&t, sx.child(&t, k, "attr"), "dnp") { continue }
+        var links: ModelLinks = []
+        resolve_links(&mut links, &roots, &d, &t, k)
+        if rows > 0 { out.push(b',') }
+        rows += 1
+        var pw = json.writer(&mut buffer)
+        pw.begin_object().key("ref").str(&foot.reference).key("footprint").str(&foot.footprint)
+        pw.key("at").begin_array().float(foot.at.x).float(foot.at.y).float(foot.angle).end()
+        var resolved = links.len() > 0
+        for link in &links { if link.issue != 0 { resolved = false } }
+        let status: &[u8] = if resolved { "resolved" } else if links.len() > 0 { "unresolved" } else { "unassigned" }
+        pw.key("back").boolean(foot.back).key("status").str(status).key("models").begin_array().end().end()
+        let n = match pw.finish() { Ok(size) => size, Err(_) => return false }
+        if out.len() + n + 2 > 64 * 1024 * 1024 { return false }
+        out.extend(&buffer[0..n - 2])
+        for i in 0..links.len() {
+            if i > 0 { out.push(b',') }
+            let m = &links[i]
+            var w = json.writer(&mut buffer)
+            w.begin_object().key("path").str(&m.path).key("inferred").boolean(m.inferred)
+            w.key("resolved").boolean(m.issue == 0).key("issue").str(model_issue(m.issue))
+            w.key("scale").begin_array().float(m.scale.x).float(m.scale.y).float(m.scale.z).end()
+            w.key("rotation").begin_array().float(m.rotation.x).float(m.rotation.y).float(m.rotation.z).end()
+            w.key("offset").begin_array().float(m.offset.x).float(m.offset.y).float(m.offset.z).end().end()
+            let len = match w.finish() { Ok(count) => count, Err(_) => return false }
+            if out.len() + len + 4 > 64 * 1024 * 1024 { return false }
+            out.extend(&buffer[0..len])
+        }
+        out.extend("]}")
+    }
+    out.extend("]}")
+    true
+}

@@ -1,0 +1,84 @@
+use footprints as fp
+use os.dir
+use os.file
+use os.temp
+use pcb
+use storage.documents
+use str
+
+fn library_contents(name: &[u8]) -> [u8; >..] {
+    var bytes: [u8; >..] = []
+    assert(documents.read_bytes(&mut bytes, name, 1048576))
+    bytes
+}
+
+fn library_equal(name: &[u8], expected: &[u8]) -> bool {
+    let found = library_contents(name)
+    str.eq(&found, expected)
+}
+
+#[test]
+fn kicad_library_export_uses_exact_builtin_packages_and_preserves_existing_entries() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-library-", &mut folder).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/controller/f405.rookpcb"))
+    let table = native_path(&folder, "fp-lib-table")
+    assert(pcb.save_copy(&mut d, &native_path(&folder, "native.rookpcb")) && !file.exists(&table))
+    let custom = "(fp_lib_table (version 7)\n  (lib (name \"Lab\") (type \"KiCad\") (uri \"${KIPRJMOD}/Lab.pretty\") (options \"\") (descr \"User entry\"))\n"
+    var initial: [u8; >..] = []
+    initial.extend(custom)
+    initial.extend(")\n")
+    file.write_all(&table, &initial).unwrap()
+    let board = native_path(&folder, "copy.kicad_pcb")
+    assert(pcb.save_copy(&mut d, &board))
+    let saved = library_contents(&table)
+    assert(str.starts_with(&saved, custom) && str.count_str(&saved, "(lib (name ") == 11)
+    // Board export synchronizes the zone clearances with the project.
+    // Everything through the last footprint must remain byte-identical.
+    let geometry = pcb.board_bytes(&d)
+    let placed = &geometry[0..str.find_str(geometry, "(zone ").unwrap()]
+    let exchange = library_contents(&board)
+    assert(str.count_str(placed, "(footprint ") == 35 && str.starts_with(&exchange, placed))
+    let roots = fp.native_roots()
+    var bundled = fp.roots()
+    assert(fp.add_table(&mut bundled, &table))
+    for id in ["Capacitor_SMD:C_0603_1608Metric", "Package_QFP:LQFP-64_10x10mm_P0.5mm",
+        "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"] {
+        var path: fp.Path = []
+        var bytes: [u8; >..<] = []
+        assert(fp.locate(&mut path, &roots, id) == fp.OK && fp.read_module(&mut bytes, &path))
+        assert(fp.locate(&mut path, &bundled, id) == fp.OK && library_equal(&path, &bytes))
+    }
+    // A second board shares the same project-local definitions.
+    assert(pcb.load(&mut d, &board) && pcb.save_copy(&mut d, &native_path(&folder, "again.kicad_pcb")))
+    assert(library_equal(&table, &saved))
+    dir.remove_all(&folder).unwrap()
+}
+
+#[test]
+fn kicad_library_conflict_rolls_back_board_rules_and_new_modules() {
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-library-conflict-", &mut folder).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/controller/f405.rookpcb"))
+    let table = native_path(&folder, "fp-lib-table")
+    let original = "(fp_lib_table (version 7) (lib (name \"Resistor_SMD\") (type \"KiCad\") (uri \"${KIPRJMOD}/User.pretty\")))"
+    file.write_all(&table, original).unwrap()
+    let board = native_path(&folder, "new.kicad_pcb")
+    let rules = native_path(&folder, "new.kicad_pro")
+    let root = native_path(&folder, "RookCAD-footprints")
+    assert(!pcb.save_copy(&mut d, &board) && str.contains(&d.error, "folder"))
+    assert(!file.exists(&board) && !file.exists(&rules) && !file.exists(&root))
+    assert(library_equal(&table, original))
+    file.remove(&table).unwrap()
+    dir.create(&root).unwrap()
+    let library = native_path(&root, "Resistor_SMD.pretty")
+    dir.create(&library).unwrap()
+    let edited = native_path(&library, "R_0603_1608Metric.kicad_mod")
+    file.write_all(&edited, "user edits").unwrap()
+    assert(!pcb.save_copy(&mut d, &board) && !file.exists(&board) && !file.exists(&rules))
+    assert(!file.exists(&table) && !file.exists(&native_path(&root, "Capacitor_SMD.pretty")))
+    assert(library_equal(&edited, "user edits"))
+    dir.remove_all(&folder).unwrap()
+}

@@ -41,19 +41,27 @@ fn board_boundary_hit(points: &[pv.XY], at: pv.XY, reach: f64) -> bool {
 fn board_shape_hover(e: &mut BoardWindow) {
     let b = &mut e.layout
     b.hover_zone = pv.NO
+    b.pour.hover_ring = pv.NO
     b.hover_vertex = pv.NO
     if b.tool != BOARD_MOVE || b.target != pv.NO || !board_inside(e) { return }
     let at = board_point(e)
     let reach = 6.0 / b.view.zoom as f64
     for active in [true, false] {
-        for i in 0..b.design.zones.len() {
+        let count = b.design.zones.len()
+        let first = if b.zone < count { b.zone } else { 0 }
+        for index in 0..count {
+            let i = (first + index) % count
             let z = &b.design.zones[i]
             if (z.layer == b.layer) != active { continue }
-            let v = board_corner(&z.points, at, reach)
-            if v != pv.NO || board_boundary_hit(&z.points, at, reach * 0.7) {
-                b.hover_zone = i
-                b.hover_vertex = v
-                return
+            for k in 0..z.ends.len() + 1 {
+                let pts = if k == z.ends.len() { &z.points[0..z.points.len()] } else { pv.zone_cutout(z, k) }
+                let v = board_corner(pts, at, reach)
+                if v != pv.NO || board_boundary_hit(pts, at, reach * 0.7) {
+                    b.hover_zone = i
+                    b.hover_vertex = v
+                    if k < z.ends.len() { b.pour.hover_ring = k }
+                    return
+                }
             }
         }
     }
@@ -69,23 +77,31 @@ fn board_shape_endpoint(e: &BoardWindow) -> pv.XY {
         return grid_point(b, p)
     }
     if b.hover_vertex != pv.NO {
-        if b.hover_zone != pv.NO { return b.design.zones[b.hover_zone].points[b.hover_vertex] }
+        if b.hover_zone != pv.NO {
+            let z = &b.design.zones[b.hover_zone]
+            if b.pour.hover_ring != pv.NO { return pv.zone_cutout(z, b.pour.hover_ring)[b.hover_vertex] }
+            return z.points[b.hover_vertex]
+        }
         return b.outline[b.hover_vertex]
     }
-    if b.points.len() >= 3 && board_near(p, b.points[0], 7.0 / zoom) { return b.points[0] }
+    if (b.points.len() >= 3 || (b.tool == BOARD_OUTLINE && b.points.len() >= 2)) && board_near(p, b.points[0], 7.0 / zoom) { return b.points[0] }
     grid_point(b, p)
 }
 
 fn board_pick_shape(e: &mut BoardWindow) -> bool {
     let b = &mut e.layout
     b.zone = b.hover_zone
+    b.pour.ring = b.pour.hover_ring
     if b.zone == pv.NO && b.hover_vertex == pv.NO { return false }
     b.selected = pv.NO
     b.pad = pv.NO
     if b.zone != pv.NO { b.net = b.design.zones[b.zone].net }
     if b.hover_vertex != pv.NO {
         b.vertex = b.hover_vertex
-        b.points = if b.zone != pv.NO { b.design.zones[b.zone].points } else { b.outline }
+        if b.zone != pv.NO && b.pour.ring != pv.NO {
+            b.points.clear()
+            for q in pv.zone_cutout(&b.design.zones[b.zone], b.pour.ring) { b.points.push(q).unwrap() }
+        } else { b.points = if b.zone != pv.NO { b.design.zones[b.zone].points } else { b.outline } }
         b.grab = board_point(e)
         b.origin = b.points[b.vertex]
     }
@@ -96,16 +112,29 @@ fn board_pick_shape(e: &mut BoardWindow) -> bool {
 // of the currently selected routing layer.
 fn board_zone(b: &BoardEditor, points: pv.Polygon) -> pv.Zone {
     if b.zone != pv.NO {
-        let old = &b.design.zones[b.zone]
-        return pv.Zone { net: old.net, layer: old.layer, points: points }
+        var z = b.design.zones[b.zone]
+        if b.pour.ring < z.ends.len() {
+            let start = if b.pour.ring == 0 { 0 } else { z.ends[b.pour.ring - 1] }
+            for i in 0..points.len() { z.holes[start + i] = points[i] }
+        } else { z.points = points }
+        return z
     }
-    pv.Zone { net: b.net, layer: b.layer, points: points }
+    var z = pv.zone(b.net, b.layer, points)
+    z.style = b.pour.defaults
+    z
 }
 
 pub fn board_shape_reason(e: &BoardWindow) -> &[u8] {
     let b = &e.layout
     var points = b.points
     let n = points.len()
+    if b.tool == BOARD_OUTLINE {
+        if b.profile.arc || n == 0 { return "" }
+        if b.profile.mid[n - 1].is_some() && pv.cut_path(profile_side(b, n - 1, board_shape_endpoint(e))).is_none() {
+            return "Choose three distinct, non-collinear points for the arc."
+        }
+        for i in 0..n { if b.profile.mid[i].is_some() { return "" } }
+    }
     if b.vertex == pv.NO {
         if n < 2 || (b.tool != BOARD_POUR && b.tool != BOARD_OUTLINE) { return "" }
         let q = board_shape_endpoint(e)
@@ -114,6 +143,11 @@ pub fn board_shape_reason(e: &BoardWindow) -> &[u8] {
         }
     }
     if points.len() < 3 { return "" }
+    if b.tool == BOARD_POUR && b.pour.cutout < b.design.zones.len() {
+        var z = b.design.zones[b.pour.cutout]
+        if !pv.add_cutout(&mut z, &points) { return "Use at most 16 cutouts with 128 corners in total." }
+        return pcb.zone_check(&b.design, &z, b.pour.cutout)
+    }
     if b.tool == BOARD_POUR || b.zone != pv.NO {
         return pcb.zone_check(&b.design, &board_zone(b, points), b.zone)
     }
@@ -139,24 +173,37 @@ fn board_finish_vertex(e: &mut BoardWindow) {
 fn board_finish_polygon(e: &mut BoardWindow) {
     let b = &mut e.layout
     if e.blocked { return }
-    let pour = b.tool == BOARD_POUR
-    let ok = if pour {
+    if b.tool == BOARD_OUTLINE { board_profile_finish(e)
+        return }
+    if b.tool != BOARD_POUR { return }
+    let target = b.pour.cutout
+    let ok = if target < b.design.zones.len() {
+        var z = b.design.zones[target]
+        if b.points.len() < 3 { board_note(e, "Choose at least three corners.")
+            return }
+        if !pv.add_cutout(&mut z, &b.points) { board_note(e, "Use at most 16 cutouts with 128 corners in total.")
+            return }
+        pcb.set_zone(&mut b.design, target, z)
+    } else {
         let z = board_zone(b, b.points)
         pcb.set_zone(&mut b.design, pv.NO, z)
-    } else { pcb.set_outline(&mut b.design, &b.points) }
+    }
     if !ok { board_failure(e)
         return }
     board_stop(b)
     b.tool = BOARD_MOVE
-    b.zone = if pour { b.design.zones.len() - 1 } else { pv.NO }
+    b.zone = if target < b.design.zones.len() { target } else { b.design.zones.len() - 1 }
+    b.pour.ring = pv.NO
     b.pad = pv.NO
     b.selected = pv.NO
     board_refresh(e)
 }
 
 fn board_polygon_press(e: &mut BoardWindow, clicks: u8) {
+    if e.layout.tool == BOARD_OUTLINE { board_profile_press(e, clicks)
+        return }
     let b = &mut e.layout
-    if b.tool == BOARD_POUR && board_pick_net(e) { return }
+    if b.tool == BOARD_POUR && b.pour.cutout == pv.NO && board_pick_net(e) { return }
     let q = board_shape_endpoint(e)
     let n = b.points.len()
     if n >= 3 && board_near(q, b.points[0], 0.0000005) {

@@ -94,16 +94,22 @@ fn layout_output(e: &mut BoardWindow, code: u8, job: &mut jobs.Job, preset: u8 =
         if e.layout.design.dirty { return }
     }
     let view = code == ed.BOARD_3D
+    let strict = code == ed.BOARD_STEP_STRICT
+    let step = code == ed.BOARD_STEP || strict
     var buf: [u8; 2048] = undefined
     let n = if view { win.save_file_dialog("Save and open the interactive 3D view", "Assembly.html", &mut buf) }
+        else if strict { win.save_file_dialog("Export STEP with Required Models", "Assembly.step", &mut buf) }
+        else if step { win.save_file_dialog("Export STEP Assembly", "Assembly.step", &mut buf) }
         else { win.save_file_dialog("Create a new folder for fabrication files", "Fabrication", &mut buf) }
     if n == 0 { return }
     var path: [u8; ..2048] = []
     path.extend(&buf[0..n])
-    if view && (n < 5 || !str.eq_ignore_case(&path[n - 5..n], ".html")) {
+    let suffix: &[u8] = if step { ".step" } else { ".html" }
+    if (view || step) && (n < 5 || !str.eq_ignore_case(&path[n - 5..n], suffix)) &&
+        !(step && str.eq_ignore_case(paths.ext(&path), "stp")) {
         if n > 2043 { ed.board_note(e, "Choose a shorter file name.")
             return }
-        path.extend(".html")
+        path.extend(suffix)
     }
     var options = fabrication.defaults()
     options.preset = preset
@@ -112,9 +118,12 @@ fn layout_output(e: &mut BoardWindow, code: u8, job: &mut jobs.Job, preset: u8 =
     let revision = pcb.revision(&e.layout.design)
     if revision == 0 { ed.board_note(e, "Save the layout before exporting.")
         return }
-    if jobs.start_options(job, &e.layout.design.path, &path, view, options, revision) {
+    let started = if step { jobs.start_step(job, &e.layout.design.path, &path, revision, strict) }
+        else { jobs.start_options(job, &e.layout.design.path, &path, view, options, revision) }
+    if started {
         e.layout.exporting = code
-        ed.board_note(e, if view { "Building the 3D view…" } else { "Checking the board and exporting fabrication files…" })
+        ed.board_note(e, if step { "Exporting the STEP assembly…" } else if view { "Building the 3D view…" }
+            else { "Checking the board and exporting fabrication files…" })
     } else { ed.board_note(e, "Cannot start the PCB export worker.") }
 }
 
@@ -124,7 +133,8 @@ fn layout_output_tick(job: &mut jobs.Job, board: &mut BoardWindow, e: &mut Edito
         board.layout.exporting = 0
         var message = result.problem
         if message.len() == 0 {
-            if !job.view {
+            if result.note.len() > 0 { message = result.note }
+            else if !job.view {
                 var preview: [u8; >..] = []
                 paths.join(&mut preview, &job.target, "preview.html")
                 if presentation.review_plots(&preview) { message.extend("Export complete. Review the plots, drills and placements before ordering.") }
@@ -141,7 +151,8 @@ fn layout_output_tick(job: &mut jobs.Job, board: &mut BoardWindow, e: &mut Edito
 }
 
 fn layout_input(e: &mut BoardWindow, event: win.Event, job: &mut jobs.Job) -> bool {
-    if e.layout.rules.active && ed.board_rules_clipboard(e, event) { return true }
+    if e.layout.tool == ed.BOARD_DRAW && ed.board_draw_clipboard(e, event) { return true }
+    if (e.layout.rules.active || e.layout.pour.active) && ed.board_rules_clipboard(e, event) { return true }
     let code = ed.board_event(e, event)
     if code == ed.BOARD_PASS {
         match event {
@@ -161,7 +172,7 @@ fn layout_input(e: &mut BoardWindow, event: win.Event, job: &mut jobs.Job) -> bo
             ed.board_note(e, &why)
         }
     }
-    if code == ed.BOARD_FABRICATE { layout_output(e, code, job) }
+    if code == ed.BOARD_FABRICATE || code == ed.BOARD_STEP || code == ed.BOARD_STEP_STRICT { layout_output(e, code, job) }
     if code == ed.BOARD_CLOSE && discard_layout(e) {
         ed.board_recovery_clean(e)
         e.layout.active = false
@@ -185,7 +196,7 @@ fn check_layout() -> u8 {
     pcb.analyze(&d, &mut report)
     fmt.println("{} footprints, {} unrouted connections, {} layout issues", d.map.parts.len(), report.air.len(), report.issues.len())
     for item in &report.issues {
-        fmt.println("  {:.3}, {:.3} mm    {}", item.at.x, item.at.y, item.reason)
+        fmt.println("  {:.3}, {:.3} mm    {}", item.at.x, item.at.y, &pcb.issue_detail(&d, &item))
     }
     if report.partial { fmt.println("Partial layout check. Some geometry or rules could not be verified.") }
     if report.issues.len() > 0 || report.air.len() > 0 || report.partial { 1 } else { 0 }

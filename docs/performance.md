@@ -18,7 +18,7 @@ missed 0.84%.
 Build and run the [PCB replay](../tools/bench-pcb.gyr) from the project root.
 
 ```sh
-.gyr/compiler/build/gyr build tools/bench-pcb.gyr --host native --locked --release -o .gyr/bench-pcb
+tools/gyr build tools/bench-pcb.gyr --host native --locked --release -o .gyr/bench-pcb
 .gyr/bench-pcb
 ```
 
@@ -510,7 +510,7 @@ From the repository root, run
 
 ```sh
 mkdir -p build
-gyr=.gyr/compiler/build/gyr
+gyr=tools/gyr
 "$gyr" build tools/check-coordinates.gyr --locked --host native --release -o build/coordinates
 build/coordinates
 "$gyr" build --locked --release -o build/rookcad

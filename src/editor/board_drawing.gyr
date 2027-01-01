@@ -1,0 +1,544 @@
+use interchange.preview as pv
+use pcb
+use win
+use win.{Event, Button, Key}
+use str
+
+pub const BOARD_DRAW: u8 = 68
+pub const DRAW_PICK: u8 = 0
+pub const DRAW_LOGO: u8 = 8
+pub const DRAW_LAYER: u8 = 9
+pub const DRAW_WIDTH: u8 = 10
+pub const DRAW_SIZE: u8 = 11
+pub const DRAW_FILL: u8 = 12
+pub const DRAW_TURN: u8 = 13
+pub const DRAW_LABEL: u8 = 14
+pub const DRAW_DELETE: u8 = 15
+pub const DRAW_DONE: u8 = 16
+pub const DRAW_GRID: u8 = 17
+pub const DRAW_COPY: u8 = 18
+pub const DRAW_FINISH: u8 = 19
+pub const DRAW_IMPORT: u8 = 20
+pub const DRAW_INK: u8 = 21
+pub const DRAW_THRESHOLD: u8 = 22
+
+// The live preview is independent of the board's copper selection, source
+// and history. Only committing a valid object creates an undo record.
+pub struct BoardDrawing {
+    pub mode: u8, pub item: pv.BoardGraphic, pub selected: usize,
+    pub typing: bool, pub replace: bool, pub dragging: bool,
+    pub palette: SvgPalette, pub ink: usize, pub threshold: usize,
+    vertex: usize, grab: pv.XY, skip_digit: bool, logo: pv.Polygon,
+}
+
+fn board_drawing() -> BoardDrawing {
+    BoardDrawing { mode: DRAW_PICK, item: pv.board_graphic(pv.ART_LINE, pv.FRONT), selected: pv.NO,
+        typing: false, replace: false, dragging: false, vertex: pv.NO, grab: pv.xy(0.0, 0.0),
+        skip_digit: false, logo: [], palette: [], ink: 0, threshold: 50 }
+}
+
+fn board_draw_open(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    board_unpick(b)
+    b.routing = false
+    b.tool = BOARD_DRAW
+    b.drawing = board_drawing()
+    b.logo_faces.clear()
+    b.svg_source.clear()
+    b.svg_origin.clear()
+    b.drawing.item.layer = if b.layer == pv.BACK { pv.BACK } else { pv.FRONT }
+    board_hover(e)
+}
+
+pub fn board_draw_busy(b: &BoardEditor) -> bool {
+    let a = &b.drawing
+    b.tool == BOARD_DRAW && (a.dragging || a.typing || (a.mode != DRAW_PICK &&
+        (a.item.points.len() > 0 || a.item.text.len() > 0)))
+}
+
+fn board_draw_stop(b: &mut BoardEditor) {
+    if b.tool == BOARD_DRAW { b.tool = BOARD_MOVE }
+    b.drawing.dragging = false
+    b.drawing.typing = false
+    b.drawing.selected = pv.NO
+}
+
+pub fn board_draw_left(e: &BoardWindow) -> f32 { (e.w - 248.0).max(0.0) }
+
+pub fn board_draw_controls(e: &BoardWindow) -> BoardControls {
+    var list: BoardControls = []
+    let x = board_draw_left(e) + 12.0
+    let y = TOP + 44.0
+    for i in 0..9 {
+        board_box(&mut list, i as u8, x + (i % 3) as f32 * 76.0, y + (i / 3) as f32 * 32.0, 72.0)
+    }
+    let b = &e.layout.drawing
+    if b.item.fixed {
+        board_box(&mut list, DRAW_GRID, x + 114.0, y + 108.0, 110.0)
+        board_box(&mut list, DRAW_COPY, x + 114.0, y + 216.0, 110.0)
+        board_box(&mut list, DRAW_DONE, x + 114.0, y + 252.0, 110.0)
+        return list
+    }
+    let text = b.item.kind == pv.ART_TEXT
+    let dim = b.item.kind == pv.ART_DIM
+    if !dim { board_box(&mut list, DRAW_LAYER, x, y + 108.0, 110.0) }
+    board_box(&mut list, DRAW_GRID, x + 114.0, y + 108.0, 110.0)
+    let logo = compound_logo(&e.layout)
+    if !logo { board_box(&mut list, DRAW_WIDTH, x, y + 140.0, 110.0) }
+    if b.mode == DRAW_LOGO || (b.mode == DRAW_PICK && b.selected == pv.NO) {
+        board_box(&mut list, DRAW_IMPORT, x, y + 180.0, 224.0)
+    }
+    if b.mode == DRAW_LOGO && e.layout.svg_source.len() > 0 && b.item.points.len() == 0 {
+        board_box(&mut list, DRAW_INK, x, y + 216.0, 110.0)
+        board_box(&mut list, DRAW_THRESHOLD, x + 114.0, y + 216.0, 110.0)
+    }
+    if text || dim { board_box(&mut list, DRAW_SIZE, x + 114.0, y + 140.0, 110.0) }
+    else if !logo && (b.item.kind == pv.ART_RECT || b.item.kind == pv.ART_CIRCLE || b.item.kind == pv.ART_POLY) {
+        board_box(&mut list, DRAW_FILL, x + 114.0, y + 140.0, 110.0)
+    }
+    if text { board_box(&mut list, DRAW_LABEL, x, y + 180.0, 224.0) }
+    if b.selected != pv.NO || text { board_box(&mut list, DRAW_TURN, x, y + 216.0, 110.0) }
+    if b.selected != pv.NO {
+        board_box(&mut list, DRAW_COPY, x + 114.0, y + 216.0, 110.0)
+        if !b.typing { board_box(&mut list, DRAW_DELETE, x, y + 252.0, 110.0) }
+    }
+    if b.typing || b.mode == pv.ART_POLY { board_box(&mut list, DRAW_FINISH, x, y + 252.0, 110.0) }
+    board_box(&mut list, DRAW_DONE, x + 114.0, y + 252.0, 110.0)
+    list
+}
+
+pub fn board_draw_hit(e: &BoardWindow) -> u8 {
+    for r in board_draw_controls(e) {
+        if e.mx >= r.x && e.mx < r.x + r.w && e.my >= r.y && e.my < r.y + r.h { return r.code }
+    }
+    255
+}
+
+pub fn board_draw_hint(b: &BoardEditor) -> &[u8] {
+    let a = &b.drawing
+    if a.typing { return "Type the label    Enter  Apply    Esc  Cancel" }
+    if a.dragging { return "Release to place    Esc  Cancel" }
+    if a.item.fixed { return "Locked or grouped graphic    Duplicate to make an editable copy" }
+    if a.selected != pv.NO && a.item.logo != pv.NO { return "Drag a handle to resize or mirror    T  Rotate    L  Layer    Delete  Remove" }
+    if a.selected != pv.NO { return "Drag a handle to reshape or a stroke to move    T  Rotate    Delete  Remove" }
+    match a.mode {
+        DRAW_PICK => "Click a graphic to edit    1–9  Tools    Esc  Exit graphics",
+        pv.ART_TEXT => "Click to place text    T  Rotate    L  Layer    Esc  Cancel",
+        pv.ART_ARC => "Click the start, a point on the arc and the end    Backspace  Retract",
+        pv.ART_POLY => "Click corners    Enter  Close polygon    Backspace  Retract    Esc  Cancel",
+        pv.ART_DIM => "Click two points to measure, then place the dimension line    Esc  Cancel",
+        pv.ART_CIRCLE => "Click the centre, then a point on the rim    Esc  Cancel",
+        DRAW_LOGO => "Click two corners to size the logo    Paste or import an SVG for custom artwork",
+        _ => "Click two points    L  Layer    W  Stroke    G  Grid    Esc  Cancel",
+    }
+}
+
+fn drawing_mode(a: &mut BoardDrawing, mode: u8) {
+    let layer = if mode == pv.ART_DIM { pv.BODY }
+        else if a.item.kind == pv.ART_DIM { pv.FRONT } else { a.item.layer }
+    let kind = if mode == DRAW_LOGO { pv.ART_POLY } else { mode }
+    var item = pv.board_graphic(kind, layer)
+    if a.item.width > 0.0 { item.width = a.item.width }
+    item.size = a.item.size
+    item.pitch = a.item.pitch
+    if kind == pv.ART_TEXT || kind == pv.ART_DIM { item.width = item.width.min(item.size.min(item.pitch) * 0.4) }
+    item.solid = mode == DRAW_LOGO
+    if mode == DRAW_LOGO && a.logo.len() > 0 { item.width = 0.0 }
+    a.selected = pv.NO
+    a.typing = mode == pv.ART_TEXT
+    a.replace = a.typing
+    a.dragging = false
+    a.mode = mode
+    a.item = item
+}
+
+fn drawing_select(b: &mut BoardEditor, i: usize) {
+    let a = &mut b.drawing
+    drawing_mode(a, DRAW_PICK)
+    if i < b.design.map.graphics.len() && !b.design.map.graphics[i].removed {
+        a.item = b.design.map.graphics[i]
+        a.selected = i
+        select_logo(b)
+    }
+}
+
+fn drawing_commit(e: &mut BoardWindow, g: pv.BoardGraphic, copy: bool = false) -> bool {
+    let b = &mut e.layout
+    let i = if copy { pv.NO } else { b.drawing.selected }
+    if e.blocked { return false }
+    if compound_logo(b) { return commit_logo(e, &g, copy) }
+    if !pcb.set_graphic(&mut b.design, i, g) { board_failure(e)
+        return false }
+    drawing_select(b, if i == pv.NO { b.design.map.graphics.len() - 1 } else { i })
+    b.message.clear()
+    board_refresh(e)
+    true
+}
+
+fn drawing_delete(e: &mut BoardWindow) {
+    let b = &mut e.layout
+    if b.drawing.selected == pv.NO || e.blocked { return }
+    if !pcb.remove_graphic(&mut b.design, b.drawing.selected) { board_failure(e)
+        return }
+    drawing_select(b, pv.NO)
+    board_refresh(e)
+}
+
+// Logo templates are normalised board polygons. The two picked corners
+// supply the scale and optional reflection, and every vertex stays editable.
+fn stamp_logo(a: &BoardDrawing, p: pv.XY, q: pv.XY) -> pv.Polygon {
+    var poly: pv.Polygon = []
+    if a.logo.len() > 0 {
+        for v in &a.logo { poly.push(pv.xy(p.x + (q.x - p.x) * v.x, p.y + (q.y - p.y) * v.y)).unwrap() }
+    } else {
+        // Original rook mark in a 10 by 10 grid.
+        let rook: [(u8, u8); 20] = [(0,0), (2,0), (2,2), (4,2), (4,0), (6,0), (6,2), (8,2),
+            (8,0), (10,0), (10,3), (8,5), (8,8), (10,8), (10,10), (0,10), (0,8), (2,8), (2,5), (0,3)]
+        for (x, y) in rook {
+            poly.push(pv.xy(p.x + (q.x - p.x) * x as f64 / 10.0, p.y + (q.y - p.y) * y as f64 / 10.0)).unwrap()
+        }
+    }
+    poly
+}
+
+pub fn board_draw_canvas(e: &BoardWindow) -> bool { board_inside(e) && e.mx < board_draw_left(e) }
+
+pub fn board_draw_preview(e: &BoardWindow) -> pv.BoardGraphic {
+    let b = &e.layout
+    let a = &b.drawing
+    var g = a.item
+    let pointer = board_point(e)
+    let p = grid_point(b, pointer)
+    if a.dragging {
+        if board_near(a.grab, pointer, 3.0 / b.view.zoom as f64) { return g }
+        if a.vertex < g.points.len() && g.logo != pv.NO { resize_logo(&mut g, a.vertex, p) }
+        else if a.vertex < g.points.len() { g.points[a.vertex] = p }
+        else if a.vertex == 128 { g.offset = pv.graphic_offset(&g, p) }
+        else {
+            let delta = grid_point(b, pv.xy(pointer.x - a.grab.x, pointer.y - a.grab.y))
+            for i in 0..g.points.len() { g.points[i] = pv.xy(g.points[i].x + delta.x, g.points[i].y + delta.y) }
+        }
+        return g
+    }
+    if a.mode == DRAW_PICK || !board_draw_canvas(e) { return g }
+    if a.mode == DRAW_LOGO && g.points.len() == 1 {
+        g.points = if compound_logo(b) { logo_frame(g.points[0], p) } else { stamp_logo(a, g.points[0], p) }
+    }
+    else if a.mode == pv.ART_DIM && g.points.len() == 2 { g.offset = pv.graphic_offset(&g, p) }
+    else { let _ = g.points.push(p) }
+    g
+}
+
+fn draw_handle(g: &pv.BoardGraphic, p: pv.XY, reach: f64) -> usize {
+    if g.kind == pv.ART_TEXT { return pv.NO }
+    let id = board_corner(&g.points, p, reach)
+    if id != pv.NO { return id }
+    if g.kind == pv.ART_DIM {
+        let (a, b) = pv.graphic_span(g)
+        if board_near(p, pv.xy((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), reach) { return 128 }
+    }
+    pv.NO
+}
+
+fn drawing_pick(e: &mut BoardWindow, edit: bool) {
+    let b = &mut e.layout
+    let p = board_point(e)
+    let reach = 6.0 / b.view.zoom as f64
+    var id = pv.NO
+    var handle = pv.NO
+    if b.drawing.selected != pv.NO {
+        handle = draw_handle(&b.drawing.item, p, reach)
+        if handle != pv.NO { id = b.drawing.selected }
+    }
+    var lines: [pv.Line; >..<] = []
+    var i = b.design.map.graphics.len()
+    while id == pv.NO && i > 0 {
+        i -= 1
+        let g = &b.design.map.graphics[i]
+        if g.removed { continue }
+        if g.solid && pcb.polygon_contains(&pv.graphic_contour(g), p) { id = i
+            break }
+        pv.graphic_lines(g, &mut lines)
+        for t in &lines {
+            if board_boundary_hit(&[t.a, t.b], p, reach + g.width * 0.5) { id = i
+                break }
+        }
+    }
+    drawing_select(b, id)
+    if id == pv.NO { return }
+    let a = &mut b.drawing
+    if a.item.fixed { board_note(e, "This artwork is locked or grouped.")
+        return }
+    if a.item.kind == pv.ART_TEXT && edit { a.typing = true
+        a.replace = true
+        return }
+    a.vertex = handle
+    a.grab = p
+    a.dragging = true
+}
+
+fn drawing_label(e: &mut BoardWindow) -> bool {
+    let a = &mut e.layout.drawing
+    if !a.typing { return true }
+    if str.trim(&a.item.text).len() == 0 { board_note(e, "Enter a label.")
+        return false }
+    if a.selected != pv.NO { return drawing_commit(e, a.item) }
+    a.typing = false
+    a.replace = false
+    true
+}
+
+fn drawing_press(e: &mut BoardWindow, clicks: u8) {
+    if e.blocked { return }
+    let b = &mut e.layout
+    let a = &mut b.drawing
+    if a.mode == DRAW_PICK { drawing_pick(e, clicks > 1)
+        return }
+    let g = board_draw_preview(e)
+    let p = grid_point(b, board_point(e))
+    let n = a.item.points.len()
+    if a.mode == pv.ART_POLY {
+        let close = n >= 3 && board_near(a.item.points[0], p, 5.0 / b.view.zoom as f64)
+        if !close && (n == 0 || !board_near(a.item.points[n - 1], p, 0.0000005)) {
+            if a.item.points.push(p).is_none() { board_note(e, "Press Enter to finish at 128 corners.")
+                return }
+        }
+        if close || clicks > 1 { let _ = drawing_commit(e, a.item) }
+        return
+    }
+    if a.mode == pv.ART_TEXT || n >= (if a.mode == pv.ART_DIM || a.mode == pv.ART_ARC { 2 } else { 1 }) {
+        let _ = drawing_commit(e, g)
+        return
+    }
+    if n > 0 && board_near(p, a.item.points[0], 0.0000005) { board_note(e, "Choose a distinct point.")
+        return }
+    a.item.points.push(p).unwrap()
+}
+
+fn drawing_turn(g: &mut pv.BoardGraphic) {
+    if g.kind == pv.ART_TEXT {
+        g.angle -= 90.0
+        if g.angle <= -360.0 { g.angle += 360.0 }
+        return
+    }
+    if g.points.len() == 0 { return }
+    if g.kind == pv.ART_CIRCLE && g.points.len() == 2 {
+        let c = g.points[0]
+        let r = g.points[1]
+        g.points[1] = pv.xy(c.x - r.y + c.y, c.y + r.x - c.x)
+        return
+    }
+    var box = pv.box_at(g.points[0])
+    for q in &g.points { pv.include(&mut box, q, 0.0) }
+    let x = (box.x + box.u) * 0.5
+    let y = (box.y + box.v) * 0.5
+    for i in 0..g.points.len() { g.points[i] = pv.xy(x - g.points[i].y + y, y + g.points[i].x - x) }
+}
+
+fn drawing_action(e: &mut BoardWindow, code: u8) {
+    let b = &mut e.layout
+    let a = &mut b.drawing
+    b.message.clear()
+    if code <= DRAW_LOGO { drawing_mode(a, code)
+        return }
+    if code == DRAW_INK || code == DRAW_THRESHOLD { board_logo_ink(e, code == DRAW_INK)
+        return }
+    if code == DRAW_IMPORT { board_logo_file(e)
+        return }
+    if compound_logo(b) && (code == DRAW_WIDTH || code == DRAW_FILL) { return }
+    if code == DRAW_DONE {
+        if board_draw_busy(b) { board_note(e, "Finish the graphic or press Escape to cancel it first.")
+            return }
+        let _ = board_action(e, BOARD_MOVE)
+        return
+    }
+    if code == DRAW_GRID { let _ = board_action(e, BOARD_GRID)
+        return }
+    if a.item.fixed && code != DRAW_COPY {
+        board_note(e, "Duplicate the locked or grouped graphic to edit a copy.")
+        return
+    }
+    if code == DRAW_FINISH {
+        if a.typing { let _ = drawing_label(e) }
+        else if a.mode == pv.ART_POLY { let _ = drawing_commit(e, a.item) }
+        return
+    }
+    if code == DRAW_LABEL { a.typing = true
+        a.replace = true
+        return }
+    if code == DRAW_DELETE { drawing_delete(e)
+        return }
+    var g = a.item
+    if code == DRAW_COPY {
+        for i in 0..g.points.len() { g.points[i] = pv.xy(g.points[i].x + b.grid * 2.0, g.points[i].y + b.grid * 2.0) }
+        let _ = drawing_commit(e, g, true)
+        return
+    }
+    match code {
+        DRAW_LAYER => if g.kind != pv.ART_DIM {
+            g.layer = if g.layer == pv.FRONT { pv.BACK } else if g.layer == pv.BACK { pv.BODY } else { pv.FRONT }
+            g.mirror = g.layer == pv.BACK
+        },
+        DRAW_TURN => drawing_turn(&mut g),
+        DRAW_FILL => { g.solid = !g.solid
+            if !g.solid && g.width == 0.0 { g.width = 0.15 } }
+        DRAW_WIDTH => {
+            var next: f64 = if g.width < 0.15 { 0.15 } else if g.width < 0.2 { 0.2 } else if g.width < 0.3 { 0.3 }
+                else if g.width < 0.5 { 0.5 } else if g.width < 1.0 { 1.0 } else { 0.1 }
+            if (g.kind == pv.ART_TEXT || g.kind == pv.ART_DIM) && next > g.size.min(g.pitch) * 0.45 {
+                next = (g.size.min(g.pitch) * 0.4).min(0.1)
+            }
+            g.width = next
+        }
+        DRAW_SIZE => {
+            g.size = if g.size < 0.8 { 0.8 } else if g.size < 1.0 { 1.0 } else if g.size < 1.5 { 1.5 }
+                else if g.size < 2.0 { 2.0 } else if g.size < 3.0 { 3.0 } else if g.size < 5.0 { 5.0 } else { 0.6 }
+            g.pitch = g.size
+            g.width = g.width.min(g.size * 0.4)
+        }
+        _ => return,
+    }
+    if a.selected == pv.NO || a.typing { a.item = g } else { let _ = drawing_commit(e, g) }
+}
+
+fn drawing_cancel(e: &mut BoardWindow) {
+    let a = &mut e.layout.drawing
+    if a.dragging { a.dragging = false }
+    else if a.typing && a.selected != pv.NO { drawing_select(&mut e.layout, a.selected) }
+    else if a.mode != DRAW_PICK || a.selected != pv.NO { drawing_mode(a, DRAW_PICK) }
+    else { let _ = board_action(e, BOARD_MOVE) }
+    e.layout.message.clear()
+}
+
+fn drawing_input(e: &mut BoardWindow, bytes: &[u8]) {
+    let a = &mut e.layout.drawing
+    if !a.typing || bytes.len() == 0 { return }
+    for ch in bytes {
+        if pv.lettering(ch).len() == 0 { board_note(e, "Use letters, numbers, spaces or common electrical punctuation.")
+            return }
+    }
+    let n: usize = if a.replace { 0 } else { a.item.text.len() }
+    if n + bytes.len() > 96 { board_note(e, "Use up to 96 characters.")
+        return }
+    if a.replace { a.item.text.clear()
+        a.replace = false }
+    a.item.text.extend(bytes)
+    e.layout.message.clear()
+}
+
+fn drawing_history(e: &mut BoardWindow, redo: bool) {
+    let b = &mut e.layout
+    let a = &mut b.drawing
+    if a.dragging { a.dragging = false
+        return }
+    if a.mode != DRAW_PICK && a.item.points.len() > 0 {
+        if !redo { let _ = a.item.points.pop() }
+        return
+    }
+    if !pcb.undo(&mut b.design, redo) { board_failure(e)
+        return }
+    drawing_mode(a, DRAW_PICK)
+    board_refresh(e)
+}
+
+fn drawing_key(e: &mut BoardWindow, key: Key, mods: win.Mods, repeat: bool) -> bool {
+    let b = &mut e.layout
+    let a = &mut b.drawing
+    a.skip_digit = false
+    b.modifier = mods.cmd || mods.ctrl
+    if key == Key.Escape { drawing_cancel(e)
+        return true }
+    if a.typing {
+        if b.modifier && key == Key.S { board_note(e, "Apply and place the label or press Escape before saving.")
+            return true }
+        if key == Key.Return || key == Key.PadEnter { let _ = drawing_label(e) }
+        if key == Key.A && b.modifier { a.replace = true }
+        if key == Key.Backspace || key == Key.Delete {
+            if a.replace { a.item.text.clear()
+                a.replace = false }
+            else { let _ = a.item.text.pop() }
+        }
+        return true
+    }
+    if b.modifier {
+        if key == Key.Z || key == Key.Y {
+            if !repeat { drawing_history(e, key == Key.Y || mods.shift) }
+            return true
+        }
+        return false
+    }
+    if a.dragging || b.pan || repeat { return true }
+    let code: u8 = match key {
+        Key.Num1 => DRAW_PICK, Key.Num2 => pv.ART_LINE, Key.Num3 => pv.ART_RECT,
+        Key.Num4 => pv.ART_CIRCLE, Key.Num5 => pv.ART_POLY, Key.Num6 => pv.ART_TEXT,
+        Key.Num7 => pv.ART_DIM, Key.Num8 => pv.ART_ARC, Key.Num9 => DRAW_LOGO,
+        Key.L => DRAW_LAYER, Key.G => DRAW_GRID, Key.W => DRAW_WIDTH, Key.T => DRAW_TURN,
+        Key.Return | Key.PadEnter => DRAW_FINISH,
+        Key.Backspace | Key.Delete => {
+            if a.mode != DRAW_PICK && a.item.points.len() > 0 { let _ = a.item.points.pop()
+                return true }
+            DRAW_DELETE
+        }
+        _ => return false,
+    }
+    drawing_action(e, code)
+    a.skip_digit = code == pv.ART_TEXT
+    true
+}
+
+fn board_draw_event(e: &mut BoardWindow, event: Event) -> bool {
+    let b = &mut e.layout
+    let a = &mut b.drawing
+    match event {
+        Event.Focus(false) => {
+            // Switching applications to copy an SVG must preserve the tool.
+            a.dragging = false
+            b.pan = false
+            b.modifier = false
+        }
+        Event.KeyDown { key, mods, repeat } => return drawing_key(e, key, mods, repeat),
+        Event.Text(data) => {
+            if !b.modifier && !(a.skip_digit && str.eq(&data, "6")) && data.len() > 0 && data[0] >= 32 {
+                drawing_input(e, &data)
+            }
+            a.skip_digit = false
+        }
+        Event.MouseDown { button, x, y, clicks, .. } => {
+            if button == Button.Middle { return a.dragging }
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if button == Button.Right { drawing_cancel(e)
+                return true }
+            if button != Button.Left || b.pan || e.blocked { return true }
+            if e.my < TOP {
+                let action = board_hit(e)
+                if action == BOARD_UNDO || action == BOARD_REDO {
+                    drawing_history(e, action == BOARD_REDO)
+                    return true
+                }
+                return false
+            }
+            let code = board_draw_hit(e)
+            if code != 255 { drawing_action(e, code)
+                return true }
+            if board_draw_canvas(e) {
+                b.message.clear()
+                if drawing_label(e) { drawing_press(e, clicks) }
+            }
+        }
+        Event.MouseUp { button, x, y, .. } => {
+            if button != Button.Left { return false }
+            e.mx = x / e.scale
+            e.my = y / e.scale
+            if a.dragging {
+                let moved = !board_near(a.grab, board_point(e), 3.0 / b.view.zoom as f64)
+                let g = board_draw_preview(e)
+                a.dragging = false
+                if moved && board_draw_canvas(e) { let _ = drawing_commit(e, g) }
+            }
+        }
+        Event.Scroll { .. } => return a.dragging || !board_draw_canvas(e),
+        _ => return false,
+    }
+    true
+}

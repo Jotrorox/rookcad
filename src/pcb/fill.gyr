@@ -1,9 +1,9 @@
 use interchange.preview as pv
 use collections.vec
+use math.scalar64 as math
 
-// The native preview is a union of overlapping, round-ended copper runs.
-// Keep the original polygon for KiCad's refill. A narrow channel missed by
-// this sampling can leave an airwire, but a run must never cross a keepout.
+// All three kinds of copper (solid, hatch and spokes) use the same clipping
+// pass. The sweep clips the centre of each run, including its round caps.
 const POUR_RADIUS: f64 = 0.1
 const POUR_PITCH: f64 = 0.15
 const POUR_LIMIT: usize = 32768
@@ -11,39 +11,93 @@ const ZONE_CROSS: u8 = 1
 const BOARD_CROSS: u8 = 2
 const BLOCK_START: u8 = 3
 const BLOCK_END: u8 = 4
+const WIND_POS: u8 = 5
+const WIND_NEG: u8 = 6
 
 struct Barrier {
-    points: [pv.XY; ..4], radius: f64, low: f64, high: f64, cross: u8,
+    source: [pv.XY; ..4], points: [pv.XY; ..4], radius: f64, low: f64, high: f64, cross: u8, relief: usize,
 }
 
 struct Cut { x: f64, kind: u8 }
 
-fn barrier(items: &mut [Barrier; >..], area: pv.Bounds, s: Shape, space: f64, cross: u8) -> bool {
-    let extra = space + POUR_RADIUS
-    if s.bounds.y > area.v + extra || s.bounds.v < area.y - extra { return true }
-    // A board edge outside the zone can still change inside/outside parity.
-    if cross == 0 && (s.bounds.x > area.u + extra || s.bounds.u < area.x - extra) { return true }
+fn barrier(items: &mut [Barrier; >..], area: pv.Bounds, s: Shape, space: f64, cross: u8, relief: usize = pv.NO) -> bool {
+    // Keep every edge that might change parity in either sweep direction,
+    // even if its own stroke is well outside the zone.
+    if cross == 0 && !close_boxes(s.bounds, area, space) { return true }
     if items.len() >= 65536 || !items.try_reserve(1) { return false }
-    items.push(Barrier { points: s.vertices, radius: s.radius + extra, low: s.bounds.y - extra,
-        high: s.bounds.v + extra, cross: cross })
+    items.push(Barrier { source: s.vertices, points: s.vertices, radius: s.radius + space, low: 0.0, high: 0.0,
+        cross: cross, relief: relief })
     true
+}
+
+// Unlike the active zone, exclusions can overlap each other. Accumulate
+// signed crossings so a second obstacle cannot reopen a blocked interval.
+// Normalize winding, including holes, independently of drawing direction.
+fn obstacle_polygon(items: &mut [Barrier; >..], area: pv.Bounds, pts: &[pv.XY], space: f64, hole: bool) -> bool {
+    if pts.len() < 3 { return false }
+    var sum: f64 = 0.0
+    for i in 1..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        sum += (a.x - pts[0].x) * (b.y - pts[0].y) - (a.y - pts[0].y) * (b.x - pts[0].x)
+    }
+    if sum == 0.0 { return false }
+    polygon_barriers(items, area, pts, space, if (sum > 0.0) != hole { WIND_POS } else { WIND_NEG })
+}
+
+fn pad_connection(z: &pv.Zone, pad: &pv.Contact) -> u8 {
+    if pad.net != z.net { return pv.ZONE_NONE }
+    // A via always bonds to the plane. Connection settings refer to pads.
+    if pad.foot == pv.NO { return pv.ZONE_SOLID }
+    if z.style.connect == pv.ZONE_THT {
+        return if pad.drill_x > 0.0 { pv.ZONE_THERMAL } else { pv.ZONE_SOLID }
+    }
+    z.style.connect
 }
 
 fn barriers(d: &Design, z: &pv.Zone, items: &mut [Barrier; >..], area: pv.Bounds, budget: &mut usize) -> bool {
     let count = d.map.pads.len() + d.map.lines.len() + d.tracks.len() + d.zones.len()
     if budget < count { return false }
     budget -= count
+    for blocked in &d.map.keepouts {
+        if (blocked.flags & pv.NO_POURS) == 0 || (blocked.layers & pv.layer_mask(z.layer)) == 0 { continue }
+        if blocked.points.len() > budget || polygon_check(&blocked.points).len() != 0 { return false }
+        budget -= blocked.points.len()
+        if !obstacle_polygon(items, area, &blocked.points, 0.0, false) { return false }
+    }
     for other in &d.zones {
-        if other.layer != z.layer || other.net == z.net { continue }
-        let work = z.points.len() * other.points.len()
-        if work > budget || polygons_overlap(&z.points, &other.points) { return false }
+        if other.layer != z.layer || other.style.priority < z.style.priority { continue }
+        let same = z.net == other.net
+        if same && other.style.priority == z.style.priority { continue }
+        let work = (z.points.len() + z.holes.len()) * (other.points.len() + other.holes.len())
+        if work > budget { return false }
         budget -= work
-        if !polygon_barriers(items, area, &other.points, pair_clearance(d, z.net, other.net), 0) { return false }
+        if other.style.priority == z.style.priority && zones_overlap(z, &other) { return false }
+        let space: f64 = if same { 0.0 } else { pair_clearance(d, z.net, other.net) }
+        if !obstacle_polygon(items, area, &other.points, space, false) { return false }
+        for i in 0..other.ends.len() {
+            if !obstacle_polygon(items, area, pv.zone_cutout(&other, i), space, true) { return false }
+        }
     }
     if !polygon_barriers(items, area, &z.points, 0.0, ZONE_CROSS) { return false }
-    for p in &d.map.pads {
-        if p.net == z.net || (pad_layers(&p) & pv.layer_mask(z.layer)) == 0 { continue }
-        if !barrier(items, area, pad_shape(&p), pair_clearance(d, z.net, p.net), 0) { return false }
+    for i in 0..z.ends.len() {
+        if !polygon_barriers(items, area, pv.zone_cutout(z, i), 0.0, ZONE_CROSS) { return false }
+    }
+    let mask = pv.layer_mask(z.layer)
+    for id in 0..d.map.pads.len() {
+        let p = &d.map.pads[id]
+        if (pad_layers(p) & mask) == 0 { continue }
+        let connection = pad_connection(z, p)
+        if connection == pv.ZONE_SOLID { continue }
+        let relief = connection == pv.ZONE_THERMAL
+        let space = if relief { z.style.gap } else { pair_clearance(d, z.net, p.net) }
+        if p.net != z.net && p.drill_x > 0.0 && d.drilling.copper > space &&
+            !barrier(items, area, drill_shape(d.map.pads[id]), d.drilling.copper, 0) { return false }
+        for k in 0..pv.copper_parts(p) {
+            let shape = pad_piece(&d.map, p, k)
+            if (shape.layers & mask) != 0 &&
+                !barrier(items, area, shape, space, 0, if relief { id } else { pv.NO }) { return false }
+        }
     }
     for i in 0..d.map.lines.len() + d.tracks.len() {
         let line = if i < d.map.lines.len() { d.map.lines[i] } else { d.tracks[i - d.map.lines.len()] }
@@ -67,10 +121,10 @@ fn polygon_barriers(items: &mut [Barrier; >..], area: pv.Bounds, pts: &[pv.XY], 
 // Slice a convex shape expanded by a disc. Its two extreme X coordinates
 // lie either on a circle around a vertex or on an offset side. This keeps
 // diagonal clearances and rotated pads accurate, including roundrects.
-fn slice_barrier(s: &Barrier, y: f64, cuts: &mut [Cut; >..<]) {
+fn slice_barrier(s: &Barrier, y: f64, radius: f64, cuts: &mut [Cut; >..<]) {
     var left: f64 = 1000000000000.0
     var right: f64 = -1000000000000.0
-    let r = s.radius
+    let r = s.radius + radius
     for i in 0..s.points.len() {
         let a = s.points[i]
         let b = s.points[(i + 1) % s.points.len()]
@@ -85,7 +139,10 @@ fn slice_barrier(s: &Barrier, y: f64, cuts: &mut [Cut; >..<]) {
         let dx = b.x - a.x
         let dy = b.y - a.y
         if s.cross != 0 && (a.y > y) != (b.y > y) {
-            cuts.push(Cut { x: a.x + dx * (v / dy), kind: s.cross })
+            let cross = if s.cross == WIND_POS || s.cross == WIND_NEG {
+                if (dy < 0.0) == (s.cross == WIND_POS) { WIND_POS } else { WIND_NEG }
+            } else { s.cross }
+            cuts.push(Cut { x: a.x + dx * (v / dy), kind: cross })
         }
         let offset = r / (dx * dx + dy * dy).sqrt()
         for k in [-offset, offset] {
@@ -102,49 +159,145 @@ fn slice_barrier(s: &Barrier, y: f64, cuts: &mut [Cut; >..<]) {
     }
 }
 
-fn pour_row(z: &pv.Zone, y: f64, cuts: &mut [Cut], r: &mut Analysis) -> bool {
+// Project all geometry into the same orthonormal frame. An expanded disc
+// stays circular, so the existing interval sweep can clip in any direction.
+// Positive angles are counterclockwise in front view (board Y points down).
+struct PourAxes { x: pv.XY, y: pv.XY }
+
+fn pour_axes(degrees: f64, transpose: bool = false) -> PourAxes {
+    let (sn, cs) = math.sincos_f64(degrees * (math.PI_F64 / 180.0))
+    let x = pv.xy(if cs.abs() < 0.000000000001 { 0.0 } else { cs },
+        if sn.abs() < 0.000000000001 { 0.0 } else { -sn })
+    let y = pv.xy(-x.y, x.x)
+    if transpose { PourAxes { x: y, y: x } } else { PourAxes { x: x, y: y } }
+}
+
+fn pour_project(axes: PourAxes, p: pv.XY) -> pv.XY {
+    pv.xy(p.x * axes.x.x + p.y * axes.x.y, p.x * axes.y.x + p.y * axes.y.y)
+}
+
+fn pour_unproject(axes: PourAxes, x: f64, y: f64) -> pv.XY {
+    pv.xy(x * axes.x.x + y * axes.y.x, x * axes.x.y + y * axes.y.y)
+}
+
+fn projected_bounds(axes: PourAxes, box: pv.Bounds) -> pv.Bounds {
+    var bounds = pv.box_at(pour_project(axes, pv.xy(box.x, box.y)))
+    for p in [pv.xy(box.x, box.v), pv.xy(box.u, box.y), pv.xy(box.u, box.v)] {
+        pv.include(&mut bounds, pour_project(axes, p), 0.0)
+    }
+    bounds
+}
+
+// A row belonging to a pad may cross just that pad's relief moat. Its
+// interval must include the pad centre, preventing detached copper stubs
+// behind a track, cutout or higher-priority zone.
+struct PourRow { y: f64, radius: f64, pad: usize, center: f64, left: f64, right: f64 }
+
+fn pour_row(z: &pv.Zone, row: PourRow, axes: PourAxes, cuts: &mut [Cut], r: &mut Analysis) -> bool {
     vec.sort(cuts, fn(a: Cut, b: Cut) -> bool { a.x < b.x || (a.x == b.x && a.kind < b.kind) })
     var board = false
     var zone = false
     var blocked: usize = 0
+    var winding: i32 = 0
     var prev: f64 = 0.0
     for cut in cuts {
-        if board && zone && blocked == 0 && cut.x - prev > TOL {
-            if r.fill.len() >= POUR_LIMIT || !r.fill.try_reserve(1) { return false }
-            r.fill.push(pv.Line { a: pv.xy(prev, y), b: pv.xy(cut.x, y),
-                width: 2.0 * POUR_RADIUS, kind: z.layer, net: z.net })
+        if board && zone && blocked == 0 && winding == 0 && cut.x - prev > TOL &&
+            (row.pad == pv.NO || (row.center >= prev && row.center <= cut.x)) {
+            let start = prev.max(row.left)
+            let end = cut.x.min(row.right)
+            if end - start > TOL {
+                if r.fill.len() >= POUR_LIMIT || !r.fill.try_reserve(1) { return false }
+                let a = pour_unproject(axes, start, row.y)
+                let b = pour_unproject(axes, end, row.y)
+                r.fill.push(pv.Line { a: a, b: b, width: 2.0 * row.radius, kind: z.layer, net: z.net })
+            }
         }
         if cut.kind == ZONE_CROSS { zone = !zone }
         else if cut.kind == BOARD_CROSS { board = !board }
         else if cut.kind == BLOCK_START { blocked += 1 }
-        else { blocked -= 1 }
+        else if cut.kind == BLOCK_END { blocked -= 1 }
+        else if cut.kind == WIND_POS { winding += 1 }
+        else { winding -= 1 }
         prev = cut.x
     }
-    !board && !zone && blocked == 0
+    !board && !zone && blocked == 0 && winding == 0
 }
 
-fn pour(d: &Design, z: &pv.Zone, board: pv.Bounds, r: &mut Analysis, budget: &mut usize) -> bool {
-    if z.net == 0 || !pv.enabled(z.layer, d.map.layers) || polygon_check(&z.points).len() > 0 { return false }
-    var area = pv.box_at(z.points[0])
-    for p in &z.points { pv.include(&mut area, p, 0.0) }
-    let top = area.y.max(board.y + net_rules(d, z.net).edge) + POUR_RADIUS + TOL
-    let bottom = area.v.min(board.v - net_rules(d, z.net).edge) - POUR_RADIUS - TOL
-    if bottom < top || area.x > board.u || area.u < board.x { return true }
-    var items: [Barrier; >..] = []
-    if !barriers(d, z, &mut items, area, budget) { return false }
-    // Sweep only barriers spanning this row. Crossing the board contour
-    // twice returns outside, including cutouts and concave outlines.
-    vec.sort(&mut items, fn(a: Barrier, b: Barrier) -> bool { a.low < b.low })
+fn fill_rows(d: &Design, z: &pv.Zone, box: pv.Bounds, axes: PourAxes, thermal: bool,
+    rows: &mut [PourRow; >..]) -> bool {
+    let edge = net_rules(d, z.net).edge
+    let range = projected_bounds(axes, box)
+    let radius = if z.style.hatch { z.style.hatch_width * 0.5 } else { POUR_RADIUS }
+    let top = range.y + radius + TOL
+    let bottom = range.v - radius - TOL
+    let pitch = z.style.hatch_width + z.style.hatch_gap
+    if !thermal && bottom >= top {
+        let steps = if z.style.hatch { ((bottom - top) / pitch).floor() as usize }
+            else { ((bottom - top) / POUR_PITCH).ceil() as usize }
+        if steps > POUR_LIMIT || !rows.try_reserve(steps + 1) { return false }
+        let stride = if z.style.hatch { pitch } else { (bottom - top) / steps.max(1) as f64 }
+        for i in 0..steps + 1 {
+            rows.push(PourRow { y: top + stride * i as f64, radius: radius, pad: pv.NO,
+                center: 0.0, left: range.x, right: range.u })
+        }
+    }
+    if !thermal && !z.style.hatch { return true }
+    // A diagonal thermal crossing a square hatch cell reaches at least
+    // one stripe within one pitch divided by its larger axial projection.
+    let hatch = pour_axes(z.style.hatch_angle)
+    let direction = pour_project(hatch, axes.x)
+    let step = pitch / direction.x.abs().max(direction.y.abs())
+    let reach = (if thermal { z.style.gap } else { 0.0 }) +
+        if z.style.hatch { step + radius } else { POUR_PITCH + POUR_RADIUS }
+    let w = if thermal { z.style.spoke } else { z.style.hatch_width }
+    for id in 0..d.map.pads.len() {
+        let p = &d.map.pads[id]
+        let connection = pad_connection(z, p)
+        if connection == pv.ZONE_NONE || thermal != (connection == pv.ZONE_THERMAL) ||
+            (pad_layers(p) & pv.layer_mask(z.layer)) == 0 { continue }
+        let center = pour_project(axes, p.at)
+        if center.y < range.y || center.y > range.v { continue }
+        let bounds = land_bounds(&d.map, p, z.layer)
+        if !close_boxes(bounds, box, edge) { continue }
+        let pad = projected_bounds(axes, bounds)
+        if rows.len() >= POUR_LIMIT || !rows.try_reserve(1) { return false }
+        // Opposite spokes share one run. An odd count uses one ray per
+        // direction, starting at the land centre instead of its far edge.
+        rows.push(PourRow { y: center.y, radius: w * 0.5, pad: id, center: center.x,
+            left: if thermal && z.style.spokes % 2 == 1 { center.x } else { pad.x - reach },
+            right: pad.u + reach })
+    }
+    true
+}
+
+fn sweep(d: &Design, z: &pv.Zone, box: pv.Bounds, items: &mut [Barrier], r: &mut Analysis,
+    budget: &mut usize, axes: PourAxes, thermal: bool) -> bool {
+    var rows: [PourRow; >..] = []
+    if !fill_rows(d, z, box, axes, thermal, &mut rows) { return false }
+    if rows.len() == 0 { return true }
+    var max_radius = POUR_RADIUS
+    for row in &rows { max_radius = max_radius.max(row.radius) }
+    vec.sort(&mut rows, fn(a: PourRow, b: PourRow) -> bool { a.y < b.y })
+    // Always transform the original coordinates. Transforming the last
+    // sweep in place would gradually separate coincident vertices.
+    for i in 0..items.len() {
+        let item = &mut items[i]
+        item.low = 1000000.0
+        item.high = -1000000.0
+        for k in 0..item.points.len() {
+            item.points[k] = pour_project(axes, item.source[k])
+            item.low = item.low.min(item.points[k].y - item.radius - max_radius)
+            item.high = item.high.max(item.points[k].y + item.radius + max_radius)
+        }
+    }
+    vec.sort(items, fn(a: Barrier, b: Barrier) -> bool { a.low < b.low })
     var live: [usize; >..<] = []
     var cuts: [Cut; >..<] = []
     if !live.try_reserve(items.len()) || !cuts.try_reserve(3 * items.len()) { return false }
-    let steps = ((bottom - top) / POUR_PITCH).ceil() as usize
-    if steps > POUR_LIMIT { return false }
     var next: usize = 0
-    for i in 0..steps + 1 {
-        let y = top + (bottom - top) * i as f64 / steps.max(1) as f64
+    for row in &rows {
         cuts.clear()
-        while next < items.len() && items[next].low <= y {
+        while next < items.len() && items[next].low <= row.y {
             live.push(next)
             next += 1
         }
@@ -153,12 +306,35 @@ fn pour(d: &Design, z: &pv.Zone, board: pv.Bounds, r: &mut Analysis, budget: &mu
         var j: usize = 0
         while j < live.len() {
             let s = &items[live[j]]
-            if s.high < y { let _ = vec.swap_remove(&mut live, j)
+            if s.high < row.y { let _ = vec.swap_remove(&mut live, j)
                 continue }
-            slice_barrier(s, y, &mut cuts)
+            if row.pad == pv.NO || s.relief != row.pad { slice_barrier(s, row.y, row.radius, &mut cuts) }
             j += 1
         }
-        if !pour_row(z, y, &mut cuts, r) { return false }
+        if !pour_row(z, row, axes, &mut cuts, r) { return false }
+    }
+    true
+}
+
+fn pour(d: &Design, z: &pv.Zone, board: pv.Bounds, r: &mut Analysis, budget: &mut usize) -> bool {
+    if z.net == 0 || !pv.enabled(z.layer, d.map.layers) || zone_geometry(z).len() > 0 { return false }
+    let area = contour_box(&z.points)
+    let edge = net_rules(d, z.net).edge
+    let box = pv.Bounds { x: area.x.max(board.x + edge), y: area.y.max(board.y + edge),
+        u: area.u.min(board.u - edge), v: area.v.min(board.v - edge) }
+    if box.x >= box.u || box.y >= box.v { return true }
+    var items: [Barrier; >..] = []
+    if !barriers(d, z, &mut items, area, budget) { return false }
+    let style = z.style
+    let angle = if style.hatch { style.hatch_angle } else { 0.0 }
+    if !sweep(d, z, box, &mut items, r, budget, pour_axes(angle), false) { return false }
+    if style.hatch && !sweep(d, z, box, &mut items, r, budget, pour_axes(angle, true), false) { return false }
+    if style.connect == pv.ZONE_SOLID || style.connect == pv.ZONE_NONE { return true }
+    let n = style.spokes as usize
+    let directions = if n % 2 == 0 { n / 2 } else { n }
+    for i in 0..directions {
+        let a = style.spoke_angle - (360.0 * i as f64 / n as f64)
+        if !sweep(d, z, box, &mut items, r, budget, pour_axes(a), true) { return false }
     }
     true
 }

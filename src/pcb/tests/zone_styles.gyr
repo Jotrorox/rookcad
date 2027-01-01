@@ -1,0 +1,217 @@
+use pcb
+use interchange.preview as pv
+use os.temp
+use os.dir
+use str
+use math.scalar64 as math
+
+// Both sweep directions are round-ended strokes. Test actual copper, not
+// merely the rectangular extent of a vertical spoke or a hatch cell.
+fn zone_copper(r: &pcb.Analysis, net: usize, x: f64, y: f64) -> bool {
+    for s in &r.fill {
+        if s.net != net { continue }
+        let u = s.b.x - s.a.x
+        let v = s.b.y - s.a.y
+        let t = (((x - s.a.x) * u + (y - s.a.y) * v) / (u * u + v * v)).max(0.0).min(1.0)
+        let dx = x - (s.a.x + t * u)
+        let dy = y - (s.a.y + t * v)
+        if dx * dx + dy * dy <= s.width * s.width * 0.25 { return true }
+    }
+    false
+}
+
+#[test]
+fn zone_thermal_spokes_clear_the_moat_and_reconnect_mesh() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    let edges = pour_box(0.0, 0.0, 16.0, 10.0)
+    pour_edge(&mut d, edges)
+    copper_pad(&mut d, 4.0, 5.0, 1, false)
+    copper_pad(&mut d, 12.0, 5.0, 1, false)
+    var z = pv.zone(1, pv.FRONT, edges)
+    z.style.connect = pv.ZONE_THERMAL
+    z.style.gap = 0.45
+    z.style.spoke = 0.3
+    d.zones.push(z)
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 0)
+    let offsets: [f64; 2] = [-0.75, 0.75]
+    for k in offsets {
+        assert(zone_copper(&r, 1, 4.0 + k, 5.0))
+        assert(zone_copper(&r, 1, 4.0, 5.0 + k))
+    }
+    assert(!zone_copper(&r, 1, 4.5, 5.5) && !zone_copper(&r, 1, 3.5, 4.5))
+    d.zones[0].style.hatch = true
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 0)
+    assert(!zone_copper(&r, 1, 4.5, 5.5))
+    assert(!zone_copper(&r, 1, 7.85, 6.85))
+    assert(zone_copper(&r, 1, 7.35, 6.85) && zone_copper(&r, 1, 7.85, 6.35))
+    // The isolated setting still lets vias tie a plane to another layer.
+    d.zones[0].style.connect = pv.ZONE_NONE
+    d.map.pads.push(pcb.via(&d, pv.xy(8.0, 2.0), 1))
+    pcb.analyze(&d, &mut r)
+    assert(!r.partial && r.air.len() > 0 && r.fill.len() > 0)
+    assert(!zone_copper(&r, 1, 4.0, 5.0) && zone_copper(&r, 1, 8.0, 2.0))
+}
+
+#[test]
+fn zone_priorities_exclude_overlaps_but_expose_cutouts() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    let edges = pour_box(0.0, 0.0, 20.0, 12.0)
+    pour_edge(&mut d, edges)
+    copper_pad(&mut d, 2.0, 2.0, 1, false)
+    copper_pad(&mut d, 10.0, 6.0, 1, false)
+    copper_pad(&mut d, 6.0, 4.0, 2, false)
+    d.zones.push(pv.zone(1, pv.FRONT, edges))
+    var top = pv.zone(2, pv.FRONT, pour_box(5.0, 2.0, 15.0, 10.0))
+    top.style.priority = 12
+    assert(pv.add_cutout(&mut top, &pour_box(8.0, 4.0, 12.0, 8.0)))
+    d.zones.push(top)
+    for _i in 0..2 {
+        pcb.analyze(&d, &mut r)
+        assert(!r.partial && r.issues.len() == 0)
+        assert(zone_copper(&r, 1, 2.0, 6.0) && zone_copper(&r, 1, 10.0, 6.0))
+        assert(!zone_copper(&r, 1, 7.0, 6.0) && zone_copper(&r, 2, 7.0, 6.0))
+        assert(!zone_copper(&r, 2, 10.0, 6.0) && !zone_copper(&r, 1, 4.9, 6.0))
+        let first = d.zones[0]
+        d.zones[0] = d.zones[1]
+        d.zones[1] = first
+    }
+    // A cutout cannot touch the boundary or another cutout.
+    assert(pv.add_cutout(&mut d.zones[1], &pour_box(8.0, 6.0, 9.0, 9.0)))
+    pcb.analyze(&d, &mut r)
+    assert(r.partial && r.fill.len() == 0)
+}
+
+#[test]
+fn zone_settings_history_and_native_round_trip() {
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    var z = d.zones[0]
+    z.style.connect = pv.ZONE_THERMAL
+    z.style.priority = 3
+    z.style.hatch = true
+    z.style.gap = 0.26
+    z.style.spoke = 0.32
+    z.style.hatch_width = 0.36
+    z.style.hatch_gap = 0.91
+    z.style.hatch_angle = -22.75
+    z.style.spoke_angle = 33.25
+    z.style.spokes = 5
+    assert(pcb.set_zone(&mut d, 0, z) && d.dirty)
+    assert(pcb.undo(&mut d, false) && !d.dirty && d.zones[0].style.connect == pv.ZONE_SOLID)
+    assert(pcb.undo(&mut d, true) && pv.same_zone_settings(&z, &d.zones[0]))
+    assert(pv.add_cutout(&mut z, &pour_box(104.0, 77.0, 106.0, 79.0)))
+    assert(pv.add_cutout(&mut z, &pour_box(108.0, 77.0, 109.0, 78.0)))
+    assert(pcb.set_zone(&mut d, 0, z))
+    var bad = z
+    bad.points[0] = pv.xy(107.0, 78.0)
+    assert(!pcb.set_zone(&mut d, 0, bad))
+    var folder: [u8; >..] = []
+    temp.create_dir("rook-zone-", &mut folder).unwrap()
+    let native = stack_path(&folder, "zones.rookpcb")
+    assert(pcb.save_copy(&mut d, &native) && pcb.load(&mut d, &native))
+    assert(d.zones.len() == 1 && pv.same_zone_settings(&d.zones[0], &z))
+    assert(str.contains(pcb.board_bytes(&d), "(mode hatch)") && str.contains(pcb.board_bytes(&d), "(priority 3)"))
+    assert(str.contains(pcb.board_bytes(&d), "(hatch_orientation -22.75)"))
+    let exchange = stack_path(&folder, "zones.kicad_pcb")
+    z.style.connect = pv.ZONE_THT
+    assert(pcb.set_zone(&mut d, 0, z) && pcb.save_copy(&mut d, &exchange) && pcb.load(&mut d, &exchange))
+    assert(d.zones.len() == 1 && pv.same_zone_settings(&d.zones[0], &z))
+    dir.remove_all(&folder).unwrap()
+}
+
+
+#[test]
+fn angled_thermals_preserve_direction_count_and_independent_mesh() {
+    var d = pcb.design()
+    var r = pcb.analysis()
+    let edges = pour_box(0.0, 0.0, 20.0, 12.0)
+    pour_edge(&mut d, edges)
+    copper_pad(&mut d, 4.0, 6.0, 1, false)
+    copper_pad(&mut d, 16.0, 6.0, 1, false)
+    var z = pv.zone(1, pv.FRONT, edges)
+    z.style.connect = pv.ZONE_THERMAL
+    z.style.gap = 0.5
+    z.style.spoke = 0.22
+    z.style.hatch_angle = 32.5
+    z.style.spoke_angle = -17.25
+    let (sin, cos) = math.sincos_f64(z.style.hatch_angle * (math.PI_F64 / 180.0))
+    d.zones.push(z)
+    for count in 2..9 {
+        for hatch in [false, true] {
+            d.zones[0].style.hatch = hatch
+            d.zones[0].style.spokes = count as u8
+            pcb.analyze(&d, &mut r)
+            assert(!r.partial && r.issues.len() == 0 && r.air.len() == 0)
+            // Sample in the moat on every ray and halfway to the next ray.
+            // In particular odd counts must not generate opposite spokes.
+            for i in 0..count * 2 {
+                let degrees = z.style.spoke_angle + i as f64 * 180.0 / count as f64
+                let (sn, cs) = math.sincos_f64(degrees * (math.PI_F64 / 180.0))
+                assert(zone_copper(&r, 1, 4.0 + 0.75 * cs, 6.0 - 0.75 * sn) == (i % 2 == 0))
+            }
+            if hatch {
+                var along = false
+                var across = false
+                for run in &r.fill {
+                    if run.width != z.style.hatch_width { continue }
+                    let dx = run.b.x - run.a.x
+                    let dy = run.b.y - run.a.y
+                    let a = (dx * sin + dy * cos).abs()
+                    let b = (dx * cos - dy * sin).abs()
+                    assert(a < 0.000001 || b < 0.000001)
+                    if a > 1.0 { along = true }
+                    if b > 1.0 { across = true }
+                }
+                assert(along && across)
+            }
+        }
+    }
+}
+
+#[test]
+fn angled_mesh_clips_to_holes_keepouts_priorities_and_copper_in_worker() {
+    var d = pcb.design()
+    var w = pcb.check_worker()
+    var r = pcb.analysis()
+    w.enabled = true
+    d.map.names.push([])
+    d.map.names.push([65])
+    d.map.names.push([66])
+    d.map.names.push([67])
+    let edges = pour_box(0.0, 0.0, 20.0, 14.0)
+    pour_edge(&mut d, edges)
+    copper_pad(&mut d, 3.0, 6.0, 1, false)
+    copper_pad(&mut d, 17.0, 6.0, 1, false)
+    copper_pad(&mut d, 8.0, 11.0, 2, false)
+    copper_pad(&mut d, 14.0, 4.0, 3, false)
+    var z = pv.zone(1, pv.FRONT, edges)
+    z.style.hatch = true
+    z.style.hatch_angle = -26.125
+    z.style.connect = pv.ZONE_THERMAL
+    z.style.spoke_angle = 45.0
+    assert(pv.add_cutout(&mut z, &pour_box(6.0, 2.0, 10.0, 6.0)))
+    d.zones.push(z)
+    var higher = pv.zone(2, pv.FRONT, pour_box(6.0, 9.0, 10.0, 13.0))
+    higher.style.priority = 5
+    d.zones.push(higher)
+    assert(pcb.set_keepout(&mut d, pv.NO, pour_box(11.0, 8.0, 15.0, 11.0), 1, pv.NO_POURS))
+    recheck_board(&mut w, &d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 0)
+    for i in 0..25 {
+        let q = i as f64 * 0.1
+        assert(!zone_copper(&r, 1, 6.8 + q, 4.0))
+        assert(!zone_copper(&r, 1, 6.8 + q, 11.0) && zone_copper(&r, 2, 6.8 + q, 11.0))
+        assert(!zone_copper(&r, 1, 11.8 + q, 9.0))
+        assert(!zone_copper(&r, 1, 14.0 + 0.6 * (q - 1.2) / 1.2, 4.0))
+    }
+    z.style.spoke_angle = -10.0
+    z.style.hatch_angle = 143.5
+    assert(pcb.set_zone(&mut d, 0, z))
+    recheck_board(&mut w, &d, &mut r)
+    assert(!r.partial && r.issues.len() == 0 && r.air.len() == 0)
+    pcb.stop_checks(&mut w)
+}

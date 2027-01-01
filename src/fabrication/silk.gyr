@@ -1,26 +1,8 @@
 use interchange.preview as pv
 use sexpr as sx
+use pcb
 use math.scalar64 as math
 use str
-
-// A small, single-stroke alphabet keeps reference printing independent of
-// the desktop's fonts. Digits index a 3 by 3 grid, spaces lift the pen.
-fn lettering(ch: u8) -> &[u8] {
-    match str.upper(ch) {
-        b'0' => "02860", b'1' => "317 68", b'2' => "025368", b'3' => "0286 35",
-        b'4' => "035 28", b'5' => "203586", b'6' => "206853", b'7' => "026",
-        b'8' => "02860 35", b'9' => "682035", b'A' => "6028 35", b'B' => "6024386",
-        b'C' => "2068", b'D' => "601576", b'E' => "2068 35", b'F' => "602 35",
-        b'G' => "206854", b'H' => "06 28 35", b'I' => "02 17 68", b'J' => "02863",
-        b'K' => "06 238", b'L' => "068", b'M' => "60428", b'N' => "6082",
-        b'O' => "02860", b'P' => "60253", b'Q' => "02860 48", b'R' => "60253 48",
-        b'S' => "203586", b'T' => "02 17", b'U' => "0682", b'V' => "072",
-        b'W' => "06482", b'X' => "08 26", b'Y' => "042 47", b'Z' => "0268",
-        b'-' => "35", b'_' => "68", b'+' => "35 17", b'/' => "62", b'.' => "77",
-        b' ' => " ", b'=' => "35 68", b'(' => "137", b')' => "157", b':' => "11 77",
-        _ => "",
-    }
-}
 
 fn silk_point(j: &Job, item: Graphic, point: usize) -> Option<pv.XY> {
     let x = sx.number(j.tree, point, 1).unwrap_or(100000.0)
@@ -51,7 +33,7 @@ fn silk_text(a: &mut Artwork, j: &Job, g: Graphic) -> bool {
         else { text.len() as f64 * 0.5 }
     let top: f64 = if has(t, align, "top") { 0.0 } else if has(t, align, "bottom") { -height } else { -height * 0.5 }
     for i in 0..text.len() {
-        let path = lettering(text[i])
+        let path = pv.lettering(text[i])
         if path.len() == 0 { return false }
         var previous: Option<pv.XY> = None
         for code in path {
@@ -80,6 +62,20 @@ fn silk(a: &mut Artwork, j: &Job, item: Graphic) -> bool {
     let start = sx.child(t, k, "start")
     let end = sx.child(t, k, "end")
     let fill = str.eq(field(t, k, "fill"), "solid") || str.eq(field(t, k, "fill"), "yes")
+    if str.ends_with(key, "_poly") {
+        var pts: pv.Polygon = []
+        var i = sx.nth(t, sx.child(t, k, "pts"), 1)
+        while i != sx.NONE {
+            if !str.eq(sx.head(t, i), "xy") { return false }
+            let q = match silk_point(j, item, i) { Some(v) => v, None => return false }
+            if pts.push(q).is_none() { return false }
+            i = sx.next(t, i)
+        }
+        if pcb.polygon_check(&pts).len() > 0 { return false }
+        if fill { region(a, &pts) }
+        if width > 0.0 || !fill { for n in 0..pts.len() { line(a, pts[n], pts[(n + 1) % pts.len()], width) } }
+        return true
+    }
     if str.ends_with(key, "_circle") {
         let c = match silk_point(j, item, sx.child(t, k, "center")) { Some(v) => v, None => return false }
         let b = match silk_point(j, item, end) { Some(v) => v, None => return false }
@@ -100,6 +96,18 @@ fn silk(a: &mut Artwork, j: &Job, item: Graphic) -> bool {
     let q = match silk_point(j, item, end) { Some(v) => v, None => return false }
     if str.ends_with(key, "_line") { line(a, p, q, width)
         return true }
+    if str.ends_with(key, "_arc") {
+        let mid = match silk_point(j, item, sx.child(t, k, "mid")) { Some(v) => v, None => return false }
+        let edge = pv.cut_arc(p, mid, q)
+        let path = match pv.cut_path(edge) { Some(v) => v, None => return false }
+        var prev = p
+        for i in 1..path.count + 1 {
+            let next = pv.cut_sample(edge, path, i)
+            line(a, prev, next, width)
+            prev = next
+        }
+        return true
+    }
     if !str.ends_with(key, "_rect") { return false }
     let angle: f64 = if item.foot == pv.NO { 0.0 } else { j.d.map.parts[item.foot].angle * math.PI_F64 / 180.0 }
     let dx = sx.number(t, end, 1).unwrap() - sx.number(t, start, 1).unwrap()

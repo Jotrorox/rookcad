@@ -1,5 +1,4 @@
 use circuit as c
-use math.scalar64 as math
 
 pub const NO: usize = 0xFFFFFFFF
 pub const EDGE: u8 = 0
@@ -16,7 +15,6 @@ pub const DELETED: u8 = 6
 pub struct XY { pub x: f64, pub y: f64 }
 // Closed contours have an implicit last-to-first segment.
 pub type Polygon = [XY; ..128]
-pub struct Zone { pub net: usize, pub layer: u8, pub points: Polygon }
 pub struct Bounds { pub x: f64, pub y: f64, pub u: f64, pub v: f64 }
 pub struct Line {
     pub a: XY, pub b: XY, pub width: f64, pub kind: u8, pub net: usize,
@@ -30,6 +28,7 @@ pub struct Foot {
     pub angle: f64, pub can_flip: bool, // KiCad placement angle in degrees
 }
 pub struct Contact {
+    pub land: LandRange, pub npth: bool,
     pub foot: usize, pub part: usize, pub schematic: c.Point, pub number: [u8; ..32],
     pub net: usize, pub at: XY, pub anchor: XY, pub back: bool, pub width: f64, pub height: f64, pub angle: f64,
     pub start_layer: u8, pub end_layer: u8,
@@ -40,6 +39,10 @@ pub type NetName = [u8; ..256]
 // arcs, artwork and footprint pads have no editable copper source.
 pub struct CopperSource { pub node: usize, pub fixed: bool }
 pub struct BoardMap {
+    pub lands: [Land; >..<],
+    pub profile: [Cut; >..<],
+    pub keepouts: [Exclusion; >..<],
+    pub graphics: [BoardGraphic; >..<],
     pub parts: [Foot; >..<], pub pads: [Contact; >..<], pub lines: [Line; >..<],
     pub segments: [CopperSource; >..<], pub vias: [CopperSource; >..<],
     pub layers: u8, pub thickness: f64, pub stack: Stack,
@@ -49,11 +52,15 @@ pub fn xy(x: f64, y: f64) -> XY { XY { x: x, y: y } }
 pub fn box_at(q: XY) -> Bounds { Bounds { x: q.x, y: q.y, u: q.x, v: q.y } }
 fn bounds() -> Bounds { Bounds { x: 1000000.0, y: 1000000.0, u: -1000000.0, v: -1000000.0 } }
 pub fn empty() -> BoardMap {
-    BoardMap { layers: 2, thickness: 1.6, stack: standard_stack(), parts: [], pads: [], lines: [], segments: [], vias: [], names: [], bounds: bounds(), edges: 0, partial: false }
+    BoardMap { lands: [], profile: [], keepouts: [], graphics: [], layers: 2, thickness: 1.6, stack: standard_stack(), parts: [], pads: [], lines: [], segments: [], vias: [], names: [], bounds: bounds(), edges: 0, partial: false }
 }
 pub fn reset(v: &mut BoardMap) {
+    v.profile.clear()
+    v.graphics.clear()
+    v.keepouts.clear()
     v.parts.clear()
     v.pads.clear()
+    v.lands.clear()
     v.lines.clear()
     v.segments.clear()
     v.vias.clear()
@@ -98,7 +105,7 @@ pub fn pick(m: &BoardMap, v: Window, x: f32, y: f32) -> (usize, usize) {
     pick_near(m, v, x, y, &[], &[])
 }
 
-pub fn pick_near(m: &BoardMap, v: Window, x: f32, y: f32, pads: &[Bounds], feet: &[Bounds]) -> (usize, usize) {
+pub fn pick_near(m: &BoardMap, v: Window, x: f32, y: f32, pads: &[Bounds], feet: &[Bounds], layer: u8 = FRONT) -> (usize, usize) {
     let q = xy(((x - v.left) / v.zoom) as f64, ((y - v.top) / v.zoom) as f64)
     let reach = 4.0 / v.zoom as f64
     var best: f64 = 100000000000000000000.0
@@ -113,16 +120,10 @@ pub fn pick_near(m: &BoardMap, v: Window, x: f32, y: f32, pads: &[Bounds], feet:
             let a = &m.pads[i]
             let dx = q.x - a.at.x
             let dy = q.y - a.at.y
-            let r = a.width.max(a.height) + reach
+            let r = pad_reach(a) + reach
             if dx.abs() > r || dy.abs() > r { continue }
-            let (sn, cs) = math.sincos_f64(a.angle)
-            let u = (dx * cs - dy * sn).abs() - a.width * 0.5
-            let t = (dy * cs + dx * sn).abs() - a.height * 0.5
-            let rx = (u + a.radius).max(0.0)
-            let ry = (t + a.radius).max(0.0)
-            let corner = a.radius + reach
             let d = dx * dx + dy * dy
-            if u <= reach && t <= reach && rx * rx + ry * ry <= corner * corner && d < best {
+            if d < best && pad_hit(m, a, q, reach, layer) {
                 best = d
                 foot = a.foot
                 pad = i

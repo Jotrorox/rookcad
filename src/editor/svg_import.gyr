@@ -1,0 +1,144 @@
+use bytes
+use fmt
+use interchange.preview as pv
+use os.clock
+use os.file
+use os.path
+use os.process
+use os.temp
+use pcb
+use storage
+use str
+
+type SvgPalette = [u32; ..8]
+
+// The static SVG compositor runs beside the executable, independent of
+// the project's directory or PATH. Exchange data only through anonymous
+// scratch files and retain no link to the original artwork on the board.
+fn compose_svg(data: &[u8], ink: &[u8], threshold: usize, source: &[u8], output: &mut [u8; >..]) -> bool {
+    var exe: [u8; >..] = []
+    var bin: [u8; >..] = []
+    var resolved: [u8; >..] = []
+    if path.exe_path(&mut exe).is_err() || path.canonicalize(&mut resolved, &exe).is_err() { return false }
+    path.join(&mut bin, path.dirname(&resolved), "rookcad-svg")
+    if !file.is_file(&bin) { return false }
+    var name: [u8; >..] = []
+    var input = match temp.create_file("rook-art-", &mut name) { Ok(f) => f, Err(_) => return false }
+    let _ = file.remove(&name)
+    if file.write(&mut input, data).is_err() || file.seek(&mut input, file.Seek.Start(0)).is_err() {
+        let _ = file.close(input)
+        return false
+    }
+    var out_name: [u8; >..] = []
+    let result = match temp.create_file("rook-ink-", &mut out_name) {
+        Ok(f) => f, Err(_) => { let _ = file.close(input)
+            return false }
+    }
+    let _ = file.remove(&out_name)
+    var cmd = process.command(&bin)
+    var value: [u8; 8] = undefined
+    let n = fmt.write(&mut value, "{}", threshold).unwrap_or(0)
+    process.arg(&mut cmd, ink)
+    process.arg(&mut cmd, &value[0..n])
+    if source.len() > 0 { process.arg(&mut cmd, source) }
+    process.stdin(&mut cmd, &input)
+    process.stdout(&mut cmd, &result)
+    let started = process.start(&cmd)
+    let _ = file.close(input)
+    var ok = false
+    if let Ok(child) = started {
+        var task = child
+        let deadline = clock.monotonic_us() + 15000000
+        loop {
+            match process.try_wait(&mut task) {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(_) => { let _ = process.kill(&task, 9)
+                    break }
+            }
+            if clock.monotonic_us() >= deadline { let _ = process.kill(&task, 9)
+                break }
+            clock.sleep(4.ms())
+        }
+        if let Ok(rc) = process.wait(task) {
+            let count = file.size(&result).unwrap_or(0) as usize
+            ok = rc.code == 0 && count >= 8 && count <= 400000 && storage.grow(output, count) &&
+                file.read_exact_at(&result, &mut output[0..count], 0).is_ok()
+        }
+    }
+    let _ = file.close(result)
+    ok
+}
+
+fn svg_pixel(src: &[u8], i: usize) -> pv.XY {
+    pv.xy(bytes.get_u16le(src, i) as f64 / 65535.0, bytes.get_u16le(src, i + 2) as f64 / 65535.0)
+}
+
+// All rendered rings belong to a single even-odd mask. Encode them via
+// the same polygon sweep used for ordinary editable multi-contour paths.
+fn rendered_logo(src: &[u8], palette: &mut SvgPalette, faces: &mut [pv.LogoFace; >..<]) -> bool {
+    if src.len() < 8 || !str.starts_with(src, "RKS1") { return false }
+    let colors = bytes.get_u32le(src, 4) as usize
+    if colors > 8 || 8 + colors * 4 > src.len() { return false }
+    palette.clear()
+    for i in 0..colors { palette.push(bytes.get_u32le(src, 8 + i * 4)).unwrap() }
+    var edges: [SvgEdge; >..<] = []
+    var pos = 8 + colors * 4
+    while pos < src.len() {
+        if pos + 4 > src.len() { return false }
+        let count = bytes.get_u32le(src, pos) as usize
+        pos += 4
+        if count < 3 || count > LOGO_EDGE_LIMIT - edges.len() || pos + count * 4 > src.len() ||
+            !edges.try_reserve(count) { return false }
+        var a = svg_pixel(src, pos + (count - 1) * 4)
+        for _i in 0..count {
+            let b = svg_pixel(src, pos)
+            edges.push(SvgEdge { a: a, b: b, shape: 0, even: true })
+            pos += 4
+            a = b
+        }
+    }
+    edges.len() >= 3 && logo_sweep(&edges, faces)
+}
+
+fn logo_geometry(data: &[u8], ink: &[u8], threshold: usize, palette: &mut SvgPalette,
+    faces: &mut [pv.LogoFace; >..<], source: &[u8] = "") -> Option<pv.Polygon> {
+    faces.clear()
+    if data.len() == 0 || data.len() > SVG_BYTE_LIMIT || threshold < 1 || threshold > 99 { return None }
+    if str.eq(ink, "all") && threshold == 50 && !svg_needs_renderer(data) {
+        if let Some(points) = native_logo_fill(data, faces) { return Some(points) }
+        faces.clear()
+    }
+    var contours: [u8; >..] = []
+    if !compose_svg(data, ink, threshold, source, &mut contours) || !rendered_logo(&contours, palette, faces) { return None }
+    Some([])
+}
+
+pub fn logo_fill(data: &[u8], faces: &mut [pv.LogoFace; >..<]) -> Option<pv.Polygon> {
+    var palette: SvgPalette = []
+    logo_geometry(data, "all", 50, &mut palette, faces)
+}
+
+pub fn place_board_logo(d: &mut pcb.Design, svg: &[u8], at: pv.XY, end: pv.XY, layer: u8,
+    ink: &[u8], threshold: usize, source: &[u8] = "") -> bool {
+    var palette: SvgPalette = []
+    var tiles: [pv.LogoFace; >..<] = []
+    var a = board_drawing()
+    a.logo = match logo_geometry(svg, ink, threshold, &mut palette, &mut tiles, source) {
+        Some(p) => p,
+        None => {
+            d.error.clear()
+            d.error.extend("No printable ink, invalid SVG or artwork too complex. Check the selection and embedded resources.")
+            return false
+        }
+    }
+    drawing_mode(&mut a, DRAW_LOGO)
+    var g = a.item
+    g.layer = layer
+    if tiles.len() == 0 {
+        g.points = stamp_logo(&a, at, end)
+        return pcb.set_graphic(d, pv.NO, g)
+    }
+    g.points = logo_frame(at, end)
+    store_logo(d, &a, &g, &tiles)
+}

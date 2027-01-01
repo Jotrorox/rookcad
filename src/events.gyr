@@ -20,11 +20,16 @@ fn run_command(e: &mut Editor, r: &mut project.Recovery, code: u8) {
         if ix.native_pcb(name) || str.ends_with(name, ".kicad_pcb") {
             e.board_path.clear()
             e.board_path.extend(name)
-        } else if symbol_drop(e, name) { return }
+        } else if footprint_design_drop(e, name) || symbol_drop(e, name) { return }
         else if is_project(name) { let _ = open_project(e, r, name) }
         else if !exchange_drop(e, r, name) { project.open_async(r, e, name) }
     } else if code == ed.OPEN_BOARD { choose_layout(e, r) }
-    else if code >= ed.ERC_SETTINGS && code <= ed.ERC_REPORT { electrical_command(e, code) }
+    else if code == ed.FP_EDITOR {
+        if e.blocked || e.verifying { return }
+        ed.finish_field(e)
+        ed.cancel(e)
+        ed.land_new(&mut e.land)
+    } else if code >= ed.ERC_SETTINGS && code <= ed.ERC_REPORT { electrical_command(e, code) }
     else if code == ed.COPY || code == ed.COPY_CONNECTED || code == ed.CUT || code == ed.PASTE {
         project.clipboard_command(e, code)
     } else if code >= 105 && code <= 115 { symbol_design_command(e, code) }
@@ -61,6 +66,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
             _ => {}
         }
     }
+    if e.land.active && footprint_design_event(e, w, event) { return true }
     if e.designer.active && symbol_design_event(e, w, event) { return true }
     if e.verifying {
         match event {
@@ -89,7 +95,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
             let n = win.drop_path(w, handle, &mut path)
             ed.finish_field(e)
             ed.cancel(e)
-            if symbol_drop(e, &path[0..n]) || symbol_design_drop(e, &path[0..n]) || drawing_drop(e, &path[0..n]) { return true }
+            if footprint_design_drop(e, &path[0..n]) || symbol_drop(e, &path[0..n]) || symbol_design_drop(e, &path[0..n]) || drawing_drop(e, &path[0..n]) { return true }
             if is_project(&path[0..n]) {
                 let _ = open_project(e, r, &path[0..n])
             } else if !exchange_drop(e, r, &path[0..n]) { project.open_async(r, e, &path[0..n]) }
@@ -234,7 +240,7 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
                 }
                 let cmd = ed.key(e, key, mods)
                 run_command(e, r, cmd)
-                let opened = cmd != 0 && (e.menu != 0 || e.edit || e.designer.active)
+                let opened = cmd != 0 && (e.menu != 0 || e.edit || e.designer.active || e.land.active)
                 e.skip_text = opened || e.menu == ed.DRAWING || (!editing_reason && ed.erc_menu(e.menu) && e.rules.editing)
             }
         }
@@ -257,6 +263,11 @@ fn handle(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, event: Event
 }
 
 fn refresh_pointer(e: &mut Editor) -> win.Cursor {
+    if e.land.active {
+        let code = ui.land_hit(e)
+        if ed.land_input(code) { return win.Cursor.IBeam }
+        return if code != 0 { win.Cursor.Pointer } else { win.Cursor.Arrow }
+    }
     if e.designer.active { return ui.symbol_design_cursor(e) }
     if e.menu == ed.FILE_MENU || e.context.items.len() > 0 { return win.Cursor.Arrow }
     if ed.symbol_menu(e.menu) { return win.Cursor.Arrow }
@@ -427,5 +438,27 @@ fn smoke_step(e: &mut Editor, r: &mut project.Recovery, w: &win.Window, frame: u
         assert(!e.edit && ed.dirty(e))
         ed.undo(e, false)
         assert(!ed.dirty(e))
+        footprint_design_smoke(e, r, w)
     }
+}
+
+// Exercise the dedicated document through the native input dispatcher.
+// Undo the placement so closing the editor never invokes a file dialog.
+fn footprint_design_smoke(e: &mut Editor, r: &mut project.Recovery, w: &win.Window) {
+    run_command(e, r, ed.FP_EDITOR)
+    assert(e.land.active && !ed.land_dirty(&e.land))
+    assert(handle(e, r, w, Event.KeyDown { key: Key.P, mods: win.NO_MODS, repeat: false }))
+    field_press(e, r, w, (e.w - ed.LD_SIDE) * 0.5, (e.h + ed.LD_TOP - ed.FOOT) * 0.5, 1)
+    assert(e.land.items.len() == 1 && e.land.selected == 0 && e.land.items[0].pad.x == 0.0)
+    assert(handle(e, r, w, Event.KeyDown { key: Key.E, mods: win.NO_MODS, repeat: false }))
+    assert(handle(e, r, w, Event.Text([b'e'])))
+    assert(handle(e, r, w, Event.Text([b'A', b'1'])))
+    assert(handle(e, r, w, Event.KeyDown { key: Key.Return, mods: win.NO_MODS, repeat: false }))
+    assert(str.eq(&e.land.items[0].pad.number, "A1"))
+    var mods = win.NO_MODS
+    mods.cmd = true
+    for _i in 0..2 { assert(handle(e, r, w, Event.KeyDown { key: Key.Z, mods: mods, repeat: false })) }
+    assert(!ed.land_dirty(&e.land))
+    assert(handle(e, r, w, Event.KeyDown { key: Key.W, mods: mods, repeat: false }))
+    assert(!e.land.active && !ed.dirty(e))
 }

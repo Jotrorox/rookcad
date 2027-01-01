@@ -1,0 +1,274 @@
+use editor as ed
+use editor.{Editor, LandEditor, LandItem, LD_SIDE, LD_TOP, FOOT}
+use interchange.preview as pv
+use footprints as fp
+use fmt
+use gfx
+use gfx.font.Font
+use os.path as fs_path
+
+// The same logical rectangles drive drawing, focus traversal and input.
+fn land_buttons(e: &Editor) -> Buttons {
+    let v = &e.land
+    var b: Buttons = []
+    var x: f32 = if e.w >= 790.0 { 182.0 } else { 10.0 }
+    let file = [ed.LD_NEW, ed.LD_OPEN, ed.LD_SAVE, ed.LD_SAVE_AS, ed.LD_UNDO, ed.LD_REDO]
+    let widths: [f32; 6] = [52.0, 60.0, 58.0, 76.0, 56.0, 56.0]
+    for i in 0..file.len() {
+        let w = widths[i]
+        if x + w < e.w - 216.0 { add(&mut b, file[i], x, 10.0, w, 30.0) }
+        x += w + 4.0
+    }
+    if ed.land_has_target(e) { add(&mut b, ed.LD_ASSIGN, e.w - 209.0, 10.0, 126.0, 30.0) }
+    add(&mut b, ed.LD_DONE, e.w - 77.0, 10.0, 64.0, 30.0)
+    let tools: [f32; 8] = [77.0, 70.0, 100.0, 68.0, 69.0, 66.0, 76.0, 108.0]
+    x = 10.0
+    let scale = ((e.w - 213.0) / 634.0).max(0.52).min(1.0)
+    for i in 0..tools.len() {
+        let w = (tools[i] * scale).floor()
+        add(&mut b, ed.LD_SELECT + i as u8, x, 57.0, w, 29.0)
+        x += w + 3.0
+    }
+    if e.w >= 570.0 { add(&mut b, ed.LD_GRID, e.w - 181.0, 57.0, 119.0, 29.0) }
+    add(&mut b, ed.LD_FIT, e.w - 58.0, 57.0, 45.0, 29.0)
+    x = e.w - LD_SIDE + 14.0
+    let step = ((e.h - FOOT - 204.0) / 12.0).min(34.0).max(22.0).floor()
+    let h = step - 3.0
+    add(&mut b, ed.LD_NAME, x + 72.0, LD_TOP + 13.0, LD_SIDE - 100.0, 28.0)
+    if !ed.land_selected(v) {
+        add(&mut b, ed.LD_LAYER, x, LD_TOP + 95.0, LD_SIDE - 28.0, 28.0)
+        return b
+    }
+    let item = &v.items[v.selected]
+    let pad = ed.land_pad(item)
+    var y: f32 = LD_TOP + 88.0
+    if item.kind == ed.LD_THROUGH {
+        add(&mut b, ed.LD_STACK, x, y, if v.face == 0 { 232.0 } else { 155.0 }, h)
+        if v.face != 0 { add(&mut b, ed.LD_RESET, x + 159.0, y, 73.0, h) }
+        y += step
+    } else if item.kind != ed.LD_HOLE {
+        add(&mut b, ed.LD_LAYER, x, y, 232.0, h)
+        y += step
+    }
+    if item.kind == ed.LD_SMD {
+        add(&mut b, ed.LD_MASK, x, y, 114.0, h)
+        add(&mut b, ed.LD_PASTE, x + 118.0, y, 114.0, h)
+        y += step
+    }
+    if pad && item.kind != ed.LD_HOLE {
+        add(&mut b, ed.LD_SHAPE, x, y, 232.0, h)
+        y += step
+    }
+    for k in [ed.LD_NUMBER, ed.LD_X, ed.LD_Y, ed.LD_W, ed.LD_H, ed.LD_ANGLE, ed.LD_RATIO,
+        ed.LD_DRILL_X, ed.LD_DRILL_Y, ed.LD_END_X, ed.LD_END_Y, ed.LD_STROKE] {
+        if k == ed.LD_NUMBER && !item.pad.electrical { continue }
+        if (k == ed.LD_W || k == ed.LD_H) && (!pad || item.kind == ed.LD_HOLE) { continue }
+        if k == ed.LD_ANGLE && !pad { continue }
+        if k == ed.LD_RATIO && (v.face != 0 || item.pad.shape != fp.ROUNDRECT) { continue }
+        if (k == ed.LD_DRILL_X || k == ed.LD_DRILL_Y) && (!pad || item.kind == ed.LD_SMD) { continue }
+        if k >= ed.LD_END_X && k <= ed.LD_STROKE && pad { continue }
+        add(&mut b, k, x + 96.0, y, 136.0, h)
+        y += step
+    }
+    add(&mut b, ed.LD_ROTATE, x, y + 4.0, 66.0, h)
+    add(&mut b, ed.LD_DUPLICATE, x + 70.0, y + 4.0, 90.0, h)
+    add(&mut b, ed.LD_DELETE, x + 164.0, y + 4.0, 68.0, h)
+    b
+}
+
+pub fn land_hit(e: &Editor) -> u8 {
+    for b in land_buttons(e) { if contains(b, e) { return b.code } }
+    0
+}
+
+pub fn land_next_field(e: &Editor, previous: bool) -> u8 {
+    let buttons = land_buttons(e)
+    let count = buttons.len()
+    var i: usize = 0
+    while i < count && buttons[i].code != e.land.field { i += 1 }
+    for _k in 0..count {
+        i = (i + if previous { count - 1 } else { 1 }) % count
+        if ed.land_input(buttons[i].code) { return buttons[i].code }
+    }
+    ed.LD_NAME
+}
+
+fn land_label(code: u8) -> &[u8] {
+    match code {
+        ed.LD_NEW => "New", ed.LD_OPEN => "Open", ed.LD_SAVE => "Save", ed.LD_SAVE_AS => "Save as",
+        ed.LD_ASSIGN => "Save + assign", ed.LD_DONE => "Done", ed.LD_UNDO => "Undo", ed.LD_REDO => "Redo",
+        ed.LD_SMD => "SMD", ed.LD_THROUGH => "Through", ed.LD_HOLE => "Hole", ed.LD_SELECT => "Select",
+        ed.LD_LINE => "Line", ed.LD_BOX => "Box", ed.LD_CIRCLE => "Circle", ed.LD_POLY => "Pad polygon",
+        ed.LD_FIT => "Fit", ed.LD_NAME => "Name", ed.LD_NUMBER => "Contact", ed.LD_X => "X", ed.LD_Y => "Y",
+        ed.LD_W => "Width", ed.LD_H => "Height", ed.LD_DRILL_X => "Drill width", ed.LD_DRILL_Y => "Drill height",
+        ed.LD_ANGLE => "Angle (°)", ed.LD_RATIO => "Corner ratio", ed.LD_END_X => "End X", ed.LD_END_Y => "End Y",
+        ed.LD_STROKE => "Stroke", ed.LD_ROTATE => "Rotate", ed.LD_DUPLICATE => "Duplicate", ed.LD_DELETE => "Delete",
+        ed.LD_RESET => "Inherit", _ => "",
+    }
+}
+
+fn land_caption(v: &LandEditor, code: u8, out: &mut [u8]) -> usize {
+    if code == ed.LD_GRID { return fmt.write(out, "Grid  {:.2} mm", ed.LD_GRIDS[v.grid]).unwrap_or(0) }
+    if code == ed.LD_LAYER {
+        if ed.land_selected(v) && v.items[v.selected].kind == ed.LD_SMD {
+            return fmt.write(out, "Side    {}", if v.items[v.selected].pad.back { "Back" } else { "Front" }).unwrap_or(0)
+        }
+        let layer = if ed.land_selected(v) { v.items[v.selected].layer } else { v.layer }
+        return fmt.write(out, "Drawing layer    {}", ed.land_layer_name(layer)).unwrap_or(0)
+    }
+    if code == ed.LD_MASK || code == ed.LD_PASTE {
+        let item = &v.items[v.selected]
+        let active = if code == ed.LD_MASK { item.mask } else { item.paste }
+        return fmt.write(out, "{}{}", if active { "✓   " } else { "" }, if code == ed.LD_MASK { "Mask opening" } else { "Paste" }).unwrap_or(0)
+    }
+    if code == ed.LD_SHAPE {
+        let f = ed.land_face(&v.items[v.selected], v.face)
+        let name: &[u8] = match f.shape {
+            fp.RECT => "Rectangle", fp.ROUNDRECT => "Rounded rectangle", fp.OVAL => "Oval",
+            fp.CIRCLE => "Circle", _ => "Custom polygon",
+        }
+        return fmt.write(out, "Shape    {}", name).unwrap_or(0)
+    }
+    if code == ed.LD_STACK {
+        let item = &v.items[v.selected]
+        let inherited = (v.face == 1 && item.inner.shape == 0) || (v.face == 2 && item.back.shape == 0)
+        let layer: &[u8] = if v.face == 0 { "Front / default" } else if v.face == 1 { "Inner" } else { "Back" }
+        return fmt.write(out, "Stack    {}{}", layer, if inherited { "  (same)" } else { "" }).unwrap_or(0)
+    }
+    fmt.write(out, "{}", land_label(code)).unwrap_or(0)
+}
+
+fn land_control(d: &mut Draw, e: &Editor, b: Button) {
+    let v = &e.land
+    let hot = contains(b, e)
+    if ed.land_input(b.code) {
+        let editing = v.field == b.code
+        text(d, e.w - LD_SIDE + 14.0, b.y + b.h * 0.5 + 4.0, 12.0, land_label(b.code), MUTED)
+        rect(d, b.x, b.y, b.w, b.h, 4.0, if editing { MINT } else if hot { MUTED } else { EDGE })
+        rect(d, b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0, 3.0, FIELD)
+        let value = if editing { v.text } else { ed.land_value(v, b.code) }
+        let width = run_width(d.mono, 12.5 * d.scale, &value) / d.scale
+        let x = b.x + 7.0 - if editing { (width + 15.0 - b.w).max(0.0) } else { 0.0 }
+        design_clip(d, b.x + 5.0, b.y, b.w - 10.0, b.h)
+        if editing && v.marked { rect(d, x, b.y + 3.0, width, b.h - 6.0, 2.0, SELECTION) }
+        mono(d, x, b.y + b.h * 0.5 + 4.0, 12.5, &value, FG, false)
+        if editing && !v.marked { rect(d, x + width, b.y + 5.0, 1.5, b.h - 10.0, 0.0, MINT) }
+        gfx.pop_clip(d.r)
+        return
+    }
+    let tool = b.code >= ed.LD_SELECT && b.code <= ed.LD_POLY
+    let active = tool && b.code == v.tool
+    let primary = b.code == ed.LD_ASSIGN || (b.code == ed.LD_SAVE && !ed.land_has_target(e))
+    let cycle = b.code == ed.LD_STACK || b.code == ed.LD_SHAPE || b.code == ed.LD_LAYER
+    let bg = if primary { if hot { BLUE_HOVER } else { BLUE } } else if active { TOOL_BG } else if hot { FRAME } else { HOVER }
+    let ink = if primary { FP_PAPER } else if active { MINT } else { FG }
+    rect(d, b.x, b.y, b.w, b.h, 5.0, bg)
+    var buf: [u8; 64] = undefined
+    let n = land_caption(v, b.code, &mut buf)
+    var label: &[u8] = &buf[0..n]
+    if tool && e.w < 684.0 {
+        label = match b.code {
+            ed.LD_THROUGH => "PTH", ed.LD_POLY => "Poly", ed.LD_SELECT => "V", ed.LD_CIRCLE => "C", _ => label,
+        }
+    }
+    let y = b.y + b.h * 0.5
+    let x = b.x + b.w * 0.5
+    let icon_code: u8 = match b.code {
+        ed.LD_SELECT => ed.SD_PICK, ed.LD_LINE => ed.SD_LINE, ed.LD_BOX => ed.SD_RECT, ed.LD_CIRCLE => ed.SD_CIRCLE, _ => 0,
+    }
+    if tool && e.w >= 835.0 {
+        if icon_code != 0 { design_tool_icon(d, icon_code, b.x + 15.0, y, ink) }
+        else if b.code == ed.LD_SMD { rect(d, b.x + 8.0, y - 5.0, 14.0, 10.0, 2.0, WARM) }
+        else if b.code == ed.LD_POLY {
+            ln(d, b.x + 9.0, y + 5.0, b.x + 13.0, y - 6.0, 1.6, WARM)
+            ln(d, b.x + 13.0, y - 6.0, b.x + 22.0, y + 1.0, 1.6, WARM)
+            ln(d, b.x + 22.0, y + 1.0, b.x + 9.0, y + 5.0, 1.6, WARM)
+        } else {
+            gfx.ring(d.r, (b.x + 15.0) * d.scale, y * d.scale, 7.0 * d.scale,
+                if b.code == ed.LD_THROUGH { d.scale * 3.5 } else { d.scale * 1.5 }, gfx.rgb(if b.code == ed.LD_THROUGH { WARM } else { MUTED }))
+        }
+        design_center(d, x + 10.0, y + 4.0, 12.0, label, ink)
+    } else {
+        design_center(d, x - if cycle { 4.0 } else { 0.0 }, y + 4.0, if e.w < 684.0 && tool { 10.5 } else { 12.0 }, label, ink)
+    }
+    if cycle { text(d, b.x + b.w - 16.0, y + 4.0, 13.0, "›", MUTED) }
+}
+
+fn land_help(v: &LandEditor, hover: u8) -> &[u8] {
+    if v.field != 0 { return "Enter applies   ·   Tab moves to the next field   ·   Esc cancels" }
+    match hover {
+        ed.LD_POLY => "Choose a pad, then draw copper around its centre. The rectangular anchor stays copper.",
+        ed.LD_ASSIGN => "Save the package and check it against every selected component",
+        ed.LD_SAVE => "Save to the RookCAD_Mapped user library or update the opened module",
+        ed.LD_STACK => "Cycle through front, inner and back. Edit a size or shape to override that layer.",
+        ed.LD_RESET => "Use the front copper dimensions again on this layer",
+        ed.LD_LAYER => "Cycle to the next layer",
+        _ => match v.tool {
+            ed.LD_POLY => "Enclose the pad centre   ·   Enter closes   ·   Backspace removes a vertex   ·   Esc cancels",
+            ed.LD_LINE => "Choose two endpoints   ·   Esc returns to Select",
+            ed.LD_BOX => "Choose opposite corners   ·   Esc returns to Select",
+            ed.LD_CIRCLE => "Choose a centre and a point on the circumference",
+            ed.LD_SELECT => "Drag to move   ·   Arrows nudge   ·   D duplicates   ·   R rotates   ·   G changes grid",
+            _ => "Click to place   ·   Edit the selected pad to set the next pad’s size   ·   Esc returns to Select",
+        },
+    }
+}
+
+fn land_sidebar(d: &mut Draw, e: &Editor) {
+    let v = &e.land
+    let x = e.w - LD_SIDE
+    rect(d, x, LD_TOP, LD_SIDE, e.h - LD_TOP - FOOT, 0.0, PANEL)
+    rect(d, x, LD_TOP, 1.0, e.h - LD_TOP - FOOT, 0.0, EDGE)
+    ln(d, x + 14.0, LD_TOP + 52.0, e.w - 14.0, LD_TOP + 52.0, 1.0, EDGE)
+    if ed.land_selected(v) {
+        let item = &v.items[v.selected]
+        text(d, x + 14.0, LD_TOP + 75.0, 14.0, land_label(item.kind), MINT)
+        text(d, e.w - 39.0, LD_TOP + 75.0, 11.5, "mm", MUTED)
+    } else {
+        text(d, x + 14.0, LD_TOP + 76.0, 14.0, "Footprint", MINT)
+        text(d, x + 14.0, LD_TOP + 158.0, 12.5, "P   Surface pad", FG)
+        text(d, x + 14.0, LD_TOP + 181.0, 12.5, "T   Plated through hole", FG)
+        text(d, x + 14.0, LD_TOP + 204.0, 12.5, "H   Mounting hole", FG)
+        text(d, x + 14.0, LD_TOP + 227.0, 12.5, "L   Line    B   Box    C   Circle", FG)
+        text(d, x + 14.0, LD_TOP + 250.0, 12.5, "V   Select    F   Fit", FG)
+        text(d, x + 14.0, LD_TOP + 296.0, 12.0, "The cross marks the origin.", MUTED)
+        text(d, x + 14.0, LD_TOP + 316.0, 12.0, "Dimensions are in millimetres.", MUTED)
+    }
+}
+
+fn land_status(d: &mut Draw, e: &Editor, ok: bool) {
+    let v = &e.land
+    let y = e.h - FOOT
+    rect(d, 0.0, y, e.w, FOOT, 0.0, BAR)
+    rect(d, 0.0, y, e.w, 1.0, 0.0, EDGE)
+    let msg: &[u8] = if !ok { "Zoom in to see every object." } else if v.message.len() != 0 { &v.message } else { land_help(v, land_hit(e)) }
+    let ink = if !ok || (v.message.len() != 0 && v.error) { WARM } else if v.message.len() != 0 { MINT } else { MUTED }
+    let show = ed.land_canvas(e) && e.w >= 700.0
+    package_text(d, 14.0, y + 17.0, e.w - if show { 236.0 } else { 28.0 }, 12.0, msg, ink)
+    if show {
+        let q = ed.land_point(e)
+        let pos = fmt.text(n = 72, "X {:.3}   Y {:.3} mm", q.x, q.y)
+        mono(d, e.w - 116.0, y + 17.0, 11.5, fmt.bytes(&pos), MUTED, true)
+    }
+}
+
+fn draw_land_editor(r: &mut gfx.Renderer, face: &Font, fixed: &Font, e: &Editor) -> bool {
+    var d = Draw { r: r, images: None, face: face, mono: fixed, scale: e.scale, entry: None, target: ed.target(e) }
+    rect(&mut d, 0.0, 0.0, e.w, e.h, 0.0, CANVAS)
+    let ok = land_canvas(&mut d, e)
+    rect(&mut d, 0.0, 0.0, e.w, LD_TOP, 0.0, BAR)
+    rect(&mut d, 0.0, 49.0, e.w, 1.0, 0.0, EDGE)
+    rect(&mut d, 0.0, LD_TOP - 1.0, e.w, 1.0, 0.0, EDGE)
+    if e.w >= 790.0 {
+        mark(&mut d, 14.0)
+        text(&mut d, 41.0, 30.0, 14.0, "Footprint editor", BRIGHT)
+        if ed.land_dirty(&e.land) { gfx.circle(d.r, 159.0 * d.scale, 25.0 * d.scale, 3.0 * d.scale, gfx.rgb(WARM)) }
+    }
+    if e.w >= 964.0 && e.land.path.len() != 0 {
+        package_text(&mut d, 587.0, 30.0, e.w - 819.0, 12.5, fs_path.basename(&e.land.path), MUTED)
+    }
+    land_sidebar(&mut d, e)
+    for b in land_buttons(e) { land_control(&mut d, e, b) }
+    land_status(&mut d, e, ok)
+    ok
+}

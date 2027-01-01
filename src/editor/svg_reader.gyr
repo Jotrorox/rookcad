@@ -1,0 +1,987 @@
+use interchange.preview as pv
+use collections.vec
+use gfx.path
+use gfx.svg
+use gfx.font
+use math.scalar64 as math
+use str
+
+pub const SVG_EDGE_LIMIT: usize = 65536
+pub const SVG_BYTE_LIMIT: usize = 8388608
+
+// A shape is a single paint operation, possibly containing many contours.
+// Keep its orientation and winding rule until the shapes are unioned.
+pub struct SvgEdge { pub a: pv.XY, pub b: pv.XY, pub shape: usize, pub even: bool }
+
+struct SvgMatrix { a: f64, b: f64, c: f64, d: f64, x: f64, y: f64 }
+
+fn svg_identity() -> SvgMatrix {
+    SvgMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 }
+}
+
+fn svg_map(m: SvgMatrix, x: f64, y: f64) -> pv.XY {
+    pv.xy(m.a*x + m.c*y + m.x, m.b*x + m.d*y + m.y)
+}
+
+fn svg_product(l: SvgMatrix, r: SvgMatrix) -> SvgMatrix {
+    let v = svg_map(l, r.x, r.y)
+    SvgMatrix { a: l.a*r.a + l.c*r.b, b: l.b*r.a + l.d*r.b,
+        c: l.a*r.c + l.c*r.d, d: l.b*r.c + l.d*r.d, x: v.x, y: v.y }
+}
+
+fn svg_space(s: &[u8], i: &mut usize) {
+    while i < s.len() && str.is_blank(s[i]) { i += 1 }
+}
+
+fn svg_number(s: &[u8], i: &mut usize) -> Result<f64, svg.Error> {
+    let start = i
+    if i < s.len() && (s[i] == 43 || s[i] == 45) { i += 1 }
+    while i < s.len() && str.is_digit(s[i]) { i += 1 }
+    if i < s.len() && s[i] == 46 {
+        i += 1
+        while i < s.len() && str.is_digit(s[i]) { i += 1 }
+    }
+    if i < s.len() && str.lower(s[i]) == b'e' {
+        i += 1
+        if i < s.len() && (s[i] == 43 || s[i] == 45) { i += 1 }
+        while i < s.len() && str.is_digit(s[i]) { i += 1 }
+    }
+    if i <= start || i - start > 64 { return Err(svg.Error.Number) }
+    let n = str.parse_f64(&s[start..i]).ok_or(svg.Error.Number)?
+    if !(n.abs() <= 1000000.0) { return Err(svg.Error.Number) }
+    Ok(n)
+}
+
+// SVG transform lists post-multiply the inherited user-space matrix.
+fn svg_transform(s: &[u8], parent: SvgMatrix) -> Result<SvgMatrix, svg.Error> {
+    var m = parent
+    var i: usize = 0
+    var count: usize = 0
+    while i < s.len() {
+        let start = i
+        while i < s.len() && str.is_alpha(s[i]) { i += 1 }
+        let op = &s[start..i]
+        svg_space(s, &mut i)
+        if i >= s.len() || s[i] != b'(' || count >= 64 { return Err(svg.Error.Number) }
+        count += 1
+        i += 1
+        svg_space(s, &mut i)
+        var v: [f64; 6] = [0.0; 6]
+        var n: usize = 0
+        loop {
+            if n == 6 { return Err(svg.Error.Number) }
+            v[n] = svg_number(s, &mut i)?
+            n += 1
+            svg_space(s, &mut i)
+            if i == s.len() { return Err(svg.Error.Number) }
+            if s[i] == b')' { break }
+            if s[i] == 44 { i += 1
+                svg_space(s, &mut i) }
+        }
+        var a = svg_identity()
+        if str.eq(op, "matrix") && n == 6 {
+            a = SvgMatrix { a: v[0], b: v[1], c: v[2], d: v[3], x: v[4], y: v[5] }
+        } else if str.eq(op, "translate") && n <= 2 {
+            a.x = v[0]
+            a.y = v[1]
+        } else if str.eq(op, "scale") && n <= 2 {
+            a.a = v[0]
+            a.d = if n == 2 { v[1] } else { v[0] }
+        } else if str.eq(op, "rotate") && (n == 1 || n == 3) {
+            let (sn, cs) = math.sincos_f64(v[0] * math.DEG_TO_RAD_F64)
+            a.a = cs
+            a.b = sn
+            a.c = -sn
+            a.d = cs
+            a.x = v[1] - cs*v[1] + sn*v[2]
+            a.y = v[2] - sn*v[1] - cs*v[2]
+        } else if n == 1 && (str.eq(op, "skewX") || str.eq(op, "skewY")) {
+            let k = math.tan_f64(v[0] * math.DEG_TO_RAD_F64)
+            if !(k.abs() <= 1000000.0) { return Err(svg.Error.Number) }
+            if str.eq(op, "skewX") { a.c = k } else { a.b = k }
+        } else { return Err(svg.Error.Number) }
+        m = svg_product(m, a)
+        for t in [m.a, m.b, m.c, m.d, m.x, m.y] {
+            if !(t.abs() <= 1000000000.0) { return Err(svg.Error.Number) }
+        }
+        i += 1
+        svg_space(s, &mut i)
+        if i < s.len() && s[i] == 44 {
+            i += 1
+            svg_space(s, &mut i)
+            if i == s.len() { return Err(svg.Error.Number) }
+        }
+    }
+    Ok(m)
+}
+
+struct SvgStyle {
+    transform: SvgMatrix, fill: bool, even: bool, hidden: bool, faded: bool,
+    stroke: bool, width: f64, stroke_faded: bool, fixed: bool,
+    dash: [f64; ..64], offset: f64, diagonal: f64,
+    cap: u8, join: u8, miter: f64,
+}
+
+struct SvgFrame {
+    name: usize, end: usize, style: SvgStyle, skip: bool, group: bool, display: bool, opaque: bool,
+}
+
+fn svg_style() -> SvgStyle {
+    SvgStyle { transform: svg_identity(), fill: true, even: false, hidden: false,
+        faded: false, stroke: false, width: 1.0, stroke_faded: false,
+        dash: [], offset: 0.0, diagonal: 0.0, fixed: false, cap: 0, join: 0, miter: 4.0 }
+}
+
+// Attributes address the input bytes. Only their offsets live on the stack.
+struct SvgAttr { key: usize, end: usize, value: usize, stop: usize }
+type SvgAttrs = [SvgAttr; ..64]
+
+fn svg_attributes(s: &[u8], start: usize, attrs: &mut SvgAttrs) -> bool {
+    var i = start
+    while i < s.len() {
+        if !str.is_blank(s[i]) { return false }
+        svg_space(s, &mut i)
+        if i == s.len() { break }
+        let key = i
+        while i < s.len() && !str.is_blank(s[i]) && s[i] != 61 { i += 1 }
+        let end = i
+        if key == end { return false }
+        svg_space(s, &mut i)
+        if i >= s.len() || s[i] != 61 { return false }
+        i += 1
+        svg_space(s, &mut i)
+        if i >= s.len() || (s[i] != 34 && s[i] != 39) { return false }
+        let quote = s[i]
+        i += 1
+        let value = i
+        while i < s.len() && s[i] != quote { i += 1 }
+        if i >= s.len() { return false }
+        for a in &attrs {
+            if str.eq(&s[a.key..a.end], &s[key..end]) { return false }
+        }
+        if attrs.push(SvgAttr { key: key, end: end, value: value, stop: i }).is_none() { return false }
+        i += 1
+    }
+    true
+}
+
+fn svg_attr(s: &[u8], attrs: &SvgAttrs, key: &[u8]) -> Option<&[u8]> {
+    for a in attrs {
+        if str.eq(&s[a.key..a.end], key) { return Some(str.trim(&s[a.value..a.stop])) }
+    }
+    None
+}
+
+fn svg_length(v: &[u8]) -> Result<f64, svg.Error> {
+    var i: usize = 0
+    let x = svg_number(v, &mut i)?
+    let unit = &v[i..v.len()]
+    if unit.len() == 0 || str.eq(unit, "px") { return Ok(x) }
+    if str.eq(unit, "mm") { return Ok(x * 96.0 / 25.4) }
+    if str.eq(unit, "cm") { return Ok(x * 96.0 / 2.54) }
+    if str.eq(unit, "in") { return Ok(x * 96.0) }
+    if str.eq(unit, "pt") { return Ok(x * 96.0 / 72.0) }
+    if str.eq(unit, "pc") { return Ok(x * 16.0) }
+    Err(svg.Error.Number)
+}
+
+fn svg_measure(s: &[u8], attrs: &SvgAttrs, key: &[u8], fallback: f64 = 0.0) -> Result<f64, svg.Error> {
+    if let Some(val) = svg_attr(s, attrs, key) { return svg_length(val) }
+    Ok(fallback)
+}
+
+// SVG stroke percentages use the viewport's normalized diagonal. A root
+// viewBox scales ordinary strokes but fixed strokes stay in viewport units.
+fn svg_viewport(style: &mut SvgStyle, s: &[u8], attrs: &SvgAttrs) -> bool {
+    let w = svg_measure(s, attrs, "width").unwrap_or(0.0)
+    let h = svg_measure(s, attrs, "height").unwrap_or(0.0)
+    var width = w
+    var height = h
+    if let Some(view) = svg_attr(s, attrs, "viewBox") {
+        var i: usize = 0
+        var v: [f64; 4] = [0.0; 4]
+        for j in 0..4 {
+            svg_space(view, &mut i)
+            if j > 0 && i < view.len() && view[i] == 44 { i += 1
+                svg_space(view, &mut i) }
+            v[j] = match svg_number(view, &mut i) { Ok(d) => d, Err(_) => return false }
+        }
+        if i != view.len() || v[2] <= 0.0 || v[3] <= 0.0 { return false }
+        width = v[2]
+        height = v[3]
+        if w > 0.0 && h > 0.0 {
+            var sx = w / width
+            var sy = h / height
+            var stretch = false
+            var slice = false
+            if let Some(ratio) = svg_attr(s, attrs, "preserveAspectRatio") {
+                stretch = str.eq(ratio, "none")
+                slice = str.ends_with(ratio, "slice")
+            }
+            if !stretch {
+                sx = if slice { sx.max(sy) } else { sx.min(sy) }
+                sy = sx
+            }
+            if !(sx > 0.0 && sx <= 1000000000.0 && sy > 0.0 && sy <= 1000000000.0) { return false }
+            style.transform.a = sx
+            style.transform.d = sy
+            width = w / sx
+            height = h / sy
+        }
+    }
+    if width > 0.0 && height > 0.0 {
+        style.diagonal = ((width*width + height*height) * 0.5).sqrt()
+    }
+    true
+}
+
+fn svg_pen_length(v: &[u8], diagonal: f64) -> Result<f64, svg.Error> {
+    if !str.ends_with(v, "%") { return svg_length(v) }
+    if !(diagonal > 0.0 && diagonal <= 1000000000.0) { return Err(svg.Error.Number) }
+    var i: usize = 0
+    let x = svg_number(v, &mut i)?
+    if i + 1 != v.len() { return Err(svg.Error.Number) }
+    Ok(x * diagonal / 100.0)
+}
+
+fn svg_dashes(style: &mut SvgStyle, v: &[u8]) -> bool {
+    style.dash.clear()
+    if str.eq(v, "none") { return true }
+    var i: usize = 0
+    var total: f64 = 0.0
+    while i < v.len() {
+        let start = i
+        while i < v.len() && v[i] != 44 && !str.is_blank(v[i]) { i += 1 }
+        let length = match svg_pen_length(&v[start..i], style.diagonal) { Ok(d) => d, Err(_) => return false }
+        if length < 0.0 || style.dash.push(length).is_none() { return false }
+        total += length
+        svg_space(v, &mut i)
+        if i < v.len() && v[i] == 44 {
+            i += 1
+            svg_space(v, &mut i)
+            if i == v.len() { return false }
+        }
+    }
+    if style.dash.len() == 0 { return false }
+    if total == 0.0 { style.dash.clear() }
+    true
+}
+
+fn svg_alpha(v: &[u8]) -> Option<bool> {
+    let n = if str.ends_with(v, "%") { v.len() - 1 } else { v.len() }
+    if n == 0 || n > 64 { return None }
+    let a = match str.parse_f64(&v[0..n]) { Some(a) => a, None => return None }
+    Some(a > 0.0)
+}
+
+// All nontransparent paint becomes one silkscreen colour. Respect alpha
+// on common exported colour formats to avoid filling clear backgrounds.
+fn svg_visible_color(v: &[u8]) -> Option<bool> {
+    if v.len() == 0 || str.starts_with(v, "url(") || str.starts_with(v, "var(") { return None }
+    if str.eq_ignore_case(v, "none") || str.eq_ignore_case(v, "transparent") { return Some(false) }
+    if v[0] == 35 {
+        let n = v.len()
+        if !(n == 4 || n == 5 || n == 7 || n == 9) || str.parse_hex(&v[1..n]).is_none() { return None }
+        if n == 5 { return Some(v[4] != 48) }
+        if n == 9 { return Some(v[7] != 48 || v[8] != 48) }
+    }
+    if str.ends_with(v, ")") {
+        let args = &v[0..v.len() - 1]
+        if let Some(pair) = str.rsplit_once(args, 47) { return svg_alpha(str.trim(pair.1)) }
+        if str.starts_with(v, "rgba(") || str.starts_with(v, "hsla(") {
+            if let Some(pair) = str.rsplit_once(args, 44) { return svg_alpha(str.trim(pair.1)) }
+        }
+    }
+    Some(true)
+}
+
+fn svg_presentation(f: &mut SvgFrame, key: &[u8], v: &[u8], parent_fixed: bool) -> bool {
+    if str.eq(v, "inherit") {
+        if str.eq(key, "vector-effect") { f.style.fixed = parent_fixed }
+        return true
+    }
+    let style = &mut f.style
+    if str.eq(key, "fill") || str.eq(key, "stroke") {
+        let painted = match svg_visible_color(v) { Some(on) => on, None => return false }
+        if str.eq(key, "fill") { style.fill = painted } else { style.stroke = painted }
+    } else if str.eq(key, "fill-rule") {
+        if !str.eq(v, "evenodd") && !str.eq(v, "nonzero") { return false }
+        style.even = str.eq(v, "evenodd")
+    } else if str.eq(key, "visibility") {
+        style.hidden = str.eq(v, "hidden") || str.eq(v, "collapse")
+    } else if str.eq(key, "opacity") || str.eq(key, "fill-opacity") || str.eq(key, "stroke-opacity") {
+        let alpha = match svg_alpha(v) { Some(on) => on, None => return false }
+        if str.eq(key, "fill-opacity") { style.faded = !alpha }
+        else if str.eq(key, "stroke-opacity") { style.stroke_faded = !alpha }
+        else { f.opaque = alpha }
+    } else if str.eq(key, "display") {
+        f.display = !str.eq(v, "none")
+    } else if str.eq(key, "stroke-width") {
+        let w = match svg_pen_length(v, style.diagonal) { Ok(w) => w, Err(_) => return false }
+        if w < 0.0 { return false }
+        style.width = w
+    } else if str.eq(key, "stroke-linecap") {
+        if str.eq(v, "butt") { style.cap = 0 }
+        else if str.eq(v, "round") { style.cap = 1 }
+        else if str.eq(v, "square") { style.cap = 2 }
+        else { return false }
+    } else if str.eq(key, "stroke-linejoin") {
+        if str.eq(v, "miter") { style.join = 0 }
+        else if str.eq(v, "round") { style.join = 1 }
+        else if str.eq(v, "bevel") { style.join = 2 }
+        else { return false }
+    } else if str.eq(key, "stroke-miterlimit") {
+        let factor = match str.parse_f64(v) { Some(k) => k, None => return false }
+        if !(factor >= 1.0 && factor <= 1000000.0) { return false }
+        style.miter = factor
+    } else if str.eq(key, "stroke-dasharray") {
+        if !svg_dashes(style, v) { return false }
+    } else if str.eq(key, "stroke-dashoffset") {
+        style.offset = match svg_pen_length(v, style.diagonal) { Ok(d) => d, Err(_) => return false }
+    } else if str.eq(key, "vector-effect") {
+        if !str.eq(v, "none") && !str.eq(v, "non-scaling-stroke") { return false }
+        style.fixed = str.eq(v, "non-scaling-stroke")
+    } else if str.eq(key, "transform") {
+        style.transform = match svg_transform(v, style.transform) { Ok(m) => m, Err(_) => return false }
+    } else if str.eq(key, "transform-origin") || str.eq(key, "clip-path") || str.eq(key, "mask") || str.eq(key, "filter") {
+        if !str.eq(v, "none") { return false }
+    }
+    true
+}
+
+fn svg_paint(f: &mut SvgFrame, s: &[u8], attrs: &SvgAttrs) -> bool {
+    let inherited = f.style.transform
+    // Unlike the dash pattern, vector-effect needs explicit inheritance.
+    let parent_fixed = f.style.fixed
+    f.style.fixed = false
+    for a in attrs {
+        if !svg_presentation(f, &s[a.key..a.end], str.trim(&s[a.value..a.stop]), parent_fixed) { return false }
+    }
+    if let Some(inline) = svg_attr(s, attrs, "style") {
+        var items = str.split(inline, 59)
+        while let Some(item) = items.next() {
+            if str.trim(item).len() == 0 { continue }
+            let (key, value) = match str.split_once(item, 58) { Some(pair) => pair, None => return false }
+            if str.eq(str.trim(key), "transform") { f.style.transform = inherited }
+            if !svg_presentation(f, str.trim(key), str.trim(value), parent_fixed) { return false }
+        }
+    }
+    f.skip = !f.display || !f.opaque
+    true
+}
+
+// Construct ordinary and rounded rectangles, circles and ellipses with
+// the same tangent-matched quarter cubics as the SVG path command A.
+fn svg_box(p: &mut path.Path, s: &[u8], attrs: &SvgAttrs, kind: &[u8]) -> Result<(), svg.Error> {
+    var x: f64 = 0.0
+    var y: f64 = 0.0
+    var w: f64 = 0.0
+    var h: f64 = 0.0
+    var rx: f64 = 0.0
+    var ry: f64 = 0.0
+    if str.eq(kind, "rect") {
+        x = svg_measure(s, attrs, "x")?
+        y = svg_measure(s, attrs, "y")?
+        w = svg_measure(s, attrs, "width")?
+        h = svg_measure(s, attrs, "height")?
+        rx = svg_measure(s, attrs, "rx")?
+        ry = svg_measure(s, attrs, "ry", rx)?
+        if svg_attr(s, attrs, "rx").is_none() { rx = ry }
+        rx = rx.min(w * 0.5)
+        ry = ry.min(h * 0.5)
+    } else {
+        if str.eq(kind, "circle") {
+            rx = svg_measure(s, attrs, "r")?
+            ry = rx
+        } else {
+            rx = svg_measure(s, attrs, "rx")?
+            ry = svg_measure(s, attrs, "ry", rx)?
+            if svg_attr(s, attrs, "rx").is_none() { rx = ry }
+        }
+        x = svg_measure(s, attrs, "cx")? - rx
+        y = svg_measure(s, attrs, "cy")? - ry
+        w = 2.0 * rx
+        h = 2.0 * ry
+    }
+    if w < 0.0 || h < 0.0 || rx < 0.0 || ry < 0.0 { return Err(svg.Error.Number) }
+    if w == 0.0 || h == 0.0 { return Ok(()) }
+    let l = x as f32
+    let r = (x + w) as f32
+    let t = y as f32
+    let b = (y + h) as f32
+    if rx == 0.0 || ry == 0.0 {
+        if path.move_to(p, l, t).is_err() || path.line_to(p, r, t).is_err() ||
+            path.line_to(p, r, b).is_err() || path.line_to(p, l, b).is_err() { return Err(svg.Error.PathLimit) }
+    } else {
+        let u = (x + rx) as f32
+        let v = (x + w - rx) as f32
+        let a = (y + ry) as f32
+        let c = (y + h - ry) as f32
+        let dx = (rx * 0.5522847498307936) as f32
+        let dy = (ry * 0.5522847498307936) as f32
+        if path.move_to(p, u, t).is_err() || path.line_to(p, v, t).is_err() ||
+            path.cubic_to(p, v + dx, t, r, a - dy, r, a).is_err() || path.line_to(p, r, c).is_err() ||
+            path.cubic_to(p, r, c + dy, v + dx, b, v, b).is_err() || path.line_to(p, u, b).is_err() ||
+            path.cubic_to(p, u - dx, b, l, c + dy, l, c).is_err() || path.line_to(p, l, a).is_err() ||
+            path.cubic_to(p, l, a - dy, u - dx, t, u, t).is_err() { return Err(svg.Error.PathLimit) }
+    }
+    Ok(())
+}
+
+fn svg_geometry(p: &mut path.Path, s: &[u8], attrs: &SvgAttrs, kind: &[u8]) -> Result<(), svg.Error> {
+    path.clear(p)
+    if str.eq(kind, "path") {
+        return svg.data(p, svg_attr(s, attrs, "d").ok_or(svg.Error.Syntax)?)
+    }
+    if str.eq(kind, "line") {
+        let x = svg_measure(s, attrs, "x1")? as f32
+        let y = svg_measure(s, attrs, "y1")? as f32
+        let u = svg_measure(s, attrs, "x2")? as f32
+        let v = svg_measure(s, attrs, "y2")? as f32
+        if path.move_to(p, x, y).is_err() || path.line_to(p, u, v).is_err() { return Err(svg.Error.PathLimit) }
+        return Ok(())
+    }
+    if str.eq(kind, "rect") || str.eq(kind, "circle") || str.eq(kind, "ellipse") {
+        return svg_box(p, s, attrs, kind)
+    }
+    Err(svg.Error.Unsupported)
+}
+
+fn svg_region(edges: &mut [SvgEdge; >..<], style: &SvgStyle, shape: usize, even: bool, points: &[pv.XY]) -> bool {
+    if points.len() < 3 { return true }
+    let m = style.transform
+    var a = svg_map(m, points[0].x, points[0].y)
+    for i in 0..points.len() {
+        let p = points[(i + 1) % points.len()]
+        let b = svg_map(m, p.x, p.y)
+        if !(b.x.abs() <= 1000000000.0 && b.y.abs() <= 1000000000.0) { return false }
+        if a.x == b.x && a.y == b.y { continue }
+        if shape >= SVG_EDGE_LIMIT || edges.len() >= SVG_EDGE_LIMIT || !vec.try_push(edges, SvgEdge { a: a, b: b, shape: shape, even: even }) { return false }
+        a = b
+    }
+    true
+}
+
+fn svg_offset(p: pv.XY, d: pv.XY, r: f64) -> pv.XY { pv.xy(p.x + d.x*r, p.y + d.y*r) }
+
+fn svg_dir(a: pv.XY, b: pv.XY) -> pv.XY {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let len = (x*x + y*y).sqrt()
+    pv.xy(x / len, y / len)
+}
+
+// Build strokes before applying transforms. This also handles reflected
+// and nonuniformly scaled strokes. Independent convex patches are unioned
+// with the fills, so tight joins and self-crossings retain their ink.
+fn svg_join(edges: &mut [SvgEdge; >..<], style: &SvgStyle, shape: &mut usize,
+    p: pv.XY, incoming: pv.XY, outgoing: pv.XY, cap: bool) -> bool {
+    let dot = incoming.x*outgoing.x + incoming.y*outgoing.y
+    let det = incoming.x*outgoing.y - incoming.y*outgoing.x
+    if !cap && det.abs() < 0.00000000001 && (dot > 0.0 || style.join != 1) { return true }
+    let r = style.width * 0.5
+    let side = if det < 0.0 { r } else { -r }
+    let n = pv.xy(-incoming.y * side, incoming.x * side)
+    let k = pv.xy(-outgoing.y * side, outgoing.x * side)
+    var wedge: [pv.XY; ..16] = [p, pv.xy(p.x + n.x, p.y + n.y)]
+    if cap || style.join == 1 {
+        let theta = if cap { math.PI_F64 } else { math.atan2_f64(det, dot) }
+        let count = (theta.abs() * 12.0 / math.PI_F64).ceil().min(12.0) as usize
+        for i in 1..count {
+            let (sn, cs) = math.sincos_f64(theta * i as f64 / count as f64)
+            wedge.push(pv.xy(p.x + n.x*cs - n.y*sn, p.y + n.x*sn + n.y*cs)).unwrap()
+        }
+    } else if style.join == 0 && (1.0 + dot) * style.miter * style.miter >= 2.0 {
+        // The SVG miter limit is the ratio of corner length to pen width.
+        wedge.push(pv.xy(p.x + (n.x + k.x) / (1.0 + dot), p.y + (n.y + k.y) / (1.0 + dot))).unwrap()
+    }
+    wedge.push(pv.xy(p.x + k.x, p.y + k.y)).unwrap()
+    if !svg_region(edges, style, shape, false, &wedge) { return false }
+    shape += 1
+    true
+}
+
+// A closed convex path with intact miters needs just two contours. Keep
+// its hole as a second subpath instead of individually unioning hundreds
+// of overlapping patches for a stroked ellipse or rounded rectangle.
+fn svg_ring(points: &[pv.XY], style: &SvgStyle, a: &mut pv.Polygon, b: &mut pv.Polygon) -> bool {
+    let n = points.len()
+    if n < 3 || n > 128 || style.join != 0 { return false }
+    var direction: f64 = 0.0
+    for i in 0..n {
+        let p = points[i]
+        let u = svg_dir(points[(i + n - 1) % n], p)
+        let v = svg_dir(p, points[(i + 1) % n])
+        let d = 1.0 + u.x*v.x + u.y*v.y
+        if d * style.miter * style.miter < 2.0 { return false }
+        let offset = pv.xy(-(u.y + v.y) / d, (u.x + v.x) / d)
+        a.push(svg_offset(p, offset, style.width * 0.5)).unwrap()
+        b.push(svg_offset(p, offset, -style.width * 0.5)).unwrap()
+        for q in points {
+            let side = v.x*(q.y - p.y) - v.y*(q.x - p.x)
+            if side.abs() < 0.00000000001 { continue }
+            if direction * side < 0.0 { return false }
+            direction = side
+        }
+    }
+    if direction == 0.0 { return false }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let v = svg_dir(points[i], points[j])
+        // A wide stroke can consume an edge of the inner contour. The
+        // general patch union handles those clipped corners.
+        if (a[j].x - a[i].x)*v.x + (a[j].y - a[i].y)*v.y <= 0.0 ||
+            (b[j].x - b[i].x)*v.x + (b[j].y - b[i].y)*v.y <= 0.0 { return false }
+    }
+    true
+}
+
+fn svg_stroke(edges: &mut [SvgEdge; >..<], style: &SvgStyle, shape: &mut usize,
+    points: &[pv.XY], closed: bool) -> bool {
+    var left: pv.Polygon = []
+    var right: pv.Polygon = []
+    if closed && svg_ring(points, style, &mut left, &mut right) {
+        if !svg_region(edges, style, shape, true, &left) ||
+            !svg_region(edges, style, shape, true, &right) { return false }
+        shape += 1
+        return true
+    }
+    let r = style.width * 0.5
+    let n = points.len()
+    let count = if closed { n } else { n - 1 }
+    for i in 0..count {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        let u = svg_dir(a, b)
+        let v = pv.xy(-u.y, u.x)
+        let begin = !closed && i == 0
+        let end = !closed && i + 1 == count
+        let p = if begin && style.cap == 2 { svg_offset(a, u, -r) } else { a }
+        let q = if end && style.cap == 2 { svg_offset(b, u, r) } else { b }
+        let box = [svg_offset(p, v, r), svg_offset(q, v, r), svg_offset(q, v, -r), svg_offset(p, v, -r)]
+        if !svg_region(edges, style, shape, false, &box) { return false }
+        shape += 1
+        if begin && style.cap == 1 && !svg_join(edges, style, shape, a, pv.xy(-u.x, -u.y), u, true) { return false }
+        if end {
+            if style.cap == 1 && !svg_join(edges, style, shape, b, u, pv.xy(-u.x, -u.y), true) { return false }
+        } else if !svg_join(edges, style, shape, b, u, svg_dir(b, points[(i + 2) % n]), false) { return false }
+    }
+    true
+}
+
+type SvgContour = [pv.XY; >..<]
+
+fn svg_append(points: &mut SvgContour, p: pv.XY) -> bool {
+    if !(p.x.abs() <= 1000000000.0 && p.y.abs() <= 1000000000.0) { return false }
+    if points.len() > 0 {
+        let last = points[points.len() - 1]
+        if p.x == last.x && p.y == last.y { return true }
+    }
+    points.len() <= SVG_EDGE_LIMIT && vec.try_push(points, p)
+}
+
+// SVG uses a zero-length dash with rounded or square caps for dotted
+// lines. Its orientation follows the segment at the dash position.
+fn svg_dot(edges: &mut [SvgEdge; >..<], style: &SvgStyle, shape: &mut usize, p: pv.XY, u: pv.XY) -> bool {
+    if style.cap == 0 { return true }
+    let r = style.width * 0.5
+    var dot: pv.Polygon = []
+    if style.cap == 1 {
+        for j in 0..24 {
+            let (sn, cs) = math.sincos_f64(math.TAU_F64 * j as f64 / 24.0)
+            dot.push(pv.xy(p.x + r*cs, p.y + r*sn)).unwrap()
+        }
+    } else {
+        let v = pv.xy(-u.y, u.x)
+        let a = svg_offset(p, u, -r)
+        let b = svg_offset(p, u, r)
+        dot = [svg_offset(a, v, r), svg_offset(b, v, r), svg_offset(b, v, -r), svg_offset(a, v, -r)]
+    }
+    if !svg_region(edges, style, shape, false, &dot) { return false }
+    shape += 1
+    true
+}
+
+fn svg_dashed(edges: &mut [SvgEdge; >..<], style: &SvgStyle, shape: &mut usize,
+    points: &[pv.XY], closed: bool) -> bool {
+    // An odd list repeats twice before the on/off pattern repeats.
+    let m = style.dash.len()
+    let period = if m % 2 == 0 { m } else { m * 2 }
+    var ink: f64 = 0.0
+    var blank: f64 = 0.0
+    for i in 0..period {
+        if i % 2 == 0 { ink += style.dash[i % m] } else { blank += style.dash[i % m] }
+    }
+    if blank == 0.0 { return svg_stroke(edges, style, shape, points, closed) }
+    if ink == 0.0 && style.cap == 0 { return true }
+    let cycle = ink + blank
+    if !(cycle >= 0.000000000001) { return false }
+    var phase = style.offset - (style.offset / cycle).floor() * cycle
+    var index: usize = 0
+    while index < period && phase > 0.0 && phase >= style.dash[index % m] {
+        phase -= style.dash[index % m]
+        index += 1
+    }
+    if index == period { index = 0
+        phase = 0.0 }
+    var left = style.dash[index % m] - phase
+    var run: SvgContour = []
+    var head: SvgContour = []
+    var across = closed && index % 2 == 0 && left > 0.0
+    let n = points.len()
+    let segments = if closed { n } else { n - 1 }
+    var steps: usize = 0
+    for i in 0..segments {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let size = (dx*dx + dy*dy).sqrt()
+        if !(size > 0.0) { continue }
+        let u = pv.xy(dx / size, dy / size)
+        var at: f64 = 0.0
+        var p = a
+        while at < size {
+            // Bound both tiny repeating gaps and zero-length entries.
+            steps += 1
+            if steps > 4 * SVG_EDGE_LIMIT { return false }
+            let on = index % 2 == 0
+            let finish = left <= size - at
+            let next = if left >= size - at { size } else { at + left }
+            if left > 0.0 && next == at { return false }
+            let q = if next == size { b } else { svg_offset(a, u, next) }
+            if on {
+                if left == 0.0 {
+                    if !svg_dot(edges, style, shape, p, u) { return false }
+                } else if !svg_append(&mut run, p) || !svg_append(&mut run, q) { return false }
+            }
+            if finish {
+                // Hold an initial dash on a closed contour until we know
+                // whether the last one crosses the seam and needs a join.
+                if on && run.len() >= 2 && !(closed && i + 1 == segments && next == size) {
+                    if across {
+                        for v in &run { if !svg_append(&mut head, v) { return false } }
+                        across = false
+                    } else if !svg_stroke(edges, style, shape, &run, false) { return false }
+                    run.clear()
+                }
+                index = (index + 1) % period
+                left = style.dash[index % m]
+            } else { left -= size - at }
+            at = next
+            p = q
+        }
+        if !closed && i + 1 == segments && index % 2 == 0 && left == 0.0 &&
+            !svg_dot(edges, style, shape, b, u) { return false }
+    }
+    if across { return svg_stroke(edges, style, shape, points, true) }
+    for p in &head { if !svg_append(&mut run, p) { return false } }
+    run.len() < 2 || svg_stroke(edges, style, shape, &run, false)
+}
+
+fn svg_contour(edges: &mut [SvgEdge; >..<], style: SvgStyle, shape: &mut usize,
+    points: &mut SvgContour, stroke: bool, closed: bool) -> bool {
+    let n = points.len()
+    if n < 2 { return true }
+    let looped = points[0].x == points[n - 1].x && points[0].y == points[n - 1].y
+    if looped { let _ = points.pop() }
+    // SVG fill implicitly closes each subpath, even without Z.
+    if !stroke { return svg_region(edges, &style, shape, style.even, points) }
+    var pen = style
+    if style.fixed {
+        // Non-scaling strokes use viewport coordinates for both dash
+        // distances and thickness, including under nonuniform stretches.
+        let m = style.transform
+        var count: usize = 0
+        for i in 0..points.len() {
+            let v = svg_map(m, points[i].x, points[i].y)
+            if !(v.x.abs() <= 1000000000.0 && v.y.abs() <= 1000000000.0) { return false }
+            if count > 0 && v.x == points[count - 1].x && v.y == points[count - 1].y { continue }
+            points[count] = v
+            count += 1
+        }
+        while points.len() > count { let _ = points.pop() }
+        if count < 2 { return true }
+        pen.transform = svg_identity()
+    }
+    if pen.dash.len() > 0 { return svg_dashed(edges, &pen, shape, points, looped || closed) }
+    svg_stroke(edges, &pen, shape, points, looped || closed)
+}
+
+// A polygon already is a contour. Read it directly, avoiding the smaller
+// intermediate font-outline limit and loss of precision on large drawings.
+fn svg_poly(edges: &mut [SvgEdge; >..<], style: SvgStyle, shape: &mut usize,
+    pts: &[u8], closed: bool, fill: bool, stroke: bool) -> Result<(), svg.Error> {
+    var vertices: SvgContour = []
+    var i: usize = 0
+    while i < pts.len() {
+        let x = svg_number(pts, &mut i)?
+        svg_space(pts, &mut i)
+        if i < pts.len() && pts[i] == 44 { i += 1
+            svg_space(pts, &mut i) }
+        let y = svg_number(pts, &mut i)?
+        if !svg_append(&mut vertices, pv.xy(x, y)) { return Err(svg.Error.PathLimit) }
+        svg_space(pts, &mut i)
+        if i < pts.len() && pts[i] == 44 { i += 1
+            svg_space(pts, &mut i)
+            if i == pts.len() { return Err(svg.Error.Syntax) } }
+    }
+    let n = vertices.len()
+    let looped = n > 1 && vertices[0].x == vertices[n - 1].x && vertices[0].y == vertices[n - 1].y
+    if looped { let _ = vertices.pop() }
+    if fill {
+        let before = edges.len()
+        if !svg_region(edges, &style, shape, style.even, &vertices) { return Err(svg.Error.PathLimit) }
+        if edges.len() > before { shape += 1 }
+    }
+    if stroke && !svg_contour(edges, style, shape, &mut vertices, true, closed || looped) { return Err(svg.Error.PathLimit) }
+    Ok(())
+}
+
+fn svg_vertex(o: &font.Outline, i: usize) -> pv.XY { pv.xy(o.xs[i] as f64, -o.ys[i] as f64) }
+
+fn svg_flatten(o: &font.Outline, style: SvgStyle, shape: &mut usize, edges: &mut [SvgEdge; >..<], stroke: bool, closed: bool) -> bool {
+    var i: usize = 0
+    var points: SvgContour = []
+    for verb in &o.verbs {
+        if verb == font.MOVE {
+            if !svg_contour(edges, style, shape, &mut points, stroke, closed) { return false }
+            points.clear()
+            if !svg_append(&mut points, svg_vertex(o, i)) { return false }
+            i += 1
+            continue
+        }
+        let count: usize = if verb == font.CUBIC { 3 } else if verb == font.QUAD { 2 } else { 1 }
+        let end = svg_vertex(o, i + count - 1)
+        if count > 1 {
+            let a = points[points.len() - 1]
+            let b = svg_vertex(o, i)
+            let c = svg_vertex(o, i + 1)
+            let n: usize = if count == 2 { 8 } else { 12 }
+            for j in 1..n {
+                let t = j as f64 / n as f64
+                let u = 1.0 - t
+                let q = if count == 2 {
+                    pv.xy(u*u*a.x + 2.0*u*t*b.x + t*t*c.x, u*u*a.y + 2.0*u*t*b.y + t*t*c.y)
+                } else {
+                    pv.xy(u*u*u*a.x + 3.0*u*u*t*b.x + 3.0*u*t*t*c.x + t*t*t*end.x,
+                        u*u*u*a.y + 3.0*u*u*t*b.y + 3.0*u*t*t*c.y + t*t*t*end.y)
+                }
+                if !svg_append(&mut points, q) { return false }
+            }
+        }
+        if !svg_append(&mut points, end) { return false }
+        i += count
+    }
+    svg_contour(edges, style, shape, &mut points, stroke, closed)
+}
+
+fn svg_tag_end(data: &[u8], i: &mut usize) -> bool {
+    var quote: u8 = 0
+    while i < data.len() {
+        let c = data[i]
+        if c == 60 { return false }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 { quote = c }
+        else if c == 62 { return true }
+        i += 1
+    }
+    false
+}
+
+fn svg_skip_to(data: &[u8], i: &mut usize, ending: &[u8]) -> bool {
+    if let Some(size) = str.find_str(&data[i..data.len()], ending) {
+        i += size + ending.len()
+        return true
+    }
+    false
+}
+
+// A fragment can contain adjacent elements without an outer viewport.
+// The editor fits the ink bounds, so only scale affects stroke geometry.
+fn svg_read(data: &[u8], edges: &mut [SvgEdge; >..<]) -> bool {
+    var stack: [SvgFrame; ..64] = []
+    var i: usize = 0
+    if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { i = 3 }
+    var shape: usize = 0
+    var p = path.new()
+    while i < data.len() {
+        let depth = stack.len()
+        let skip = depth != 0 && stack[depth - 1].skip
+        if data[i] != 60 {
+            if !skip && !str.is_blank(data[i]) { return false }
+            i += 1
+            continue
+        }
+        i += 1
+        let head = &data[i..data.len()]
+        if str.starts_with(head, "!--") {
+            i += 3
+            if !svg_skip_to(data, &mut i, "-->") { return false }
+            continue
+        }
+        if str.starts_with(head, "?xml ") {
+            if !svg_skip_to(data, &mut i, "?>") { return false }
+            continue
+        }
+        let start = i
+        if !svg_tag_end(data, &mut i) { return false }
+        let raw = str.trim_end(&data[start..i])
+        i += 1
+        if raw.len() == 0 { return false }
+        if str.starts_with(raw, "!DOCTYPE svg") && depth == 0 && !str.contains(raw, "[") { continue }
+        if raw[0] == 47 {
+            let frame = match stack.pop() { Some(frame) => frame, None => return false }
+            if !str.eq(&data[frame.name..frame.end], &raw[1..raw.len()]) { return false }
+            continue
+        }
+        let single = raw[raw.len() - 1] == 47
+        let s = &raw[0..raw.len() - if single { 1 } else { 0 }]
+        var n: usize = 0
+        while n < s.len() && !str.is_blank(s[n]) { n += 1 }
+        if n == 0 { return false }
+        let name = &s[0..n]
+        let kind = if str.starts_with(name, "svg:") { &name[4..n] } else { name }
+        let group = str.eq(kind, "g") || str.eq(kind, "svg") || str.eq(kind, "a")
+        let ignore = skip || str.eq(kind, "title") || str.eq(kind, "desc") || str.eq(kind, "metadata") ||
+            str.eq(kind, "defs") || str.eq(kind, "symbol") || str.eq(kind, "sodipodi:namedview")
+        if depth != 0 && !stack[depth - 1].group && !ignore { return false }
+        let style = if depth == 0 { svg_style() } else { stack[depth - 1].style }
+        var frame = SvgFrame { name: start, end: start + n, style: style, group: group, skip: ignore,
+            display: true, opaque: true }
+        if !ignore {
+            var attrs: SvgAttrs = []
+            if !svg_attributes(s, n, &mut attrs) { return false }
+            if str.eq(kind, "svg") && (depth != 0 || !svg_viewport(&mut frame.style, s, &attrs)) { return false }
+            if !svg_paint(&mut frame, s, &attrs) { return false }
+            let m = frame.style.transform
+            if m.a*m.d == m.b*m.c { frame.skip = true }
+            if !group && !frame.skip && !frame.style.hidden {
+                let fill = frame.style.fill && !frame.style.faded
+                let stroke = frame.style.stroke && frame.style.width > 0.0 && !frame.style.stroke_faded
+                if (fill || stroke) && (str.eq(kind, "polygon") || str.eq(kind, "polyline")) {
+                    let pts = match svg_attr(s, &attrs, "points") { Some(v) => v, None => return false }
+                    if svg_poly(edges, frame.style, &mut shape, pts, str.eq(kind, "polygon"), fill, stroke).is_err() { return false }
+                } else if fill || stroke {
+                    if svg_geometry(&mut p, s, &attrs, kind).is_err() { return false }
+                    if fill {
+                        let before = edges.len()
+                        if !svg_flatten(path.outline(&p), frame.style, &mut shape, edges, false, false) { return false }
+                        if edges.len() != before { shape += 1 }
+                    }
+                    if stroke {
+                        let closed = !str.eq(kind, "path") && !str.eq(kind, "line")
+                        if !svg_flatten(path.outline(&p), frame.style, &mut shape, edges, true, closed) { return false }
+                    }
+                }
+            }
+        }
+        if !single && stack.push(frame).is_none() { return false }
+    }
+    stack.len() == 0 && edges.len() != 0
+}
+
+pub fn svg_edges(data: &[u8], edges: &mut [SvgEdge; >..<]) -> bool {
+    edges.clear()
+    if data.len() > SVG_BYTE_LIMIT || !svg_read(data, edges) {
+        edges.clear()
+        return false
+    }
+    true
+}
+
+// Route complete documents requiring SVG compositing, references or CSS
+// before extracting individual paths. In particular, a valid path beside a
+// text node or inside a mask must not become a partial, printable logo.
+fn svg_render_property(key: &[u8], value: &[u8], inline: bool) -> bool {
+    if inline && (str.eq(key, "d") || str.eq(key, "points") ||
+        str.eq(key, "x") || str.eq(key, "y") || str.eq(key, "width") || str.eq(key, "height") ||
+        str.eq(key, "cx") || str.eq(key, "cy") || str.eq(key, "r") || str.eq(key, "rx") || str.eq(key, "ry")) { return true }
+    // A threshold applied to overlapping translucent elements depends on
+    // the composited alpha, even if both source paints look invisible.
+    if str.eq(key, "opacity") || str.eq(key, "fill-opacity") || str.eq(key, "stroke-opacity") {
+        let percentage = str.ends_with(value, "%")
+        let n = if percentage { value.len() - 1 } else { value.len() }
+        if n == 0 || n > 64 { return true }
+        let a = match str.parse_f64(&value[0..n]) { Some(a) => a, None => return true }
+        return a > 0.0 && a < if percentage { 100.0 } else { 1.0 }
+    }
+    if str.eq(key, "fill") || str.eq(key, "stroke") || str.eq(key, "color") {
+        if str.starts_with(value, "#") {
+            if value.len() == 5 && value[4] != 48 && str.lower(value[4]) != b'f' { return true }
+            if value.len() == 9 && !str.eq(&value[7..9], "00") && !str.eq_ignore_case(&value[7..9], "ff") { return true }
+        }
+        if str.eq(key, "color") && !svg_visible_color(value).unwrap_or(false) { return true }
+        if str.contains(value, "(") && !str.starts_with(value, "rgb(") && !str.starts_with(value, "hsl(") { return true }
+        if str.contains(value, "/") { return true }
+    }
+    if str.eq(key, "d") || str.eq(key, "points") { return false }
+    if str.eq(key, "href") || str.eq(key, "xlink:href") || str.eq(key, "pathLength") ||
+        str.eq(key, "transform-origin") || str.eq(key, "transform-box") ||
+        str.eq(key, "mix-blend-mode") || str.eq(key, "isolation") { return true }
+    if (str.eq(key, "clip-path") || str.eq(key, "mask") || str.eq(key, "filter") ||
+        str.eq(key, "marker") || str.starts_with(key, "marker-")) && !str.eq(value, "none") { return true }
+    if str.contains(value, "url(") || str.contains(value, "var(") || str.contains(value, "calc(") ||
+        str.contains(value, "!important") { return true }
+    if str.eq(key, "vector-effect") && !str.eq(value, "none") &&
+        !str.eq(value, "non-scaling-stroke") && !str.eq(value, "inherit") { return true }
+    false
+}
+
+pub fn svg_needs_renderer(data: &[u8]) -> bool {
+    if data.len() > SVG_BYTE_LIMIT { return true }
+    var i: usize = 0
+    var svg_seen = false
+    var depth: usize = 0
+    while i < data.len() {
+        let lt = match str.find_from(data, 60, i) { Some(index) => index, None => break }
+        i = lt + 1
+        let head = &data[i..data.len()]
+        if str.starts_with(head, "!--") {
+            i += 3
+            if !svg_skip_to(data, &mut i, "-->") { return true }
+            continue
+        }
+        let start = i
+        if !svg_tag_end(data, &mut i) { return true }
+        let raw = str.trim_end(&data[start..i])
+        i += 1
+        if raw.len() == 0 { return true }
+        if raw[0] == 47 {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if str.starts_with(raw, "?xml ") || str.starts_with(raw, "!DOCTYPE svg") { continue }
+        let single = raw[raw.len() - 1] == 47
+        let s = &raw[0..raw.len() - if single { 1 } else { 0 }]
+        var n: usize = 0
+        while n < s.len() && !str.is_blank(s[n]) { n += 1 }
+        let name = &s[0..n]
+        let kind = if str.starts_with(name, "svg:") { &name[4..n] } else { name }
+        if str.eq(kind, "svg") {
+            if svg_seen || depth != 0 { return true }
+            svg_seen = true
+        } else if !(str.eq(kind, "g") || str.eq(kind, "a") || str.eq(kind, "path") ||
+            str.eq(kind, "line") || str.eq(kind, "rect") || str.eq(kind, "circle") ||
+            str.eq(kind, "ellipse") || str.eq(kind, "polygon") || str.eq(kind, "polyline") ||
+            str.eq(kind, "title") || str.eq(kind, "desc") || str.eq(kind, "metadata") ||
+            str.eq(kind, "defs") || str.eq(kind, "symbol") || str.eq(kind, "sodipodi:namedview")) { return true }
+        if !single { depth += 1 }
+        var attrs: SvgAttrs = []
+        if !svg_attributes(s, n, &mut attrs) { return true }
+        for a in &attrs {
+            let key = &s[a.key..a.end]
+            let value = str.trim(&s[a.value..a.stop])
+            if str.eq(key, "style") {
+                var items = str.split(value, 59)
+                while let Some(item) = items.next() {
+                    if str.trim(item).len() == 0 { continue }
+                    let (k, v) = match str.split_once(item, 58) { Some(pair) => pair, None => return true }
+                    if svg_render_property(str.trim(k), str.trim(v), true) { return true }
+                }
+            } else if svg_render_property(key, value, false) { return true }
+        }
+    }
+    false
+}

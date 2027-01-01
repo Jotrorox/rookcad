@@ -1,0 +1,264 @@
+use editor as ed
+use editor.Editor
+use win
+use win.{Event, Button, Key}
+use str
+use fmt
+use ui
+use interchange.preview as pv
+
+fn land_discard(d: &ed.LandEditor) -> bool {
+    !ed.land_dirty(d) || win.confirm("Discard footprint changes?", "The current footprint has unsaved edits.", "Discard", "Cancel")
+}
+
+fn footprint_design_drop(e: &mut Editor, path: &[u8]) -> bool {
+    if !str.ends_with(path, ".kicad_mod") { return false }
+    if e.land.active {
+        if !ed.land_commit(&mut e.land) || !land_discard(&e.land) { return true }
+    } else {
+        ed.finish_field(e)
+        ed.cancel(e)
+    }
+    if ed.land_open(&mut e.land, path) { ed.land_fit(e) }
+    else if !e.land.active { ed.note(e, &e.land.message) }
+    true
+}
+
+fn land_cancel(e: &mut Editor) {
+    let v = &mut e.land
+    if v.field != 0 { v.field = 0
+        v.message.clear() }
+    else if v.tool != ed.LD_SELECT || v.drag { ed.land_tool(v, ed.LD_SELECT) }
+    else if ed.land_selected(v) { v.selected = pv.NO
+        v.face = 0
+        v.message.clear() }
+    else if land_discard(v) { v.active = false }
+}
+
+fn land_file(e: &mut Editor, code: u8) {
+    let v = &mut e.land
+    if v.drag || !ed.land_commit(v) { return }
+    if code == ed.LD_NEW || code == ed.LD_DONE {
+        if land_discard(v) {
+            if code == ed.LD_NEW { ed.land_new(v) }
+            else { v.active = false }
+        }
+        return
+    }
+    if code == ed.LD_OPEN || code == ed.LD_SAVE_AS {
+        var path: [u8; 4096] = undefined
+        if code == ed.LD_OPEN {
+            let n = win.open_file_dialog_in("Open Footprint", "", "kicad_mod", &mut path)
+            if n > 0 && !footprint_design_drop(e, &path[0..n]) { let _ = ed.land_note(v, "Open a .kicad_mod file.") }
+            return
+        }
+        if v.points.len() > 0 { let _ = ed.land_note(v, "Finish the drawing or press Escape before saving.")
+            return }
+        let name = fmt.text(n = 144, "{}.kicad_mod", &v.name)
+        let n = win.save_file_dialog("Save New Footprint Copy", fmt.bytes(&name), &mut path)
+        if n == 0 { return }
+        var dest: [u8; ..4096] = []
+        dest.extend(&path[0..n])
+        if !str.ends_with(&dest, ".kicad_mod") {
+            if n > 4086 { let _ = ed.land_note(v, "Choose a shorter file path.")
+                return }
+            dest.extend(".kicad_mod")
+        }
+        if str.eq(&dest, &v.path) { let _ = ed.land_note(v, "Choose a new file, or use Save to update the current one.")
+            return }
+        let _ = ed.land_save_library(e, &dest)
+        return
+    }
+    if v.points.len() > 0 { let _ = ed.land_note(v, "Finish the drawing or press Escape before saving.")
+        return }
+    if code == ed.LD_ASSIGN && v.path.len() != 0 && !ed.land_dirty(v) { let _ = ed.land_assign(e)
+        return }
+    if ed.land_save_library(e) && code == ed.LD_ASSIGN { let _ = ed.land_assign(e) }
+}
+
+fn land_command(e: &mut Editor, code: u8) {
+    let v = &mut e.land
+    if code >= ed.LD_NEW && code <= ed.LD_DONE { land_file(e, code)
+        return }
+    if code == ed.LD_FIT { ed.land_fit(e)
+        return }
+    if ed.land_input(code) { ed.land_field(v, code)
+        return }
+    ed.land_action(v, code)
+}
+
+fn land_mouse(e: &mut Editor, x: f32, y: f32) {
+    if e.land.pan {
+        e.land.ox += (x / e.scale - e.mx) as f64
+        e.land.oy += (y / e.scale - e.my) as f64
+    }
+    e.mx = x / e.scale
+    e.my = y / e.scale
+}
+
+fn land_click(e: &mut Editor, clicks: u8) {
+    let code = ui.land_hit(e)
+    let v = &mut e.land
+    if v.field != 0 && code == v.field { v.marked = clicks > 1
+        return }
+    if !ed.land_commit(v) { return }
+    if code != 0 { land_command(e, code) }
+    else if ed.land_canvas(e) {
+        let q = ed.land_point(e)
+        let raw = ed.land_point(e, false)
+        ed.land_press(v, q, raw, clicks)
+    }
+}
+
+fn land_typing(e: &mut Editor, key: Key, ctrl: bool, shift: bool) {
+    let v = &mut e.land
+    if ctrl {
+        match key {
+            Key.C | Key.X => {
+                win.clipboard_set(&v.text)
+                if key == Key.X { v.text.clear()
+                    v.marked = false }
+            }
+            Key.A => { v.marked = true }
+            Key.V => {
+                var data: [u8; 256] = undefined
+                let n = win.clipboard_get(&mut data)
+                ed.land_text(v, str.trim(&data[0..n]))
+            }
+            _ => {}
+        }
+        return
+    }
+    match key {
+        Key.Return | Key.PadEnter => { let _ = ed.land_commit(v) }
+        Key.Tab => {
+            let next = ui.land_next_field(e, shift)
+            if ed.land_commit(v) { ed.land_field(v, next) }
+        }
+        Key.Backspace | Key.Delete => {
+            if v.marked { v.text.clear() }
+            else { let _ = v.text.pop() }
+            v.marked = false
+        }
+        _ => {}
+    }
+}
+
+fn land_key(e: &mut Editor, key: Key, mods: win.Mods) {
+    let ctrl = mods.cmd || mods.ctrl
+    let v = &mut e.land
+    if key == Key.Escape { land_cancel(e)
+        return }
+    if v.drag { return }
+    if ctrl {
+        let file: u8 = match key {
+            Key.S => if mods.shift { ed.LD_SAVE_AS } else { ed.LD_SAVE },
+            Key.O => ed.LD_OPEN, Key.N => ed.LD_NEW, Key.W => ed.LD_DONE, _ => 0,
+        }
+        if file != 0 { land_file(e, file)
+            return }
+    }
+    if v.field != 0 { land_typing(e, key, ctrl, mods.shift)
+        return }
+    if key == Key.Minus || key == Key.Equal {
+        ed.land_zoom(e, if key == Key.Minus { 0.8 } else { 1.25 })
+        return
+    }
+    if ctrl {
+        match key {
+            Key.Z => ed.land_undo(v, mods.shift),
+            Key.Y => ed.land_undo(v, true),
+            Key.D => ed.land_action(v, ed.LD_DUPLICATE),
+            Key.Num0 => ed.land_fit(e),
+            _ => {}
+        }
+        return
+    }
+    let g = ed.LD_GRIDS[v.grid] * if mods.shift { 10.0 } else { 1.0 }
+    match key {
+        Key.Left => { let _ = ed.land_move(v, -g, 0.0) }
+        Key.Right => { let _ = ed.land_move(v, g, 0.0) }
+        Key.Up => { let _ = ed.land_move(v, 0.0, -g) }
+        Key.Down => { let _ = ed.land_move(v, 0.0, g) }
+        Key.Backspace | Key.Delete => {
+            if v.points.len() != 0 { let _ = v.points.pop()
+                v.message.clear() }
+            else { ed.land_action(v, ed.LD_DELETE) }
+        }
+        Key.Return | Key.PadEnter => { let _ = ed.land_polygon_finish(v) }
+        Key.E | Key.F2 => {
+            let field = if !ed.land_selected(v) { ed.LD_NAME }
+                else if v.items[v.selected].pad.electrical { ed.LD_NUMBER } else { ed.LD_X }
+            ed.land_field(v, field)
+        }
+        _ => {
+            let tool: u8 = match key {
+                Key.V => ed.LD_SELECT, Key.P => ed.LD_SMD, Key.T => ed.LD_THROUGH, Key.H => ed.LD_HOLE,
+                Key.L => ed.LD_LINE, Key.B => ed.LD_BOX, Key.C => ed.LD_CIRCLE, Key.A => ed.LD_POLY,
+                Key.D => ed.LD_DUPLICATE, Key.R => ed.LD_ROTATE, Key.G => ed.LD_GRID,
+                Key.F | Key.Home => ed.LD_FIT, _ => 0,
+            }
+            if tool != 0 { land_command(e, tool) }
+        }
+    }
+}
+
+fn footprint_design_event(e: &mut Editor, w: &win.Window, event: Event) -> bool {
+    let v = &mut e.land
+    match event {
+        Event.Close | Event.Quit => {
+            if !ed.land_commit(v) || !land_discard(v) { return true }
+            v.active = false
+            return false
+        }
+        Event.Resize { .. } | Event.ScaleChanged(_) => return false,
+        Event.Focus(false) => { v.pan = false
+            v.drag = false
+            e.modifier = false }
+        Event.DropFile(handle) => {
+            var path: [u8; win.DROP_PATH_MAX] = undefined
+            let n = win.drop_path(w, handle, &mut path)
+            if !footprint_design_drop(e, &path[0..n]) { let _ = ed.land_note(v, "Drop a .kicad_mod footprint here.") }
+        }
+        Event.MouseMove { x, y } => land_mouse(e, x, y),
+        Event.MouseDown { button, x, y, clicks, .. } => {
+            land_mouse(e, x, y)
+            match button {
+                Button.Left => land_click(e, clicks),
+                Button.Middle => { v.pan = true }
+                Button.Right => { if v.drag || v.field != 0 || v.tool != ed.LD_SELECT { land_cancel(e) }
+                    else { v.pan = true } }
+                _ => {}
+            }
+        }
+        Event.MouseUp { button, x, y, .. } => {
+            land_mouse(e, x, y)
+            if button == Button.Left {
+                let q = ed.land_point(e)
+                let inside = ed.land_canvas(e)
+                ed.land_release(v, q, inside)
+            } else { v.pan = false }
+        }
+        Event.Scroll { dx, dy, precise } => if ed.land_canvas(e) {
+            if precise && !e.modifier {
+                v.ox += (dx / e.scale) as f64
+                v.oy += (dy / e.scale) as f64
+            } else {
+                let k = if precise { dy * 0.008 / e.scale } else { dy * 0.16 }
+                let f = if k > 0.0 { 1.0 + k } else { 1.0 / (1.0 - k) }
+                ed.land_zoom(e, f as f64)
+            }
+        },
+        Event.KeyDown { key, mods, .. } => {
+            e.modifier = mods.cmd || mods.ctrl
+            let before = v.field
+            land_key(e, key, mods)
+            e.skip_text = before == 0 && v.field != 0
+        }
+        Event.KeyUp { mods, .. } => { e.modifier = mods.cmd || mods.ctrl
+            e.skip_text = false }
+        Event.Text(data) => if !e.skip_text { ed.land_text(v, &data) },
+        _ => {}
+    }
+    true
+}

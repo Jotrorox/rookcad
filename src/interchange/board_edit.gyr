@@ -35,24 +35,38 @@ pub fn stage_layout(next: &mut pv.BoardMap, bytes: &mut [u8; >..<], path: &[u8],
         !vec.try_append(bytes, &b.src.data) {
         return fail(r, "Board exceeds the layout editor limits", "")
     }
+    for area in &features.keepouts {
+        if !pv.valid_mask(area.layers, next.layers) { features.partial = true }
+        if !next.keepouts.try_reserve(1) { return fail(r, "Cannot reserve keepout areas", "") }
+        next.keepouts.push(area)
+    }
     next.partial = next.partial || features.partial
     rules = features.rules
-    editable = features.editable
+    editable = features.editable && (features.edges.len() == 0 || next.profile.len() > 0)
     true
 }
 
 pub fn publish_layout(m: &mut pv.BoardMap, original: &mut [u8; >..<], zones: &mut [pv.Zone; >..<],
     next: &pv.BoardMap, bytes: &[u8], list: &[pv.Zone]) -> bool {
-    if !zones.try_reserve(list.len()) || !original.try_reserve(bytes.len()) ||
+    // reset() clears the destination. Reopening a dense logo can reuse
+    // the current face slots instead of growing the board to twice its size.
+    let graphics = next.graphics.len() - next.graphics.len().min(m.graphics.len())
+    if !m.graphics.try_reserve(graphics) || !zones.try_reserve(list.len()) || !original.try_reserve(bytes.len()) ||
+        !m.keepouts.try_reserve(next.keepouts.len()) || !m.lands.try_reserve(next.lands.len()) ||
         !m.parts.try_reserve(next.parts.len()) || !m.pads.try_reserve(next.pads.len()) ||
+        !m.profile.try_reserve(next.profile.len()) ||
         !m.lines.try_reserve(next.lines.len()) || !m.segments.try_reserve(next.segments.len()) ||
         !m.vias.try_reserve(next.vias.len()) || !m.names.try_reserve(next.names.len()) { return false }
     pv.reset(m)
+    for value in &next.profile { m.profile.push(value) }
+    for value in &next.graphics { m.graphics.push(value) }
+    for area in &next.keepouts { m.keepouts.push(area) }
     for value in &next.parts { m.parts.push(value) }
     for value in &next.lines { m.lines.push(value) }
     for value in &next.segments { m.segments.push(value) }
     for value in &next.vias { m.vias.push(value) }
     for value in &next.names { m.names.push(value) }
+    for value in &next.lands { m.lands.push(value) }
     for value in &next.pads { m.pads.push(value) }
     m.stack = next.stack
     m.layers = next.layers
@@ -93,7 +107,7 @@ fn copper_bytes(out: &mut [u8; >..], b: &Board, t: pv.Line, uid: &[u8]) -> bool 
 }
 
 fn same_pour(a: &pv.Zone, b: &pv.Zone) -> bool {
-    if a.layer != b.layer || a.net != b.net || a.points.len() != b.points.len() { return false }
+    if a.layer != b.layer || a.net != b.net || a.points.len() != b.points.len() || !pv.same_zone_settings(a, b) { return false }
     for i in 0..a.points.len() {
         if !c.same(board_point(a.points[i]), board_point(b.points[i])) { return false }
     }
@@ -154,7 +168,7 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
     let t = &b.src.tree
     if !patch_stack(&mut edits, &b, m) { return fail(r, "Cannot change this layer stack", "") }
     for i in 0..m.parts.len() {
-        if !patch_foot(&mut edits, t, &b.placements[i], &m.parts[i]) {
+        if !patch_foot(&mut edits, t, &b.placements[i], &m.parts[i], m.layers) {
             return fail(r, "Cannot transform this footprint", &m.parts[i].reference)
         }
     }
@@ -164,9 +178,14 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
     }
     let seed = bytes(1, original)
     var added: [u8; >..] = []
+    var removed_bindings: usize = 0
+    var added_bindings: usize = 0
+    if !patch_keepouts(&mut edits, &mut added, &b, &f, m, seed, &mut removed_bindings, &mut added_bindings) {
+        return fail(r, "Cannot write board keepouts", "")
+    }
     var count: usize = 0
     for line in tracks { if line.kind != pv.DELETED { count += 1 } }
-    let refill = edits.edits.len() != 0 || count > 0 || new_vias.len() > 0 || zones_changed ||
+    let refill = added_bindings != 0 || edits.edits.len() != 0 || count > 0 || new_vias.len() > 0 || zones_changed ||
         outline_changed || board_nm(rules.clearance) != board_nm(f.rules.clearance)
     // Keep an inferred non-default clearance when deleting the last zone
     // from a file KiCad has resaved without the local settings property.
@@ -195,13 +214,14 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
             return fail(r, "Cannot write this via span", "")
         }
     }
+    if !patch_graphics(&mut edits, &mut added, &b, m, seed) { return fail(r, "Cannot write board graphics", "") }
     if added.len() > 0 {
         added.push(10)
         insert(&mut edits, t, sx.ROOT, &added)
     }
     var copy = board()
-    if b.uses.len() < f.zones.len() + removed { return fail(r, "Inconsistent copper sources", "") }
-    let offset = b.uses.len() - f.zones.len() - removed + zones.len()
+    if b.uses.len() < f.zones.len() + removed + removed_bindings { return fail(r, "Inconsistent copper sources", "") }
+    let offset = b.uses.len() - f.zones.len() - removed - removed_bindings + added_bindings + zones.len()
     if !patch_bytes(&mut edits, original, &mut copy.src.data) || !sx.parse(&mut copy.src.tree, &copy.src.data) ||
         !parse_board(&mut copy, r) || copy.placements.len() != m.parts.len() || copy.pads.len() != b.pads.len() ||
         copy.uses.len() != offset + count + new_vias.len() {
@@ -245,6 +265,5 @@ pub fn write_layout(m: &pv.BoardMap, original: &[u8], tracks: &[pv.Line], path: 
             }
         }
     }
-    if !write_pcb_document(path, &copy.src.data, project, custom, prefs) { return fail(r, "Choose a new writable output path", path) }
-    true
+    write_pcb_document(path, &copy, project, custom, prefs, r)
 }

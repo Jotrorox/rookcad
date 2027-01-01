@@ -117,8 +117,8 @@ fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Conta
     let oval = str.eq(sx.arg(t, drill, 1), "oval")
     let hole = sx.number(t, drill, if oval { 2 } else { 1 }).unwrap_or(0.0).max(0.0).min(200.0)
     let shape = sx.arg(t, k, 3)
-    let width = sx.number(t, size, 1).unwrap_or(1.0).max(0.01).min(500.0)
-    let height = sx.number(t, size, 2).unwrap_or(width).max(0.01).min(500.0)
+    let width = sx.number(t, size, 1).unwrap_or(1.0).max(0.001).min(500.0)
+    let height = sx.number(t, size, 2).unwrap_or(width).max(0.001).min(500.0)
     let radius: f64 = if foot == pv.NO || str.eq(shape, "circle") || str.eq(shape, "oval") { 0.5 }
         else if str.eq(shape, "roundrect") { sx.number(t, sx.child(t, k, "roundrect_rratio"), 1).unwrap_or(0.25).max(0.0).min(0.5) }
         else { 0.0 }
@@ -144,7 +144,8 @@ fn contact(t: &sx.Tree, k: usize, f: Frame, net: usize, foot: usize) -> pv.Conta
             b = swap
         }
     }
-    pv.Contact { start_layer: a, end_layer: b, foot: foot, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
+    pv.Contact { land: pv.plain_land(), npth: str.eq(sx.arg(t, k, 2), "np_thru_hole"),
+        start_layer: a, end_layer: b, foot: foot, part: c.NONE, schematic: c.nm(0, 0), number: [], net: net,
         at: centre, anchor: anchor, back: back, width: width, height: height, angle: angle,
         radius: radius * width.min(height), drill_x: hole,
         drill_y: if oval { sx.number(t, drill, 3).unwrap_or(hole).max(0.0).min(200.0) } else { hole } }
@@ -171,12 +172,16 @@ fn map_art(m: &mut pv.BoardMap, b: &Board, members: &GroupMembers) -> bool {
         let k = n
         n = sx.next(t, n)
         let tag = sx.head(t, k)
-        if str.starts_with(tag, "gr_") {
+        if str.starts_with(tag, "gr_") || str.eq(tag, "dimension") {
             if str.eq(attribute(t, k, "layer"), "Edge.Cuts") {
                 if !edges.try_reserve(1) { return false }
                 edges.push(k)
             }
-            else { preview_shape(m, t, k, ident, 0) }
+            else if let Some(g) = read_graphic(t, k, members) {
+                if m.graphics.len() >= pv.GRAPHIC_LIMIT || !m.graphics.try_reserve(1) { return false }
+                pv.include_graphic(&mut m.bounds, &g)
+                m.graphics.push(g)
+            } else { preview_shape(m, t, k, ident, 0) }
             continue
         }
         if !str.eq(tag, "via") && !str.eq(tag, "segment") && !str.eq(tag, "arc") { continue }
@@ -209,7 +214,11 @@ fn map_art(m: &mut pv.BoardMap, b: &Board, members: &GroupMembers) -> bool {
             } else if !copper_source(&mut m.segments, m.lines.len() - 1, pv.NO, true) { return false }
         }
     }
-    for k in &edges { preview_shape(m, t, k, ident, 0) }
+    restore_logos(m, t, members)
+    if !map_profile(m, t, &edges) {
+        m.partial = true
+        for k in &edges { preview_shape(m, t, k, ident, 0) }
+    }
     true
 }
 
@@ -256,10 +265,11 @@ fn geometry_map(m: &mut pv.BoardMap, b: &Board) -> bool {
             let pad = b.pads[j]
             let num = pad_number(b, j)
             let shape = sx.arg(&b.src.tree, pad.node, 3)
-            if str.eq(shape, "custom") || str.eq(shape, "trapezoid") || str.eq(shape, "chamfered_rect") { m.partial = true }
+            if str.eq(shape, "trapezoid") || str.eq(shape, "chamfered_rect") { m.partial = true }
             var q = contact(&b.src.tree, pad.node, f, pad.net, i)
+            if !map_pad_parts(m, &mut q, &b.src.tree, pad.node) { foot.can_flip = false }
             if num.len() <= 32 { q.number.extend(num) }
-            let radius = q.width.max(q.height) * 0.7
+            let radius = (q.width.max(q.height) * 0.7).max(q.land.extent)
             pv.include(&mut foot.bounds, q.at, radius)
             pv.include(&mut m.bounds, q.at, radius)
             foot.end += 1

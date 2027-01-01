@@ -1,0 +1,175 @@
+use collections.vec
+use os.dir
+use os.file
+use os.path
+use sexpr as sx
+use storage.documents
+use str
+
+// KiCad resolves a library nickname in the project's footprint table first.
+// Keep the original footprint IDs and use the exact generator that placed
+// the pads. An edited board footprint must still differ from the library.
+const BOARD_LIBRARIES = "RookCAD-footprints"
+const TABLE_LIMIT: usize = 1048576
+
+struct ExportModule {
+    index: usize, created: bool, folder: bool, bundled: bool,
+}
+pub struct BoardLibrary { items: [ExportModule; >..], root: bool }
+pub fn board_library() -> BoardLibrary { BoardLibrary { items: [], root: false } }
+
+pub fn board_reference(files: &mut BoardLibrary, id: &[u8], description: &[u8]) {
+    let name = match str.strip_prefix(description, "RookCAD built-in • ") { Some(v) => v, None => return }
+    let k = match native_index(id) { Some(v) => v, None => return }
+    if !str.eq(name, &id[str.find(id, b':').unwrap() + 1..id.len()]) { return }
+    for item in &files.items { if item.index == k { return } }
+    files.items.push(ExportModule { index: k, created: false, folder: false, bundled: false })
+}
+
+fn export_alias(index: usize) -> &[u8] {
+    let id = NATIVE_PARTS[index].0
+    &id[0..str.find(id, b':').unwrap()]
+}
+
+fn export_directory(parent: &[u8], alias: &[u8], bundled: bool) -> Path {
+    var p: Path = []
+    p.extend(parent)
+    p.extend("/")
+    if !bundled { p.extend(BOARD_LIBRARIES) }
+    if alias.len() > 0 {
+        if !bundled { p.extend("/") }
+        p.extend(alias)
+        p.extend(".pretty")
+    }
+    p
+}
+
+fn export_file(parent: &[u8], item: &ExportModule) -> Path {
+    let alias = export_alias(item.index)
+    var p = export_directory(parent, alias, item.bundled)
+    let id = NATIVE_PARTS[item.index].0
+    p.extend("/")
+    p.extend(&id[alias.len() + 1..id.len()])
+    p.extend(".kicad_mod")
+    p
+}
+
+fn ensure_folder(name: &[u8], created: &mut bool) -> bool {
+    if file.is_link(name) { return false }
+    if file.is_dir(name) { return true }
+    created = dir.create(name).is_ok()
+    created
+}
+
+fn same_file(name: &[u8], expected: &[u8]) -> bool {
+    var bytes: [u8; >..<] = []
+    file.is_file(name) && !file.is_link(name) && documents.read_bytes(&mut bytes, name, expected.len()) &&
+        str.eq(&bytes, expected)
+}
+
+fn rollback_library(files: &BoardLibrary, parent: &[u8]) {
+    for item in &files.items {
+        if item.created { let _ = file.remove(&export_file(parent, &item)) }
+    }
+    for item in &files.items {
+        if item.folder { let _ = dir.remove(&export_directory(parent, export_alias(item.index), false)) }
+    }
+    if files.root { let _ = dir.remove(&export_directory(parent, "", false)) }
+}
+
+// The destination may already contain the schematic bundle's private
+// libraries. Preserve unrelated entries byte for byte. Never redirect an
+// existing nickname, follow links, or write modules into a user's library.
+fn register_alias(t: &sx.Tree, alias: &[u8], additions: &mut [u8; >..], bundled: &mut bool) -> bool {
+    let local = export_directory("${KIPRJMOD}", alias, true)
+    let managed = export_directory("${KIPRJMOD}", alias, false)
+    var found = false
+    var node = sx.child(t, sx.ROOT, "lib")
+    while node != sx.NONE {
+        if str.eq(sx.head(t, node), "lib") && str.eq(sx.arg(t, sx.child(t, node, "name"), 1), alias) {
+            let uri = sx.arg(t, sx.child(t, node, "uri"), 1)
+            bundled = str.eq(uri, &local)
+            if found || (!bundled && !str.eq(uri, &managed)) || sx.child(t, node, "disabled") != sx.NONE ||
+                !str.eq_ignore_case(sx.arg(t, sx.child(t, node, "type"), 1), "KiCad") { return false }
+            found = true
+        }
+        node = sx.next(t, node)
+    }
+    if !found {
+        additions.extend("  (lib (name \"")
+        additions.extend(alias)
+        additions.extend("\") (type \"KiCad\") (uri \"")
+        additions.extend(&managed)
+        additions.extend("\") (options \"\") (descr \"RookCAD built-in footprints\"))\n")
+    }
+    true
+}
+
+fn publish_library(files: &mut BoardLibrary, parent: &[u8], table: &[u8]) -> bool {
+    var t = sx.tree()
+    var original: [u8; >..] = []
+    var additions: [u8; >..] = []
+    if file.is_link(table) { return false }
+    if file.exists(table) {
+        if !file.is_file(table) || !documents.read_bytes(&mut original, table, TABLE_LIMIT) ||
+            !sx.parse(&mut t, &original) || !str.eq(sx.head(&t, sx.ROOT), "fp_lib_table") { return false }
+    }
+    vec.sort(&mut files.items, fn(a: ExportModule, b: ExportModule) -> bool {
+        str.less(NATIVE_PARTS[a.index].0, NATIVE_PARTS[b.index].0)
+    })
+    var bytes: [u8; >..<] = []
+    var bundled = false
+    for i in 0..files.items.len() {
+        let item = &mut files.items[i]
+        let alias = export_alias(item.index)
+        if i == 0 || !str.eq(alias, export_alias(files.items[i - 1].index)) {
+            bundled = false
+            if !register_alias(&t, alias, &mut additions, &mut bundled) { return false }
+            let folder = export_directory(parent, alias, bundled)
+            if bundled {
+                if !file.is_dir(&folder) || file.is_link(&folder) { return false }
+            } else if !ensure_folder(&export_directory(parent, "", false), &mut files.root) ||
+                !ensure_folder(&folder, &mut item.folder) { return false }
+        }
+        item.bundled = bundled
+        let name = export_file(parent, item)
+        bytes.clear()
+        if !native_module(&mut bytes, item.index) { return false }
+        if bundled || file.exists(&name) {
+            if !same_file(&name, &bytes) { return false }
+        } else {
+            if !documents.create_new(&name, &bytes) { return false }
+            item.created = true
+        }
+    }
+    if additions.len() == 0 { return same_file(table, &original) }
+    var out: [u8; >..] = []
+    if original.len() == 0 {
+        out.extend("(fp_lib_table (version 7)\n")
+        out.extend(&additions)
+        out.extend(")\n")
+        return documents.create_new(table, &out)
+    }
+    let (_, end) = sx.span(&t, sx.ROOT)
+    if end == 0 || original.len() + additions.len() + 1 > TABLE_LIMIT { return false }
+    out.extend(&original[0..end - 1])
+    if original[end - 2] != 10 { out.push(10) }
+    out.extend(&additions)
+    out.extend(&original[end - 1..original.len()])
+    let info = match file.lstat(table) { Ok(m) => m, Err(_) => return false }
+    info.kind == file.Kind.File && !file.readonly(&info) && same_file(table, &original) &&
+        file.write_atomic_mode(table, &out, info.mode).is_ok()
+}
+
+pub fn write_board_library(files: &mut BoardLibrary, board: &[u8]) -> bool {
+    if files.items.len() == 0 { return true }
+    if board.len() > 2048 { return false }
+    let dir_name = path.dirname(board)
+    let parent = if dir_name.len() > 0 { dir_name } else { "." }
+    var table: Path = []
+    table.extend(parent)
+    table.extend("/fp-lib-table")
+    if publish_library(files, parent, &table) { return true }
+    rollback_library(files, parent)
+    false
+}

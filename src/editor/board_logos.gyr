@@ -1,0 +1,235 @@
+use interchange.preview as pv
+use os.file
+use storage
+use str
+use win
+use pcb
+
+pub fn logo_polygon(data: &[u8]) -> pv.Polygon {
+    var faces: [pv.LogoFace; >..<] = []
+    logo_fill(data, &mut faces).unwrap_or([])
+}
+
+pub fn ink_code(palette: &[u32], index: usize) -> [u8; ..7] {
+    if index == 1 { return "dark" }
+    if index == 2 { return "light" }
+    if index < 3 || index - 3 >= palette.len() { return "all" }
+    let hex = "0123456789ABCDEF"
+    let rgb = palette[index - 3]
+    var code: [u8; ..7] = "#"
+    for i in 0..6 { code.push(hex[((rgb >> (20 - i * 4) as u32) & 15) as usize]).unwrap() }
+    code
+}
+
+fn prepare_logo(e: &mut BoardWindow, data: &[u8], ink: usize, threshold: usize,
+    palette: &mut SvgPalette, replace: bool, source: &[u8]) -> bool {
+    let b = &mut e.layout
+    var faces: [pv.LogoFace; >..<] = []
+    let tone = ink_code(palette, ink)
+    let path = match logo_geometry(data, &tone, threshold, palette, &mut faces, source) {
+        Some(p) => p,
+        None => return false,
+    }
+    if !b.logo_faces.try_reserve(faces.len()) || (replace && !b.svg_source.try_reserve(data.len())) { return false }
+    if replace {
+        b.svg_origin.clear()
+        b.svg_origin.extend(source)
+        b.svg_source.clear()
+        b.svg_source.extend(data) }
+    b.logo_faces.clear()
+    for face in &faces { b.logo_faces.push(face) }
+    b.drawing.logo = path
+    b.drawing.ink = ink
+    b.drawing.threshold = threshold
+    b.drawing.palette.clear()
+    for color in palette { b.drawing.palette.push(color).unwrap() }
+    drawing_mode(&mut b.drawing, DRAW_LOGO)
+    board_note(e, "SVG ready. Pick two corners to size it.")
+    true
+}
+
+pub fn board_import_logo(e: &mut BoardWindow, data: &[u8], source: &[u8] = "") -> bool {
+    let b = &mut e.layout
+    if source.len() > 4096 || e.blocked || b.tool != BOARD_DRAW || b.drawing.dragging || b.drawing.typing { return false }
+    var palette: SvgPalette = []
+    if prepare_logo(e, data, 0, 50, &mut palette, true, source) { return true }
+    board_note(e, "No printable SVG. Check for empty artwork, external links or excess detail.")
+    false
+}
+
+fn board_logo_ink(e: &mut BoardWindow, change_ink: bool) {
+    let b = &e.layout
+    let a = &b.drawing
+    if b.svg_source.len() == 0 || a.mode != DRAW_LOGO || a.item.points.len() != 0 { return }
+    var palette = a.palette
+    var ink = a.ink
+    var threshold = a.threshold
+    // Empty separations have nothing to place. Leave the last successful
+    // mask active while looking for the next usable choice.
+    for _i in 0..11 {
+        if change_ink {
+            ink = (ink + 1) % (3 + palette.len())
+            threshold = if ink >= 3 { 10 } else { 50 }
+        } else {
+            threshold = if threshold == 1 { 10 } else if threshold >= 90 { 1 } else { threshold + 10 }
+        }
+        if ink == a.ink && threshold == a.threshold { break }
+        if prepare_logo(e, &b.svg_source, ink, threshold, &mut palette, false, &b.svg_origin) { return }
+        if !change_ink { break }
+    }
+    if !change_ink {
+        let start: usize = if a.ink >= 3 { 1 } else { 10 }
+        if prepare_logo(e, &b.svg_source, a.ink, start, &mut palette, false, &b.svg_origin) { return }
+    }
+    board_note(e, "That selection has no ink. The previous artwork is unchanged.")
+}
+
+fn board_logo_file(e: &mut BoardWindow) {
+    var path: [u8; 4096] = undefined
+    let size = win.open_file_dialog_in("Import SVG Logo", "", "svg", &mut path)
+    if size == 0 { return }
+    let f = match file.open(&path[0..size]) {
+        Ok(f) => f,
+        Err(_) => { board_note(e, "Cannot open the SVG file.")
+            return }
+    }
+    var bytes: [u8; >..] = []
+    let n = file.size(&f).unwrap_or(0)
+    let ok = n > 0 && n <= SVG_BYTE_LIMIT as u64 && storage.grow(&mut bytes, n as usize) &&
+        file.read_exact_at(&f, &mut bytes[0..n as usize], 0).is_ok() && file.size(&f).unwrap_or(0) == n
+    if file.close(f).is_err() || !ok { board_note(e, "Choose an SVG file up to 8 MiB.")
+        return }
+    let _ = board_import_logo(e, &bytes, &path[0..size])
+}
+
+pub fn board_draw_clipboard(e: &mut BoardWindow, event: win.Event) -> bool {
+    if let win.Event.KeyDown { key, mods, repeat } = event {
+        if !(mods.cmd || mods.ctrl) || key != win.Key.V { return false }
+        let a = &mut e.layout.drawing
+        if repeat || a.dragging || e.blocked { return true }
+        var buf: [u8; >..] = []
+        if !storage.grow(&mut buf, if a.typing { 4097 } else { SVG_BYTE_LIMIT + 1 }) { return true }
+        let n = win.clipboard_get(&mut buf)
+        if n >= buf.len() || n == 0 { board_note(e, "Paste a label or SVG up to 8 MiB.")
+            return true }
+        if a.typing { drawing_input(e, str.trim(&buf[0..n]))
+            return true }
+        let _ = board_import_logo(e, &buf[0..n])
+        return true
+    }
+    false
+}
+
+pub fn compound_logo(b: &BoardEditor) -> bool {
+    let a = &b.drawing
+    (a.mode == DRAW_LOGO && b.logo_faces.len() > 0) || (a.selected != pv.NO && a.item.logo != pv.NO)
+}
+
+fn logo_frame(a: pv.XY, b: pv.XY) -> pv.Polygon {
+    [a, pv.xy(b.x, a.y), b, pv.xy(a.x, b.y)]
+}
+
+fn select_logo(b: &mut BoardEditor) {
+    let a = &mut b.drawing
+    let id = a.item.logo
+    if id == pv.NO { return }
+    a.selected = id
+    var bounds = pv.box_at(a.item.points[0])
+    var i = id
+    while i < b.design.map.graphics.len() {
+        let g = &b.design.map.graphics[i]
+        for p in &g.points { pv.include(&mut bounds, p, 0.0) }
+        i = g.next_face
+    }
+    a.item.points = logo_frame(pv.xy(bounds.x, bounds.y), pv.xy(bounds.u, bounds.v))
+}
+
+fn resize_logo(g: &mut pv.BoardGraphic, i: usize, p: pv.XY) {
+    let fixed = g.points[(i + 2) % 4]
+    let corners = logo_frame(p, fixed)
+    for k in 0..4 { g.points[(i + k) % 4] = corners[k] }
+}
+
+// Three corners describe the complete affine edit, including quarter-turns
+// and reflection when a handle crosses its opposite. Preview and commit use
+// exactly the same mapping from the previous box into the new one.
+pub fn logo_map(a: &BoardDrawing, g: &pv.BoardGraphic, points: &[pv.XY]) -> pv.LogoFace {
+    var out: pv.LogoFace = []
+    if g.points.len() != 4 || points.len() > 4 { return out }
+    let p = g.points[0]
+    let u = g.points[1]
+    let v = g.points[3]
+    let src = if a.selected == pv.NO { pv.xy(0.0, 0.0) } else { a.item.points[0] }
+    let end = if a.selected == pv.NO { pv.xy(1.0, 1.0) } else { a.item.points[2] }
+    if src.x == end.x || src.y == end.y { return [] }
+    for q in points {
+        let x = (q.x - src.x) / (end.x - src.x)
+        let y = (q.y - src.y) / (end.y - src.y)
+        out.push(pv.xy(p.x + (u.x-p.x)*x + (v.x-p.x)*y, p.y + (u.y-p.y)*x + (v.y-p.y)*y)).unwrap()
+    }
+    out
+}
+
+// Trapezoids that meet at a nearly coincident intersection may contract
+// into triangles at board precision. Collapse only identical neighbours.
+fn logo_face(a: &BoardDrawing, g: &pv.BoardGraphic, points: &[pv.XY]) -> pv.LogoFace {
+    var item: pv.LogoFace = []
+    for p in logo_map(a, g, points) {
+        let xy = pv.xy((p.x * 1000000.0).round() / 1000000.0, (p.y * 1000000.0).round() / 1000000.0)
+        let n = item.len()
+        if n > 0 && (board_near(item[n - 1], xy, 0.0000005) || board_near(item[0], xy, 0.0000005)) { continue }
+        item.push(xy).unwrap()
+    }
+    // Near-coincident Bézier extrema can create a slice thinner than
+    // one board unit. At 1 nm it has exactly zero area.
+    if item.len() < 3 { return [] }
+    var bounds = pv.box_at(item[0])
+    for p in &item { pv.include(&mut bounds, p, 0.0) }
+    if bounds.x < bounds.u && bounds.y < bounds.v { item } else { [] }
+}
+
+// The editor and command line use the same fitting, precision and
+// validation, including the treatment of sub-nanometre slivers.
+fn store_logo(d: &mut pcb.Design, a: &BoardDrawing, g: &pv.BoardGraphic, tiles: &[pv.LogoFace], copy: bool = false) -> bool {
+    if g.points.len() != 4 || g.points[0].x == g.points[2].x || g.points[0].y == g.points[2].y {
+        d.error.clear()
+        d.error.extend("Choose opposite corners with nonzero width and height.")
+        return false
+    }
+    var faces: [pv.LogoFace; >..] = []
+    if a.selected == pv.NO {
+        if !faces.try_reserve(tiles.len()) { d.error.clear()
+            d.error.extend("Cannot reserve logo geometry.")
+            return false }
+        for tile in tiles {
+            let item = logo_face(a, g, &tile)
+            if item.len() >= 3 { faces.push(item) }
+        }
+        if faces.len() == 0 { d.error.clear()
+            d.error.extend("Increase the logo size to resolve its narrow details.")
+            return false }
+    } else {
+        var i = a.selected
+        while i < d.map.graphics.len() {
+            if !faces.try_reserve(1) { d.error.clear()
+                d.error.extend("Cannot reserve logo geometry.")
+                return false }
+            let face = &d.map.graphics[i]
+            faces.push(logo_face(a, g, &face.points))
+            i = face.next_face
+        }
+    }
+    pcb.edit_logo(d, a.selected, g.layer, &faces, copy)
+}
+
+fn commit_logo(e: &mut BoardWindow, g: &pv.BoardGraphic, copy: bool) -> bool {
+    let b = &mut e.layout
+    let a = &b.drawing
+    let next = if copy || a.selected == pv.NO { b.design.map.graphics.len() } else { a.selected }
+    if !store_logo(&mut b.design, a, g, &b.logo_faces, copy) { board_failure(e)
+        return false }
+    drawing_select(b, next)
+    b.message.clear()
+    board_refresh(e)
+    true
+}

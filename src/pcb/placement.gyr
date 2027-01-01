@@ -43,6 +43,7 @@ fn orient_foot(m: &mut pv.BoardMap, id: usize, mirror: bool, clockwise: bool, an
         if mirror {
             if p.drill_x <= 0.0 { p.back = !p.back }
             p.angle = -p.angle
+            if p.land.count != 0 { p.land.flipped = !p.land.flipped }
         } else {
             p.angle += if clockwise { -0.5 * math.PI_F64 } else { 0.5 * math.PI_F64 }
         }
@@ -103,19 +104,15 @@ struct Attachment { a: usize, b: usize }
 fn move_contacts(d: &mut Design, first: usize, end: usize, motion: Motion) -> bool {
     var ids: [usize; >..] = []
     var ends: [Attachment; >..] = []
-    var pads: [Shape; >..] = []
-    if !pads.try_reserve(end - first) { return board_error(d, "Cannot reserve pad shapes") }
     for i in first..end {
-        let p = pad_shape(&d.map.pads[i])
-        pads.push(p)
+        let p = &d.map.pads[i]
         if p.net == 0 { continue }
         // A via in a pad is a direct copper link, even when no segment
         // ends there. Do not silently detach it from its fixed contact.
         for j in 0..d.map.pads.len() {
             if j >= first && j < end { continue }
             let other = &d.map.pads[j]
-            if other.net == p.net && (p.layers & pad_layers(other)) != 0 &&
-                touches(&p, &pad_shape(other)) {
+            if other.net == p.net && pads_meet(&d.map, p, other) {
                 return board_error(d, "Cannot separate overlapping pads or vias")
             }
         }
@@ -125,11 +122,11 @@ fn move_contacts(d: &mut Design, first: usize, end: usize, motion: Motion) -> bo
         if !pv.copper(t.kind) && t.kind != pv.INNER { continue }
         var link = Attachment { a: pv.NO, b: pv.NO }
         for i in first..end {
-            let pad = &pads[i - first]
-            if t.net == 0 || t.net != pad.net || !on_route(t, pad) { continue }
+            let pad = &d.map.pads[i]
+            if t.net == 0 || t.net != pad.net || !pad_touches(&d.map, pad, &trace_shape(t)) { continue }
             if !track_editable(d, id) { return board_error(d, "Connected to locked or unsupported copper") }
-            let a = touches(&endpoint(t, t.a), pad)
-            let b = touches(&endpoint(t, t.b), pad)
+            let a = pad_touches(&d.map, pad, &endpoint(t, t.a))
+            let b = pad_touches(&d.map, pad, &endpoint(t, t.b))
             if (!a && !b) || (a && link.a != pv.NO) || (b && link.b != pv.NO) {
                 return board_error(d, "Cannot move a pad tapped into the middle of a track")
             }
@@ -195,10 +192,9 @@ fn keeps_junctions(d: &Design, old: pv.Line, path: &[pv.Line], first: usize, end
         if (i >= first && i < end) || has_id(moving, i) { continue }
         let p = &d.map.pads[i]
         if p.net != old.net || (pad_layers(p) & pv.layer_mask(old.kind)) == 0 { continue }
-        let shape = pad_shape(p)
-        if !touches(&source, &shape) { continue }
+        if !pad_touches(&d.map, p, &source) { continue }
         var kept = false
-        for line in path { if on_route(line, &shape) { kept = true
+        for line in path { if pad_touches(&d.map, p, &trace_shape(line)) { kept = true
             break } }
         if !kept { return false }
     }

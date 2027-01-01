@@ -1,0 +1,129 @@
+use pcb
+use interchange.preview as pv
+use interchange.preview.xy
+use os.temp
+use os.file
+use os.dir
+use str
+
+#[test]
+fn profile_edit_roundtrip_and_undo_preserve_true_curves() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-profile-", &mut root).unwrap()
+    let native = native_path(&root, "round.rookpcb")
+    let exchange = native_path(&root, "round.kicad_pcb")
+    var d = pcb.design()
+    assert(pcb.load(&mut d, "examples/layout/signal-link-routed.kicad_pcb"))
+    let rim = pv.cut_circle(xy(112.0, 78.0), xy(132.0, 78.0))
+    let bore = pv.cut_circle(xy(112.0, 68.0), xy(114.0, 68.0))
+    let slot = pcb.mill_slot(xy(109.0, 88.0), xy(115.0, 88.0), 2.0)
+    assert(pcb.set_profile(&mut d, &[rim], false))
+    assert(pcb.set_profile(&mut d, &[bore], true))
+    assert(pcb.set_profile(&mut d, &slot, true))
+    let count = d.map.edges
+    assert(count > 200 && d.map.profile.len() == 6)
+    assert(pcb.undo(&mut d, false) && d.map.profile.len() == 2 && d.map.edges < count)
+    // An invalid edit must preserve redo.
+    assert(!pcb.set_profile(&mut d, &[pv.cut_circle(xy(112.0, 68.0), xy(113.0, 68.0))], true))
+    assert(pcb.undo(&mut d, true) && d.map.profile.len() == 6 && d.map.edges == count)
+    assert(pcb.save_copy(&mut d, &native) && pcb.load(&mut d, &native))
+    assert(d.editable && !d.map.partial && d.map.profile.len() == 6 && d.map.edges == count)
+    assert(str.contains(pcb.board_bytes(&d), "(gr_circle (center 112 78) (end 132 78)"))
+    assert(str.contains(pcb.board_bytes(&d), "(gr_arc (start 115 89) (mid 116 88) (end 115 87)"))
+    assert(!pcb.remove_cutout(&mut d, xy(112.0, 78.0)))
+    assert(pcb.remove_cutout(&mut d, xy(112.0, 68.0)) && d.map.profile.len() == 5)
+    assert(pcb.save_copy(&mut d, &exchange) && pcb.load(&mut d, &exchange))
+    assert(d.map.profile.len() == 5 && d.map.profile[0].kind == pv.CUT_CIRCLE)
+    assert(d.map.profile[2].kind == pv.CUT_ARC && d.map.profile[2].mid.x == 116.0)
+    assert(pcb.remove_cutout(&mut d, xy(112.0, 88.0)) && d.map.profile.len() == 1)
+    assert(pcb.undo(&mut d, false) && d.map.profile.len() == 5)
+    assert(pcb.set_profile(&mut d, &[bore], true) && !pcb.can_undo(&d, true))
+    assert(pcb.undo(&mut d, false) && d.map.profile.len() == 5)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn profile_joins_shuffled_mixed_edges_and_rejects_invalid_milling() {
+    var root: [u8; >..] = []
+    temp.create_dir("rook-profile-join-", &mut root).unwrap()
+    let path = native_path(&root, "edges.kicad_pcb")
+    var data: [u8; >..] = []
+    data.extend("(kicad_pcb (version 20260206)")
+    data.extend("(gr_circle (center 5 5) (end 6 5) (layer Edge.Cuts))")
+    data.extend("(gr_line (start 0 0) (end 10 0) (layer Edge.Cuts))")
+    data.extend("(gr_line (start 0 0) (end 0 10) (layer Edge.Cuts))")
+    data.extend("(gr_line (start 0 10) (end 10 10) (layer Edge.Cuts))")
+    data.extend("(gr_arc (start 10 10) (mid 15 5) (end 10 0) (layer Edge.Cuts)))")
+    file.write_all(&path, &data).unwrap()
+    var d = pcb.design()
+    assert(pcb.load(&mut d, &path) && d.editable && !d.map.partial)
+    assert(pv.cut_end(&d.map.profile, 0) == 4 && d.map.profile[4].kind == pv.CUT_CIRCLE)
+    let arc = d.map.profile[1]
+    let curve = pv.cut_path(arc).unwrap()
+    assert(arc.kind == pv.CUT_ARC && arc.a.y == 0.0 && arc.b.y == 10.0 && curve.sweep > 3.14)
+    assert(pv.profile_bounds(&d.map.profile).u == 15.0)
+    assert(!pcb.set_profile(&mut d, &pcb.mill_slot(xy(2.0, 5.0), xy(12.0, 5.0), 1.0), true))
+    assert(!pcb.set_profile(&mut d, &[pv.cut_circle(xy(20.0, 5.0), xy(21.0, 5.0))], true))
+    assert(!pcb.set_profile(&mut d, &[pv.cut_circle(xy(13.0, 5.0), xy(15.0, 5.0))], true))
+    assert(!pcb.set_profile(&mut d, &[pv.cut_arc(xy(1.0, 1.0), xy(2.0, 2.0), xy(3.0, 3.0))], true))
+    assert(!pcb.set_outline(&mut d, &pour_box(0.0, 0.0, 4.0, 4.0)))
+    assert(!d.dirty && d.map.profile.len() == 5)
+    assert(pcb.set_outline(&mut d, &pour_box(0.0, 0.0, 16.0, 16.0)))
+    assert(d.map.profile.len() == 5 && d.map.profile[4].kind == pv.CUT_CIRCLE)
+    dir.remove_all(&root).unwrap()
+}
+
+#[test]
+fn profile_routing_and_drc_exclude_circular_cutouts() {
+    var d = pcb.design()
+    assert(pcb.set_outline(&mut d, &pour_box(0.0, 0.0, 20.0, 20.0)))
+    assert(pcb.set_profile(&mut d, &[pv.cut_circle(xy(10.0, 10.0), xy(12.0, 10.0))], true))
+    let across = conductor_line(xy(5.0, 10.0), xy(15.0, 10.0), pv.FRONT, 1)
+    let inside = conductor_line(xy(9.5, 10.0), xy(10.5, 10.0), pv.FRONT, 1)
+    assert(pcb.route_check(&d, &[across], &[]).len() > 0)
+    assert(pcb.route_check(&d, &[inside], &[]).len() > 0)
+    d.tracks.push(inside)
+    var a = pcb.analysis()
+    pcb.analyze(&d, &mut a)
+    assert(a.issues.len() > 0 && !a.partial)
+}
+
+#[test]
+fn profile_reshape_preserves_arc_and_cutout_closure() {
+    var d = pcb.design()
+    assert(pcb.set_outline(&mut d, &pour_box(0.0, 0.0, 20.0, 20.0)))
+    let slot = pcb.mill_slot(xy(5.0, 10.0), xy(15.0, 10.0), 2.0)
+    assert(pcb.set_profile(&mut d, &slot, true))
+    assert(pcb.reshape_cut(&mut d, 4, false, xy(5.0, 11.5)))
+    assert(d.map.profile[4].a.y == 11.5 && d.map.profile[7].b.y == 11.5)
+    assert(d.map.profile[7].kind == pv.CUT_ARC && d.map.profile[3].b.y == 0.0)
+    assert(pcb.reshape_cut(&mut d, 0, true, xy(-2.0, 10.0)))
+    assert(d.map.profile[0].kind == pv.CUT_ARC && d.map.profile[0].mid.x == -2.0)
+    assert(pcb.reshape_cut(&mut d, 0, true, xy(0.0, 10.0)))
+    assert(d.map.profile[0].kind == pv.CUT_LINE)
+    assert(!pcb.reshape_cut(&mut d, 0, false, xy(0.0, 20.0)))
+}
+
+#[test]
+fn profile_clearance_keeps_pours_inside_an_annulus() {
+    var d = pcb.design()
+    var a = pcb.analysis()
+    let center = xy(10.0, 10.0)
+    assert(pcb.set_profile(&mut d, &[pv.cut_circle(center, xy(20.0, 10.0))], false))
+    assert(pcb.set_profile(&mut d, &[pv.cut_circle(center, xy(12.0, 10.0))], true))
+    copper_pad(&mut d, 4.0, 10.0, 1, false)
+    copper_pad(&mut d, 16.0, 10.0, 1, false)
+    d.zones.push(pv.zone(1, pv.FRONT, pour_box(0.0, 0.0, 20.0, 20.0)))
+    pcb.analyze(&d, &mut a)
+    assert(!a.partial && a.air.len() == 0 && a.issues.len() == 0 && a.fill.len() > 0)
+    assert(!pour_at(&a, 1, 10.0, 10.0) && !pour_at(&a, 1, 1.0, 1.0))
+    assert(pour_at(&a, 1, 10.0, 4.0) && pour_at(&a, 1, 10.0, 16.0))
+    for run in &a.fill {
+        let y = run.a.y - center.y
+        let min_x = center.x.min(run.b.x).max(run.a.x) - center.x
+        let max_x = (run.a.x - center.x).abs().max((run.b.x - center.x).abs())
+        let margin = d.rules.edge + run.width * 0.5
+        assert((min_x * min_x + y * y).sqrt() >= 2.0 + margin - 0.000001)
+        assert((max_x * max_x + y * y).sqrt() <= 10.0 - margin + 0.000001)
+    }
+}

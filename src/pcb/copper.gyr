@@ -1,7 +1,10 @@
 use interchange.preview as pv
 
 pub struct Plan { pub lines: [pv.Line; ..3], pub reason: &[u8] }
-pub struct Issue { pub at: pv.XY, pub reason: &[u8], pub net: usize, code: u8 }
+pub struct Issue {
+    pub at: pv.XY, pub reason: &[u8], pub net: usize, code: u8,
+    pub actual: f64, pub limit: f64,
+}
 pub struct Analysis {
     pub air: [pv.Line; >..<], pub issues: [Issue; >..<], pub partial: bool,
     pub fill: [pv.Line; >..<], pub blocks: pv.Blocks, pub revision: u64,
@@ -63,7 +66,18 @@ fn copper_conflict(d: &Design, path: &Shape) -> &[u8] {
 
 fn copper_except(d: &Design, path: &Shape, removed: &[usize], skip_pad: usize = pv.NO,
     checks: Option<&Analysis> = None) -> &[u8] {
-    let clearance = largest_clearance(d)
+    if d.map.keepouts.len() > 0 {
+        let flag = if !path.pad { pv.NO_TRACKS } else if path.foot == pv.NO { pv.NO_VIAS } else { pv.NO_PADS }
+        if keepout_hit(&d.map, path, flag).is_some() {
+            return if !path.pad { "Track enters keepout" } else if path.foot == pv.NO { "Via enters keepout" } else { "Pad enters keepout" }
+        }
+    }
+    if !path.pad && too_wide(d, path.net, path.radius * 2.0) { return constraint_text(DRC_MAX_WIDTH) }
+    if path.pad && path.foot == pv.NO && skip_pad < d.map.pads.len() {
+        let reason = via_constraints(d, &d.map.pads[skip_pad], &[], removed, &[], skip_pad)
+        if reason.len() != 0 { return reason }
+    }
+    let clearance = largest_clearance(d).max(d.drilling.copper)
     let area = pv.Bounds { x: path.bounds.x - clearance, y: path.bounds.y - clearance,
         u: path.bounds.u + clearance, v: path.bounds.v + clearance }
     var cursor: usize = 0
@@ -75,11 +89,18 @@ fn copper_except(d: &Design, path: &Shape, removed: &[usize], skip_pad: usize = 
             if i == skip_pad { continue }
             let p = &d.map.pads[i]
             if (!path.pad && p.net == path.net && path.net != 0) || (pad_layers(p) & path.layers) == 0 { continue }
-            let reach = p.width + p.height + clearance
+            if d.drilling.copper > 0.0 && p.drill_x > 0.0 && drill_near_copper(d.drilling.copper, &drill_shape(p), path) {
+                return constraint_text(DRC_HOLE_COPPER)
+            }
+            let reach = pv.pad_reach(p) + clearance
             if p.at.x < path.bounds.x - reach || p.at.x > path.bounds.u + reach ||
                 p.at.y < path.bounds.y - reach || p.at.y > path.bounds.v + reach { continue }
-            let pad = pad_shape(p)
-            if gap(path, &pad).size < pair_clearance(d, path.net, p.net) - TOL { return "Too close to another pad or via" }
+            let limit = pair_clearance(d, path.net, p.net)
+            for k in 0..pv.copper_parts(p) {
+                let pad = pad_piece(&d.map, p, k)
+                if (path.layers & pad.layers) != 0 && close_boxes(path.bounds, pad.bounds, limit) &&
+                    gap(path, &pad).size < limit - TOL { return "Too close to another pad or via" }
+            }
         }
     }
     var inside = false

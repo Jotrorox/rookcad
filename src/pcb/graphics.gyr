@@ -1,0 +1,159 @@
+use interchange.preview as pv
+use collections.vec
+
+// Source nodes are stable throughout a session. A removed imported graphic
+// keeps its node so a save can remove exactly that object from the source.
+struct GraphicEdit { start: usize, count: usize, index: usize, before: Option<pv.BoardGraphic>, after: pv.BoardGraphic }
+
+// Each logo has one history record for its layer and flags. Store only
+// the changed vertices per face, rather than two 128-point board objects.
+struct LogoEdit { index: usize, before: pv.LogoFace, after: pv.LogoFace }
+
+fn apply_graphic(m: &mut pv.BoardMap, edit: &GraphicEdit, redo: bool) -> bool {
+    if redo {
+        if edit.index == m.graphics.len() {
+            if !m.graphics.try_reserve(1) { return false }
+            m.graphics.push(edit.after)
+        } else { m.graphics[edit.index] = edit.after }
+    } else if let Some(g) = edit.before { m.graphics[edit.index] = g }
+    else { let _ = m.graphics.pop() }
+    true
+}
+
+fn record_graphic(d: &mut Design, edit: GraphicEdit) -> bool {
+    if !d.artwork.try_reserve(1) || !d.history.try_reserve(1) || !apply_graphic(&mut d.map, &edit, true) {
+        return board_error(d, "Cannot reserve board drawing history.")
+    }
+    branch(d)
+    record(d, Step.Graphic(d.artwork.len()))
+    d.artwork.push(edit)
+    extent(d)
+    true
+}
+
+pub fn set_graphic(d: &mut Design, index: usize, graphic: pv.BoardGraphic) -> bool {
+    if graphic.logo != pv.NO || (index < d.map.graphics.len() && d.map.graphics[index].logo != pv.NO) {
+        return board_error(d, "Edit the complete logo.")
+    }
+    var g = graphic
+    for i in 0..g.points.len() { g.points[i] = on_nm(g.points[i]) }
+    g.width = rule_mm(g.width)
+    g.size = rule_mm(g.size)
+    g.pitch = rule_mm(g.pitch)
+    g.angle = rule_mm(g.angle)
+    g.offset = rule_mm(g.offset)
+    if !pv.graphic_valid(&g) { return board_error(d, "Check the points, text and stroke width.") }
+    if g.kind == pv.ART_POLY {
+        let reason = polygon_check(&g.points)
+        if reason.len() > 0 { return board_error(d, reason) }
+    }
+    g.fixed = false
+    g.changed = true
+    g.removed = false
+    if index == pv.NO {
+        if d.map.graphics.len() >= pv.GRAPHIC_LIMIT { return board_error(d, "Board drawing limit reached.") }
+        g.node = pv.NO
+        return record_graphic(d, GraphicEdit { start: pv.NO, count: 0, index: d.map.graphics.len(), before: None, after: g })
+    }
+    if index >= d.map.graphics.len() || d.map.graphics[index].removed { return board_error(d, "Select a graphic.") }
+    if d.map.graphics[index].fixed { return board_error(d, "This artwork is locked or grouped.") }
+    let prev = d.map.graphics[index]
+    g.node = prev.node
+    record_graphic(d, GraphicEdit { start: pv.NO, count: 0, index: index, before: Some(prev), after: g })
+}
+
+pub fn remove_graphic(d: &mut Design, index: usize) -> bool {
+    if index >= d.map.graphics.len() || d.map.graphics[index].removed { return board_error(d, "Select a graphic.") }
+    if d.map.graphics[index].fixed { return board_error(d, "This artwork is locked or grouped.") }
+    if d.map.graphics[index].logo != pv.NO { return edit_logo(d, index, d.map.graphics[index].layer, &[], false, true) }
+    var g = d.map.graphics[index]
+    g.removed = true
+    g.changed = true
+    record_graphic(d, GraphicEdit { start: pv.NO, count: 0, index: index, before: Some(d.map.graphics[index]), after: g })
+}
+
+fn apply_logo(d: &mut Design, edit: &GraphicEdit, redo: bool) -> bool {
+    let add = edit.before.is_none()
+    if add && !redo {
+        vec.truncate(&mut d.map.graphics, edit.index)
+        return true
+    }
+    if add && !d.map.graphics.try_reserve(edit.count) { return false }
+    let template = if redo { edit.after } else { edit.before.unwrap() }
+    for k in edit.start..edit.start + edit.count {
+        let face = &d.logo_edits[k]
+        if add {
+            var g = template
+            g.next_face = if k + 1 < edit.start + edit.count { face.index + 1 } else { pv.NO }
+            d.map.graphics.push(g)
+        }
+        let g = &mut d.map.graphics[face.index]
+        g.layer = template.layer
+        g.changed = template.changed
+        g.removed = template.removed
+        g.points = []
+        if redo { for p in &face.after { g.points.push(p).unwrap() } }
+        else { for p in &face.before { g.points.push(p).unwrap() } }
+    }
+    true
+}
+
+fn restore_graphics(d: &mut Design, first: usize, redo: bool) -> bool {
+    let edit = d.artwork[first]
+    if edit.start == pv.NO { return apply_graphic(&mut d.map, &edit, redo) }
+    apply_logo(d, &edit, redo)
+}
+
+// A group of filled, stroke-free polygons is a portable representation of
+// the visible area. Empty holes expose other artwork on the same silk layer.
+pub fn edit_logo(d: &mut Design, id: usize, layer: u8, faces: &[pv.LogoFace], copy: bool = false, remove: bool = false) -> bool {
+    let add = id == pv.NO || copy
+    if id != pv.NO && (id >= d.map.graphics.len() || d.map.graphics[id].removed ||
+        d.map.graphics[id].logo == pv.NO) { return board_error(d, "Select a logo.") }
+    let first = if add { d.map.graphics.len() } else { d.map.graphics[id].logo }
+    var n: usize = 0
+    if !add {
+        var i = first
+        while i < d.map.graphics.len() {
+            let g = &d.map.graphics[i]
+            if g.fixed || g.removed || g.logo != first || g.points.len() > 4 || g.next_face <= i {
+                return board_error(d, "This logo is locked or incomplete.")
+            }
+            n += 1
+            i = g.next_face
+        }
+    } else { n = faces.len() }
+    if n == 0 || n > pv.LOGO_FACE_LIMIT || (add && (remove || first + n > pv.GRAPHIC_LIMIT)) ||
+        (!remove && faces.len() != n) { return board_error(d, "Logo exceeds the board drawing limit.") }
+    if layer != pv.FRONT && layer != pv.BACK && layer != pv.BODY { return board_error(d, "Invalid logo layer.") }
+    if !remove {
+        for face in faces {
+            if polygon_check(&face).len() != 0 { return board_error(d, "Increase the logo size to resolve its narrow details.") }
+        }
+    }
+    if !d.logo_edits.try_reserve(n) || !d.artwork.try_reserve(1) || !d.history.try_reserve(1) ||
+        (add && !d.map.graphics.try_reserve(n)) { return board_error(d, "Cannot reserve logo history.") }
+    branch(d)
+    var g = pv.board_graphic(pv.ART_POLY, layer)
+    g.logo = first
+    g.solid = true
+    g.width = 0.0
+    g.changed = true
+    g.removed = remove
+    let edit = GraphicEdit { start: d.logo_edits.len(), count: n, index: first,
+        before: if add { None } else { Some(d.map.graphics[first]) }, after: g }
+    var index = first
+    for j in 0..n {
+        var before: pv.LogoFace = []
+        if !add { for p in &d.map.graphics[index].points { before.push(p).unwrap() } }
+        var after = if remove { before } else { faces[j] }
+        for k in 0..after.len() { after[k] = on_nm(after[k]) }
+        d.logo_edits.push(LogoEdit { index: index, before: before, after: after })
+        index = if add { index + 1 } else { d.map.graphics[index].next_face }
+    }
+    record(d, Step.Graphic(d.artwork.len()))
+    d.artwork.push(edit)
+    let _ = apply_logo(d, &edit, true)
+    extent(d)
+    true
+}

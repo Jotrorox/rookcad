@@ -1,0 +1,118 @@
+use math.scalar64 as math
+
+// Most contacts need no extra storage. Additional geometry is immutable,
+// in millimetres relative to the pad's copper centre. A side flip mirrors
+// local Y and the layer order, leaving the source and undo data intact.
+pub struct LandRange {
+    pub first: usize, pub count: usize, pub extent: f64, pub overrides: u32, pub flipped: bool,
+}
+pub fn plain_land() -> LandRange {
+    LandRange { first: 0, count: 0, extent: 0.0, overrides: 0, flipped: false }
+}
+
+// An empty vertex list specifies new anchor dimensions on one or more
+// layers. A polygon is partitioned into triangles. Two vertices describe
+// a stroked segment, with coincident ends for a filled disc.
+pub struct Land {
+    pub pad: usize, pub layer: u8, pub width: f64, pub height: f64, pub radius: f64,
+    pub points: [XY; ..3],
+}
+
+pub fn copper_parts(p: &Contact) -> usize { 1 + p.land.count }
+pub fn pad_reach(p: &Contact) -> f64 { p.width.max(p.height).max(p.land.extent) }
+
+pub fn reverse_layer(layer: u8, count: u8) -> u8 {
+    if !enabled(layer, count) { return layer }
+    layer_at(count - 1 - layer_index(layer, count), count)
+}
+
+pub fn override_mask(layer: u8) -> u32 {
+    if layer == INNER { 0xFFFFFFFC } else { layer_mask(layer) }
+}
+
+pub fn base_layers(m: &BoardMap, p: &Contact) -> u32 {
+    let mask = contact_mask(p)
+    if p.land.overrides == 0 { return mask }
+    if !p.land.flipped { return mask & (0xFFFFFFFF ^ p.land.overrides) }
+    var result: u32 = 0
+    for i in 0..m.layers as usize {
+        let layer = layer_at(i as u8, m.layers)
+        if (layer_mask(reverse_layer(layer, m.layers)) & p.land.overrides) == 0 { result |= layer_mask(layer) }
+    }
+    result & mask
+}
+
+pub fn extra_layers(m: &BoardMap, p: &Contact, item: &Land) -> u32 {
+    if item.points.len() > 0 { return base_layers(m, p) }
+    if item.layer == INNER && m.layers == 2 { return 0 }
+    if item.layer != INNER && !enabled(item.layer, m.layers) { return 0 }
+    override_mask(if p.land.flipped { reverse_layer(item.layer, m.layers) } else { item.layer })
+}
+
+pub fn override_contact(p: &Contact, item: &Land) -> Contact {
+    var q: Contact = p
+    q.width = item.width
+    q.height = item.height
+    q.radius = item.radius
+    q
+}
+
+pub fn layer_contact(m: &BoardMap, p: &Contact, layer: u8) -> Contact {
+    if p.land.overrides != 0 {
+        for i in p.land.first..p.land.first + p.land.count {
+            let item = &m.lands[i]
+            if item.points.len() == 0 && (extra_layers(m, p, item) & layer_mask(layer)) != 0 {
+                return override_contact(p, item)
+            }
+        }
+    }
+    p
+}
+
+pub fn land_points(p: &Contact, item: &Land) -> [XY; ..4] {
+    var result: [XY; ..4] = []
+    let (sn, cs) = math.sincos_f64(p.angle)
+    for i in 0..item.points.len() {
+        // Keep counterclockwise winding in the pad's own XY coordinates.
+        let q = item.points[if p.land.flipped { item.points.len() - 1 - i } else { i }]
+        let y = if p.land.flipped { -q.y } else { q.y }
+        result.push(xy(p.at.x + cs * q.x + sn * y, p.at.y - sn * q.x + cs * y)).unwrap()
+    }
+    result
+}
+
+fn land_hit(p: &Contact, item: &Land, q: XY, reach: f64) -> bool {
+    let pts = land_points(p, item)
+    let r = reach + item.radius
+    var inside = pts.len() == 3
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        let x = b.x - a.x
+        let y = b.y - a.y
+        if x * (q.y - a.y) < y * (q.x - a.x) { inside = false }
+        let t = (((q.x - a.x) * x + (q.y - a.y) * y) / (x * x + y * y).max(0.000000000001)).min(1.0).max(0.0)
+        let dx = a.x + t * x - q.x
+        let dy = a.y + t * y - q.y
+        if dx * dx + dy * dy <= r * r { return true }
+    }
+    inside
+}
+
+fn pad_hit(m: &BoardMap, p: &Contact, q: XY, reach: f64, layer: u8) -> bool {
+    let a = layer_contact(m, p, layer)
+    let dx = q.x - a.at.x
+    let dy = q.y - a.at.y
+    let (sn, cs) = math.sincos_f64(a.angle)
+    let u = (dx * cs - dy * sn).abs() - a.width * 0.5
+    let t = (dy * cs + dx * sn).abs() - a.height * 0.5
+    let rx = (u + a.radius).max(0.0)
+    let ry = (t + a.radius).max(0.0)
+    let corner = a.radius + reach
+    if u <= reach && t <= reach && rx * rx + ry * ry <= corner * corner { return true }
+    for i in p.land.first..p.land.first + p.land.count {
+        let item = &m.lands[i]
+        if item.points.len() > 0 && (p.land.overrides == 0 || (base_layers(m, p) & layer_mask(layer)) != 0) && land_hit(p, item, q, reach) { return true }
+    }
+    false
+}

@@ -1,0 +1,308 @@
+use footprints as fp
+use interchange.preview as pv
+use interchange as ix
+use pcb
+use collections.vec
+use math.scalar64 as math
+
+pub const FP_EDITOR: u8 = 193
+pub const LD_SELECT: u8 = 1
+pub const LD_SMD: u8 = 2
+pub const LD_THROUGH: u8 = 3
+pub const LD_HOLE: u8 = 4
+pub const LD_LINE: u8 = 5
+pub const LD_BOX: u8 = 6
+pub const LD_CIRCLE: u8 = 7
+pub const LD_POLY: u8 = 8
+pub const LD_NEW: u8 = 9
+pub const LD_OPEN: u8 = 10
+pub const LD_SAVE: u8 = 11
+pub const LD_SAVE_AS: u8 = 12
+pub const LD_ASSIGN: u8 = 13
+pub const LD_DONE: u8 = 14
+pub const LD_UNDO: u8 = 15
+pub const LD_REDO: u8 = 16
+pub const LD_FIT: u8 = 17
+pub const LD_GRID: u8 = 18
+pub const LD_DUPLICATE: u8 = 19
+pub const LD_DELETE: u8 = 20
+pub const LD_ROTATE: u8 = 21
+pub const LD_LAYER: u8 = 22
+pub const LD_SHAPE: u8 = 23
+pub const LD_STACK: u8 = 24
+pub const LD_RESET: u8 = 25
+pub const LD_NAME: u8 = 26
+pub const LD_NUMBER: u8 = 27
+pub const LD_X: u8 = 28
+pub const LD_Y: u8 = 29
+pub const LD_W: u8 = 30
+pub const LD_H: u8 = 31
+pub const LD_ANGLE: u8 = 32
+pub const LD_DRILL_X: u8 = 33
+pub const LD_DRILL_Y: u8 = 34
+pub const LD_END_X: u8 = 35
+pub const LD_END_Y: u8 = 36
+pub const LD_STROKE: u8 = 37
+pub const LD_RATIO: u8 = 38
+pub const LD_MASK: u8 = 39
+pub const LD_PASTE: u8 = 40
+pub fn land_input(code: u8) -> bool { code >= LD_NAME && code <= LD_RATIO }
+pub const LD_TOP: f32 = 94.0
+pub const LD_SIDE: f32 = 260.0
+pub const LD_GRIDS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 1.27, 2.54, 0.01]
+
+// An item keeps its local polygon in the unrotated pad frame. Zero-sized
+// layer overrides inherit the front copper until explicitly edited.
+pub struct LandFace { pub w: f64, pub h: f64, pub shape: u8 }
+const INHERIT_FACE: LandFace = LandFace { w: 0.0, h: 0.0, shape: 0 }
+pub struct LandItem {
+    pub kind: u8, pub pad: fp.Pad, pub inner: LandFace, pub back: LandFace,
+    pub polygon: pv.Polygon, pub ratio: f64, pub mask: bool, pub paste: bool, pub end: pv.XY, pub layer: u8,
+}
+
+enum LandChange {
+    Object { id: usize, before: LandItem, after: LandItem },
+    Rename { before: fp.MappedName, after: fp.MappedName },
+}
+
+pub struct LandEditor {
+    pub active: bool, pub path: fp.Path, pub name: fp.MappedName,
+    original: fp.MappedName, fingerprint: u64,
+    pub items: [LandItem; >..<], history: [LandChange; >..<], cursor: usize, saved: usize,
+    pub tool: u8, pub selected: usize, pub face: u8, pub layer: u8, pub grid: usize,
+    pub zoom: f64, pub ox: f64, pub oy: f64, pub pan: bool, pub drag: bool, pub grab: pv.XY,
+    pub points: pv.Polygon, pub field: u8, pub text: [u8; ..128], pub marked: bool,
+    pub message: [u8; ..256], pub error: bool,
+}
+
+pub fn land_editor() -> LandEditor {
+    LandEditor { active: false, path: [], name: [], original: [], fingerprint: 0,
+        items: [], history: [], cursor: 0, saved: 0, tool: LD_SELECT, selected: pv.NO, face: 0,
+        layer: fp.SILK, grid: 1, zoom: 42.0, ox: 0.0, oy: 0.0, pan: false, drag: false,
+        grab: pv.xy(0.0, 0.0), points: [], field: 0, text: [], marked: false, message: [], error: false }
+}
+
+pub fn land_note(d: &mut LandEditor, text: &[u8], error: bool = true) -> bool {
+    d.message.clear()
+    d.message.extend(&text[0..text.len().min(256)])
+    d.error = error
+    !error
+}
+
+pub fn land_dirty(d: &LandEditor) -> bool { d.saved != d.cursor }
+pub fn land_selected(d: &LandEditor) -> bool { d.selected < d.items.len() && d.items[d.selected].kind != 0 }
+pub fn land_pad(v: &LandItem) -> bool { v.kind >= LD_SMD && v.kind <= LD_HOLE }
+
+pub fn land_tool(d: &mut LandEditor, tool: u8) {
+    d.pan = false
+    d.drag = false
+    d.points.clear()
+    d.message.clear()
+    d.field = 0
+    d.face = 0
+    d.tool = tool
+    if tool != LD_SELECT && tool != LD_POLY && land_selected(d) && d.items[d.selected].kind != tool { d.selected = pv.NO }
+}
+
+pub fn land_new(d: &mut LandEditor) {
+    land_tool(d, LD_SELECT)
+    d.active = true
+    d.path.clear()
+    d.name = "MyFootprint"
+    d.original.clear()
+    d.fingerprint = 0
+    d.items.clear()
+    d.history.clear()
+    d.cursor = 0
+    d.saved = 0
+    d.selected = pv.NO
+    d.layer = fp.SILK
+    d.grid = 1
+    d.zoom = 42.0
+    d.ox = 0.0
+    d.oy = 0.0
+}
+
+fn land_blank(kind: u8) -> LandItem {
+    let smd = kind == LD_SMD
+    let size: f64 = if smd { 1.0 } else if kind == LD_HOLE { 3.2 } else { 1.7 }
+    let drill: f64 = if smd { 0.0 } else if kind == LD_HOLE { size } else { 0.8 }
+    let p = fp.Pad { number: [], kind: if smd { fp.SMD } else if kind == LD_HOLE { fp.NPTH } else { fp.THROUGH },
+        shape: if smd { fp.RECT } else { fp.CIRCLE }, electrical: kind == LD_SMD || kind == LD_THROUGH,
+        x: 0.0, y: 0.0, width: size, height: if smd { 1.4 } else { size }, angle: 0.0, back: false,
+        drill_x: drill, drill_y: drill, offset_x: 0.0, offset_y: 0.0, delta_x: 0.0, delta_y: 0.0,
+        radius: if smd { 0.0 } else { size * 0.5 } }
+    LandItem { kind: kind, pad: p, inner: INHERIT_FACE, back: INHERIT_FACE, polygon: [],
+        ratio: 0.25, mask: true, paste: smd, end: pv.xy(0.0, 0.0), layer: fp.SILK }
+}
+
+fn land_radius(shape: u8, w: f64, h: f64, ratio: f64) -> f64 {
+    if shape == fp.CIRCLE || shape == fp.OVAL { w.min(h) * 0.5 }
+    else if shape == fp.ROUNDRECT { w.min(h) * ratio } else { 0.0 }
+}
+
+pub fn land_face(v: &LandItem, layer: u8) -> LandFace {
+    if layer == 1 && v.inner.shape != 0 { return v.inner }
+    if layer == 2 && v.back.shape != 0 { return v.back }
+    LandFace { w: v.pad.width, h: v.pad.height, shape: v.pad.shape }
+}
+
+pub fn land_visible_pad(v: &LandItem, layer: u8) -> fp.Pad {
+    let f = land_face(v, layer)
+    let ratio: f64 = if (layer == 1 && v.inner.shape != 0) || (layer == 2 && v.back.shape != 0) { 0.25 } else { v.ratio }
+    fp.Pad { width: f.w, height: f.h, shape: f.shape, radius: land_radius(f.shape, f.w, f.h, ratio), ..v.pad }
+}
+
+fn land_valid_number(pin: &[u8]) -> bool {
+    if pin.len() == 0 || pin.len() > 64 { return false }
+    for ch in pin { if ch < 33 || ch > 126 || ch == 92 || ch == 34 { return false } }
+    true
+}
+
+fn land_valid(v: &LandItem) -> &[u8] {
+    if v.kind == 0 { return "" }
+    let p = &v.pad
+    if p.x.abs() > 10000.0 || p.y.abs() > 10000.0 || v.end.x.abs() > 10000.0 || v.end.y.abs() > 10000.0 {
+        return "Use coordinates within ±10,000 mm."
+    }
+    if !land_pad(v) {
+        if p.width < 0.001 || p.width > 100.0 { return "Use a stroke from 0.001 to 100 mm." }
+        if p.x == v.end.x && p.y == v.end.y { return "Choose two distinct points." }
+        if v.kind == LD_BOX && (p.x == v.end.x || p.y == v.end.y) { return "A box needs width and height." }
+        return ""
+    }
+    if v.kind != LD_HOLE && !land_valid_number(&p.number) { return "Enter 1 to 64 printable characters for this contact." }
+    if p.angle.abs() > 360.0 { return "Use an angle between −360° and 360°." }
+    if v.kind != LD_SMD && (p.drill_x < 0.001 || p.drill_y < 0.001 || p.drill_x > 200.0 || p.drill_y > 200.0) { return "Use drill dimensions from 0.001 to 200 mm." }
+    if v.ratio <= 0.0 || v.ratio > 0.5 { return "Use a corner ratio above 0 and at most 0.5." }
+    for i in 0..3 {
+        let f = land_face(v, i as u8)
+        if f.w < 0.001 || f.h < 0.001 || f.w > 500.0 || f.h > 500.0 { return "Use sizes from 0.001 to 500 mm." }
+        if f.shape == fp.CIRCLE && f.w != f.h { return "Use equal dimensions for a circular pad." }
+        if v.kind == LD_THROUGH && (f.w <= p.drill_x || f.h <= p.drill_y) {
+            return "The plated drill must fit inside the copper on every layer."
+        }
+    }
+    if p.shape == fp.CUSTOM {
+        for q in &v.polygon {
+            if q.x * q.x + q.y * q.y > 250000.0 { return "Keep custom copper within 500 mm of the pad centre." }
+        }
+        var triangles: [[pv.XY; 3]; ..126] = []
+        if !ix.triangulate_pad(&v.polygon, &mut triangles) {
+            return "Use at least three distinct corners without crossing or reversing an edge."
+        }
+        if !pcb.polygon_contains(&v.polygon, pv.xy(0.0, 0.0)) { return "Draw the polygon around the pad centre." }
+    }
+    ""
+}
+
+// Edits are deltas so a one-pad drag costs the same on a 2- and 400-pin part.
+// Empty slots are reused and stay stable across undo/redo.
+fn land_apply(d: &mut LandEditor, change: &LandChange, forward: bool) {
+    d.message.clear()
+    match change {
+        LandChange.Rename { before, after } => { d.name = if forward { after } else { before } }
+        LandChange.Object { id, before, after } => {
+            d.items[id] = if forward { after } else { before }
+            d.selected = if d.items[id].kind == 0 { pv.NO } else { id }
+        }
+    }
+}
+
+fn land_record(d: &mut LandEditor, change: LandChange) -> bool {
+    if d.cursor >= 8192 || !d.history.try_reserve(1) { return land_note(d, "Save and reopen to start a new undo history.") }
+    if d.saved > d.cursor { d.saved = pv.NO }
+    vec.truncate(&mut d.history, d.cursor)
+    d.history.push(change)
+    d.cursor += 1
+    land_apply(d, &change, true)
+    true
+}
+
+pub fn land_undo(d: &mut LandEditor, redo: bool) {
+    land_tool(d, LD_SELECT)
+    if (redo && d.cursor == d.history.len()) || (!redo && d.cursor == 0) { return }
+    if !redo { d.cursor -= 1 }
+    let step = d.history[d.cursor]
+    land_apply(d, &step, redo)
+    if redo { d.cursor += 1 }
+}
+
+fn land_write(d: &mut LandEditor, index: usize, value: LandItem) -> bool {
+    let warning = land_valid(&value)
+    if warning.len() > 0 { return land_note(d, warning) }
+    var id = index
+    if id == pv.NO {
+        id = d.items.len()
+        for i in 0..d.items.len() { if d.items[i].kind == 0 { id = i
+            break } }
+        if id == d.items.len() {
+            if id >= 4096 || !d.items.try_reserve(1) { return land_note(d, "The editor supports up to 4,096 pads and graphics.") }
+            d.items.push(land_blank(0))
+        }
+    }
+    let before = d.items[id]
+    land_record(d, LandChange.Object { id: id, before: before, after: value })
+}
+
+pub fn land_local(p: &fp.Pad, q: pv.XY) -> pv.XY {
+    let (sn, cs) = math.sincos_f64(p.angle * math.DEG_TO_RAD_F64)
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    pv.xy((1000000.0 * (cs * dx - sn * dy)).round() / 1000000.0,
+        (1000000.0 * (cs * dy + sn * dx)).round() / 1000000.0)
+}
+
+pub fn land_world(p: &fp.Pad, q: pv.XY) -> pv.XY {
+    let (sn, cs) = math.sincos_f64(-p.angle * math.DEG_TO_RAD_F64)
+    pv.xy(p.x + cs * q.x - sn * q.y, p.y + cs * q.y + sn * q.x)
+}
+
+pub fn land_point(e: &Editor, snap: bool = true) -> pv.XY {
+    let d = &e.land
+    let x = ((e.mx - (e.w - LD_SIDE) * 0.5) as f64 - d.ox) / d.zoom
+    let y = ((e.my - (e.h + LD_TOP - FOOT) * 0.5) as f64 - d.oy) / d.zoom
+    let g = LD_GRIDS[d.grid]
+    if snap { pv.xy((x / g).round() * g, (y / g).round() * g) } else { pv.xy(x, y) }
+}
+
+pub fn land_canvas(e: &Editor) -> bool {
+    e.mx >= 0.0 && e.mx < e.w - LD_SIDE && e.my >= LD_TOP && e.my < e.h - FOOT
+}
+
+pub fn land_fit(e: &mut Editor) {
+    let d = &mut e.land
+    var bounds = pv.box_at(pv.xy(0.0, 0.0))
+    for v in &d.items {
+        if v.kind == 0 { continue }
+        let p = &v.pad
+        let a = pv.xy(p.x, p.y)
+        if land_pad(&v) {
+            let f = land_face(&v, d.face)
+            pv.include(&mut bounds, a, math.hypot_f64(f.w, f.h) * 0.5)
+            for q in &v.polygon { pv.include(&mut bounds, land_world(p, q), 0.0) }
+        } else {
+            let r = if v.kind == LD_CIRCLE { math.hypot_f64(p.x - v.end.x, p.y - v.end.y) } else { 0.0 }
+            pv.include(&mut bounds, a, r + p.width * 0.5)
+            pv.include(&mut bounds, v.end, p.width * 0.5)
+        }
+    }
+    d.zoom = (((e.w - LD_SIDE - 72.0) as f64 / (bounds.u - bounds.x).max(4.0)).min(
+        (e.h - LD_TOP - FOOT - 72.0) as f64 / (bounds.v - bounds.y).max(4.0))).max(0.01).min(1000.0)
+    d.ox = -(bounds.x + bounds.u) * d.zoom * 0.5
+    d.oy = -(bounds.y + bounds.v) * d.zoom * 0.5
+}
+
+pub fn land_zoom(e: &mut Editor, factor: f64) {
+    let q = land_point(e, false)
+    let d = &mut e.land
+    let next = (d.zoom * factor).min(3000.0).max(0.01)
+    if land_canvas(e) {
+        d.ox += q.x * (d.zoom - next)
+        d.oy += q.y * (d.zoom - next)
+    } else {
+        d.ox *= next / d.zoom
+        d.oy *= next / d.zoom
+    }
+    d.zoom = next
+}

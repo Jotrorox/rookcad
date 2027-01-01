@@ -97,6 +97,37 @@ def check(app, tmp):
         require(len(refs) == 35 and {"J1", "U1", "U2", "U3"} <= refs, "Incorrect controller placement list")
     require(routed.read_bytes() == original_board, "The routed example changed on disk")
 
+    advanced = layout / "advanced.rookpcb"
+    run("--board-check", advanced)
+    run("--save-board", advanced, "advanced.rookpcb")
+    run("--board-check", "advanced.rookpcb")
+    rules, _, _, copper = sections(tmp / "advanced.rookpcb")
+    for token in (b"(keepout ", b"(priority 4)", b"(thermal_gap 0.32)", b"(mode hatch)",
+                  b"(padstack ", b"smd custom", b"(gr_arc ", b"(gr_circle ", b"(dimension ",
+                  b'(gr_text "SIGNAL LINK"', b'RookCAD.Pour/thermal/5/22.5', b'(hatch_orientation 32.5)'):
+        require(token in copper, f"Integrated board lost {token}")
+    require(b'"min_hole_clearance"' in rules and b'"max_vias"' in rules,
+            "Integrated board lost manufacturing or electrical constraints")
+    models = json.loads(run("--board-models", "advanced.rookpcb"))["parts"]
+    require(len(models) == 4 and all(len(p["models"]) == 1 and not p["models"][0]["resolved"]
+                                     for p in models), "Unexpected model resolution in isolated mode")
+    run("--board-step", "advanced.rookpcb", "strict.step", "--strict", expected=2)
+    require(not (tmp / "strict.step").exists(), "Missing models left a partial STEP file")
+    run("--board-step", "advanced.rookpcb", "advanced.step")
+    step = (tmp / "advanced.step").read_bytes()
+    require(step.startswith(b"ISO-10303-21;") and step.rstrip().endswith(b"END-ISO-10303-21;")
+            and step.count(b"NEXT_ASSEMBLY_USAGE_OCCURRENCE(") == 5,
+            "Incomplete four-component STEP assembly")
+    run("--board-step", "advanced.rookpcb", "advanced.step", expected=2)
+    require((tmp / "advanced.step").read_bytes() == step, "STEP export overwrote an assembly")
+    run("--fabricate", "advanced.rookpcb", "advanced-output")
+    advanced_out = tmp / "advanced-output"
+    require(b"G02*" in (advanced_out / "advanced-Edge_Cuts.gbr").read_bytes(),
+            "Integrated profile lost its Gerber arcs")
+    report = json.loads((advanced_out / "drc.json").read_bytes())
+    require(report["layers"] == 4 and not report["partial"] and not report["violations"]
+            and not report["unconnected_items"], "Incomplete integrated board export")
+
     source = layout / "four-layer.rookpcb"
     original = source.read_bytes()
     project_data, custom, params, geom = sections(source)
@@ -141,7 +172,7 @@ def check(app, tmp):
     for data in bad:
         (tmp / "broken.rookpcb").write_bytes(data)
         run("--board-check", "broken.rookpcb", expected=2)
-    print(f"Verified native symbols, draft and routed controllers, four-layer interchange, assembly, fabrication and {len(bad)} invalid documents.")
+    print(f"Verified native symbols, draft and routed controllers, advanced PCB geometry, four-layer interchange, STEP, fabrication and {len(bad)} invalid documents.")
 
 
 if __name__ == "__main__":

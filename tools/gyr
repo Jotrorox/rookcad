@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Run the pinned desktop Gyr, bootstrapping a private compiler on first use."""
+
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = ROOT / ".gyr/toolchains"
+PIN = "59a4183200ff467a8301a9cdcfb00ee93f738a36"
+REMOTE = "https://github.com/Jotrorox/gyr.git"
+PATCH = ROOT / "tools/gyr-desktop.patch"
+
+
+def run(*args, **kwargs):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+    if result.returncode:
+        sys.stderr.buffer.write(result.stdout)
+        result.check_returncode()
+
+
+def source(stage):
+    archive = CACHE / f"{PIN}.tar.gz"
+    if archive.is_file():
+        return archive
+
+    # Read the object itself, independent of any local changes or current branch.
+    candidates = [ROOT / ".gyr/source", ROOT.parent / "gyr"]
+    if os.environ.get("GYR_SOURCE"):
+        candidates.insert(0, Path(os.environ["GYR_SOURCE"]))
+    for repo in candidates:
+        if repo.is_dir() and subprocess.run(
+            ["git", "-C", repo, "cat-file", "-e", PIN + "^{commit}"],
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0:
+            break
+    else:
+        if os.environ.get("ROOKCAD_OFFLINE") == "1":
+            sys.exit(f"Offline build needs Gyr {PIN} in a local Git repository. Set GYR_SOURCE.")
+        print(f"Fetching Gyr {PIN[:12]} from GitHub…", file=sys.stderr)
+        repo = stage / "upstream"
+        run("git", "init", "--quiet", "--bare", repo)
+        run("git", "-C", repo, "fetch", "--no-tags", "--depth=1", REMOTE, PIN)
+
+    package = stage / "source.tar.gz"
+    run("git", "--no-replace-objects", "-C", repo, "archive", "--format=tar.gz", "-o", package, PIN,
+        "src", "std", "lib", "vendor", "tools", "test", "meson.build", "meson.options", "LICENSE")
+    package.replace(archive)
+    return archive
+
+
+def bootstrap():
+    if os.environ.get("ROOKCAD_OFFLINE") == "1":
+        os.environ["GIT_NO_LAZY_FETCH"] = "1"
+    patch = PATCH.read_bytes()
+    # The wrapper includes the pin and the compiler recipe. A changed recipe,
+    # patch or build platform gets a new directory, leaving live builds alone.
+    digest = hashlib.sha256(Path(__file__).read_bytes() + patch)
+    for name in ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS"):
+        digest.update((name + "=" + os.environ.get(name, "") + "\0").encode())
+    key = digest.hexdigest()[:20]
+    dest = CACHE / f"{platform.system()}-{platform.machine()}-{key}"
+    compiler = dest / "build/gyr"
+    def available():
+        return os.access(compiler, os.X_OK) and (dest / "std").is_dir() and (dest / "lib").is_dir()
+
+    if available():
+        return compiler
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with (CACHE / "bootstrap.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if available():
+            return compiler
+        with tempfile.TemporaryDirectory(dir=CACHE) as directory:
+            stage = Path(directory)
+            src = stage / "src"
+            src.mkdir()
+            run("tar", "-xzf", source(stage), "-C", src)
+            print(f"Building the RookCAD compiler from Gyr {PIN[:12]}…", file=sys.stderr)
+            run("patch", "-s", "-d", src, "-p1", input=patch)
+            # Meson's git describe would otherwise pick up the enclosing
+            # RookCAD repository instead of the extracted Gyr revision.
+            rev = src / "src/rev.h.in"
+            rev.write_text(rev.read_text().replace("@GYR_REV@", f"{PIN[:12]}-rookcad-{key}"))
+            run("meson", "setup", src / "build", src, "--buildtype=release", "-Ddecoder=c")
+            run("meson", "compile", "-C", src / "build", "gyr")
+            ready = stage / "ready"
+            (ready / "build").mkdir(parents=True)
+            for name in ("build/gyr", "std", "lib", "LICENSE"):
+                (src / name).rename(ready / name)
+            run(ready / "build/gyr", "--version")
+            if dest.exists():
+                dest.rename(stage / "incomplete")
+            ready.rename(dest)
+    return compiler
+
+
+if __name__ == "__main__":
+    try:
+        gyr = bootstrap()
+        if sys.argv[1:] == ["--bootstrap-only"]:
+            print(gyr)
+        else:
+            # A different installation's libraries need not match this revision.
+            os.environ.pop("GYR_STD", None)
+            os.environ.pop("GYR_LIB", None)
+            os.execv(gyr, [str(gyr), *sys.argv[1:]])
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Could not prepare the RookCAD compiler. {error}")

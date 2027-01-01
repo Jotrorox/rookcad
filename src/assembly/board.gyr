@@ -8,6 +8,11 @@ use collections.vec
 fn flat(p: pv.XY, z: f64) -> Point { point(p.x, p.y, z) }
 
 fn substrate(s: &mut Scene, d: &pcb.Design) {
+    if d.map.profile.len() > 0 {
+        if !cut_substrate(s, &d.map) { s.partial = true }
+        s.footprint_end = s.faces.len()
+        return
+    }
     var outline = pcb.outline_points(&d.map)
     if outline.len() < 3 {
         let b = d.map.bounds
@@ -38,7 +43,20 @@ fn traces(s: &mut Scene, lines: &[pv.Line], stack: &[f64; 32], h: f64) {
         let b = flat(t.b, z)
         let v = sub(b, a)
         let length = magnitude(v)
-        if length < 0.000001 { continue }
+        if length < 0.000001 {
+            // Punctuation dots are zero-length strokes with round caps.
+            if t.kind == pv.SILK && t.width > 0.0 {
+                let r = t.width * 0.5
+                var previous = point(a.x + r, a.y, z)
+                for i in 1..13 {
+                    let (sn, cs) = math.sincos_f64(i as f64 * math.PI_F64 / 6.0)
+                    let next = point(a.x + r * cs, a.y + r * sn, z)
+                    triangle(s, BOARD, SILK, a, previous, next)
+                    previous = next
+                }
+            }
+            continue
+        }
         let offset = mul(point(-v.y, v.x, 0.0), t.width * 0.5 / length)
         quad(s, BOARD, mat, add(a, offset), add(b, offset), sub(b, offset), sub(a, offset))
     }
@@ -65,6 +83,28 @@ fn land(s: &mut Scene, p: &pv.Contact, back: bool, height: f64, drill: bool) {
     }
 }
 
+fn custom_land(s: &mut Scene, m: &pv.BoardMap, p: &pv.Contact, layer: u8, back: bool) {
+    let z: f64 = if back { -0.025 } else { m.thickness + 0.025 }
+    for i in p.land.first..p.land.first + p.land.count {
+        let item = &m.lands[i]
+        if item.points.len() == 0 || (pv.extra_layers(m, p, item) & pv.layer_mask(layer)) == 0 { continue }
+        let pts = pv.land_points(p, item)
+        if pts.len() == 3 {
+            triangle(s, BOARD, GOLD, flat(pts[0], z), flat(pts[1], z), flat(pts[2], z))
+        } else {
+            var stroke: pv.Contact = p
+            let dx = pts[1].x - pts[0].x
+            let dy = pts[1].y - pts[0].y
+            stroke.at = pv.xy(pts[0].x + dx * 0.5, pts[0].y + dy * 0.5)
+            stroke.radius = item.radius
+            stroke.height = item.radius * 2.0
+            stroke.width = stroke.height + (dx * dx + dy * dy).sqrt()
+            stroke.angle = if dx == 0.0 && dy == 0.0 { 0.0 } else { math.atan2_f64(-dy, dx) }
+            land(s, &stroke, back, m.thickness, false)
+        }
+    }
+}
+
 fn stack_heights(m: &pv.BoardMap) -> [f64; 32] {
     var stack: [f64; 32] = [0.0; 32]
     var z = m.thickness - m.stack.mask * 0.5
@@ -85,11 +125,24 @@ fn copper(s: &mut Scene, d: &pcb.Design, fill: &[pv.Line]) {
     traces(s, fill, &stack, m.thickness)
     traces(s, &m.lines, &stack, m.thickness)
     traces(s, &d.tracks, &stack, m.thickness)
+    var strokes: [pv.Line; >..<] = []
+    for g in &m.graphics {
+        if g.layer == pv.BODY || g.removed { continue }
+        let z: f64 = if g.layer == pv.BACK { -0.045 } else { m.thickness + 0.045 }
+        pv.graphic_lines(&g, &mut strokes)
+        traces(s, &strokes, &stack, z - 0.045)
+        if g.solid {
+            var face: [Point; ..128] = []
+            for p in pv.graphic_contour(&g) { face.push(flat(p, z)).unwrap() }
+            if face.len() >= 3 && !polygon(s, BOARD, SILK, &face) { s.reduced = true }
+        }
+    }
     for p in &m.pads {
         for back in [false, true] {
             let layer = if back { pv.BACK } else { pv.FRONT }
             if (pv.contact_mask(&p) & pv.layer_mask(layer)) == 0 { continue }
-            land(s, &p, back, m.thickness, false)
+            land(s, &pv.layer_contact(m, &p, layer), back, m.thickness, false)
+            if p.land.count > 0 { custom_land(s, m, &p, layer, back) }
             if p.drill_x > 0.0 { land(s, &p, back, m.thickness, true) }
         }
     }
@@ -201,50 +254,58 @@ fn package(s: &mut Scene, m: &pv.BoardMap, id: usize, height: f64) -> u8 {
     APPROXIMATE
 }
 
-fn components(s: &mut Scene, d: &pcb.Design) {
+fn component_at(s: &mut Scene, d: &pcb.Design, tree: &sx.Tree, k: usize, id: usize, links: &[ModelLink]) {
     let m = &d.map
+    let first = s.faces.len()
+    var part = Part { id: id, start: first, end: first, bounds: empty_bounds(), source: GENERATED, value: [] }
+    let value = properties(tree, k, "Value")
+    if value.len() <= 192 { part.value.extend(value) }
+    let height = str.parse_f64(properties(tree, k, "Height")).unwrap_or(0.0)
+    var missing = false
+    for link in links {
+        if !linked_model(s, d, id, &link) { missing = true }
+    }
+    if s.faces.len() == first {
+        part.source = package(s, m, id, if height > 0.0 && height < 1000.0 { height } else { 0.0 })
+    } else {
+        s.linked += 1
+        part.source = IMPORTED
+    }
+    if missing { s.missing += 1
+        part.source = MISSING }
+    if part.source == APPROXIMATE { s.estimated += 1 }
+    part.end = s.faces.len()
+    if part.end == part.start { s.partial = true
+        return }
+    part.bounds = span(&s.faces[first..part.end])
+    s.parts.push(part)
+}
+
+fn components(s: &mut Scene, d: &pcb.Design, roots: &ModelRoots) {
     var tree = sx.tree()
-    let _ = sx.parse(&mut tree, pcb.board_bytes(d))
+    if !sx.parse(&mut tree, pcb.board_bytes(d)) { s.partial = true
+        return }
     var node = sx.first(&tree, sx.ROOT)
-    for id in 0..m.parts.len() {
-        while node != sx.NONE && !str.eq(sx.head(&tree, node), "footprint") { node = sx.next(&tree, node) }
-        let k = node
-        node = sx.next(&tree, node)
+    for id in 0..d.map.parts.len() {
+        let k = next_footprint(&tree, node)
+        if k == sx.NONE { s.partial = true
+            return }
+        node = sx.next(&tree, k)
         if token(&tree, sx.child(&tree, k, "attr"), "dnp") { continue }
-        let first = s.faces.len()
-        var part = Part { id: id, start: first, end: first, bounds: empty_bounds(), source: GENERATED, value: [] }
-        let value = properties(&tree, k, "Value")
-        if value.len() <= 192 { part.value.extend(value) }
-        let height = str.parse_f64(properties(&tree, k, "Height")).unwrap_or(0.0)
-        var link = sx.child(&tree, k, "model")
-        var missing = false
-        while link != sx.NONE {
-            if str.eq(sx.head(&tree, link), "model") && !token(&tree, link, "hide") &&
-                !str.eq(sx.arg(&tree, sx.child(&tree, link, "hide"), 1), "yes") {
-                if !linked_model(s, d, id, &tree, link) { missing = true }
-            }
-            link = sx.next(&tree, link)
-        }
-        if s.faces.len() == first {
-            part.source = package(s, m, id, if height > 0.0 && height < 1000.0 { height } else { 0.0 })
-        } else {
-            s.linked += 1
-            part.source = IMPORTED
-        }
-        if missing { s.missing += 1
-            part.source = MISSING }
-        if part.source == APPROXIMATE { s.estimated += 1 }
-        part.end = s.faces.len()
-        if part.end == part.start { s.partial = true
-            break }
-        part.bounds = span(&s.faces[first..part.end])
-        s.parts.push(part)
+        var links: ModelLinks = []
+        resolve_links(&mut links, roots, d, &tree, k)
+        component_at(s, d, &tree, k, id, &links)
+        if s.partial { break }
     }
 }
 
 // Rebuild only after a design revision or a placement edit. Orbit and
 // selection reuse both this mesh and its GPU buffer.
 pub fn build(s: &mut Scene, d: &pcb.Design, fill: &[pv.Line]) {
+    build_with(s, d, fill, &model_roots(&d.path))
+}
+
+fn build_with(s: &mut Scene, d: &pcb.Design, fill: &[pv.Line], roots: &ModelRoots) {
     s.faces.clear()
     s.parts.clear()
     s.hits.clear()
@@ -257,7 +318,7 @@ pub fn build(s: &mut Scene, d: &pcb.Design, fill: &[pv.Line]) {
     s.revision += 1
     substrate(s, d)
     copper(s, d, fill)
-    components(s, d)
+    components(s, d, roots)
     s.shell = s.faces.len()
     s.bounds = span(&s.faces)
 }

@@ -1,0 +1,85 @@
+use circuit as c
+use editor as ed
+use fmt
+use interchange as ix
+use interchange.preview as pv
+use os.env
+use os.file
+use pcb
+use storage.documents
+use str
+
+fn board_logo_help() {
+    fmt.println("rookcad --board-logo BOARD SVG NEW.rookpcb X Y WIDTH HEIGHT [front|back|drawing] [all|dark|light|#RRGGBB] [THRESHOLD_PERCENT]")
+    fmt.println("  Dimensions in mm. Negative width or height mirrors artwork. Defaults are front, all, 50 (1–99).")
+}
+
+fn board_logo_usage() -> u8 {
+    board_logo_help()
+    2
+}
+
+fn board_logo_cli() -> u8 {
+    let argc = env.count()
+    if argc < 9 || argc > 12 { return board_logo_usage() }
+    for i in 2..argc {
+        let n = env.arg_len(i).unwrap_or(0)
+        if n == 0 || n > 2048 { return board_logo_usage() }
+    }
+    let target = exchange_arg(4)
+    if !ix.native_pcb(&target) || file.exists(&target) || file.is_link(&target) {
+        fmt.println("Choose a new .rookpcb file for the board with artwork.")
+        return 2
+    }
+    var nm: [i64; 4] = [0; 4]
+    for i in 0..4 {
+        nm[i] = match millimeters(&exchange_arg(i + 5)) {
+            Some(n) => n,
+            None => return board_logo_usage(),
+        }
+    }
+    let x = nm[0] + nm[2]
+    let y = nm[1] + nm[3]
+    if nm[2] == 0 || nm[3] == 0 || x.abs() > c.LIMIT || y.abs() > c.LIMIT {
+        fmt.println("Choose a nonzero logo width and height within the board coordinate range.")
+        return 2
+    }
+    let at = pv.xy(nm[0] as f64 / 1000000.0, nm[1] as f64 / 1000000.0)
+    let end = pv.xy(x as f64 / 1000000.0, y as f64 / 1000000.0)
+    var layer = pv.FRONT
+    if argc > 9 {
+        let side = exchange_arg(9)
+        if str.eq(&side, "back") { layer = pv.BACK }
+        else if str.eq(&side, "drawing") { layer = pv.BODY }
+        else if !str.eq(&side, "front") { return board_logo_usage() }
+    }
+    var ink: [u8; ..7] = "all"
+    if argc > 10 {
+        let value = exchange_arg(10)
+        if !str.eq(&value, "all") && !str.eq(&value, "dark") && !str.eq(&value, "light") &&
+            !(value.len() == 7 && value[0] == b'#' && str.parse_hex(&value[1..7]).is_some()) {
+            return board_logo_usage()
+        }
+        ink.clear()
+        ink.extend(&value)
+    }
+    let threshold = if argc > 11 { str.parse_u32(&exchange_arg(11)).unwrap_or(0) as usize } else { 50 }
+    if threshold == 0 || threshold >= 100 { return board_logo_usage() }
+    var data: [u8; >..] = []
+    let svg = exchange_arg(3)
+    if !file.is_file(&svg) || !documents.read_bytes(&mut data, &svg, ed.SVG_BYTE_LIMIT) {
+        fmt.println("Cannot read the SVG. Choose a nonempty file up to 8 MiB.")
+        return 2
+    }
+    var d = pcb.design()
+    if !pcb.load(&mut d, &exchange_arg(2)) { fmt.println("Cannot read PCB. {}", &d.error)
+        return 2 }
+    if !ed.place_board_logo(&mut d, &data, at, end, layer, &ink, threshold, &svg) {
+        fmt.println("Cannot place SVG. {}", &d.error)
+        return 1
+    }
+    if !pcb.save_copy(&mut d, &target) { fmt.println("Cannot save PCB. {}", &d.error)
+        return 2 }
+    fmt.println("Saved {} with SVG artwork.", &target)
+    0
+}
